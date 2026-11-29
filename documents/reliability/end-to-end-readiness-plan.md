@@ -555,6 +555,24 @@ unknown-outcome handling. Ordinary nonzero exits and monitoring loss must not
 be treated as confirmed peer crashes. The pilot execution gates remain
 blocked; no ctsTraffic workload was run.
 
+### One-shot guardian stop request — 2026-11-29
+
+An internal helper can now create the opt-in stop marker from the same
+guest session that tracks the guardian. It checks the pinned guardian handle,
+process identity and launch arguments, the staged role and stop token, and
+creates the request file exclusively. A receipt proves only that creation was
+reported, not that the guardian observed the request or stopped its child. A
+guardian can exit between the liveness check and marker creation; timeouts,
+submission and logging failures remain unknown outcomes and must not be
+retried. The marker and token are not authentication or crash evidence.
+
+Local benign-process tests and mocked transport tests passed in both
+PowerShell editions; this has not been tested through PowerShell Direct.
+The worker and coordinator do not call the helper. Reliable confirmed-crash
+classification, causal-evidence and marker collection, coordinated delivery,
+race handling and a live lifecycle rehearsal are still required before use.
+The pilot gate remains blocked; no ctsTraffic workload was run.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

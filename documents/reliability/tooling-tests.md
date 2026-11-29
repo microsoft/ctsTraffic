@@ -109,7 +109,8 @@ All files are in `TestScripts\Reliability\Tests\`.
 | `GuestConfig.Tests.ps1` | `src\GuestConfig.ps1` | The desired configuration derived from the lab definition. The guest script's dry-run versus apply behavior, Compliant, WouldChange, Changed, Failed and Blocked statuses, and the reboot flag. Registry sections, run against an HKCU test key. Adapter addressing, port/IP-only firewall rules (including replacement of legacy application/interface-scoped rules), and Defender with Tamper Protection reported as Blocked, all mocked. A real read-only dry run on the host (`Live`). |
 | `Provision.Tests.ps1` | `src\Provision.ps1` | The pure plan's Create, Keep, Drift and Collision decisions and their blocking rules. The ownership journal: lab-ID check, replacement and atomic write. Hyper-V state capture. Apply orchestration with mocked Hyper-V: refuses when blocked or not elevated, creates only planned items, journals each one, and stops at the first failure while keeping evidence. |
 | `EntryScripts.Tests.ps1` | Every `TestScripts\Reliability\*.ps1` | Coverage checks: every source file and entry script has a test, and every entry script parses and has help. Each entry script loads the lab definition, plans by default, and passes exactly the intended arguments. Credential checks: user-name match, empty password, `-WhatIf`, and the password is never echoed. The snapshot comparison validates both snapshots before comparing. The golden image build defaults to the cached ISO and explains how to get one when none is cached. The local config script prompts for this host's architecture only when no path is given. |
-| `PilotCoordinator.Tests.ps1` | `src\PilotCoordinator.ps1` | The client starts only after recent server-listener evidence; stale or missing readiness prevents launch. The coordinator enforces enough server time for the client plus startup allowance and a safety margin, rejects aliased guest output directories, and persists ordered worker events to a new JSONL file. |
+| `PilotCoordinator.Tests.ps1` | `src\PilotCoordinator.ps1` | The client starts only after recent server-listener evidence; stale or missing readiness prevents launch. The coordinator enforces enough server time for the client plus startup allowance and a safety margin, permits matching guest-local directories on distinct VMs, and persists ordered worker events to a new JSONL file. |
+| `PilotGuardianStop.Tests.ps1` | `src\PilotGuardianStop.ps1` | A local guardian receives a one-shot request only through its tracked, pinned process record and matching staged specification. Mocked transport checks validate receipts and retain uncertain outcomes without retry. |
 | `PilotSystemDump.Tests.ps1` | `src\PilotSystemDump.ps1` | Configured dump-path comparisons identify new/changed candidates, retain removed files and reboot state as incomplete evidence, and reject changed paths or malformed inventories. Cleanup attempts one exclusive guest copy and verified host transfer per candidate, retains unknown outcomes without retry, and refuses mismatched guests or source/destination paths. Host transfers verify length and SHA-256. |
 | `PilotRunCloseout.Tests.ps1` | `src\PilotRunCloseout.ps1` | Closeout enumerates expected traffic/guardian files, worker events, WER and system dumps; verifies guest and host transfers; writes a no-overwrite manifest; and records missing or unknown files as incomplete. It accepts matching local paths on distinct guest sessions, rejects aliased sessions or mismatched VM identities, refuses guest collection while workers are unsettled, and does not retry the same run directory. |
 | `Prototypes.Tests.ps1` | `TestScripts\ctsTraffic_reliability_*.ps1` | The device profile and scenario template scripts fill every token, refuse to overwrite a file, refuse a missing directory or a bad VHDX path, and fail when no processor inventory is returned. |
@@ -235,6 +236,13 @@ signaling. Follow-up run `20261129T222119Z` passed 20 staging, result and
 worker tests in each edition, including default-off staging and incomplete
 worker evidence for a stop request. These are not guest or crash-detection
 tests and do not authorize a pilot.
+
+One-shot guardian stop run `20261129T222909Z` passed all 4 tests in each
+edition. A benign local guardian and child exercise the session-owned marker
+path and its rejection cases; remote submission and receipt handling are
+mocked. It does not validate PowerShell Direct, confirm a crash, or authorize
+an automatic stop. The source-coverage and entry-script run `20261129T223007Z`
+also passed all 30 tests in each edition.
 
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
