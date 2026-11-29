@@ -380,6 +380,32 @@ approved or ignored, and no new baseline was adopted. Resolve and review this
 drift before preflight; full preflight, scenario approval and the benign
 lifecycle rehearsal remain outstanding. No ctsTraffic workload was run.
 
+### Update-service remediation and preflight guard — 2026-11-29
+
+On the two identity-verified lab VMs, the stopped Windows Update service was
+restored from Manual to the documented Disabled startup type, without changing
+the update policy. Preconditions and per-guest results are recorded under
+`C:\ctsReliability\runs\update-drift-remediation-20261129T205857Z`. A later
+live query confirmed Disabled, Stopped and `NoAutoUpdate=1` on both guests.
+The cause of the earlier changes is still unknown; this short observation does
+not prove the setting will persist.
+
+The complete, schema- and manifest-validated post-remediation snapshot is
+`C:\ctsReliability\snapshots\snap-20261129T210018Z-DESKTOP-BCUQIHL`.
+It differs from the preceding snapshot only in the two restored service
+startup modes. Comparison against the retained reference now reports 164
+value-level entries: 154 host entries and 10 guest firewall-filter entries.
+They remain unapproved; no ignore policy or baseline was changed.
+
+The input gate now independently requires the current guest snapshots to
+show Disabled startup and `NoAutoUpdate=1`, even when the reference matches
+a noncompliant snapshot. Missing evidence also blocks the gate. This is a
+snapshot check, not a live service or persistence check. With the earlier
+snapshot the gate reports two update-setting blockers; with the post-remediation
+snapshot it reports none, but still blocks on 164 drift entries and other
+requirements. Live probes were not attempted in these gate runs. No workload
+was run.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

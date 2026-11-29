@@ -1,12 +1,13 @@
-# Read-only input, snapshot, live-binary, and guest-continuity checks.
+# Read-only input, snapshot, update-service, live-binary, and guest-continuity checks.
 
 function Test-CtsPilotPreflight {
     <#
     .SYNOPSIS
-    Checks scenario inputs, supplied snapshots, live guest executables and boot continuity.
+    Checks scenario inputs, supplied snapshots, guest update settings, live guest executables and boot continuity.
     .DESCRIPTION
     Reads existing files and uses caller-supplied PowerShell Direct sessions. A successful result clears this input stage, not the
     remaining environment checks or approval; it does not authorize setup or start ctsTraffic.
+    Guest update settings are checked in the current snapshot, not live.
     ExecutablePath and ExpectedSha256 identify the approved guest executable.
     ProbeTimeoutSeconds bounds the job wait, not remote submission or cleanup.
     #>
@@ -115,18 +116,29 @@ function Test-CtsPilotPreflight {
                 }
             }
         }
-        if ([string]::IsNullOrWhiteSpace($ExecutablePath) -or [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+        $hasBinaryInputs = -not [string]::IsNullOrWhiteSpace($ExecutablePath) -and
+            -not [string]::IsNullOrWhiteSpace($ExpectedSha256)
+        if (-not $hasBinaryInputs) {
             $blockers.Add('Approved executable path and SHA-256 are required')
         }
-        else {
-            foreach ($target in $TargetAllowlist) {
-                $guestDevices = @((Get-CtsProp $current 'devices') | Where-Object {
-                        (Get-CtsProp $_ 'role') -eq 'guest' -and (Get-CtsProp $_ 'vmName') -ieq $target
-                    })
-                if ($guestDevices.Count -ne 1) {
-                    $blockers.Add("Current snapshot must contain exactly one guest device for '$target'")
-                    continue
-                }
+        foreach ($target in $TargetAllowlist) {
+            $guestDevices = @((Get-CtsProp $current 'devices') | Where-Object {
+                    (Get-CtsProp $_ 'role') -eq 'guest' -and (Get-CtsProp $_ 'vmName') -ieq $target
+                })
+            if ($guestDevices.Count -ne 1) {
+                $blockers.Add("Current snapshot must contain exactly one guest device for '$target'")
+                continue
+            }
+            $sections = Get-CtsProp (Get-CtsProp $guestDevices[0] 'inventory') 'sections'
+            $update = Get-CtsProp $sections 'windowsUpdate'
+            $updateData = Get-CtsProp $update 'data'
+            $policy = Get-CtsProp (Get-CtsProp $updateData 'policy') 'NoAutoUpdate'
+            if ((Get-CtsProp $update 'status') -cne 'ok' -or
+                (Get-CtsProp $updateData 'wuauservStartMode') -cne 'Disabled' -or
+                (($policy -isnot [int] -and $policy -isnot [long]) -or $policy -ne 1)) {
+                $blockers.Add("Target '$target' snapshot must show Windows Update disabled and NoAutoUpdate=1")
+            }
+            if ($hasBinaryInputs) {
                 try {
                     foreach ($errorMessage in @(Test-CtsPilotBinarySnapshot -Device $guestDevices[0] -Path $ExecutablePath -ExpectedSha256 $ExpectedSha256)) {
                         $blockers.Add("Target '$target' executable: $errorMessage")

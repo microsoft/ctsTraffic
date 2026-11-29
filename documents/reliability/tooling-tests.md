@@ -192,6 +192,13 @@ using synthetic snapshots; the snapshot suite also includes a live host-only
 capture. A separate comparison of the retained and fresh lab snapshots found
 166 unreviewed value-level drift entries. No workload was run.
 
+Focused update-setting gate run `20261129T210148Z` passed 48 tests in each
+edition: 18 `PilotPreflight` and 30 `EntryScripts`. Synthetic snapshots
+verify that matching noncompliant or missing update settings block live probes.
+Separate read-only gate runs against the lab snapshots confirmed two update
+blockers before remediation and none afterward; both remained blocked by
+drift and other requirements. These checks do not authorize a workload.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

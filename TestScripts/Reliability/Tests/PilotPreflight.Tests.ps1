@@ -34,6 +34,10 @@ BeforeAll {
                             status = 'ok'; source = 'test'; capturedUtc = $captureEnd
                             data = [ordered]@{ computerName = $vm.ComputerName; lastBootUtc = '2025-12-31T12:00:00Z' }
                         }
+                        windowsUpdate = [ordered]@{
+                            status = 'ok'; source = 'test'; capturedUtc = $captureEnd
+                            data = [ordered]@{ wuauservStartMode = 'Disabled'; policy = [ordered]@{ NoAutoUpdate = 1 } }
+                        }
                         tools = [ordered]@{
                             status = 'ok'; source = 'test'; capturedUtc = $captureEnd
                             data = @([ordered]@{
@@ -215,6 +219,27 @@ Describe 'Test-CtsPilotPreflight' {
         $result = Invoke-Preflight $script:Reference $script:Current
         $result.Blockers | Should -Contain "Target VM 'ctsRel-A' must be running"
         $result.Blockers | Should -Not -Contain "Target VM 'ctsRel-B' must be running"
+    }
+
+    It 'blocks noncompliant or missing update settings even when both snapshots agree' {
+        foreach ($case in @('manual', 'missing-policy', 'missing-section')) {
+            $mutate = {
+                param($snapshot)
+                $sections = $snapshot.devices[1].inventory.sections
+                switch ($case) {
+                    'manual' { $sections.windowsUpdate.data.wuauservStartMode = 'Manual' }
+                    'missing-policy' { $sections.windowsUpdate.data.policy.Remove('NoAutoUpdate') }
+                    'missing-section' { $sections.Remove('windowsUpdate') }
+                }
+            }
+            New-PreflightSnapshotDirectory -Path $script:Reference -SnapshotId 'snap-20260101T000000Z-HOST1' -Mutate $mutate
+            New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20260101T000200Z-HOST1' -CaptureOffsetMinutes 2 -Mutate $mutate
+            $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+            $result.Blockers | Should -Contain "Target 'ctsRel-A' snapshot must show Windows Update disabled and NoAutoUpdate=1" -Because $case
+            @($result.Blockers | Where-Object { $_ -like 'Unexplained snapshot drift:*' }).Count | Should -Be 0 -Because $case
+            $result.Blockers | Should -Contain 'Live executable checks were not attempted because input validation failed'
+        }
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 0
     }
 
     It 'blocks a mismatched reference ID and reports configuration drift' {

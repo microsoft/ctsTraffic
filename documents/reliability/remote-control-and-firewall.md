@@ -139,6 +139,11 @@ and `06:16:03Z` on guest B. The initiating cause remains unknown, and no
 remediation was made in this investigation. This drift remains a preflight
 blocker.
 
+Both services were subsequently restored to Disabled while stopped; an
+independent later query confirmed Disabled, Stopped and `NoAutoUpdate=1`.
+Evidence is in `update-drift-remediation-20261129T205857Z`. The cause remains
+unknown, so recurrence still requires monitoring and preflight checks.
+
 ## Selection criteria
 
 Choose per operation, in this order:
