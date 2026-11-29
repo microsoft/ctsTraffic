@@ -55,6 +55,8 @@ $reason = 'GuardianError'
 $detail = $null
 $exitCode = $null
 $processId = $null
+$childStartFileTime = $null
+$childStartTimeError = $null
 $heartbeatTicks = [long]0
 $heartbeatObservedAgeSeconds = 0.0
 $heartbeatAge = [Diagnostics.Stopwatch]::StartNew()
@@ -124,9 +126,17 @@ try {
     $processHandle = $process.SafeHandle
     $processHandle.DangerousAddRef([ref]$processPinned)
     if (-not $processPinned) { throw 'Could not pin child process handle.' }
+    try { $childStartFileTime = '0x{0:x16}' -f $process.StartTime.ToUniversalTime().ToFileTimeUtc() }
+    catch {
+        $childStartTimeError = $_.Exception.Message
+        if ([string]::IsNullOrWhiteSpace($childStartTimeError)) { $childStartTimeError = 'Child creation time unavailable.' }
+    }
     $stdoutTask = $process.StandardOutput.BaseStream.CopyToAsync($stdout)
     $stderrTask = $process.StandardError.BaseStream.CopyToAsync($stderr)
-    Write-GuardianEvent ([ordered]@{ type = 'started'; utc = [DateTime]::UtcNow.ToString('o'); processId = $processId })
+    Write-GuardianEvent ([ordered]@{
+        type = 'started'; utc = [DateTime]::UtcNow.ToString('o'); processId = $processId
+        childStartFileTime = $childStartFileTime; childStartTimeError = $childStartTimeError
+    })
     while ($true) {
         $exited = $process.WaitForExit($spec.pollMilliseconds)
         if ($stdoutTask.IsFaulted -or $stderrTask.IsFaulted -or $stdoutTask.IsCanceled -or $stderrTask.IsCanceled) {
@@ -166,7 +176,10 @@ finally {
         $events.Dispose()
     }
     if ($null -ne $resultFile) {
-        $result = [ordered]@{ reason = $reason; detail = $detail; processId = $processId; exitCode = $exitCode }
+        $result = [ordered]@{
+            reason = $reason; detail = $detail; processId = $processId; exitCode = $exitCode
+            childStartFileTime = $childStartFileTime; childStartTimeError = $childStartTimeError
+        }
         $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($result | ConvertTo-Json -Compress))
         $resultFile.Write($bytes, 0, $bytes.Length)
         $resultFile.Dispose()

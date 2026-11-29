@@ -28,6 +28,7 @@ function ConvertFrom-CtsPilotGuardianStartup {
 
     $lines = $Content -split "`n"
     $started = $null
+    $identity = $null
     for ($i = 0; $i -lt $lines.Count - 1; $i++) {
         $line = $lines[$i].TrimEnd("`r")
         if (-not $line.StartsWith('{')) { throw 'Invalid guardian event.' }
@@ -41,10 +42,15 @@ function ConvertFrom-CtsPilotGuardianStartup {
                 throw 'Invalid guardian child-start event.'
             }
             $started = [int]$id
+            $identity = Get-CtsPilotChildStartIdentity -Value $values[0] -ChildProcessId $started
         }
         elseif ($type -cnotin @('sample', 'warning', 'finished')) { throw 'Invalid guardian event type.' }
     }
-    return [pscustomobject]@{ ChildProcessId = $started }
+    return [pscustomobject]@{
+        ChildProcessId = $started
+        ChildStartFileTime = Get-CtsProp $identity 'ChildStartFileTime'
+        ChildStartTimeError = Get-CtsProp $identity 'ChildStartTimeError'
+    }
 }
 
 function Wait-CtsPilotGuardianStartup {
@@ -97,10 +103,14 @@ function Wait-CtsPilotGuardianStartup {
                 $status = Invoke-CtsPilotProcessAction -GuestSession $GuestSession -Action Status -Token $token `
                     -ExpectedProcessId $guardianId -TimeoutSeconds $TimeoutSeconds
                 if ($status.Exited) {
-                    return [pscustomobject]@{ Outcome = 'GuardianExited'; ChildProcessId = $event.ChildProcessId; Error = $null }
+                    return [pscustomobject]@{
+                        Outcome = 'GuardianExited'; ChildProcessId = $event.ChildProcessId
+                        ChildStartFileTime = $event.ChildStartFileTime; ChildStartTimeError = $event.ChildStartTimeError; Error = $null
+                    }
                 }
                 return [pscustomobject]@{
                     Outcome = 'ChildStarted'; ChildProcessId = $event.ChildProcessId; Error = $null
+                    ChildStartFileTime = $event.ChildStartFileTime; ChildStartTimeError = $event.ChildStartTimeError
                     Token = $token; GuardianProcessId = $guardianId; Directory = $Directory; Role = $Role
                     Target = $GuestSession.Target
                 }

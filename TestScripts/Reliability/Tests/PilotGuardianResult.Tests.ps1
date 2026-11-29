@@ -44,6 +44,27 @@ Describe 'guardian result content' {
         }
     }
 
+    It 'validates precise child start identity and preserves unavailable evidence' {
+        InModuleScope CtsReliability {
+            $json = '{"reason":"Exited","detail":null,"processId":42,"exitCode":7,"childStartFileTime":"0x01db000000000001","childStartTimeError":null}'
+            $result = ConvertFrom-CtsPilotGuardianResult -Json $json -GuardianExitCode 0
+            $result.ChildStartFileTime | Should -Be '0x01db000000000001'
+            $missing = '{"reason":"Exited","detail":null,"processId":42,"exitCode":7,"childStartFileTime":null,"childStartTimeError":"access denied"}'
+            $result = ConvertFrom-CtsPilotGuardianResult -Json $missing -GuardianExitCode 0
+            $result.ChildStartFileTime | Should -BeNullOrEmpty
+            $result.ChildStartTimeError | Should -Be 'access denied'
+            foreach ($invalid in @(
+                '{"reason":"Exited","detail":null,"processId":42,"exitCode":7,"childStartFileTime":"0x123"}',
+                '{"reason":"Exited","detail":null,"processId":42,"exitCode":7,"childStartFileTime":"0xffffffffffffffff"}',
+                '{"reason":"Exited","detail":null,"processId":42,"exitCode":7,"childStartFileTime":"0x01db000000000001","childStartTimeError":"error"}'
+            )) {
+                { ConvertFrom-CtsPilotGuardianResult -Json $invalid -GuardianExitCode 0 } | Should -Throw '*start identity*'
+            }
+            $noChild = '{"reason":"GuardianError","detail":null,"processId":null,"exitCode":null,"childStartFileTime":"0x01db000000000001"}'
+            { ConvertFrom-CtsPilotGuardianResult -Json $noChild -GuardianExitCode 1 } | Should -Throw '*start identity*'
+        }
+    }
+
     It 'rejects malformed, incomplete, or contradictory evidence' {
         InModuleScope CtsReliability {
             foreach ($json in @(
@@ -94,7 +115,7 @@ Describe 'tracked guardian completion evidence' {
         Mock -ModuleName CtsReliability Receive-Job {
             [pscustomobject]@{
                 Path = 'C:\runs\pilot\g1b-pilot-client-guardian-result.json'
-                Content = '{"reason":"Exited","detail":null,"processId":42,"exitCode":0}'
+                Content = '{"reason":"Exited","detail":null,"processId":42,"exitCode":0,"childStartFileTime":"0x01db000000000001","childStartTimeError":null}'
             }
         }
     }
@@ -106,6 +127,7 @@ Describe 'tracked guardian completion evidence' {
                 -Launch $Launch -Completion $Completion -TimeoutSeconds 10
             $result.GuardianProcessId | Should -Be 123
             $result.ChildProcessId | Should -Be 42
+            $result.ChildStartFileTime | Should -Be '0x01db000000000001'
             $result.NormalChildExit | Should -BeTrue
             $result.RawJson | Should -Match '"reason":"Exited"'
         }

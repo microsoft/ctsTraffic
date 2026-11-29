@@ -39,6 +39,21 @@ Describe 'guardian startup evidence' {
             { ConvertFrom-CtsPilotGuardianStartup -Content ("{`"type`":`"started`",`"processId`":123}`n" * 2) } | Should -Throw
         }
     }
+
+    It 'retains a precise child start time or an explicit unavailable reason' {
+        InModuleScope CtsReliability {
+            $content = '{"type":"started","processId":123,"childStartFileTime":"0x01db000000000001","childStartTimeError":null}' + "`n"
+            $result = ConvertFrom-CtsPilotGuardianStartup -Content $content
+            $result.ChildStartFileTime | Should -Be '0x01db000000000001'
+            $result.ChildStartTimeError | Should -BeNullOrEmpty
+            $missing = '{"type":"started","processId":123,"childStartFileTime":null,"childStartTimeError":"access denied"}' + "`n"
+            $result = ConvertFrom-CtsPilotGuardianStartup -Content $missing
+            $result.ChildStartFileTime | Should -BeNullOrEmpty
+            $result.ChildStartTimeError | Should -Be 'access denied'
+            $invalid = '{"type":"started","processId":123,"childStartFileTime":"0x123"}' + "`n"
+            { ConvertFrom-CtsPilotGuardianStartup -Content $invalid } | Should -Throw '*start identity*'
+        }
+    }
 }
 
 Describe 'guardian startup observer' {
@@ -82,12 +97,35 @@ Describe 'guardian startup observer' {
             $script:StatusCount++
             [pscustomobject]@{ Exited = ($script:StatusCount -gt 1) }
         }
+        Mock -ModuleName CtsReliability Invoke-CtsLogged {
+            [pscustomobject]@{
+                Path = 'C:\runs\pilot\g1b-pilot-server-guardian.jsonl'
+                Content = '{"type":"started","processId":123,"childStartFileTime":"0x01db000000000001","childStartTimeError":null}' + "`n"
+            }
+        }
         InModuleScope CtsReliability -Parameters @{ Guest = $script:Guest; Launch = $script:Launch } {
             param($Guest, $Launch)
             $result = Wait-CtsPilotGuardianStartup -GuestSession $Guest -Directory 'C:\runs\pilot' -Role Server `
                 -Launch $Launch -StartupTimeoutSeconds 2 -PollSeconds 1 -TimeoutSeconds 2
             $result.Outcome | Should -Be 'GuardianExited'
             $result.ChildProcessId | Should -Be 123
+            $result.ChildStartFileTime | Should -Be '0x01db000000000001'
+        }
+    }
+
+    It 'propagates the child creation time in its startup receipt' {
+        Mock -ModuleName CtsReliability Invoke-CtsLogged {
+            [pscustomobject]@{
+                Path = 'C:\runs\pilot\g1b-pilot-server-guardian.jsonl'
+                Content = '{"type":"started","processId":123,"childStartFileTime":"0x01db000000000001","childStartTimeError":null}' + "`n"
+            }
+        }
+        InModuleScope CtsReliability -Parameters @{ Guest = $script:Guest; Launch = $script:Launch } {
+            param($Guest, $Launch)
+            $result = Wait-CtsPilotGuardianStartup -GuestSession $Guest -Directory 'C:\runs\pilot' -Role Server `
+                -Launch $Launch -StartupTimeoutSeconds 2 -PollSeconds 1 -TimeoutSeconds 2
+            $result.Outcome | Should -Be 'ChildStarted'
+            $result.ChildStartFileTime | Should -Be '0x01db000000000001'
         }
     }
 

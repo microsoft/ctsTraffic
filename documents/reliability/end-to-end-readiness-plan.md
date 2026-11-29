@@ -573,6 +573,23 @@ classification, causal-evidence and marker collection, coordinated delivery,
 race handling and a live lifecycle rehearsal are still required before use.
 The pilot gate remains blocked; no ctsTraffic workload was run.
 
+### Child process identity evidence — 2026-11-29
+
+The guardian now records the pinned child's process-creation time as a
+16-digit hexadecimal Windows FILETIME in its start event and completion
+result. Startup and completion readers validate and retain it. If the time
+cannot be read, they retain an explicit error instead; legacy evidence with
+no identity remains readable but cannot establish it. The additional
+observation does not stop the child when the time is unavailable.
+
+Local benign-child tests matched the recorded FILETIME to the actual tracked
+process, and startup, completion, listener and worker tests passed in both
+PowerShell editions. This identity is only an input for future correlation:
+it neither proves a crash nor verifies Windows crash-event semantics. A
+classifier, reliable crash observation and coordinator integration remain
+outstanding, as do the live benign lifecycle rehearsal and pilot approval.
+No ctsTraffic workload was run.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

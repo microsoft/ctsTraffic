@@ -244,6 +244,14 @@ mocked. It does not validate PowerShell Direct, confirm a crash, or authorize
 an automatic stop. The source-coverage and entry-script run `20261129T223007Z`
 also passed all 30 tests in each edition.
 
+Child-identity runs `20261129T223451Z`, `20261129T223614Z` and
+`20261129T223939Z` passed in both editions: 36 startup/result/listener/worker
+tests, 14 guardian/stop tests, and 18 updated startup/result tests respectively.
+The local guardian test compares recorded FILETIME values with the actual
+benign child process; the tests do not establish crash-event correlation.
+The guardian suite was rerun after the error-message fallback change as
+`20261129T224045Z`, with all 10 tests passing in each edition.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

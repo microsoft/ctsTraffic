@@ -61,6 +61,7 @@ BeforeAll {
         $child = $null
         $childHandle = $null
         $childPinned = $false
+        $actualChildStartFileTime = $null
         try {
             $events = Join-Path $directory 'g1b-pilot-client-guardian.jsonl'
             if ($KillGuardian -or $PulseUntilStarted -or $RequestStop) {
@@ -83,6 +84,7 @@ BeforeAll {
                     $childHandle = $child.SafeHandle
                     $childHandle.DangerousAddRef([ref]$childPinned)
                     $child.HasExited | Should -BeFalse
+                    $actualChildStartFileTime = '0x{0:x16}' -f $child.StartTime.ToUniversalTime().ToFileTimeUtc()
                 }
                 if ($KillGuardian) {
                     Stop-Process -Id $guardian.Id -ErrorAction Stop
@@ -98,6 +100,7 @@ BeforeAll {
             [pscustomobject]@{
                 Directory = $directory; GuardianExitCode = $guardian.ExitCode; InitialHeartbeatUtc = $initialHeartbeatUtc
                 ChildExitedAfterGuardian = $childExitedAfterGuardian
+                ActualChildStartFileTime = $actualChildStartFileTime
                 Result = if (Test-Path -LiteralPath $resultPath) { Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json } else { $null }
             }
         }
@@ -160,6 +163,11 @@ Describe 'guardian monitoring-loss policy' {
         $r.Result.reason | Should -Be 'StopRequested'
         $r.Result.processId | Should -BeGreaterThan 0
         $r.ChildExitedAfterGuardian | Should -BeTrue
+        $r.Result.childStartFileTime | Should -Be $r.ActualChildStartFileTime
+        $start = @(Get-Content -LiteralPath (Join-Path $r.Directory 'g1b-pilot-client-guardian.jsonl') |
+            ForEach-Object { $_ | ConvertFrom-Json } | Where-Object type -eq 'started')[0]
+        $start.childStartFileTime | Should -Be $r.ActualChildStartFileTime
+        $r.Result.childStartTimeError | Should -BeNullOrEmpty
     }
 
     It 'does not launch a child when its stop signal already exists' {

@@ -1,5 +1,26 @@
 # Reads completion evidence; it does not determine the traffic outcome.
 
+function Get-CtsPilotChildStartIdentity {
+    param([Parameter(Mandatory)]$Value, $ChildProcessId)
+
+    $start = Get-CtsProp $Value 'childStartFileTime'
+    $errorText = Get-CtsProp $Value 'childStartTimeError'
+    $fileTime = [long]0
+    if (($null -ne $start -and ($start -isnot [string] -or $start -cnotmatch '^0x[0-9a-f]{16}$' -or
+            -not [long]::TryParse($start.Substring(2), [Globalization.NumberStyles]::HexNumber,
+                [Globalization.CultureInfo]::InvariantCulture, [ref]$fileTime) -or $fileTime -le 0)) -or
+        ($null -ne $errorText -and ($errorText -isnot [string] -or [string]::IsNullOrWhiteSpace($errorText))) -or
+        ($null -ne $start -and ($null -eq $ChildProcessId -or $null -ne $errorText)) -or
+        ($null -ne $errorText -and $null -eq $ChildProcessId)) {
+        throw 'Invalid guardian child start identity.'
+    }
+    if ($null -ne $start) {
+        try { $null = [DateTime]::FromFileTimeUtc($fileTime) }
+        catch { throw 'Invalid guardian child start identity.' }
+    }
+    [pscustomobject]@{ ChildStartFileTime = $start; ChildStartTimeError = $errorText }
+}
+
 $script:CtsPilotGuardianResultScript = {
     param($Path)
 
@@ -50,11 +71,14 @@ function ConvertFrom-CtsPilotGuardianResult {
         ($reason -cne 'Exited' -and $GuardianExitCode -eq 0)) {
         throw 'Guardian result is inconsistent with process completion.'
     }
+    $identity = Get-CtsPilotChildStartIdentity -Value $result -ChildProcessId $childId
     [pscustomobject]@{
         Reason = $reason
         Detail = $detail
         ChildProcessId = $childId
         ChildExitCode = $childExit
+        ChildStartFileTime = $identity.ChildStartFileTime
+        ChildStartTimeError = $identity.ChildStartTimeError
         NormalChildExit = ($reason -ceq 'Exited' -and $childExit -eq 0)
     }
 }
@@ -111,6 +135,8 @@ function Get-CtsPilotGuardianResult {
                     Detail = $parsed.Detail
                     ChildProcessId = $parsed.ChildProcessId
                     ChildExitCode = $parsed.ChildExitCode
+                    ChildStartFileTime = $parsed.ChildStartFileTime
+                    ChildStartTimeError = $parsed.ChildStartTimeError
                     NormalChildExit = $parsed.NormalChildExit
                     RawJson = $json
                 }
