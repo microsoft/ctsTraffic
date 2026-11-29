@@ -175,6 +175,33 @@ Describe 'pilot run artifact closeout' {
         Should -Invoke -ModuleName CtsReliability Copy-CtsPilotGuestArtifactToHost -Times 26 -Exactly
     }
 
+    It 'collects a matching guest stop marker and rejects a mismatched receipt' {
+        $observation = $script:Fixture.Coordinator.Client
+        $token = 'b' * 32
+        $receipt = [pscustomobject]@{
+            StopToken = $token; GuardianToken = $observation.Launch.Token
+            GuardianProcessId = $observation.Launch.ProcessId
+            Path = [IO.Path]::Combine('C:\runs\client', "stop-$token.request")
+        }
+        $observation.Result = [pscustomobject]@{
+            Outcome = 'Incomplete'; PeerStop = [pscustomobject]@{ Outcome = 'Requested'; Receipt = $receipt }
+        }
+        InModuleScope CtsReliability -Parameters @{ Fixture = $script:Fixture; Root = $script:HostDirectory } {
+            param($Fixture, $Root)
+            $result = Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                -Endpoints $Fixture.Endpoints -TimeoutSeconds 10
+            $result.Outcome | Should -Be 'Incomplete'
+            @($result.Artifacts | Where-Object { $_.Name -like 'stop-*.request' -and $_.Outcome -eq 'Transferred' }).Count | Should -Be 1
+        }
+        $receipt.Path = 'C:\other\stop.request'
+        InModuleScope CtsReliability -Parameters @{ Fixture = $script:Fixture } {
+            param($Fixture)
+            { Get-CtsPilotRunEndpointArtifactSpecs -Role Client -Directory 'C:\runs\client' `
+                    -ProcessSpec $Fixture.Endpoints[1].ProcessSpec -Launch $Fixture.Coordinator.Client.Launch `
+                    -PeerStop $Fixture.Coordinator.Client.Result.PeerStop } | Should -Throw '*invalid guardian stop request receipt*'
+        }
+    }
+
     It 'refuses a second closeout attempt in the same run directory' {
         InModuleScope CtsReliability -Parameters @{ Fixture = $script:Fixture; Root = $script:HostDirectory } {
             param($Fixture, $Root)

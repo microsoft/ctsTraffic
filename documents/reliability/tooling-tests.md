@@ -268,6 +268,17 @@ Both guests also returned matching read-only WER and system-dump baselines;
 no dumps existed at the observed paths. This does not validate live dump
 creation, automatic peer stopping, or the complete live lifecycle.
 
+Crash-to-peer control run `20261129T233707Z` passed 113 coordinator, worker,
+closeout, guardian-stop, crash, preflight and entry-script tests in each
+edition. Tests cover both crash directions, rejected or unknown observations,
+failed persistence, one-shot delivery, cross-process signaling and marker
+closeout. A live single-guest rehearsal manually signaled a sleeping child
+through its worker and guardian, verified the resulting marker and guardian
+result hashes, and found no remaining process tied to the rehearsal
+directory. It did not induce a crash or validate a full two-VM pilot. The
+follow-up worker race test run `20261129T234014Z` passed all 17 tests in each
+edition.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

@@ -9,6 +9,7 @@ BeforeAll {
 Describe 'independent endpoint monitor' {
     BeforeEach {
         $script:Count = 0
+        $script:TestSignal = $null
         Mock -ModuleName CtsReliability Start-Sleep { }
         Mock -ModuleName CtsReliability Write-CtsPilotHeartbeat { }
         Mock -ModuleName CtsReliability Invoke-CtsPilotProcessAction {
@@ -23,6 +24,7 @@ Describe 'independent endpoint monitor' {
             [pscustomobject]@{ Reason = 'Exited'; ChildExitCode = 7 }
         }
     }
+    AfterEach { if ($null -ne $script:TestSignal) { $script:TestSignal.Dispose() } }
 
     It 'keeps pulsing until completion and retains a nonzero child exit' {
         InModuleScope CtsReliability -Parameters @{ Guest = $script:Guest; Launch = $script:Launch } {
@@ -80,6 +82,89 @@ Describe 'independent endpoint monitor' {
             $result.Outcome | Should -Be 'Incomplete'
             $result.Evidence.Reason | Should -Be 'StopRequested'
         }
+    }
+
+    It 'delivers a peer signal once through the owning guest session' {
+        $signalToken = [guid]::NewGuid().ToString('N')
+        $control = @{
+            SignalName = "Local\cts-pilot-$signalToken"
+            SourceRole = 'Server'; SignalToken = $signalToken; StopToken = ('e' * 32)
+        }
+        $script:TestSignal = [Threading.EventWaitHandle]::new($true, [Threading.EventResetMode]::ManualReset, $control.SignalName)
+        Mock -ModuleName CtsReliability Write-CtsPilotGuardianStopRequest {
+            [pscustomobject]@{ Path = 'requested' }
+        }
+        InModuleScope CtsReliability -Parameters @{ Guest = $script:Guest; Launch = $script:Launch; Control = $control } {
+            param($Guest, $Launch, $Control)
+            $result = Invoke-CtsPilotEndpointMonitor -GuestSession $Guest -Directory 'C:\runs\pilot' -Role Client `
+                -Launch $Launch -PollSeconds 1 -TimeoutSeconds 2 -PeerStopControl $Control
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.PeerStop.Outcome | Should -Be 'Requested'
+            $result.PeerStop.Receipt.Path | Should -Be 'requested'
+        }
+        Should -Invoke -ModuleName CtsReliability Write-CtsPilotGuardianStopRequest -Times 1 -Exactly -ParameterFilter {
+            $Role -eq 'Client' -and $StopToken -eq ('e' * 32)
+        }
+    }
+
+    It 'preserves an uncertain request without retrying it' {
+        $signalToken = [guid]::NewGuid().ToString('N')
+        $control = @{
+            SignalName = "Local\cts-pilot-$signalToken"
+            SourceRole = 'Server'; SignalToken = $signalToken; StopToken = ('e' * 32)
+        }
+        $script:TestSignal = [Threading.EventWaitHandle]::new($true, [Threading.EventResetMode]::ManualReset, $control.SignalName)
+        Mock -ModuleName CtsReliability Invoke-CtsPilotProcessAction {
+            if ($Action -eq 'Status') { $script:Count++; return [pscustomobject]@{ Exited = ($script:Count -gt 3) } }
+            if ($Action -eq 'Complete') { return [pscustomobject]@{ ExitCode = 0 } }
+        }
+        Mock -ModuleName CtsReliability Write-CtsPilotGuardianStopRequest { throw 'request outcome unknown' }
+        InModuleScope CtsReliability -Parameters @{ Guest = $script:Guest; Launch = $script:Launch; Control = $control } {
+            param($Guest, $Launch, $Control)
+            $result = Invoke-CtsPilotEndpointMonitor -GuestSession $Guest -Directory 'C:\runs\pilot' -Role Client `
+                -Launch $Launch -PollSeconds 1 -TimeoutSeconds 2 -PeerStopControl $Control
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.PeerStop.Outcome | Should -Be 'Unknown'
+            $result.PeerStop.Error | Should -Match 'outcome unknown'
+        }
+        Should -Invoke -ModuleName CtsReliability Write-CtsPilotGuardianStopRequest -Times 1 -Exactly
+    }
+
+    It 'does not deliver an unavailable peer signal' {
+        $control = @{
+            SignalName = "Local\cts-pilot-$([guid]::NewGuid().ToString('N'))"
+            SourceRole = 'Server'; SignalToken = ('c' * 32); StopToken = ('e' * 32)
+        }
+        Mock -ModuleName CtsReliability Write-CtsPilotGuardianStopRequest { throw 'must not run' }
+        InModuleScope CtsReliability -Parameters @{ Guest = $script:Guest; Launch = $script:Launch; Control = $control } {
+            param($Guest, $Launch, $Control)
+            $result = Invoke-CtsPilotEndpointMonitor -GuestSession $Guest -Directory 'C:\runs\pilot' -Role Client `
+                -Launch $Launch -PollSeconds 1 -TimeoutSeconds 2 -PeerStopControl $Control
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.PeerStop.Outcome | Should -Be 'Unknown'
+        }
+        Should -Invoke -ModuleName CtsReliability Write-CtsPilotGuardianStopRequest -Times 0
+    }
+
+    It 'does not request a stop when the guardian has already exited' {
+        $signalToken = [guid]::NewGuid().ToString('N')
+        $control = @{
+            SignalName = "Local\cts-pilot-$signalToken"
+            SourceRole = 'Server'; SignalToken = $signalToken; StopToken = ('e' * 32)
+        }
+        $script:TestSignal = [Threading.EventWaitHandle]::new($true, [Threading.EventResetMode]::ManualReset, $control.SignalName)
+        Mock -ModuleName CtsReliability Invoke-CtsPilotProcessAction {
+            if ($Action -eq 'Status') { return [pscustomobject]@{ Exited = $true } }
+            if ($Action -eq 'Complete') { return [pscustomobject]@{ ExitCode = 0 } }
+        }
+        Mock -ModuleName CtsReliability Write-CtsPilotGuardianStopRequest { throw 'must not run' }
+        InModuleScope CtsReliability -Parameters @{ Guest = $script:Guest; Launch = $script:Launch; Control = $control } {
+            param($Guest, $Launch, $Control)
+            $result = Invoke-CtsPilotEndpointMonitor -GuestSession $Guest -Directory 'C:\runs\pilot' -Role Client `
+                -Launch $Launch -PollSeconds 1 -TimeoutSeconds 2 -PeerStopControl $Control
+            $result.PeerStop | Should -BeNullOrEmpty
+        }
+        Should -Invoke -ModuleName CtsReliability Write-CtsPilotGuardianStopRequest -Times 0
     }
 
     It 'records a correlated crash without directly stopping the peer' {

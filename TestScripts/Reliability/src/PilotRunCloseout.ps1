@@ -173,7 +173,8 @@ function Get-CtsPilotRunEndpointArtifactSpecs {
         [Parameter(Mandatory)][string]$Role,
         [Parameter(Mandatory)][string]$Directory,
         [Parameter(Mandatory)]$ProcessSpec,
-        $Launch
+        $Launch,
+        $PeerStop
     )
     $role = $Role.ToLowerInvariant()
     $prefix = "g1b-pilot-$role"
@@ -206,6 +207,18 @@ function Get-CtsPilotRunEndpointArtifactSpecs {
     }
     foreach ($name in @('heartbeat.txt', "$prefix-guardian.jsonl", "$prefix-guardian-result.json",
         'spec.json', 'PilotGuardian.ps1', 'PilotSelfJob.cs')) {
+        $specs.Add([pscustomobject]@{ Name = $name; Path = [IO.Path]::Combine($Directory, $name); Category = 'GuardianEvidence' })
+    }
+    if ((Get-CtsProp $PeerStop 'Outcome') -ceq 'Requested') {
+        $receipt = Get-CtsProp $PeerStop 'Receipt'
+        $stopToken = Get-CtsProp $receipt 'StopToken'
+        if ($stopToken -isnot [string] -or $stopToken -cnotmatch '^[0-9a-f]{32}$' -or
+            (Get-CtsProp $receipt 'GuardianToken') -cne (Get-CtsProp $Launch 'Token') -or
+            (Get-CtsProp $receipt 'GuardianProcessId') -ne (Get-CtsProp $Launch 'ProcessId') -or
+            (Get-CtsProp $receipt 'Path') -ine [IO.Path]::Combine($Directory, "stop-$stopToken.request")) {
+            throw 'Invalid guardian stop request receipt in worker result.'
+        }
+        $name = "stop-$stopToken.request"
         $specs.Add([pscustomobject]@{ Name = $name; Path = [IO.Path]::Combine($Directory, $name); Category = 'GuardianEvidence' })
     }
     if ($null -ne $Launch) {
@@ -348,7 +361,8 @@ function Invoke-CtsPilotRunCloseout {
                 throw 'Endpoint requires a valid PowerShell Direct guest session.'
             }
             $specs = @(Get-CtsPilotRunEndpointArtifactSpecs -Role $role -Directory $directory `
-                -ProcessSpec $processSpec -Launch (Get-CtsProp $observation 'Launch'))
+                -ProcessSpec $processSpec -Launch (Get-CtsProp $observation 'Launch') `
+                -PeerStop (Get-CtsProp (Get-CtsProp $observation 'Result') 'PeerStop'))
             foreach ($spec in $specs) {
                 if (-not $safeToCollect) {
                     $artifact = [pscustomobject]@{

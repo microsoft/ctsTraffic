@@ -38,6 +38,224 @@ BeforeAll {
             StderrPath = [IO.Path]::Combine($Directory, "$prefix-stderr.txt")
         }
     }
+
+    function New-TestCrashResult([string]$Outcome) {
+        $fileTime = '0x01db000000000001'
+        $start = [DateTime]::FromFileTimeUtc([Convert]::ToInt64($fileTime.Substring(2), 16))
+        $boot = $start.AddHours(-1).ToString('o')
+        $time = $start.AddSeconds(1).ToString('o')
+        $xml = @"
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System>
+<Provider Name="Application Error"/><EventID>1000</EventID><Level>2</Level>
+<TimeCreated SystemTime="$time"/><EventRecordID>42</EventRecordID><Channel>Application</Channel><Computer>CTSREL-A</Computer>
+</System><EventData><Data Name="ProcessId">0x7b</Data><Data Name="ProcessCreationTime">$fileTime</Data>
+<Data Name="AppPath">C:\ctsTraffic\synthetic.exe</Data><Data Name="ExceptionCode">c0000005</Data></EventData></Event>
+"@
+        [pscustomobject]@{
+            Outcome = 'Incomplete'
+            Evidence = [pscustomobject]@{ Reason = 'Exited'; ChildProcessId = 123; ChildExitCode = 7; ChildStartFileTime = $fileTime; ChildStartTimeError = $null }
+            CrashObservation = [pscustomobject]@{
+                Outcome = $Outcome; Target = 'ctsRel-A'; Guest = 'CTSREL-A'; Executable = 'C:\ctsTraffic\synthetic.exe'
+                ChildProcessId = 123; ChildExitCode = 7; ChildStartFileTime = $fileTime; BootUtc = $boot
+                ObservedUtc = $start.AddMinutes(1).ToString('o'); Events = @([pscustomobject]@{ Xml = $xml })
+            }
+        }
+    }
+}
+
+Describe 'crash-triggered peer control' {
+    BeforeEach {
+        $script:CrashOutcome = 'CrashObserved'
+        $script:WorkerControls = @{}
+        $script:Updates = @{ Server = 0; Client = 0 }
+        $script:LockOnCrash = $false
+        $script:EventLock = $null
+        $script:CrashResult = New-TestCrashResult 'CrashObserved'
+        Mock -ModuleName CtsReliability Start-CtsPilotEndpointWorker {
+            $script:WorkerControls[$Role] = $PeerStopControl
+            [pscustomobject]@{ State = 'Running' }
+        }
+        Mock -ModuleName CtsReliability Remove-Job { }
+        Mock -ModuleName CtsReliability Update-CtsPilotWorkerObservation {
+            $role = $Observation.Role
+            $script:Updates[$role]++
+            if ($Observation.State -eq 'Starting') {
+                $launch = New-TestLaunch $role $Observation.Directory $Observation.Token
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Launched'; Role = $role; Launch = $launch })
+                $startup = [pscustomobject]@{ Outcome = if ($role -eq 'Server') { 'Listening' } else { 'ChildStarted' } }
+                $now = [DateTime]::UtcNow.ToString('o')
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Startup'; Role = $role; Result = $startup; ObservedUtc = $now })
+                $Observation.Launch = $launch; $Observation.Startup = $startup
+                $Observation.StartupObservedUtc = $now; $Observation.State = 'Monitoring'
+            }
+            elseif ($role -eq 'Server' -and $Observation.State -eq 'Monitoring' -and $script:Updates.Server -ge 3) {
+                if ($script:LockOnCrash) {
+                    $script:EventLock = [IO.File]::Open($script:EventLogPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+                }
+                $script:CrashResult.CrashObservation.Outcome = $script:CrashOutcome
+                $Observation.Result = $script:CrashResult
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Finished'; Role = $role; Result = $script:CrashResult })
+                $Observation.State = 'Finished'; $Observation.Job.State = 'Completed'
+            }
+            elseif ($role -eq 'Client' -and $Observation.State -eq 'Monitoring' -and $script:Updates.Client -ge 4) {
+                $Observation.Result = [pscustomobject]@{ Outcome = 'Completed' }
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Finished'; Role = $role; Result = $Observation.Result })
+                $Observation.State = 'Finished'; $Observation.Job.State = 'Completed'
+            }
+        }
+    }
+    AfterEach { if ($null -ne $script:EventLock) { $script:EventLock.Dispose() } }
+
+    It 'shares a restricted signal with an independent job' {
+        InModuleScope CtsReliability {
+            $name = "Local\cts-pilot-$([guid]::NewGuid().ToString('N'))"
+            $signal = New-CtsPilotPeerSignal -Name $name
+            $job = $null
+            try {
+                $job = Start-Job -ScriptBlock {
+                    param($Name)
+                    $handle = [Threading.EventWaitHandle]::OpenExisting($Name)
+                    try { $handle.WaitOne(15000) } finally { $handle.Dispose() }
+                } -ArgumentList $name
+                Set-CtsPilotPeerSignal -Handle $signal
+                $null = Wait-Job -Job $job -Timeout 30
+                $job.State | Should -Be 'Completed'
+                @(Receive-Job -Job $job)[0] | Should -BeTrue
+            }
+            finally {
+                if ($null -ne $job) { Microsoft.PowerShell.Core\Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
+                $signal.Dispose()
+            }
+        }
+    }
+
+    It 'persists a correlated crash before signaling the peer once' {
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $server.CrashContext = @{ ExpectedGuest = 'CTSREL-A'; ExpectedBootUtc = $script:CrashResult.CrashObservation.BootUtc; Executable = $server.Executable; ObservationSeconds = 10 }
+        $client.CrashContext = @{ ExpectedGuest = 'CTSREL-B'; ExpectedBootUtc = $script:CrashResult.CrashObservation.BootUtc; Executable = $client.Executable; ObservationSeconds = 10 }
+        $path = Join-Path $TestDrive 'crash-events.jsonl'
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
+            param($Server, $Client, $Path)
+            $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
+                -EventLogPath $Path -PollSeconds 1 -EnableCrashPeerStop
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.PeerStopSignals.Count | Should -Be 1
+            $result.PeerStopSignals[0].Outcome | Should -Be 'Signaled'
+            $result.PeerStopSignals[0].TargetRole | Should -Be 'Client'
+        }
+        $events = @(Get-Content -LiteralPath $path | ForEach-Object { ConvertFrom-Json $_ })
+        $names = @($events | ForEach-Object { "$($_.role):$($_.event)" })
+        [array]::IndexOf($names, 'Server:Finished') | Should -BeLessThan ([array]::IndexOf($names, 'Client:PeerStopSignal'))
+        @($events | Where-Object { $_.event -eq 'PeerStopSignal' }).Count | Should -Be 2
+    }
+
+    It 'does not publish for unconfirmed or malformed crash evidence' {
+        foreach ($outcome in @('NotObserved', 'Unknown', 'CrashObserved', 'ZeroExit')) {
+            $script:CrashOutcome = $outcome
+            $script:Updates = @{ Server = 0; Client = 0 }
+            $script:WorkerControls = @{}
+            $script:CrashResult = New-TestCrashResult $outcome
+            if ($outcome -eq 'CrashObserved') { $script:CrashResult.CrashObservation.Events[0].Xml = '<bad/>' }
+            if ($outcome -eq 'ZeroExit') {
+                $script:CrashOutcome = 'CrashObserved'
+                $script:CrashResult.Evidence.ChildExitCode = 0
+                $script:CrashResult.CrashObservation.ChildExitCode = 0
+            }
+            $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+            $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+            $server.CrashContext = @{ ExpectedGuest = 'CTSREL-A'; ExpectedBootUtc = $script:CrashResult.CrashObservation.BootUtc; Executable = $server.Executable; ObservationSeconds = 10 }
+            $client.CrashContext = @{ ExpectedGuest = 'CTSREL-B'; ExpectedBootUtc = $script:CrashResult.CrashObservation.BootUtc; Executable = $client.Executable; ObservationSeconds = 10 }
+            $path = Join-Path $TestDrive "not-confirmed-$outcome.jsonl"
+            InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
+                param($Server, $Client, $Path)
+                $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
+                    -EventLogPath $Path -PollSeconds 1 -EnableCrashPeerStop
+                $result.PeerStopSignals.Count | Should -Be 0
+                $result.Outcome | Should -Be 'Incomplete'
+            }
+        }
+    }
+
+    It 'signals the server when the client has a correlated crash' {
+        $script:CrashResult.CrashObservation.Target = 'ctsRel-B'
+        $script:CrashResult.CrashObservation.Guest = 'CTSREL-B'
+        $script:CrashResult.CrashObservation.Events[0].Xml = $script:CrashResult.CrashObservation.Events[0].Xml.Replace('CTSREL-A', 'CTSREL-B')
+        Mock -ModuleName CtsReliability Update-CtsPilotWorkerObservation {
+            $role = $Observation.Role
+            $script:Updates[$role]++
+            if ($Observation.State -eq 'Starting') {
+                $launch = New-TestLaunch $role $Observation.Directory $Observation.Token
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Launched'; Role = $role; Launch = $launch })
+                $startup = [pscustomobject]@{ Outcome = if ($role -eq 'Server') { 'Listening' } else { 'ChildStarted' } }
+                $now = [DateTime]::UtcNow.ToString('o')
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Startup'; Role = $role; Result = $startup; ObservedUtc = $now })
+                $Observation.Launch = $launch; $Observation.Startup = $startup
+                $Observation.StartupObservedUtc = $now; $Observation.State = 'Monitoring'
+            }
+            elseif ($role -eq 'Client' -and $Observation.State -eq 'Monitoring' -and $script:Updates.Client -ge 2) {
+                $Observation.Result = $script:CrashResult
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Finished'; Role = $role; Result = $script:CrashResult })
+                $Observation.State = 'Finished'; $Observation.Job.State = 'Completed'
+            }
+            elseif ($role -eq 'Server' -and $Observation.State -eq 'Monitoring' -and $script:Updates.Server -ge 5) {
+                $Observation.Result = [pscustomobject]@{ Outcome = 'Completed' }
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Finished'; Role = $role; Result = $Observation.Result })
+                $Observation.State = 'Finished'; $Observation.Job.State = 'Completed'
+            }
+        }
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $server.CrashContext = @{ ExpectedGuest = 'CTSREL-A'; ExpectedBootUtc = $script:CrashResult.CrashObservation.BootUtc; Executable = $server.Executable; ObservationSeconds = 10 }
+        $client.CrashContext = @{ ExpectedGuest = 'CTSREL-B'; ExpectedBootUtc = $script:CrashResult.CrashObservation.BootUtc; Executable = $client.Executable; ObservationSeconds = 10 }
+        $path = Join-Path $TestDrive 'client-crash.jsonl'
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
+            param($Server, $Client, $Path)
+            $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
+                -EventLogPath $Path -PollSeconds 1 -EnableCrashPeerStop
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.PeerStopSignals.Count | Should -Be 1
+            $result.PeerStopSignals[0].TargetRole | Should -Be 'Server'
+            $result.PeerStopSignals[0].Outcome | Should -Be 'Signaled'
+        }
+    }
+
+    It 'does not retry an uncertain signal' {
+        Mock -ModuleName CtsReliability Set-CtsPilotPeerSignal { throw 'signal outcome unknown' }
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $server.CrashContext = @{ ExpectedGuest = 'CTSREL-A'; ExpectedBootUtc = $script:CrashResult.CrashObservation.BootUtc; Executable = $server.Executable; ObservationSeconds = 10 }
+        $client.CrashContext = @{ ExpectedGuest = 'CTSREL-B'; ExpectedBootUtc = $script:CrashResult.CrashObservation.BootUtc; Executable = $client.Executable; ObservationSeconds = 10 }
+        $path = Join-Path $TestDrive 'collision-events.jsonl'
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
+            param($Server, $Client, $Path)
+            $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
+                -EventLogPath $Path -PollSeconds 1 -EnableCrashPeerStop
+            $result.PeerStopSignals.Count | Should -Be 1
+            $result.PeerStopSignals[0].Outcome | Should -Be 'Unknown'
+            $result.PeerStopSignals[0].Error | Should -Not -BeNullOrEmpty
+        }
+        Should -Invoke -ModuleName CtsReliability Set-CtsPilotPeerSignal -Times 1 -Exactly
+    }
+
+    It 'does not signal if the crash event cannot be persisted' {
+        $script:LockOnCrash = $true
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $server.CrashContext = @{ ExpectedGuest = 'CTSREL-A'; ExpectedBootUtc = $script:CrashResult.CrashObservation.BootUtc; Executable = $server.Executable; ObservationSeconds = 10 }
+        $client.CrashContext = @{ ExpectedGuest = 'CTSREL-B'; ExpectedBootUtc = $script:CrashResult.CrashObservation.BootUtc; Executable = $client.Executable; ObservationSeconds = 10 }
+        $script:EventLogPath = Join-Path $TestDrive 'locked-events.jsonl'
+        Mock -ModuleName CtsReliability Set-CtsPilotPeerSignal { throw 'must not signal' }
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $script:EventLogPath } {
+            param($Server, $Client, $Path)
+            $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
+                -EventLogPath $Path -PollSeconds 1 -EnableCrashPeerStop
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.PersistenceError | Should -Not -BeNullOrEmpty
+            $result.PeerStopSignals.Count | Should -Be 0
+        }
+        Should -Invoke -ModuleName CtsReliability Set-CtsPilotPeerSignal -Times 0
+    }
 }
 
 Describe 'coordinated pilot workers' {

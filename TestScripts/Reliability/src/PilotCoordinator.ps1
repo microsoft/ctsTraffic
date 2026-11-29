@@ -39,10 +39,88 @@ function Write-CtsPilotCoordinatorEvent {
         'Finished' { $record.result = Get-CtsProp $Event 'Result' }
         'Unknown' { $record.error = Get-CtsProp $Event 'Error' }
         'ClientNotLaunched' { $record.error = Get-CtsProp $Event 'Error' }
+        'PeerStopSignal' { $record.result = Get-CtsProp $Event 'Result' }
         default { throw 'Cannot persist an unrecognized pilot worker event.' }
     }
     $line = ConvertTo-Json -InputObject ([pscustomobject]$record) -Compress -Depth 12
-    [IO.File]::AppendAllText($Path, $line + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try {
+        $bytes = [Text.UTF8Encoding]::new($false).GetBytes($line + [Environment]::NewLine)
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    }
+    finally { $stream.Dispose() }
+}
+
+function Test-CtsPilotConfirmedWorkerCrash {
+    param([Parameter(Mandatory)]$Observation, [Parameter(Mandatory)]$Worker)
+    try {
+        $result = Get-CtsProp $Observation 'Result'
+        $evidence = Get-CtsProp $result 'Evidence'
+        $crash = Get-CtsProp $result 'CrashObservation'
+        $context = Get-CtsProp $Worker 'CrashContext'
+        $childId = Get-CtsProp $evidence 'ChildProcessId'
+        $exitCode = Get-CtsProp $evidence 'ChildExitCode'
+        $startHex = Get-CtsProp $evidence 'ChildStartFileTime'
+        $observedText = Get-CtsProp $crash 'ObservedUtc'
+        if ((Get-CtsProp $Observation 'State') -cne 'Finished' -or
+            (Get-CtsProp $result 'Outcome') -cne 'Incomplete' -or
+            (Get-CtsProp $evidence 'Reason') -cne 'Exited' -or
+            ($childId -isnot [int] -and $childId -isnot [long]) -or $childId -le 0 -or
+            ($exitCode -isnot [int] -and $exitCode -isnot [long]) -or $exitCode -eq 0 -or
+            $startHex -isnot [string] -or $startHex -cnotmatch '^0x[0-9a-f]{16}$' -or
+            $null -ne (Get-CtsProp $evidence 'ChildStartTimeError') -or
+            $observedText -isnot [string] -or $observedText -notmatch 'Z$' -or
+            (Get-CtsProp $crash 'Outcome') -cne 'CrashObserved' -or
+            (Get-CtsProp $crash 'Target') -ine $Worker.VMName -or
+            (Get-CtsProp $crash 'Guest') -ine $context.ExpectedGuest -or
+            (Get-CtsProp $crash 'Executable') -ine $Worker.Executable -or
+            (Get-CtsProp $crash 'ChildProcessId') -ne (Get-CtsProp $evidence 'ChildProcessId') -or
+            (Get-CtsProp $crash 'ChildExitCode') -ne (Get-CtsProp $evidence 'ChildExitCode') -or
+            (Get-CtsProp $crash 'ChildStartFileTime') -cne (Get-CtsProp $evidence 'ChildStartFileTime') -or
+            (Get-CtsProp $crash 'BootUtc') -cne $context.ExpectedBootUtc) { return $false }
+        $fileTime = ConvertFrom-CtsPilotCrashHex -Text $crash.ChildStartFileTime
+        $start = [DateTimeOffset]([DateTime]::FromFileTimeUtc($fileTime))
+        $boot = [DateTimeOffset]::Parse($context.ExpectedBootUtc)
+        $observed = [DateTimeOffset]::Parse($crash.ObservedUtc)
+        if ($start -lt $boot -or $observed -lt $start) { return $false }
+        foreach ($candidate in @(Get-CtsProp $crash 'Events')) {
+            $event = ConvertFrom-CtsPilotCrashEvent -Xml (Get-CtsProp $candidate 'Xml')
+            $time = [DateTimeOffset]::Parse($event.EventUtc)
+            if ($event.ProcessId -eq $evidence.ChildProcessId -and $event.CreationFileTime -eq $fileTime -and
+                $event.AppPath -ieq $Worker.Executable -and ($event.Computer -split '\.')[0] -ieq $context.ExpectedGuest -and
+                $time -ge $start -and $time -le $observed) { return $true }
+        }
+    }
+    catch { }
+    return $false
+}
+
+function New-CtsPilotPeerSignal {
+    param([Parameter(Mandatory)][string]$Name)
+    $security = [Security.AccessControl.EventWaitHandleSecurity]::new()
+    $security.SetAccessRuleProtection($true, $false)
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $rule = [Security.AccessControl.EventWaitHandleAccessRule]::new(
+        $sid, [Security.AccessControl.EventWaitHandleRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow)
+    $security.AddAccessRule($rule)
+    $created = $false
+    $handle = if ($PSVersionTable.PSEdition -eq 'Core') {
+        [Threading.EventWaitHandleAcl]::Create($false, [Threading.EventResetMode]::ManualReset, $Name, [ref]$created, $security)
+    }
+    else {
+        [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $Name, [ref]$created, $security)
+    }
+    if (-not $created) {
+        $handle.Dispose()
+        throw 'Peer signal already exists.'
+    }
+    return $handle
+}
+
+function Set-CtsPilotPeerSignal {
+    param([Parameter(Mandatory)]$Handle)
+    if (-not $Handle.Set()) { throw 'Peer signal was not set.' }
 }
 
 function Invoke-CtsPilotCoordinatedWorkers {
@@ -51,7 +129,8 @@ function Invoke-CtsPilotCoordinatedWorkers {
         [Parameter(Mandatory)][System.Collections.IDictionary]$ServerWorker,
         [Parameter(Mandatory)][System.Collections.IDictionary]$ClientWorker,
         [Parameter(Mandatory)][string]$EventLogPath,
-        [Parameter(Mandatory)][ValidateRange(1, 60)][int]$PollSeconds
+        [Parameter(Mandatory)][ValidateRange(1, 60)][int]$PollSeconds,
+        [switch]$EnableCrashPeerStop
     )
 
     foreach ($worker in @($ServerWorker, $ClientWorker)) {
@@ -66,6 +145,7 @@ function Invoke-CtsPilotCoordinatedWorkers {
         if ($worker.VMName -isnot [string] -or [string]::IsNullOrWhiteSpace($worker.VMName)) {
             throw 'Pilot workers require nonempty VM names.'
         }
+        if ($worker.Contains('PeerStopControl')) { throw 'Peer stop control is reserved for the coordinator.' }
     }
     if ($ServerWorker.Token -cnotmatch '^[0-9a-f]{32}$' -or
         $ClientWorker.Token -cnotmatch '^[0-9a-f]{32}$' -or
@@ -81,6 +161,12 @@ function Invoke-CtsPilotCoordinatedWorkers {
     $minimumServerLimit = [long]$clientLimit + ([long]$ServerWorker.StartupTimeoutSeconds * 1000) + 30000
     if ($serverLimit -le $minimumServerLimit) {
         throw 'Server time limit must exceed the client time limit, server startup allowance, and 30-second margin.'
+    }
+    if ($EnableCrashPeerStop) {
+        foreach ($worker in @($ServerWorker, $ClientWorker)) {
+            if (-not $worker.Contains('CrashContext')) { throw 'Crash peer stopping requires both crash contexts.' }
+            Assert-CtsPilotCrashContext -Context $worker.CrashContext -Executable $worker.Executable
+        }
     }
 
     $eventDirectory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($EventLogPath))
@@ -101,11 +187,26 @@ function Invoke-CtsPilotCoordinatedWorkers {
     $persistenceError = $null
     $nextServerEvent = 0
     $nextClientEvent = 0
+    $controls = @{}
+    $signalHandles = @{}
+    $stopSignals = [Collections.Generic.List[object]]::new()
 
     try {
+        if ($EnableCrashPeerStop) {
+            foreach ($role in 'Server', 'Client') {
+                $signalToken = [guid]::NewGuid().ToString('N')
+                $controls[$role] = @{
+                    SourceRole = if ($role -eq 'Server') { 'Client' } else { 'Server' }
+                    SignalToken = $signalToken; StopToken = [guid]::NewGuid().ToString('N')
+                    SignalName = "Local\cts-pilot-$signalToken"
+                }
+                $signalHandles[$role] = New-CtsPilotPeerSignal -Name $controls[$role].SignalName
+            }
+        }
         $serverParameters = @{}
         foreach ($key in $ServerWorker.Keys) { $serverParameters[$key] = $ServerWorker[$key] }
         $serverParameters.Role = 'Server'
+        if ($EnableCrashPeerStop) { $serverParameters.PeerStopControl = $controls.Server }
         $serverJob = Start-CtsPilotEndpointWorker @serverParameters
         if ($null -eq $serverJob) { throw 'Server worker did not return a job.' }
         $serverObservation = New-CtsPilotWorkerObservation -Job $serverJob -Role Server `
@@ -160,6 +261,7 @@ function Invoke-CtsPilotCoordinatedWorkers {
                         $clientParameters = @{}
                         foreach ($key in $ClientWorker.Keys) { $clientParameters[$key] = $ClientWorker[$key] }
                         $clientParameters.Role = 'Client'
+                        if ($EnableCrashPeerStop) { $clientParameters.PeerStopControl = $controls.Client }
                         $clientJob = Start-CtsPilotEndpointWorker @clientParameters
                         if ($null -eq $clientJob) { throw 'Client worker did not return a job.' }
                         $clientObservation = New-CtsPilotWorkerObservation -Job $clientJob -Role Client `
@@ -179,6 +281,36 @@ function Invoke-CtsPilotCoordinatedWorkers {
                 $clientStartError = 'Client was not launched because server readiness is unknown.'
             }
 
+            if ($EnableCrashPeerStop -and $null -eq $persistenceError) {
+                foreach ($entry in @(
+                    @{ Source = $serverObservation; Worker = $ServerWorker; Target = $clientObservation; TargetRole = 'Client' },
+                    @{ Source = $clientObservation; Worker = $ClientWorker; Target = $serverObservation; TargetRole = 'Server' }
+                )) {
+                    if ($null -eq $entry.Source -or $null -eq $entry.Target -or
+                        $entry.Target.State -cne 'Monitoring' -or $entry.Target.Job.State -cne 'Running' -or
+                        @($stopSignals | Where-Object TargetRole -eq $entry.TargetRole).Count -gt 0 -or
+                        -not (Test-CtsPilotConfirmedWorkerCrash -Observation $entry.Source -Worker $entry.Worker)) { continue }
+                    $control = $controls[$entry.TargetRole]
+                    $signal = [pscustomobject]@{
+                        SourceRole = $control.SourceRole; TargetRole = $entry.TargetRole
+                        SignalName = $control.SignalName; Outcome = 'Unknown'; Error = $null
+                    }
+                    $stopSignals.Add($signal)
+                    try {
+                        Write-CtsPilotCoordinatorEvent -Path $EventLogPath -RunToken $runToken -Role $entry.TargetRole `
+                            -Event ([pscustomobject]@{ Event = 'PeerStopSignal'; Result = $signal })
+                        Set-CtsPilotPeerSignal -Handle $signalHandles[$entry.TargetRole]
+                        $signal.Outcome = 'Signaled'
+                    }
+                    catch { $signal.Error = $_.Exception.Message }
+                    try {
+                        Write-CtsPilotCoordinatorEvent -Path $EventLogPath -RunToken $runToken -Role $entry.TargetRole `
+                            -Event ([pscustomobject]@{ Event = 'PeerStopSignal'; Result = $signal })
+                    }
+                    catch { $persistenceError = $_.Exception.Message }
+                }
+            }
+
             $serverDone = $serverJob.State -notin @('Running', 'NotStarted')
             $clientDone = $null -eq $clientJob -or $clientJob.State -notin @('Running', 'NotStarted')
             if ($serverDone -and $clientDone) { break }
@@ -186,6 +318,7 @@ function Invoke-CtsPilotCoordinatedWorkers {
         }
     }
     finally {
+        foreach ($handle in $signalHandles.Values) { $handle.Dispose() }
         foreach ($job in @($serverJob, $clientJob)) {
             if ($job -is [Management.Automation.Job] -and $job.State -notin @('Running', 'NotStarted')) {
                 Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
@@ -222,5 +355,6 @@ function Invoke-CtsPilotCoordinatedWorkers {
         ClientStartAttempted = $clientStartAttempted
         ClientStartError = $clientStartError
         PersistenceError = $persistenceError
+        PeerStopSignals = @($stopSignals)
     }
 }

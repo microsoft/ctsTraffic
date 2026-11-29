@@ -630,6 +630,37 @@ fresh validated configuration and preflight evidence. Peer stopping, online
 system crash/reboot detection, and the full benign lifecycle rehearsal remain
 outstanding; the existing execution gates remain blocked.
 
+### Crash-to-peer run control — 2026-11-29
+
+The coordinator has an opt-in crash-to-peer path. It rechecks the matched
+application event against the source worker's exit identity, persists the
+crash and signal intent, and signals the other worker once. The peer worker
+uses its own guest session and pinned guardian handle to create the guardian's
+one-shot stop request; closeout includes a reported request marker. Unknown
+delivery is retained without retry. A plain nonzero exit, missing match,
+malformed event, or persistence failure does not trigger a request. A signal
+or request receipt does not prove that the child stopped; the guardian's
+completion result is separate evidence.
+
+The local signal uses a named event with a protected ACL for the current
+Windows user. This does not authenticate other processes running as that same
+user. A disappearing signal is recorded as unknown; the worker continues
+its normal heartbeat until it finishes. Signal creation and remote waits are
+not hard end-to-end time bounds. The feature remains disabled by default and
+does not authorize traffic.
+
+A live single-guest rehearsal manually signaled a worker on `ctsRel-B` with a
+run-owned sleeping child, not a crash or ctsTraffic. The guest guardian
+reported `StopRequested`; the marker and guardian result were copied and
+hash-verified, and no process referencing the rehearsal directory remained.
+Evidence is under
+`C:\ctsReliability\runs\pilot-0c529df515734322921f5c097cec8ab1`. Unit tests
+exercise both crash directions and cross-process signaling, but no real crash
+has validated the full causal chain. Online system crash/reboot detection,
+pilot-specific execution preflight, and a full two-VM lifecycle rehearsal
+remain outstanding. Execution remains blocked pending those checks and
+explicit approval of the exact commands and independently verified hash.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

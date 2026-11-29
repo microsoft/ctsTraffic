@@ -32,8 +32,10 @@ function Invoke-CtsPilotEndpointMonitor {
         [Parameter(Mandatory)]$Launch,
         [Parameter(Mandatory)][ValidateRange(1, 60)][int]$PollSeconds,
         [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds,
-        $CrashContext = $null
+        $CrashContext = $null,
+        $PeerStopControl = $null
     )
+    $peerStop = $null
     try {
         while ($true) {
             $status = Invoke-CtsPilotProcessAction -GuestSession $GuestSession -Action Status -Token $Launch.Token `
@@ -49,16 +51,33 @@ function Invoke-CtsPilotEndpointMonitor {
                         -Context $CrashContext -PollSeconds $PollSeconds -TimeoutSeconds $TimeoutSeconds
                 }
                 return [pscustomobject]@{
-                    Outcome = if ($evidence.Reason -ceq 'Exited' -and
+                    Outcome = if ($null -eq $peerStop -and $evidence.Reason -ceq 'Exited' -and
                         ($null -eq $crashObservation -or $crashObservation.Outcome -ceq 'NotObserved')) { 'Completed' } else { 'Incomplete' }
-                    Completion = $completion; Evidence = $evidence; CrashObservation = $crashObservation; Error = $null
+                    Completion = $completion; Evidence = $evidence; CrashObservation = $crashObservation
+                    PeerStop = $peerStop; Error = $null
+                }
+            }
+            if ($null -ne $PeerStopControl -and $null -eq $peerStop) {
+                try {
+                    $signal = [Threading.EventWaitHandle]::OpenExisting($PeerStopControl.SignalName)
+                    try { $requested = $signal.WaitOne(0) } finally { $signal.Dispose() }
+                    if ($requested) {
+                        $peerStop = [pscustomobject]@{ Outcome = 'Unknown'; Receipt = $null; Error = $null }
+                        $peerStop.Receipt = Write-CtsPilotGuardianStopRequest -GuestSession $GuestSession -Directory $Directory `
+                            -Role $Role -Launch $Launch -StopToken $PeerStopControl.StopToken -TimeoutSeconds $TimeoutSeconds
+                        $peerStop.Outcome = 'Requested'
+                    }
+                }
+                catch {
+                    if ($null -eq $peerStop) { $peerStop = [pscustomobject]@{ Outcome = 'Unknown'; Receipt = $null; Error = $null } }
+                    $peerStop.Error = $_.Exception.Message
                 }
             }
             $null = Write-CtsPilotHeartbeat -GuestSession $GuestSession -Directory $Directory -Action Pulse -TimeoutSeconds $TimeoutSeconds
             Start-Sleep -Seconds $PollSeconds
         }
     }
-    catch { [pscustomobject]@{ Outcome = 'Unknown'; Completion = $null; Evidence = $null; Error = $_.Exception.Message } }
+    catch { [pscustomobject]@{ Outcome = 'Unknown'; Completion = $null; Evidence = $null; PeerStop = $peerStop; Error = $_.Exception.Message } }
 }
 
 function Start-CtsPilotEndpointWorker {
@@ -81,7 +100,8 @@ function Start-CtsPilotEndpointWorker {
         [string]$ServerAddress = '',
         [ValidateRange(0, 65535)][int]$ServerPort = 0,
         [string]$LogPath = '',
-        $CrashContext = $null
+        $CrashContext = $null,
+        $PeerStopControl = $null
     )
     Assert-CtsPilotGuardianDirectory -Directory $Directory
     if ([string]::IsNullOrWhiteSpace($VMName) -or $Token -cnotmatch '^[0-9a-f]{32}$') { throw 'Invalid worker VM or token.' }
@@ -94,6 +114,17 @@ function Start-CtsPilotEndpointWorker {
         throw 'Heartbeat timeout is too short for the configured polling and waits.'
     }
     if ($null -ne $CrashContext) { Assert-CtsPilotCrashContext -Context $CrashContext -Executable $Executable }
+    if ($null -ne $PeerStopControl) {
+        $sourceRole = if ($Role -eq 'Server') { 'Client' } else { 'Server' }
+        if ($null -eq $CrashContext -or
+            (Get-CtsProp $PeerStopControl 'SourceRole') -cne $sourceRole -or
+            (Get-CtsProp $PeerStopControl 'SignalToken') -cnotmatch '^[0-9a-f]{32}$' -or
+            (Get-CtsProp $PeerStopControl 'StopToken') -cnotmatch '^[0-9a-f]{32}$' -or
+            $PeerStopControl.StopToken -ceq $Token -or
+            (Get-CtsProp $PeerStopControl 'SignalName') -cne "Local\cts-pilot-$($PeerStopControl.SignalToken)") {
+            throw 'Invalid peer stop control.'
+        }
+    }
     $modulePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'CtsReliability.psm1'
     $options = @{
         VMName = $VMName; Role = $Role; Directory = $Directory; Token = $Token
@@ -102,6 +133,7 @@ function Start-CtsPilotEndpointWorker {
         HeartbeatTimeoutSeconds = $HeartbeatTimeoutSeconds; GuardianPollMilliseconds = $GuardianPollMilliseconds
         PollSeconds = $PollSeconds; TimeoutSeconds = $TimeoutSeconds; StartupTimeoutSeconds = $StartupTimeoutSeconds
         ServerAddress = $ServerAddress; ServerPort = $ServerPort; LogPath = $LogPath; CrashContext = $CrashContext
+        PeerStopControl = $PeerStopControl
     }
     Start-Job -ScriptBlock {
         param($modulePath, $credential, $options)
@@ -118,7 +150,8 @@ function Start-CtsPilotEndpointWorker {
                         $null = New-CtsPilotGuardianStage -GuestSession $guest -Directory $options.Directory -Role $options.Role `
                             -Executable $options.Executable -Arguments $options.Arguments `
                             -MinimumFreeMemoryBytes $options.MinimumFreeMemoryBytes -MinimumFreeDiskBytes $options.MinimumFreeDiskBytes `
-                            -HeartbeatTimeoutSeconds $options.HeartbeatTimeoutSeconds -PollMilliseconds $options.GuardianPollMilliseconds
+                            -HeartbeatTimeoutSeconds $options.HeartbeatTimeoutSeconds -PollMilliseconds $options.GuardianPollMilliseconds `
+                            -StopToken $(if ($null -ne $options.PeerStopControl) { $options.PeerStopControl.StopToken } else { '' })
                         $launch = Start-CtsPilotGuardian -GuestSession $guest -Directory $options.Directory -Role $options.Role `
                             -Token $options.Token -PowerShellPath $options.PowerShellPath -TimeoutSeconds $options.TimeoutSeconds
                         [pscustomobject]@{
@@ -141,7 +174,7 @@ function Start-CtsPilotEndpointWorker {
                         if ($startup.Outcome -eq 'Unknown') { throw "Startup monitoring is unknown: $($startup.Error)" }
                         $result = Invoke-CtsPilotEndpointMonitor -GuestSession $guest -Directory $options.Directory -Role $options.Role `
                             -Launch $launch -PollSeconds $options.PollSeconds -TimeoutSeconds $options.TimeoutSeconds `
-                            -CrashContext $options.CrashContext
+                            -CrashContext $options.CrashContext -PeerStopControl $options.PeerStopControl
                         [pscustomobject]@{
                             Event = 'Finished'; Role = $options.Role
                             ObservedUtc = [DateTime]::UtcNow.ToString('o'); Result = $result
