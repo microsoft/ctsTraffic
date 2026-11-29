@@ -63,12 +63,13 @@ BeforeAll {
         $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Path 'manifest.json')
     }
 
-    function Invoke-Preflight($Reference, $Current, [string[]]$Targets = @('ctsRel-A', 'ctsRel-B'), [string]$Output = $TestDrive) {
+    function Invoke-Preflight($Reference, $Current, [string[]]$Targets = @('ctsRel-A', 'ctsRel-B'), [string]$Output = $TestDrive, [object[]]$Sessions = @()) {
         Test-CtsPilotPreflight -ScenarioPath $script:ScenarioPath `
             -ReferenceSnapshotPath $Reference -CurrentSnapshotPath $Current `
             -SnapshotId 'snap-20260101T000000Z-HOST1' -SystemClass 'desktop' `
             -TargetAllowlist $Targets -OutputDirectory $Output -Mode characterization `
-            -ExecutablePath 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64)
+            -ExecutablePath 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64) `
+            -GuestSessions $Sessions
     }
 }
 
@@ -78,6 +79,13 @@ Describe 'Test-CtsPilotPreflight' {
         $script:Current = Join-Path $TestDrive 'current'
         New-PreflightSnapshotDirectory -Path $script:Reference -SnapshotId 'snap-20260101T000000Z-HOST1'
         New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20260101T000200Z-HOST1' -CaptureOffsetMinutes 2
+        $script:Sessions = @(
+            [pscustomobject]@{ VMName = 'ctsRel-A'; Target = 'ctsRel-A'; Channel = 'Direct'; Session = (New-MockObject -Type ([System.Management.Automation.Runspaces.PSSession])) }
+            [pscustomobject]@{ VMName = 'ctsRel-B'; Target = 'ctsRel-B'; Channel = 'Direct'; Session = (New-MockObject -Type ([System.Management.Automation.Runspaces.PSSession])) }
+        )
+        Mock -ModuleName CtsReliability Get-CtsPilotLiveBinary {
+            [pscustomobject]@{ VMName = $GuestSession.VMName; ComputerName = $ExpectedComputerName; WorkloadAuthorized = $false }
+        }
     }
 
     It 'validates snapshots and targets without mutation, but leaves draft scenario gates blocking' {
@@ -90,7 +98,67 @@ Describe 'Test-CtsPilotPreflight' {
         $result.Blockers | Should -Contain 'Scenario: scenario execution validation is incomplete; execution is not supported'
         $result.Blockers | Should -Not -Contain 'Target allowlist must exactly match the reference snapshot VM set'
         @($result.Blockers | Where-Object { $_ -like "*executable:*" }).Count | Should -Be 0
+        $result.Blockers | Should -Contain 'Live executable checks require a PowerShell Direct session for each target'
         @(Get-ChildItem -LiteralPath $TestDrive -Directory -Filter 'pilot-*').Count | Should -Be 0
+    }
+
+    It 'checks each approved guest live and retains the observations without authorizing traffic' {
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+        $result.Outcome | Should -Be 'Blocked'
+        $result.WorkloadAuthorized | Should -BeFalse
+        $result.LiveBinaryObservations.Count | Should -Be 2
+        @($result.LiveBinaryObservations.ComputerName) | Should -Contain 'CTSREL-A'
+        @($result.LiveBinaryObservations.ComputerName) | Should -Contain 'CTSREL-B'
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 2 -Exactly
+    }
+
+    It 'clears only the input stage after both live checks, not workload authorization' {
+        Mock -ModuleName CtsReliability Test-CtsScenario { }
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+        $result.Outcome | Should -Be 'InputsValid'
+        $result.WorkloadAuthorized | Should -BeFalse
+        $result.ApprovalRequired | Should -BeTrue
+        $result.LiveBinaryObservations.Count | Should -Be 2
+    }
+
+    It 'records a failed live probe while retaining the other guest observation' {
+        Mock -ModuleName CtsReliability Test-CtsScenario { }
+        Mock -ModuleName CtsReliability Get-CtsPilotLiveBinary {
+            if ($GuestSession.VMName -eq 'ctsRel-A') { throw 'hash mismatch' }
+            [pscustomobject]@{ VMName = $GuestSession.VMName; ComputerName = $ExpectedComputerName }
+        }
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+        $result.Outcome | Should -Be 'Blocked'
+        $result.Blockers | Should -Contain "Target 'ctsRel-A' live executable: hash mismatch"
+        $result.LiveBinaryObservations.Count | Should -Be 1
+        $result.LiveBinaryObservations[0].VMName | Should -Be 'ctsRel-B'
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 2 -Exactly
+    }
+
+    It 'does not probe if an allowlist is wider than the snapshot' {
+        $result = Invoke-Preflight $script:Reference $script:Current -Targets @('ctsRel-A', 'ctsRel-B', 'other-vm') -Sessions $script:Sessions
+        $result.Blockers | Should -Contain 'Live executable checks were not attempted because input validation failed'
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 0
+    }
+
+    It 'rejects duplicate or shared remote sessions before probing either guest' {
+        $script:Sessions[1].Session = $script:Sessions[0].Session
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+        $result.Blockers | Should -Contain 'Guest sessions must not share a remote session'
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 0
+        $duplicate = @($script:Sessions[0], $script:Sessions[0])
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $duplicate
+        $result.Blockers | Should -Contain "Target 'ctsRel-A' requires exactly one matching PowerShell Direct session"
+        $result.Blockers | Should -Contain "Target 'ctsRel-B' requires exactly one matching PowerShell Direct session"
+    }
+
+    It 'rejects distinct wrappers with the same remote session instance ID' {
+        $id = [guid]::NewGuid()
+        $script:Sessions[0].Session = [pscustomobject]@{ InstanceId = $id }
+        $script:Sessions[1].Session = [pscustomobject]@{ InstanceId = $id }
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+        $result.Blockers | Should -Contain 'Guest sessions must not share a remote session'
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 0
     }
 
     It 'blocks a target allowlist that widens beyond the snapshot VM set' {

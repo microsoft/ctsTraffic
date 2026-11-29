@@ -1,14 +1,14 @@
-# Read-only input and snapshot gate; it never prepares a run directory or starts a process.
+# Read-only input, snapshot, and live-binary checks; no workload is started.
 
 function Test-CtsPilotPreflight {
     <#
     .SYNOPSIS
-    Checks scenario inputs and supplied reference/current snapshots.
+    Checks scenario inputs, supplied snapshots, and live guest executables.
     .DESCRIPTION
-    Reads existing files only. A successful result clears this input stage, not the
+    Reads existing files and uses caller-supplied PowerShell Direct sessions. A successful result clears this input stage, not the
     remaining environment checks or approval; it does not authorize setup or start ctsTraffic.
-    ExecutablePath and ExpectedSha256 identify the approved guest executable. The
-    snapshot check does not establish that the live files still match.
+    ExecutablePath and ExpectedSha256 identify the approved guest executable.
+    ProbeTimeoutSeconds bounds the job wait, not remote submission or cleanup.
     #>
     [CmdletBinding()]
     param(
@@ -21,7 +21,9 @@ function Test-CtsPilotPreflight {
         [Parameter(Mandatory)][string]$OutputDirectory,
         [Parameter(Mandatory)][ValidateSet('characterization', 'acceptance')][string]$Mode,
         [string]$ExecutablePath,
-        [string]$ExpectedSha256
+        [string]$ExpectedSha256,
+        [object[]]$GuestSessions = @(),
+        [ValidateRange(1, 2147483647)][int]$ProbeTimeoutSeconds = 30
     )
 
     $blockers = [System.Collections.Generic.List[string]]::new()
@@ -30,6 +32,7 @@ function Test-CtsPilotPreflight {
     $current = $null
     $referenceIsValid = $false
     $currentIsValid = $false
+    $liveBinaries = [System.Collections.Generic.List[object]]::new()
 
     if (-not (Test-Path -LiteralPath $ScenarioPath -PathType Leaf)) {
         $blockers.Add("Scenario file does not exist: $ScenarioPath")
@@ -190,6 +193,59 @@ function Test-CtsPilotPreflight {
         $blockers.Add('Output directory must already exist; preflight does not create it')
     }
 
+    $inputBlockers = @($blockers | Where-Object { $_ -notlike 'Scenario: *' })
+    if ($GuestSessions.Count -eq 0) {
+        $blockers.Add('Live executable checks require a PowerShell Direct session for each target')
+    }
+    elseif ($inputBlockers.Count -gt 0 -or -not $referenceIsValid -or -not $currentIsValid) {
+        $blockers.Add('Live executable checks were not attempted because input validation failed')
+    }
+    else {
+        $sessionsValid = $true
+        if ($GuestSessions.Count -ne $TargetAllowlist.Count) {
+            $blockers.Add('Guest sessions must exactly match the target allowlist')
+            $sessionsValid = $false
+        }
+        foreach ($target in $TargetAllowlist) {
+            $matches = @($GuestSessions | Where-Object { (Get-CtsProp $_ 'VMName') -ieq $target })
+            if ($matches.Count -ne 1 -or (Get-CtsProp $matches[0] 'Channel') -cne 'Direct' -or
+                (Get-CtsProp $matches[0] 'Target') -ine $target -or $null -eq (Get-CtsProp $matches[0] 'Session')) {
+                $blockers.Add("Target '$target' requires exactly one matching PowerShell Direct session")
+                $sessionsValid = $false
+            }
+        }
+        for ($i = 0; $i -lt $GuestSessions.Count; $i++) {
+            for ($j = $i + 1; $j -lt $GuestSessions.Count; $j++) {
+                $first = Get-CtsProp $GuestSessions[$i] 'Session'
+                $second = Get-CtsProp $GuestSessions[$j] 'Session'
+                $firstId = Get-CtsProp $first 'InstanceId'
+                $secondId = Get-CtsProp $second 'InstanceId'
+                if ($null -ne $first -and
+                    ([object]::ReferenceEquals($first, $second) -or
+                        ($firstId -is [guid] -and $firstId -ne [guid]::Empty -and $firstId -eq $secondId))) {
+                    $blockers.Add('Guest sessions must not share a remote session')
+                    $sessionsValid = $false
+                }
+            }
+        }
+        if ($sessionsValid) {
+            foreach ($target in $TargetAllowlist) {
+                $guest = @($GuestSessions | Where-Object { (Get-CtsProp $_ 'VMName') -ieq $target })[0]
+                $device = @((Get-CtsProp $current 'devices') | Where-Object {
+                        (Get-CtsProp $_ 'role') -eq 'guest' -and (Get-CtsProp $_ 'vmName') -ieq $target
+                    })[0]
+                try {
+                    $observation = Get-CtsPilotLiveBinary -GuestSession $guest -ExpectedComputerName (Get-CtsProp $device 'deviceId') `
+                        -Path $ExecutablePath -ExpectedSha256 $ExpectedSha256 -TimeoutSeconds $ProbeTimeoutSeconds
+                    $liveBinaries.Add($observation)
+                }
+                catch {
+                    $blockers.Add("Target '$target' live executable: $($_.Exception.Message)")
+                }
+            }
+        }
+    }
+
     [pscustomobject]@{
         Outcome                = if ($blockers.Count -eq 0) { 'InputsValid' } else { 'Blocked' }
         Stage                  = 'InputAndSnapshotGate'
@@ -203,5 +259,6 @@ function Test-CtsPilotPreflight {
         ApprovalRequired       = $true
         WorkloadAuthorized     = $false
         Blockers               = @($blockers)
+        LiveBinaryObservations = @($liveBinaries)
     }
 }

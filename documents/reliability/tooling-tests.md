@@ -172,6 +172,12 @@ edition: 9 `PilotBinary`, 9 `PilotPreflight`, and 30 `EntryScripts`. Remote
 sessions were mocked; a local fixture verified the file-reading and hashing
 script. No live guest probe or traffic workload was run.
 
+Focused live-preflight integration run `20261129T204043Z` passed 54 tests in
+each edition: 15 `PilotPreflight`, 9 `PilotBinary`, and 30 `EntryScripts`.
+Those integration tests mock remote sessions. A separate read-only
+PowerShell Direct probe confirmed both guest binaries match their retained
+snapshot records; it did not exercise the integrated gate or launch traffic.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

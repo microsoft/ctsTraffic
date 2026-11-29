@@ -298,6 +298,21 @@ against live guests. Remote submission and cleanup are not guaranteed to
 finish within its wait timeout. Fresh inventory, other environment checks,
 operator approval and a benign full-lifecycle rehearsal remain required.
 
+### Live binary preflight integration — 2026-11-29
+
+The input gate now requires distinct PowerShell Direct sessions for the exact
+target allowlist and records a live binary observation for each target.
+Invalid snapshot, target or session inputs prevent any probe; a failed probe
+blocks the gate while retaining other successful observations. It still cannot
+authorize a workload.
+
+The live probe was run separately on both running guests, using the retained
+snapshot's recorded executable hashes for comparison. Both matched (642048
+bytes each) and both sessions were closed. That snapshot is not a fresh
+environment validation or an approval of the binary. The integrated gate was
+tested with mocked sessions: 54 tests passed in each PowerShell edition. Full
+preflight and a benign lifecycle rehearsal are still required.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract
