@@ -313,6 +313,24 @@ environment validation or an approval of the binary. The integrated gate was
 tested with mocked sessions: 54 tests passed in each PowerShell edition. Full
 preflight and a benign lifecycle rehearsal are still required.
 
+### Live guest continuity — 2026-11-29
+
+The preflight gate now samples each guest through the supplied Direct session,
+checks its computer name and boot time against the current snapshot, and
+records free memory and disk without imposing numeric resource thresholds.
+Missing or invalid observations, probe failures, and a changed boot time block
+the gate. The probes do not write transport logs or authorize traffic.
+
+A fresh host-plus-two-guest snapshot was captured at
+`C:\ctsReliability\snapshots\snap-20261129T204327Z-DESKTOP-BCUQIHL`;
+it is complete and schema/manifest validation passed. Independent live
+samples from both guests matched that snapshot's guest identity and boot
+time. The integrated preflight remained blocked: comparing the retained
+reference with this fresh snapshot reported 338 drift entries, including
+firewall and IP-address inventory changes. Those entries have not been
+reviewed or approved; live preflight probes were therefore not attempted.
+No ctsTraffic workload was run.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

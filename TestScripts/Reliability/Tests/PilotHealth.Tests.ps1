@@ -66,6 +66,38 @@ Describe 'Test-CtsPilotGuestSample' {
         $findings | Should -BeNullOrEmpty
     }
 
+    Describe 'Test-CtsPilotGuestContinuity' {
+        It 'accepts matching UTC boot times and records zero resources without a threshold' {
+            InModuleScope CtsReliability {
+                $device = [pscustomobject]@{
+                    deviceId = 'GUEST1'; inventory = [pscustomobject]@{
+                        sections = [pscustomobject]@{
+                            identity = [pscustomobject]@{ status = 'ok'; data = [pscustomobject]@{ lastBootUtc = '2026-01-01T01:00:00+01:00' } }
+                        }
+                    }
+                }
+                $sample = [pscustomobject]@{ Guest = 'guest1'; BootUtc = '2026-01-01T00:00:00Z'; FreeMemoryBytes = 0; FreeDiskBytes = 0 }
+                @(Test-CtsPilotGuestContinuity -Sample $sample -SnapshotDevice $device) | Should -BeNullOrEmpty
+            }
+        }
+
+        It 'rejects ambiguous timestamps and wrong guest identity' {
+            InModuleScope CtsReliability {
+                $device = [pscustomobject]@{
+                    deviceId = 'GUEST1'; inventory = [pscustomobject]@{
+                        sections = [pscustomobject]@{
+                            identity = [pscustomobject]@{ status = 'ok'; data = [pscustomobject]@{ lastBootUtc = '2026-01-01T00:00:00' } }
+                        }
+                    }
+                }
+                $sample = [pscustomobject]@{ Guest = 'OTHER'; BootUtc = '2026-01-01T00:00:00Z'; FreeMemoryBytes = 1; FreeDiskBytes = 1 }
+                $errors = @(Test-CtsPilotGuestContinuity -Sample $sample -SnapshotDevice $device)
+                $errors | Should -Contain 'Snapshot guest boot time is missing or invalid'
+                $errors | Should -Contain 'Guest computer name does not match the snapshot'
+            }
+        }
+    }
+
     It 'reports a changed boot and resource values below the limits' {
         $sample = [pscustomobject]@{ BootUtc = '2026-11-27T12:01:00Z'; FreeMemoryBytes = 99; FreeDiskBytes = 999 }
         $findings = @(Test-CtsPilotGuestSample -Sample $sample -ExpectedBootUtc $script:Boot -MinimumFreeMemoryBytes 100 -MinimumFreeDiskBytes 1000)

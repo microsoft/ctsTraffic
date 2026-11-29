@@ -55,6 +55,44 @@ function Get-CtsPilotGuestSample {
     }
 }
 
+function Test-CtsPilotGuestContinuity {
+    param($Sample, $SnapshotDevice)
+
+    $deviceId = Get-CtsProp $SnapshotDevice 'deviceId'
+    if ($deviceId -isnot [string] -or [string]::IsNullOrWhiteSpace($deviceId) -or
+        (Get-CtsProp $Sample 'Guest') -ine $deviceId) {
+        'Guest computer name does not match the snapshot'
+    }
+
+    $identity = Get-CtsProp (Get-CtsProp (Get-CtsProp $SnapshotDevice 'inventory') 'sections') 'identity'
+    $expectedBoot = Get-CtsProp (Get-CtsProp $identity 'data') 'lastBootUtc'
+    if ($expectedBoot -is [datetime]) {
+        $expectedBoot = if ($expectedBoot.Kind -eq [DateTimeKind]::Utc) { $expectedBoot.ToString('o') } else { $null }
+    }
+    $actualBoot = Get-CtsProp $Sample 'BootUtc'
+    $expectedTime = [DateTimeOffset]::MinValue
+    $actualTime = [DateTimeOffset]::MinValue
+    if ((Get-CtsProp $identity 'status') -ne 'ok' -or
+        $expectedBoot -isnot [string] -or $expectedBoot -notmatch '(Z|[+-]\d\d:\d\d)$' -or
+        -not [DateTimeOffset]::TryParse($expectedBoot, [ref]$expectedTime)) {
+        'Snapshot guest boot time is missing or invalid'
+    }
+    elseif ($actualBoot -isnot [string] -or $actualBoot -notmatch '(Z|[+-]\d\d:\d\d)$' -or
+        -not [DateTimeOffset]::TryParse($actualBoot, [ref]$actualTime)) {
+        'Live guest boot time is missing or invalid'
+    }
+    elseif ($actualTime.UtcDateTime -ne $expectedTime.UtcDateTime) {
+        'Guest boot time changed since the current snapshot'
+    }
+
+    foreach ($name in 'FreeMemoryBytes', 'FreeDiskBytes') {
+        $value = Get-CtsProp $Sample $name
+        if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 0) {
+            "Guest $name is missing or invalid"
+        }
+    }
+}
+
 function Test-CtsPilotGuestSample {
     <#
     .SYNOPSIS

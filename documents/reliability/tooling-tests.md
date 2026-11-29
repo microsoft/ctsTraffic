@@ -178,6 +178,13 @@ Those integration tests mock remote sessions. A separate read-only
 PowerShell Direct probe confirmed both guest binaries match their retained
 snapshot records; it did not exercise the integrated gate or launch traffic.
 
+Focused guest-continuity run `20261129T204246Z` passed 66 tests in each
+edition: 17 `PilotPreflight`, 10 `PilotHealth`, 9 `PilotBinary`, and
+30 `EntryScripts`. The integration tests use mocked guest sessions. A separate
+fresh two-guest snapshot and read-only live health samples confirmed both
+guests matched the snapshot's identity and boot time; the integrated preflight
+remained blocked by unreviewed drift.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

@@ -30,7 +30,10 @@ BeforeAll {
                 inventory = [ordered]@{
                     schema = 'ctsReliability.deviceInventory/1'
                     sections = [ordered]@{
-                        identity = $section
+                        identity = [ordered]@{
+                            status = 'ok'; source = 'test'; capturedUtc = $captureEnd
+                            data = [ordered]@{ computerName = $vm.ComputerName; lastBootUtc = '2025-12-31T12:00:00Z' }
+                        }
                         tools = [ordered]@{
                             status = 'ok'; source = 'test'; capturedUtc = $captureEnd
                             data = @([ordered]@{
@@ -86,6 +89,14 @@ Describe 'Test-CtsPilotPreflight' {
         Mock -ModuleName CtsReliability Get-CtsPilotLiveBinary {
             [pscustomobject]@{ VMName = $GuestSession.VMName; ComputerName = $ExpectedComputerName; WorkloadAuthorized = $false }
         }
+        Mock -ModuleName CtsReliability Get-CtsPilotGuestSample {
+            [pscustomobject]@{
+                Guest = $GuestSession.Target.ToUpperInvariant()
+                BootUtc = '2025-12-31T12:00:00Z'
+                FreeMemoryBytes = [long]0
+                FreeDiskBytes = [long]0
+            }
+        }
     }
 
     It 'validates snapshots and targets without mutation, but leaves draft scenario gates blocking' {
@@ -107,9 +118,12 @@ Describe 'Test-CtsPilotPreflight' {
         $result.Outcome | Should -Be 'Blocked'
         $result.WorkloadAuthorized | Should -BeFalse
         $result.LiveBinaryObservations.Count | Should -Be 2
+        $result.LiveGuestObservations.Count | Should -Be 2
+        @($result.LiveGuestObservations | Where-Object { -not $_.Valid }).Count | Should -Be 0
         @($result.LiveBinaryObservations.ComputerName) | Should -Contain 'CTSREL-A'
         @($result.LiveBinaryObservations.ComputerName) | Should -Contain 'CTSREL-B'
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 2 -Exactly
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotGuestSample -Times 2 -Exactly -ParameterFilter { $null -eq $GuestSession.LogPath }
     }
 
     It 'clears only the input stage after both live checks, not workload authorization' {
@@ -119,6 +133,7 @@ Describe 'Test-CtsPilotPreflight' {
         $result.WorkloadAuthorized | Should -BeFalse
         $result.ApprovalRequired | Should -BeTrue
         $result.LiveBinaryObservations.Count | Should -Be 2
+        $result.LiveGuestObservations.Count | Should -Be 2
     }
 
     It 'records a failed live probe while retaining the other guest observation' {
@@ -139,6 +154,31 @@ Describe 'Test-CtsPilotPreflight' {
         $result = Invoke-Preflight $script:Reference $script:Current -Targets @('ctsRel-A', 'ctsRel-B', 'other-vm') -Sessions $script:Sessions
         $result.Blockers | Should -Contain 'Live executable checks were not attempted because input validation failed'
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 0
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotGuestSample -Times 0
+    }
+
+    It 'blocks a reboot after the current snapshot while retaining the guest observation' {
+        Mock -ModuleName CtsReliability Test-CtsScenario { }
+        Mock -ModuleName CtsReliability Get-CtsPilotGuestSample {
+            $boot = if ($GuestSession.Target -eq 'ctsRel-A') { '2026-01-01T00:01:00Z' } else { '2025-12-31T12:00:00Z' }
+            [pscustomobject]@{ Guest = $GuestSession.Target; BootUtc = $boot; FreeMemoryBytes = 1; FreeDiskBytes = 1 }
+        }
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+        $result.Outcome | Should -Be 'Blocked'
+        $result.Blockers | Should -Contain "Target 'ctsRel-A' live health: Guest boot time changed since the current snapshot"
+        @($result.LiveGuestObservations | Where-Object { $_.VMName -eq 'ctsRel-A' -and -not $_.Valid }).Count | Should -Be 1
+    }
+
+    It 'blocks missing or failed guest observations without discarding other results' {
+        Mock -ModuleName CtsReliability Get-CtsPilotGuestSample {
+            if ($GuestSession.Target -eq 'ctsRel-A') { throw 'probe failed' }
+            [pscustomobject]@{ Guest = 'CTSREL-B'; BootUtc = '2025-12-31T12:00:00Z'; FreeMemoryBytes = $null; FreeDiskBytes = -1 }
+        }
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+        $result.Blockers | Should -Contain "Target 'ctsRel-A' live health: probe failed"
+        $result.Blockers | Should -Contain "Target 'ctsRel-B' live health: Guest FreeMemoryBytes is missing or invalid"
+        $result.Blockers | Should -Contain "Target 'ctsRel-B' live health: Guest FreeDiskBytes is missing or invalid"
+        $result.LiveGuestObservations.Count | Should -Be 1
     }
 
     It 'rejects duplicate or shared remote sessions before probing either guest' {
