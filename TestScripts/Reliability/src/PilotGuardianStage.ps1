@@ -37,7 +37,8 @@ function New-CtsPilotGuardianStage {
         [Parameter(Mandatory)][ValidateRange(1, [long]::MaxValue)][long]$MinimumFreeMemoryBytes,
         [Parameter(Mandatory)][ValidateRange(1, [long]::MaxValue)][long]$MinimumFreeDiskBytes,
         [Parameter(Mandatory)][ValidateRange(2, 600)][int]$HeartbeatTimeoutSeconds,
-        [Parameter(Mandatory)][ValidateRange(100, 5000)][int]$PollMilliseconds
+        [Parameter(Mandatory)][ValidateRange(100, 5000)][int]$PollMilliseconds,
+        [string]$StopToken = ''
     )
     Assert-CtsPilotGuardianDirectory -Directory $Directory
     if ($Executable -notmatch '^[A-Za-z]:\\' -or $Executable -match '[\s"<>|?*\x00-\x1f]' -or
@@ -53,6 +54,9 @@ function New-CtsPilotGuardianStage {
     if ($PollMilliseconds -ge ($HeartbeatTimeoutSeconds * 1000)) {
         throw 'Guardian polling interval must be shorter than the heartbeat timeout.'
     }
+    if ($StopToken -cne '' -and $StopToken -cnotmatch '^[0-9a-f]{32}$') {
+        throw 'Invalid guardian stop token.'
+    }
 
     $spec = [ordered]@{
         role = $Role.ToLowerInvariant()
@@ -63,6 +67,7 @@ function New-CtsPilotGuardianStage {
         heartbeatTimeoutSeconds = $HeartbeatTimeoutSeconds
         pollMilliseconds = $PollMilliseconds
     }
+    if ($StopToken -cne '') { $spec['stopToken'] = $StopToken }
     $names = @('PilotGuardian.ps1', 'PilotSelfJob.cs', 'spec.json')
     $payload = @{}
     $expected = @{}

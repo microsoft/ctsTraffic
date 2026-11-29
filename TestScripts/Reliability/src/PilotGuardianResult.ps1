@@ -34,7 +34,7 @@ function ConvertFrom-CtsPilotGuardianResult {
     $detail = Get-CtsProp $result 'detail'
     $childId = Get-CtsProp $result 'processId'
     $childExit = Get-CtsProp $result 'exitCode'
-    if ($reason -isnot [string] -or $reason -cnotin @('Exited', 'MonitorLost', 'ResourceLimit', 'Watchdog', 'GuardianError')) {
+    if ($reason -isnot [string] -or $reason -cnotin @('Exited', 'MonitorLost', 'ResourceLimit', 'Watchdog', 'GuardianError', 'StopRequested')) {
         throw 'Guardian result has an invalid reason.'
     }
     if ($null -ne $detail -and $detail -isnot [string]) { throw 'Guardian result has an invalid detail.' }

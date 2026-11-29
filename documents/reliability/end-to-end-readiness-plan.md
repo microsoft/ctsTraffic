@@ -538,6 +538,23 @@ unsafe. A live benign lifecycle rehearsal, integrated pilot preflight, and
 operator approval of exact commands and independently verified executable hash
 remain required. No ctsTraffic workload was run.
 
+### Guardian stop-signal primitive — 2026-11-29
+
+The guardian now supports an explicitly opt-in stop token. When enabled, it
+observes only the corresponding `stop-<token>.request` in its run directory
+and stops its own pinned child; a signal already present prevents child
+launch. It records `StopRequested`, not a confirmed crash or proof that the
+signal caused termination. Without an opt-in token, existing behavior is
+unchanged. This primitive is not enabled by the worker or coordinator.
+
+The token and request file are not authentication or crash evidence. Before
+using this mechanism for a pilot, implement and validate reliable crash
+classification, one-shot request creation and delivery, persistence and
+collection of the request and its causal evidence, race handling, and
+unknown-outcome handling. Ordinary nonzero exits and monitoring loss must not
+be treated as confirmed peer crashes. The pilot execution gates remain
+blocked; no ctsTraffic workload was run.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

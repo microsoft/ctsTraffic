@@ -1,4 +1,4 @@
-# Dedicated guardian process; only loss of monitoring stops a running child.
+# Dedicated guardian process; an optional stop signal is not crash detection.
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$SpecPath)
 
@@ -25,6 +25,15 @@ foreach ($argument in $spec.arguments) {
     if ($argument -isnot [string] -or $argument -eq '' -or $argument -match '[\s"\x00]') {
         throw 'Guardian arguments must be nonempty unquoted tokens without whitespace.'
     }
+}
+
+$stopPath = $null
+$stopProperty = $spec.PSObject.Properties['stopToken']
+if ($null -ne $stopProperty) {
+    if ($stopProperty.Value -isnot [string] -or $stopProperty.Value -cnotmatch '^[0-9a-f]{32}$') {
+        throw 'Invalid guardian stop token.'
+    }
+    $stopPath = Join-Path $directory ("stop-$($stopProperty.Value).request")
 }
 
 $prefix = "g1b-pilot-$($spec.role)"
@@ -98,6 +107,9 @@ try {
     Add-Type -Path (Join-Path $PSScriptRoot 'PilotSelfJob.cs')
     [CtsReliability.PilotSelfJob]::Enter()
     Read-GuardianSample
+    if ($null -ne $stopPath -and [IO.File]::Exists($stopPath)) {
+        throw 'StopRequested: stop signal observed before child launch.'
+    }
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $spec.executable
     $info.Arguments = $spec.arguments -join ' '
@@ -122,11 +134,15 @@ try {
         }
         Read-GuardianSample
         if ($exited) { $reason = 'Exited'; break }
+        if ($null -ne $stopPath -and [IO.File]::Exists($stopPath)) {
+            throw 'StopRequested: stop signal observed.'
+        }
     }
 }
 catch {
     $detail = $_.Exception.Message
     if ($detail -like 'MonitorLost:*') { $reason = 'MonitorLost' }
+    elseif ($detail -like 'StopRequested:*') { $reason = 'StopRequested' }
 }
 finally {
     if ($null -ne $process -and $processPinned) {

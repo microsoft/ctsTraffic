@@ -228,6 +228,14 @@ It checks coordinator VM/directory receipts, rejects swapped closeout sessions,
 wrong run paths and duplicate session IDs before reservation or collection,
 and retains the mocked layout-to-closeout integration test.
 
+Guardian stop-signal run `20261129T221623Z` passed 29 tests in each edition,
+including 10 guardian tests with local benign child processes. They exercise
+opt-in signaling, a signal before launch, a different token, and disabled
+signaling. Follow-up run `20261129T222119Z` passed 20 staging, result and
+worker tests in each edition, including default-off staging and incomplete
+worker evidence for a stop request. These are not guest or crash-detection
+tests and do not authorize a pilot.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

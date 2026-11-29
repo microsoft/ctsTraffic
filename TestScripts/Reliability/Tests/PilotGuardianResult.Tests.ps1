@@ -33,6 +33,17 @@ Describe 'guardian result content' {
         }
     }
 
+    It 'records an explicit stop request without treating it as a normal exit' {
+        InModuleScope CtsReliability {
+            $result = ConvertFrom-CtsPilotGuardianResult -Json '{"reason":"StopRequested","detail":"signal","processId":42,"exitCode":-1}' -GuardianExitCode 1
+            $result.Reason | Should -Be 'StopRequested'
+            $result.NormalChildExit | Should -BeFalse
+            $beforeLaunch = ConvertFrom-CtsPilotGuardianResult -Json '{"reason":"StopRequested","detail":"signal","processId":null,"exitCode":null}' -GuardianExitCode 1
+            $beforeLaunch.ChildProcessId | Should -BeNullOrEmpty
+            { ConvertFrom-CtsPilotGuardianResult -Json '{"reason":"StopRequested","detail":"signal","processId":42,"exitCode":-1}' -GuardianExitCode 0 } | Should -Throw '*inconsistent*'
+        }
+    }
+
     It 'rejects malformed, incomplete, or contradictory evidence' {
         InModuleScope CtsReliability {
             foreach ($json in @(

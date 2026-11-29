@@ -6,7 +6,8 @@ BeforeAll {
     function Invoke-GuardianFixture {
         param([string]$Command, [int]$HeartbeatSeconds = 120, [long]$MemoryMinimum = 1,
             [long]$DiskMinimum = 1, [switch]$KillGuardian, [switch]$ExistingStdout,
-            [int]$InitialHeartbeatAgeSeconds = 0, [switch]$KeepPulsing, [switch]$PulseUntilStarted)
+            [int]$InitialHeartbeatAgeSeconds = 0, [switch]$KeepPulsing, [switch]$PulseUntilStarted,
+            [switch]$RequestStop, [switch]$StopBeforeStart, [switch]$OtherStopToken, [switch]$SignalWithoutOptIn)
         $directory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $directory
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))
@@ -16,6 +17,11 @@ BeforeAll {
             minimumFreeMemoryBytes = $MemoryMinimum; minimumFreeDiskBytes = $DiskMinimum
             heartbeatTimeoutSeconds = $HeartbeatSeconds; pollMilliseconds = 200
         }
+        if ($RequestStop -or $StopBeforeStart -or $OtherStopToken) { $spec['stopToken'] = 'a' * 32 }
+        $stopPath = Join-Path $directory ('stop-' + ('a' * 32) + '.request')
+        if ($StopBeforeStart) { [IO.File]::WriteAllText($stopPath, '') }
+        if ($OtherStopToken) { [IO.File]::WriteAllText((Join-Path $directory ('stop-' + ('b' * 32) + '.request')), '') }
+        if ($SignalWithoutOptIn) { [IO.File]::WriteAllText($stopPath, '') }
         $specPath = Join-Path $directory 'spec.json'
         [IO.File]::WriteAllText($specPath, ($spec | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
         $heartbeat = Join-Path $directory 'heartbeat.txt'
@@ -57,7 +63,7 @@ BeforeAll {
         $childPinned = $false
         try {
             $events = Join-Path $directory 'g1b-pilot-client-guardian.jsonl'
-            if ($KillGuardian -or $PulseUntilStarted) {
+            if ($KillGuardian -or $PulseUntilStarted -or $RequestStop) {
                 $deadline = [Diagnostics.Stopwatch]::StartNew()
                 $started = $null
                 while ($deadline.Elapsed.TotalSeconds -lt 40 -and -not $guardian.HasExited) {
@@ -72,12 +78,18 @@ BeforeAll {
                     Remove-Job -Job $pulseJob -Force -ErrorAction Stop
                     $pulseJob = $null
                 }
-                if ($KillGuardian) {
+                if ($KillGuardian -or $RequestStop) {
                     $child = [Diagnostics.Process]::GetProcessById([int]$started.processId)
                     $childHandle = $child.SafeHandle
                     $childHandle.DangerousAddRef([ref]$childPinned)
                     $child.HasExited | Should -BeFalse
+                }
+                if ($KillGuardian) {
                     Stop-Process -Id $guardian.Id -ErrorAction Stop
+                }
+                if ($RequestStop) {
+                    $file = [IO.File]::Open($stopPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+                    $file.Dispose()
                 }
             }
             if (-not $guardian.WaitForExit(45000)) { throw 'Guardian did not exit.' }
@@ -140,6 +152,33 @@ Describe 'guardian monitoring-loss policy' {
     It 'stops the child when its guardian is terminated and monitoring is lost' {
         $r = Invoke-GuardianFixture 'Start-Sleep -Seconds 30' -KillGuardian
         $r.ChildExitedAfterGuardian | Should -BeTrue
+    }
+
+    It 'stops only its pinned child when an opted-in stop signal is observed' {
+        $r = Invoke-GuardianFixture 'Start-Sleep -Seconds 30' -RequestStop -KeepPulsing
+        $r.GuardianExitCode | Should -Not -Be 0
+        $r.Result.reason | Should -Be 'StopRequested'
+        $r.Result.processId | Should -BeGreaterThan 0
+        $r.ChildExitedAfterGuardian | Should -BeTrue
+    }
+
+    It 'does not launch a child when its stop signal already exists' {
+        $r = Invoke-GuardianFixture 'Start-Sleep -Seconds 30' -StopBeforeStart -KeepPulsing
+        $r.Result.reason | Should -Be 'StopRequested'
+        $r.Result.processId | Should -BeNullOrEmpty
+        $r.Result.exitCode | Should -BeNullOrEmpty
+    }
+
+    It 'ignores a stop signal with a different token' {
+        $r = Invoke-GuardianFixture 'Start-Sleep -Seconds 2; exit 0' -OtherStopToken -KeepPulsing
+        $r.Result.reason | Should -Be 'Exited'
+        $r.Result.exitCode | Should -Be 0
+    }
+
+    It 'ignores stop signals when not explicitly enabled' {
+        $r = Invoke-GuardianFixture 'Start-Sleep -Seconds 2; exit 0' -SignalWithoutOptIn -KeepPulsing
+        $r.Result.reason | Should -Be 'Exited'
+        $r.Result.exitCode | Should -Be 0
     }
 
     It 'does not overwrite existing output or launch a child' {

@@ -35,6 +35,7 @@ Describe 'experimental guardian staging' {
             $spec.minimumFreeDiskBytes | Should -Be 10737418240
             $spec.heartbeatTimeoutSeconds | Should -Be 10
             $spec.pollMilliseconds | Should -Be 200
+            $spec.PSObject.Properties['stopToken'] | Should -BeNullOrEmpty
         }
     }
 
@@ -50,6 +51,18 @@ Describe 'experimental guardian staging' {
         }
         [IO.File]::ReadAllText($existing) | Should -Be 'preserve'
         Test-Path -LiteralPath (Join-Path $script:Directory 'PilotGuardian.ps1') | Should -BeTrue
+    }
+
+    It 'stages a stop token only when explicitly requested' {
+        InModuleScope CtsReliability -Parameters @{ Guest = $script:Guest; Directory = $script:Directory } {
+            param($Guest, $Directory)
+            $null = New-CtsPilotGuardianStage -GuestSession $Guest -Directory $Directory -Role Client `
+                -Executable 'C:\Windows\powershell.exe' -Arguments @('-NoProfile') `
+                -MinimumFreeMemoryBytes 1 -MinimumFreeDiskBytes 1 -HeartbeatTimeoutSeconds 10 `
+                -PollMilliseconds 200 -StopToken ('a' * 32)
+            $spec = Get-Content -LiteralPath (Join-Path $Directory 'spec.json') -Raw | ConvertFrom-Json
+            $spec.stopToken | Should -Be ('a' * 32)
+        }
     }
 
     It 'rejects unsafe inputs before contacting the guest' {
@@ -69,6 +82,8 @@ Describe 'experimental guardian staging' {
             { New-CtsPilotGuardianStage @params } | Should -Throw
             $params.Arguments = @('-NoProfile'); $params.PollMilliseconds = 2000
             { New-CtsPilotGuardianStage @params } | Should -Throw
+            $params.PollMilliseconds = 200; $params.StopToken = 'invalid'
+            { New-CtsPilotGuardianStage @params } | Should -Throw '*stop token*'
         }
         Should -Invoke -ModuleName CtsReliability Invoke-CtsGuestCommand -Times 0
     }

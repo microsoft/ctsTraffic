@@ -70,6 +70,17 @@ Describe 'independent endpoint monitor' {
             $result.Evidence.Reason | Should -Be 'MonitorLost'
         }
     }
+
+    It 'reports a guardian stop request as incomplete evidence' {
+        Mock -ModuleName CtsReliability Get-CtsPilotGuardianResult { [pscustomobject]@{ Reason = 'StopRequested'; ChildExitCode = 1 } }
+        InModuleScope CtsReliability -Parameters @{ Guest = $script:Guest; Launch = $script:Launch } {
+            param($Guest, $Launch)
+            $result = Invoke-CtsPilotEndpointMonitor -GuestSession $Guest -Directory 'C:\runs\pilot' -Role Server `
+                -Launch $Launch -PollSeconds 1 -TimeoutSeconds 2
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.Evidence.Reason | Should -Be 'StopRequested'
+        }
+    }
 }
 
 Describe 'endpoint worker validation' {
