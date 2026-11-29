@@ -497,6 +497,28 @@ assuming every nonzero exit is a crash or silently relying on the existing
 peer-continues behavior. The final commands and executable hash still require
 operator approval. No ctsTraffic workload was run.
 
+### Closeout and layout compatibility — 2026-11-29
+
+Closeout now accepts matching guest-local run paths on distinct VMs, as
+reserved by the layout helper. Before reserving closeout, it requires named
+PowerShell Direct session wrappers whose VM names match their targets, valid
+local run paths, distinct targets and distinct sessions. Host artifacts are
+still separated into unique transfer directories. These checks validate the
+provided wrappers; they do not independently establish VM identity.
+
+A focused test composes layout, command construction, coordinator and
+closeout using mocked guest reservations, worker execution, guest transfers
+and dump cleanup. It verifies the real host event-log copy and manifest, but
+does not exercise the guests or prove a benign full-lifecycle rehearsal.
+The 25 focused tests passed in both PowerShell editions.
+
+The pilot runner and integrated preflight are still incomplete. Before real
+traffic, implement and validate the approved peer-stop behavior for a confirmed
+endpoint crash without using a historical PID or conflating ordinary nonzero
+exits and monitoring loss with crashes; then complete a live benign lifecycle
+rehearsal and obtain approval of the exact commands and independently verified
+executable hash. The existing execution blockers remain in place.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

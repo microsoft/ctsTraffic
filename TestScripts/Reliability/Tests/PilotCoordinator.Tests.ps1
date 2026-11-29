@@ -235,6 +235,78 @@ Describe 'coordinated pilot workers' {
         Test-Path -LiteralPath $path | Should -BeTrue
     }
 
+    It 'passes a matching-path layout through coordination and closeout with mocked guest operations' {
+        Mock -ModuleName CtsReliability New-CtsPilotRunDirectory {
+            [IO.Path]::Combine($RootPath, "pilot-$Token")
+        }
+        Mock -ModuleName CtsReliability Copy-CtsPilotGuestArtifactToHost {
+            [pscustomobject]@{
+                Outcome = 'Transferred'; GuestPath = $Path
+                HostPath = (Join-Path $HostRunDirectory ("artifact-$([guid]::NewGuid().ToString('N'))"))
+                Bytes = 12L; Sha256 = 'B' * 64; Error = $null
+            }
+        }
+        Mock -ModuleName CtsReliability Invoke-CtsPilotWerCleanup {
+            [pscustomobject]@{ Outcome = 'Completed'; Copies = @() }
+        }
+        Mock -ModuleName CtsReliability Invoke-CtsPilotSystemDumpCleanup {
+            [pscustomobject]@{ Outcome = 'Completed'; Copies = @() }
+        }
+        $guestA = [pscustomobject]@{ VMName = 'ctsRel-A'; Target = 'ctsRel-A'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
+        $guestB = [pscustomobject]@{ VMName = 'ctsRel-B'; Target = 'ctsRel-B'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
+        $token = [guid]::NewGuid().ToString('N')
+        $directory = [IO.Path]::Combine($TestDrive, "pilot-$token")
+        $server = New-TestWorker 'ctsRel-A' $directory ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' $directory ('b' * 32) Client
+
+        InModuleScope CtsReliability -Parameters @{
+            GuestA = $guestA; GuestB = $guestB; Root = $TestDrive; Token = $token
+            Server = $server; Client = $client; Directory = $directory
+        } {
+            param($GuestA, $GuestB, $Root, $Token, $Server, $Client, $Directory)
+            $layout = New-CtsPilotRunLayout -Server $GuestA -Client $GuestB -RootPath $Root -Token $Token
+            $layout.Outcome | Should -Be 'Reserved'
+            @($layout.Reservations | Where-Object Path -ne $Directory).Count | Should -Be 0
+
+            $serverSpec = New-CtsPilotProcessSpec -Role Server -Executable $Server.Executable -RunDirectory $Directory -ServerAddress '192.168.1.1'
+            $clientSpec = New-CtsPilotProcessSpec -Role Client -Executable $Client.Executable -RunDirectory $Directory -ServerAddress '192.168.1.1'
+            $Server.Arguments = $serverSpec.Arguments
+            $Client.Arguments = $clientSpec.Arguments
+            $eventPath = Join-Path $Directory 'events.jsonl'
+            $coordinator = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
+                -EventLogPath $eventPath -PollSeconds 1
+            $coordinator.Outcome | Should -Be 'Completed'
+            $endpoints = @(
+                @{
+                    Role = 'Server'; GuestSession = $GuestA; GuestRunDirectory = $Directory
+                    ProcessSpec = $serverSpec
+                    WerBefore = [pscustomobject]@{ Target = 'ctsRel-A' }
+                    SystemDumpBefore = [pscustomobject]@{ Target = 'ctsRel-A' }
+                },
+                @{
+                    Role = 'Client'; GuestSession = $GuestB; GuestRunDirectory = $Directory
+                    ProcessSpec = $clientSpec
+                    WerBefore = [pscustomobject]@{ Target = 'ctsRel-B' }
+                    SystemDumpBefore = [pscustomobject]@{ Target = 'ctsRel-B' }
+                }
+            )
+            $result = Invoke-CtsPilotRunCloseout -Coordinator $coordinator -HostRunDirectory $Directory `
+                -Endpoints $endpoints -TimeoutSeconds 10
+            $result.Outcome | Should -Be 'Completed'
+            $result.Artifacts.Count | Should -Be 27
+            $manifest = Get-Content -LiteralPath $result.ManifestPath -Raw | ConvertFrom-Json
+            $manifest.runToken | Should -Be $coordinator.RunToken
+            @($manifest.artifacts | Where-Object Role -eq 'Server').Count | Should -Be 13
+            @($manifest.artifacts | Where-Object Role -eq 'Client').Count | Should -Be 13
+            $eventCopy = @($result.Artifacts | Where-Object Category -eq 'WorkerEvents')[0]
+            (Get-FileHash -LiteralPath $eventPath -Algorithm SHA256).Hash | Should -Be $eventCopy.Sha256
+            @((Get-Content -LiteralPath $eventCopy.HostPath) | ForEach-Object { ConvertFrom-Json -InputObject $_ }).Count | Should -Be 6
+        }
+        @($script:WorkerStarts) | Should -Be @('Server', 'Client')
+        Should -Invoke -ModuleName CtsReliability New-CtsPilotRunDirectory -Times 2 -Exactly
+        Should -Invoke -ModuleName CtsReliability Copy-CtsPilotGuestArtifactToHost -Times 26 -Exactly
+    }
+
     It 'rejects identical VMs or tokens before either worker starts' {
         $server = New-TestWorker 'ctsRel-A' 'C:\runs\shared' ('a' * 32) Server
         $client = New-TestWorker 'ctsRel-A' 'C:\runs\shared' ('b' * 32) Client

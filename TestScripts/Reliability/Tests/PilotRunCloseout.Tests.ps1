@@ -26,9 +26,7 @@ BeforeAll {
         }
     }
 
-    function New-CloseoutFixture([string]$HostDirectory) {
-        $serverDirectory = 'C:\runs\server'
-        $clientDirectory = 'C:\runs\client'
+    function New-CloseoutFixture([string]$HostDirectory, [string]$ServerDirectory = 'C:\runs\server', [string]$ClientDirectory = 'C:\runs\client') {
         $serverObservation = [pscustomobject]@{
             State = 'Finished'; Launch = New-CloseoutLaunch Server $serverDirectory
             Startup = [pscustomobject]@{ Outcome = 'Listening' }
@@ -45,8 +43,8 @@ BeforeAll {
             Server = $serverObservation; Client = $clientObservation
             ClientStartAttempted = $true; ClientStartError = $null
         }
-        $sessionA = [pscustomobject]@{ Target = 'ctsRel-A'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
-        $sessionB = [pscustomobject]@{ Target = 'ctsRel-B'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
+        $sessionA = [pscustomobject]@{ VMName = 'ctsRel-A'; Target = 'ctsRel-A'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
+        $sessionB = [pscustomobject]@{ VMName = 'ctsRel-B'; Target = 'ctsRel-B'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
         $endpoints = @(
             @{
                 Role = 'Server'; GuestSession = $sessionA; GuestRunDirectory = $serverDirectory
@@ -104,6 +102,23 @@ Describe 'pilot run artifact closeout' {
         Should -Invoke -ModuleName CtsReliability Copy-CtsPilotGuestArtifactToHost -Times 26 -Exactly
         Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotWerCleanup -Times 2 -Exactly
         Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotSystemDumpCleanup -Times 2 -Exactly
+    }
+
+    It 'closes out matching guest-local paths on distinct VMs without mixing their artifacts' {
+        $shared = 'C:\ctsReliability\runs\pilot-test'
+        $fixture = New-CloseoutFixture $script:HostDirectory $shared $shared
+        InModuleScope CtsReliability -Parameters @{ Fixture = $fixture; Root = $script:HostDirectory } {
+            param($Fixture, $Root)
+            $result = Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                -Endpoints $Fixture.Endpoints -TimeoutSeconds 10
+            $result.Outcome | Should -Be 'Completed'
+            @($result.Artifacts | Where-Object Role -eq 'Server').Count | Should -Be 13
+            @($result.Artifacts | Where-Object Role -eq 'Client').Count | Should -Be 13
+            @($result.Artifacts.HostPath | Select-Object -Unique).Count | Should -Be $result.Artifacts.Count
+            $result.Endpoints[0].Target | Should -Be 'ctsRel-A'
+            $result.Endpoints[1].Target | Should -Be 'ctsRel-B'
+        }
+        Should -Invoke -ModuleName CtsReliability Copy-CtsPilotGuestArtifactToHost -Times 26 -Exactly
     }
 
     It 'records a missing required file and marks the closeout incomplete' {
@@ -170,12 +185,33 @@ Describe 'pilot run artifact closeout' {
 
     It 'rejects aliased endpoint targets before reserving closeout' {
         $script:Fixture.Endpoints[1].GuestSession.Target = 'ctsRel-A'
+        $script:Fixture.Endpoints[1].GuestSession.VMName = 'ctsRel-A'
         InModuleScope CtsReliability -Parameters @{ Fixture = $script:Fixture; Root = $script:HostDirectory } {
             param($Fixture, $Root)
             {
                 Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
                     -Endpoints $Fixture.Endpoints -TimeoutSeconds 10
             } | Should -Throw '*distinct guest targets*'
+            Test-Path -LiteralPath (Join-Path $Root 'closeout.started') | Should -BeFalse
+        }
+        Should -Invoke -ModuleName CtsReliability Copy-CtsPilotHostArtifactToRun -Times 0
+    }
+
+    It 'rejects shared remote sessions and mismatched VM identities before reserving closeout' {
+        $script:Fixture.Endpoints[1].GuestSession.Session = $script:Fixture.Endpoints[0].GuestSession.Session
+        InModuleScope CtsReliability -Parameters @{ Fixture = $script:Fixture; Root = $script:HostDirectory } {
+            param($Fixture, $Root)
+            { Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                    -Endpoints $Fixture.Endpoints -TimeoutSeconds 10 } | Should -Throw '*distinct guest targets and sessions*'
+            $id = [guid]::NewGuid()
+            $Fixture.Endpoints[0].GuestSession.Session = [pscustomobject]@{ InstanceId = $id }
+            $Fixture.Endpoints[1].GuestSession.Session = [pscustomobject]@{ InstanceId = $id }
+            { Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                    -Endpoints $Fixture.Endpoints -TimeoutSeconds 10 } | Should -Throw '*distinct guest targets and sessions*'
+            $Fixture.Endpoints[1].GuestSession.Session = [pscustomobject]@{}
+            $Fixture.Endpoints[1].GuestSession.VMName = 'ctsRel-A'
+            { Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                    -Endpoints $Fixture.Endpoints -TimeoutSeconds 10 } | Should -Throw '*PowerShell Direct guest sessions*'
             Test-Path -LiteralPath (Join-Path $Root 'closeout.started') | Should -BeFalse
         }
         Should -Invoke -ModuleName CtsReliability Copy-CtsPilotHostArtifactToRun -Times 0

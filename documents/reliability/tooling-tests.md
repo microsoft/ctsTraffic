@@ -111,7 +111,7 @@ All files are in `TestScripts\Reliability\Tests\`.
 | `EntryScripts.Tests.ps1` | Every `TestScripts\Reliability\*.ps1` | Coverage checks: every source file and entry script has a test, and every entry script parses and has help. Each entry script loads the lab definition, plans by default, and passes exactly the intended arguments. Credential checks: user-name match, empty password, `-WhatIf`, and the password is never echoed. The snapshot comparison validates both snapshots before comparing. The golden image build defaults to the cached ISO and explains how to get one when none is cached. The local config script prompts for this host's architecture only when no path is given. |
 | `PilotCoordinator.Tests.ps1` | `src\PilotCoordinator.ps1` | The client starts only after recent server-listener evidence; stale or missing readiness prevents launch. The coordinator enforces enough server time for the client plus startup allowance and a safety margin, rejects aliased guest output directories, and persists ordered worker events to a new JSONL file. |
 | `PilotSystemDump.Tests.ps1` | `src\PilotSystemDump.ps1` | Configured dump-path comparisons identify new/changed candidates, retain removed files and reboot state as incomplete evidence, and reject changed paths or malformed inventories. Cleanup attempts one exclusive guest copy and verified host transfer per candidate, retains unknown outcomes without retry, and refuses mismatched guests or source/destination paths. Host transfers verify length and SHA-256. |
-| `PilotRunCloseout.Tests.ps1` | `src\PilotRunCloseout.ps1` | Closeout enumerates expected traffic/guardian files, worker events, WER and system dumps; verifies guest and host transfers; writes a no-overwrite manifest; and records missing or unknown files as incomplete. It refuses to collect guest files while workers are unsettled, propagates incomplete worker evidence, and does not retry the same run directory. |
+| `PilotRunCloseout.Tests.ps1` | `src\PilotRunCloseout.ps1` | Closeout enumerates expected traffic/guardian files, worker events, WER and system dumps; verifies guest and host transfers; writes a no-overwrite manifest; and records missing or unknown files as incomplete. It accepts matching local paths on distinct guest sessions, rejects aliased sessions or mismatched VM identities, refuses guest collection while workers are unsettled, and does not retry the same run directory. |
 | `Prototypes.Tests.ps1` | `TestScripts\ctsTraffic_reliability_*.ps1` | The device profile and scenario template scripts fill every token, refuse to overwrite a file, refuse a missing directory or a bad VHDX path, and fail when no processor inventory is returned. |
 | `Invoke-CtsReliabilityTests.ps1` | — | The runner. It is not itself under test; its output is checked by reading `summary.md` after each run. |
 
@@ -215,6 +215,12 @@ passed 59 tests in each edition: 5 `PilotCommand`, 6 `PilotCoordinator`,
 coordinator/layout checks use mocked workers. Separately, read-only host and
 guest pool-tag captures produced nonempty CSVs with matching row counts; they
 were not part of a workload or an end-to-end runner rehearsal.
+
+Focused closeout compatibility run `20261129T220119Z` passed 25 tests in each
+edition: 7 `PilotCoordinator`, 6 `PilotRunLayout`, and 12 `PilotRunCloseout`.
+One test composes reservation, coordination and closeout with mocked guest
+operations and verifies the copied host event log and manifest. This is not a
+live lifecycle rehearsal or authorization for ctsTraffic.
 
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.

@@ -240,12 +240,28 @@ function Invoke-CtsPilotRunCloseout {
         @($roles | Select-Object -Unique).Count -ne 2) {
         throw 'Run closeout endpoints must include one server and one client.'
     }
-    $targets = @($Endpoints | ForEach-Object { Get-CtsProp (Get-CtsProp $_ 'GuestSession') 'Target' })
-    $directories = @($Endpoints | ForEach-Object { [IO.Path]::GetFullPath([string](Get-CtsProp $_ 'GuestRunDirectory')).TrimEnd('\') })
-    if ($targets.Count -ne 2 -or [string]::IsNullOrWhiteSpace([string]$targets[0]) -or
-        [string]::IsNullOrWhiteSpace([string]$targets[1]) -or $targets[0] -ieq $targets[1] -or
-        $directories[0] -ieq $directories[1]) {
-        throw 'Run closeout endpoints must have distinct guest targets and run directories.'
+    $sessions = @($Endpoints | ForEach-Object { Get-CtsProp $_ 'GuestSession' })
+    foreach ($endpoint in $Endpoints) {
+        $session = Get-CtsProp $endpoint 'GuestSession'
+        $target = Get-CtsProp $session 'Target'
+        $vmName = Get-CtsProp $session 'VMName'
+        $directory = Get-CtsProp $endpoint 'GuestRunDirectory'
+        if ($target -isnot [string] -or [string]::IsNullOrWhiteSpace($target) -or
+            $vmName -isnot [string] -or $vmName -ine $target -or
+            (Get-CtsProp $session 'Channel') -cne 'Direct' -or
+            $null -eq (Get-CtsProp $session 'Session') -or $directory -isnot [string]) {
+            throw 'Run closeout endpoints require named PowerShell Direct guest sessions and local run directories.'
+        }
+        Assert-CtsPilotGuardianDirectory -Directory $directory
+    }
+    $first = Get-CtsProp $sessions[0] 'Session'
+    $second = Get-CtsProp $sessions[1] 'Session'
+    $firstId = Get-CtsProp $first 'InstanceId'
+    $secondId = Get-CtsProp $second 'InstanceId'
+    if ($sessions[0].Target -ieq $sessions[1].Target -or
+        [object]::ReferenceEquals($first, $second) -or
+        ($firstId -is [guid] -and $firstId -ne [guid]::Empty -and $firstId -eq $secondId)) {
+        throw 'Run closeout endpoints must have distinct guest targets and sessions.'
     }
     $observations = @{}
     foreach ($role in 'Server', 'Client') { $observations[$role] = Get-CtsProp $Coordinator $role }
