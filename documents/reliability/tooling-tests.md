@@ -101,7 +101,7 @@ All files are in `TestScripts\Reliability\Tests\`.
 | `Credential.Tests.ps1` | `src\Credential.ps1` | Write, read, and remove round trip through Windows Credential Manager, using a dummy target and password (`Live`). |
 | `Transport.Tests.ps1` | `src\Transport.ps1` | The JSONL log writes one line per entry. Logged operations record success, and record and rethrow failure. PowerShell Direct uses `-VMName`. WinRM uses Negotiate against the management address. Guest command and copy helpers work. Waiting for a guest returns when it answers, or throws after the timeout. |
 | `Inventory.Tests.ps1` | `src\Inventory.ps1` | Local device inventory sections (`Live`). Hyper-V inventory with mocked and real Hyper-V (`Elevated`), including missing VMs. |
-| `Snapshot.Tests.ps1` | `src\Snapshot.ps1` | Schema validation, the manifest hash check, and detection of modified or deleted files. Report rendering. Drift comparison, including a single inserted route and the default ignore list. A real host-only snapshot, with no drift between two back-to-back captures (`Live`). |
+| `Snapshot.Tests.ps1` | `src\Snapshot.ps1` | Schema validation, the manifest hash check, and detection of modified or deleted files. Report rendering. Drift comparison, including inserted routes, changed firewall filters, and default versus explicit ignore policies. A real host-only snapshot, with no drift between two back-to-back captures (`Live`). |
 | `PoolTag.Tests.ps1` | `src\PoolTag.ps1` | Parsing of the 64-bit and 32-bit `SystemPoolTagInformation` layouts. A clear elevation error when only the non-admin placeholder entry is returned. CSV output that refuses to overwrite. Growth comparison and filtering. A real capture (`Elevated`). |
 | `DebuggerCache.Tests.ps1` | `src\DebuggerCache.ps1` | Version comparison and MSI property reads. The cache refresh rule: refresh only when the share is reachable and has a newer version, and never downgrade. The previous version is kept. With no source configured, the cache is used with a warning, or setup fails and says how to configure one. Bad signatures and version mismatches are rejected without leaving partial files. Guest install decisions and exit codes, including 3010 reboot. Query of the installed tools on this machine (`Live`). The real share MSI (`Share`). |
 | `IsoCache.Tests.ps1` | `src\IsoCache.ps1` | `{arch}` in the ISO and golden image file names resolves to `amd64` or `arm64`, and only that architecture's pinned hash applies. URL query strings and fragments, which hold the download token, are stripped before anything is shown or recorded. The plan blocks on no source and no cache, plain http, a missing source file, a missing hash without `-AllowUnverified`, a malformed hash, or one that contradicts the hash pinned in the lab definition. Plan mode creates nothing. Apply caches a read-only copy with metadata, records unverified copies as unverified, deletes a leftover partial file, and leaves nothing behind on a hash mismatch. An existing cache is reused without a source, a new source is ignored without `-Refresh`, a changed or mismatched cached ISO is detected, and `-Refresh` replaces the cache and records the old hash. |
@@ -184,6 +184,13 @@ edition: 17 `PilotPreflight`, 10 `PilotHealth`, 9 `PilotBinary`, and
 fresh two-guest snapshot and read-only live health samples confirmed both
 guests matched the snapshot's identity and boot time; the integrated preflight
 remained blocked by unreviewed drift.
+
+Focused snapshot-comparison run `20261129T204646Z` passed 85 tests in each
+edition: 38 `Snapshot`, 17 `PilotPreflight`, and 30 `EntryScripts`. The
+comparison tests cover firewall filter changes and top-level remoting metadata
+using synthetic snapshots; the snapshot suite also includes a live host-only
+capture. A separate comparison of the retained and fresh lab snapshots found
+166 unreviewed value-level drift entries. No workload was run.
 
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.

@@ -265,7 +265,12 @@ function ConvertTo-CtsFlatMap {
         foreach ($item in $Value) {
             $key = $null
             $alias = Get-CtsProp $item 'interfaceAlias'
-            if ($alias -and (Get-CtsProp $item 'destinationPrefix')) {
+            $displayName = Get-CtsProp $item 'displayName'
+            if ($Prefix -like '*.sections.firewall.data.labRules' -and
+                $displayName -is [string] -and -not [string]::IsNullOrWhiteSpace($displayName)) {
+                $key = "[$displayName]"
+            }
+            elseif ($alias -and (Get-CtsProp $item 'destinationPrefix')) {
                 $key = "[$alias|$(Get-CtsProp $item 'destinationPrefix')|$(Get-CtsProp $item 'nextHop')]"
             }
             elseif ($alias -and (Get-CtsProp $item 'ipAddress')) {
@@ -299,7 +304,8 @@ function Compare-CtsSnapshot {
     Reports configuration drift between two snapshots, per device and per value path.
     .PARAMETER IgnorePath
     Wildcard patterns of flattened paths to ignore. Defaults ignore capture times and volatile values
-    (available memory, free disk, neighbor cache, boot time).
+    (available memory, free disk, neighbor cache, boot time) and top-level
+    remoting RunspaceId metadata. Specifying IgnorePath replaces that policy.
     #>
     [CmdletBinding()]
     param(
@@ -308,15 +314,18 @@ function Compare-CtsSnapshot {
         [string[]]$IgnorePath = $script:CtsDefaultDriftIgnore
     )
     $refMap = [ordered]@{}; $difMap = [ordered]@{}
+    $transportPaths = @{}
     foreach ($pair in @(@{ s = $Reference; m = $refMap }, @{ s = $Difference; m = $difMap })) {
         foreach ($d in @(Get-CtsProp $pair.s 'devices')) {
-            ConvertTo-CtsFlatMap -Value (Get-CtsProp $d 'inventory') -Prefix ("{0}" -f (Get-CtsProp $d 'deviceId')) -Map $pair.m
-            $pair.m["$(Get-CtsProp $d 'deviceId').status"] = [string](Get-CtsProp $d 'status')
+            $deviceId = Get-CtsProp $d 'deviceId'
+            ConvertTo-CtsFlatMap -Value (Get-CtsProp $d 'inventory') -Prefix ("{0}" -f $deviceId) -Map $pair.m
+            $pair.m["$deviceId.status"] = [string](Get-CtsProp $d 'status')
+            $transportPaths["$deviceId.RunspaceId"] = $true
         }
     }
     $keys = @($refMap.Keys) + @($difMap.Keys) | Sort-Object -Unique
     foreach ($k in $keys) {
-        $ignored = $false
+        $ignored = -not $PSBoundParameters.ContainsKey('IgnorePath') -and $transportPaths.ContainsKey($k)
         foreach ($pattern in $IgnorePath) { if ($k -like $pattern) { $ignored = $true; break } }
         if ($ignored) { continue }
         $inRef = $refMap.Contains($k); $inDif = $difMap.Contains($k)

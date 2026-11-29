@@ -167,6 +167,51 @@ Describe 'Compare-CtsSnapshot' {
             Should -Be @('HOST1.sections.routes.data.routes[vEthernet (ctsRel-Mgmt)|10.0.0.0/8|192.168.250.1]')
     }
 
+    It 'matches firewall rules by display name and reports changed filters and added rules' {
+        $reference = New-SyntheticSnapshot -Mutate {
+            param($s)
+            $s.devices[1].inventory.sections['firewall'] = New-Section ([ordered]@{
+                    labRules = @([ordered]@{
+                            displayName = 'ctsTraffic TCP'; interfaceAlias = @('NIC-AB')
+                            program = 'C:\ctsReliability\tools\ctsTraffic.exe'; protocol = 'TCP'
+                        })
+                })
+        }
+        $difference = New-SyntheticSnapshot -Mutate {
+            param($s)
+            $s.devices[1].inventory.sections['firewall'] = New-Section ([ordered]@{
+                    labRules = @(
+                        [ordered]@{ displayName = 'New rule'; interfaceAlias = @('Any'); program = 'Any'; protocol = 'TCP' }
+                        [ordered]@{ displayName = 'ctsTraffic TCP'; interfaceAlias = @('Any'); program = 'Any'; protocol = 'TCP' }
+                    )
+                })
+        }
+        $drift = @(Compare-CtsSnapshot -Reference $reference -Difference $difference)
+        $existing = @($drift | Where-Object { $_.Path -like '*ctsTraffic TCP*' })
+        $existing.Count | Should -Be 2
+        @($existing | Where-Object Change -ne 'changed').Count | Should -Be 0
+        ($existing | Where-Object { $_.Path -like '*.program' }).Difference | Should -Be 'Any'
+        @($drift | Where-Object { $_.Path -like '*New rule*' -and $_.Change -eq 'added' }).Count | Should -BeGreaterThan 0
+    }
+
+    It 'ignores only the default top-level remoting RunspaceId and honors an explicit ignore policy' {
+        $reference = New-SyntheticSnapshot -Mutate {
+            param($s)
+            $s.devices[1].inventory['RunspaceId'] = 'first'
+            $s.devices[1].inventory.sections.identity.data['RunspaceId'] = 'one'
+        }
+        $difference = New-SyntheticSnapshot -Mutate {
+            param($s)
+            $s.devices[1].inventory['RunspaceId'] = 'second'
+            $s.devices[1].inventory.sections.identity.data['RunspaceId'] = 'two'
+        }
+        $defaultDrift = @(Compare-CtsSnapshot -Reference $reference -Difference $difference)
+        $defaultDrift.Count | Should -Be 1
+        $defaultDrift[0].Path | Should -Be 'CTSREL-A.sections.identity.data.RunspaceId'
+        $allDrift = @(Compare-CtsSnapshot -Reference $reference -Difference $difference -IgnorePath @())
+        @($allDrift | Where-Object Path -eq 'CTSREL-A.RunspaceId').Count | Should -Be 1
+    }
+
     It 'reports a removed section and a device status change' {
         $b = New-SyntheticSnapshot -Mutate { param($s) $s.devices[0].inventory.sections.Remove('identity'); $s.devices[2].status = 'partial'; $s.complete = $false }
         $drift = @(Compare-CtsSnapshot -Reference (New-SyntheticSnapshot) -Difference $b)

@@ -331,6 +331,24 @@ firewall and IP-address inventory changes. Those entries have not been
 reviewed or approved; live preflight probes were therefore not attempted.
 No ctsTraffic workload was run.
 
+### Snapshot drift comparison — 2026-11-29
+
+The comparison now matches lab firewall rules by display name rather than by
+their mutable interface filter. It also ignores only the top-level remoting
+`RunspaceId` metadata under the default policy; an explicit ignore policy
+replaces the defaults. Filter changes remain visible.
+
+Recomparing the same retained and fresh snapshots reports 166 value-level
+drift entries: 126 IP address, 14 IP interface, 10 firewall, 6 adapter, 5 DNS,
+2 route, 2 Windows Update and 1 Hyper-V. The 10 firewall entries are changed
+interface or program filters on the existing guest rules, consistent with the
+port/IP-only migration. The 126 IP address entries are host-side added or
+removed values; they are not 126 distinct addresses. Overall, 154 entries
+are host-side and 6 are on each guest. The remaining drift has not been
+reviewed or approved, and no new ignore policy or baseline was adopted.
+Preflight remains blocked pending drift review; it was not rerun after this
+comparison change. No ctsTraffic workload was run.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract
