@@ -519,6 +519,25 @@ exits and monitoring loss with crashes; then complete a live benign lifecycle
 rehearsal and obtain approval of the exact commands and independently verified
 executable hash. The existing execution blockers remain in place.
 
+### Endpoint evidence binding — 2026-11-29
+
+The coordinator receipt now records each selected VM and guest run directory,
+including the client when it was not started. Before reserving closeout, the
+closeout helper requires each role's session target and directory to match
+that receipt. This prevents swapped guest wrappers or a different run path
+from silently attributing evidence to the wrong role. Layout reservation also
+rejects mismatched VM-name/target wrappers and duplicate session instance
+IDs before creating any directories. These are consistency checks, not
+independent verification of guest identity.
+
+The 26 focused coordinator, layout and closeout tests pass in both PowerShell
+editions with mocked guest operations. Crash detection and a session-owned
+peer-stop mechanism are not implemented: worker sessions own guardian handles,
+and stopping a process using a historical PID from the coordinator would be
+unsafe. A live benign lifecycle rehearsal, integrated pilot preflight, and
+operator approval of exact commands and independently verified executable hash
+remain required. No ctsTraffic workload was run.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

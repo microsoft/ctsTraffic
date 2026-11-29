@@ -2,8 +2,8 @@
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
-    $script:Server = [pscustomobject]@{ Channel = 'Direct'; Target = 'A'; Session = [pscustomobject]@{} }
-    $script:Client = [pscustomobject]@{ Channel = 'Direct'; Target = 'B'; Session = [pscustomobject]@{} }
+    $script:Server = [pscustomobject]@{ Channel = 'Direct'; VMName = 'A'; Target = 'A'; Session = [pscustomobject]@{} }
+    $script:Client = [pscustomobject]@{ Channel = 'Direct'; VMName = 'B'; Target = 'B'; Session = [pscustomobject]@{} }
 }
 
 Describe 'pilot run layout reservation' {
@@ -87,8 +87,14 @@ Describe 'pilot run layout reservation' {
             param($Server, $Client)
             { New-CtsPilotRunLayout -Server $Server -Client $Client -RootPath 'C:\ctsReliability\runs' -Token 'invalid' } | Should -Throw '*token*'
             { New-CtsPilotRunLayout -Server $Server -Client $Server -RootPath 'C:\ctsReliability\runs' -Token ('a' * 32) } | Should -Throw '*distinct*'
-            $sameSession = [pscustomobject]@{ Channel = 'Direct'; Target = 'B'; Session = $Server.Session }
+            $sameSession = [pscustomobject]@{ Channel = 'Direct'; VMName = 'B'; Target = 'B'; Session = $Server.Session }
             { New-CtsPilotRunLayout -Server $Server -Client $sameSession -RootPath 'C:\ctsReliability\runs' -Token ('a' * 32) } | Should -Throw '*distinct*'
+            $id = [guid]::NewGuid()
+            $first = [pscustomobject]@{ Channel = 'Direct'; VMName = 'A'; Target = 'A'; Session = [pscustomobject]@{ InstanceId = $id } }
+            $second = [pscustomobject]@{ Channel = 'Direct'; VMName = 'B'; Target = 'B'; Session = [pscustomobject]@{ InstanceId = $id } }
+            { New-CtsPilotRunLayout -Server $first -Client $second -RootPath 'C:\ctsReliability\runs' -Token ('a' * 32) } | Should -Throw '*distinct*'
+            $second.VMName = 'A'
+            { New-CtsPilotRunLayout -Server $first -Client $second -RootPath 'C:\ctsReliability\runs' -Token ('a' * 32) } | Should -Throw '*matching targets*'
         }
         Should -Invoke -ModuleName CtsReliability New-CtsPilotHostRunDirectory -Times 0
         Should -Invoke -ModuleName CtsReliability New-CtsPilotRunDirectory -Times 0

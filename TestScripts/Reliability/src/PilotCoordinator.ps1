@@ -212,6 +212,10 @@ function Invoke-CtsPilotCoordinatedWorkers {
         Outcome = if ($completed) { 'Completed' } else { 'Incomplete' }
         RunToken = $runToken
         EventLogPath = $EventLogPath
+        ServerVMName = $ServerWorker.VMName
+        ServerDirectory = $ServerWorker.Directory
+        ClientVMName = $ClientWorker.VMName
+        ClientDirectory = $ClientWorker.Directory
         Server = $serverObservation
         Client = $clientObservation
         ClientStartAttempted = $clientStartAttempted

@@ -40,6 +40,8 @@ BeforeAll {
         $coordinator = [pscustomobject]@{
             Outcome = 'Completed'; RunToken = ('c' * 32)
             EventLogPath = [IO.Path]::Combine($HostDirectory, 'events.jsonl')
+            ServerVMName = 'ctsRel-A'; ServerDirectory = $serverDirectory
+            ClientVMName = 'ctsRel-B'; ClientDirectory = $clientDirectory
             Server = $serverObservation; Client = $clientObservation
             ClientStartAttempted = $true; ClientStartError = $null
         }
@@ -107,6 +109,7 @@ Describe 'pilot run artifact closeout' {
     It 'closes out matching guest-local paths on distinct VMs without mixing their artifacts' {
         $shared = 'C:\ctsReliability\runs\pilot-test'
         $fixture = New-CloseoutFixture $script:HostDirectory $shared $shared
+        $fixture.Coordinator.ClientDirectory = "$shared\"
         InModuleScope CtsReliability -Parameters @{ Fixture = $fixture; Root = $script:HostDirectory } {
             param($Fixture, $Root)
             $result = Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
@@ -195,6 +198,31 @@ Describe 'pilot run artifact closeout' {
             Test-Path -LiteralPath (Join-Path $Root 'closeout.started') | Should -BeFalse
         }
         Should -Invoke -ModuleName CtsReliability Copy-CtsPilotHostArtifactToRun -Times 0
+    }
+
+    It 'rejects swapped VM sessions and wrong or missing coordinator directory bindings before closeout' {
+        $shared = 'C:\ctsReliability\runs\pilot-test'
+        $fixture = New-CloseoutFixture $script:HostDirectory $shared $shared
+        InModuleScope CtsReliability -Parameters @{ Fixture = $fixture; Root = $script:HostDirectory } {
+            param($Fixture, $Root)
+            $server = $Fixture.Endpoints[0].GuestSession
+            $Fixture.Endpoints[0].GuestSession = $Fixture.Endpoints[1].GuestSession
+            $Fixture.Endpoints[1].GuestSession = $server
+            { Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                    -Endpoints $Fixture.Endpoints -TimeoutSeconds 10 } | Should -Throw '*does not match the coordinator VM and directory*'
+            $Fixture.Endpoints[1].GuestSession = $Fixture.Endpoints[0].GuestSession
+            $Fixture.Endpoints[0].GuestSession = $server
+            $Fixture.Endpoints[1].GuestRunDirectory = 'C:\runs\other'
+            { Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                    -Endpoints $Fixture.Endpoints -TimeoutSeconds 10 } | Should -Throw '*does not match the coordinator VM and directory*'
+            $Fixture.Endpoints[1].GuestRunDirectory = $Fixture.Coordinator.ClientDirectory
+            $Fixture.Coordinator.ClientVMName = $null
+            { Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                    -Endpoints $Fixture.Endpoints -TimeoutSeconds 10 } | Should -Throw '*requires coordinator VM and directory bindings*'
+            Test-Path -LiteralPath (Join-Path $Root 'closeout.started') | Should -BeFalse
+        }
+        Should -Invoke -ModuleName CtsReliability Copy-CtsPilotHostArtifactToRun -Times 0
+        Should -Invoke -ModuleName CtsReliability Copy-CtsPilotGuestArtifactToHost -Times 0
     }
 
     It 'rejects shared remote sessions and mismatched VM identities before reserving closeout' {

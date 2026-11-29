@@ -222,6 +222,12 @@ One test composes reservation, coordination and closeout with mocked guest
 operations and verifies the copied host event log and manifest. This is not a
 live lifecycle rehearsal or authorization for ctsTraffic.
 
+Focused endpoint-binding run `20261129T220914Z` passed 26 tests in each
+edition: 7 `PilotCoordinator`, 6 `PilotRunLayout`, and 13 `PilotRunCloseout`.
+It checks coordinator VM/directory receipts, rejects swapped closeout sessions,
+wrong run paths and duplicate session IDs before reservation or collection,
+and retains the mocked layout-to-closeout integration test.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

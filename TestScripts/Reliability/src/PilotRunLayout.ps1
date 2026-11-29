@@ -16,13 +16,18 @@ function New-CtsPilotRunLayout {
     if ($Token -cnotmatch '^[0-9a-f]{32}$') { throw 'Invalid pilot run token.' }
     foreach ($guest in @($Server, $Client)) {
         $target = Get-CtsProp $guest 'Target'
+        $vmName = Get-CtsProp $guest 'VMName'
         if ($target -isnot [string] -or [string]::IsNullOrWhiteSpace($target) -or
+            $vmName -isnot [string] -or $vmName -ine $target -or
             (Get-CtsProp $guest 'Channel') -cne 'Direct' -or
             $null -eq (Get-CtsProp $guest 'Session')) {
-            throw 'Pilot layout requires two PowerShell Direct guest sessions with targets.'
+            throw 'Pilot layout requires named PowerShell Direct guest sessions with matching targets.'
         }
     }
-    if ($Server.Target -ieq $Client.Target -or [object]::ReferenceEquals($Server.Session, $Client.Session)) {
+    $serverId = Get-CtsProp $Server.Session 'InstanceId'
+    $clientId = Get-CtsProp $Client.Session 'InstanceId'
+    if ($Server.Target -ieq $Client.Target -or [object]::ReferenceEquals($Server.Session, $Client.Session) -or
+        ($serverId -is [guid] -and $serverId -ne [guid]::Empty -and $serverId -eq $clientId)) {
         throw 'Pilot layout guests must be distinct.'
     }
 

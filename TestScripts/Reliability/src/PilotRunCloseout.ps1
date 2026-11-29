@@ -263,6 +263,22 @@ function Invoke-CtsPilotRunCloseout {
         ($firstId -is [guid] -and $firstId -ne [guid]::Empty -and $firstId -eq $secondId)) {
         throw 'Run closeout endpoints must have distinct guest targets and sessions.'
     }
+    foreach ($endpoint in $Endpoints) {
+        $role = Get-CtsProp $endpoint 'Role'
+        $expectedTarget = Get-CtsProp $Coordinator "${role}VMName"
+        $expectedDirectory = Get-CtsProp $Coordinator "${role}Directory"
+        if ($expectedTarget -isnot [string] -or [string]::IsNullOrWhiteSpace($expectedTarget) -or
+            $expectedDirectory -isnot [string]) {
+            throw 'Run closeout requires coordinator VM and directory bindings for both endpoints.'
+        }
+        Assert-CtsPilotGuardianDirectory -Directory $expectedDirectory
+        $session = Get-CtsProp $endpoint 'GuestSession'
+        $directory = Get-CtsProp $endpoint 'GuestRunDirectory'
+        if ($session.Target -ine $expectedTarget -or
+            $directory.TrimEnd('\') -ine $expectedDirectory.TrimEnd('\')) {
+            throw "Run closeout $role endpoint does not match the coordinator VM and directory."
+        }
+    }
     $observations = @{}
     foreach ($role in 'Server', 'Client') { $observations[$role] = Get-CtsProp $Coordinator $role }
     $serverSettled = (Get-CtsProp $observations.Server 'State') -ceq 'Finished'

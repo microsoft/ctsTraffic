@@ -127,6 +127,10 @@ Describe 'coordinated pilot workers' {
             $result.ClientStartError | Should -BeNullOrEmpty
             $result.Outcome | Should -Be 'Completed'
             $result.RunToken | Should -Match '^[0-9a-f]{32}$'
+            $result.ServerVMName | Should -Be $Server.VMName
+            $result.ClientVMName | Should -Be $Client.VMName
+            $result.ServerDirectory | Should -Be $Server.Directory
+            $result.ClientDirectory | Should -Be $Client.Directory
             $result.Server.Startup.Outcome | Should -Be 'Listening'
             $result.Client.Startup.Outcome | Should -Be 'ChildStarted'
         }
@@ -175,6 +179,8 @@ Describe 'coordinated pilot workers' {
                 -EventLogPath $Path -PollSeconds 1
             $result.Outcome | Should -Be 'Incomplete'
             $result.Client | Should -BeNullOrEmpty
+            $result.ClientVMName | Should -Be $Client.VMName
+            $result.ClientDirectory | Should -Be $Client.Directory
         }
         @($script:WorkerStarts) | Should -Be @('Server')
         (Get-Content -LiteralPath $path -Raw) | Should -Match 'ListenerTimeout'
