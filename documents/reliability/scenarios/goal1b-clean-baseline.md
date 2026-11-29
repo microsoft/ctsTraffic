@@ -48,9 +48,10 @@ thresholds are approved.
   configuration, or inject protocol/resource failures during this scenario.
 - **Duration, connection count, transfer settings, repetitions:** set by
   [configuration v1](#configuration-v1) below. A later version may come from
-  system characterization. Intended load, resource bounds, and stop
-  conditions are recorded before execution; selecting a configuration alone
-  does not establish that it is safe on this system.
+  system characterization. The current draft records a lab-owner-approved
+  waiver of threshold-based resource aborts, plus the endpoint-crash and
+  system-crash/reboot stop conditions. This waiver does not establish that a
+  workload is safe or authorize execution.
 - **ctsTraffic logging:** enable `-ConnectionFilename` and `-StatusFilename`
   (optionally `-TcpInfoFilename`); preserve the per-connection CSV, status
   time series, exact per-process command line and argument vector, and original
@@ -224,7 +225,7 @@ The scenario definition must describe, at minimum:
 | `workload` | Server and client argument templates, executable identity, address family, connections, transfer bytes, time limits, warm-up and measured iterations. Resolve the v1 settings above and record the exact argument vector per process. Require TCP/IOCP duplex and `-Verify:data`. |
 | `instrumentation` | Both verifiers disabled, no fault injection, counter interval, required monitors, noise-floor captures, quiescence conditions, and `S0` through `S5` capture points. |
 | `measurements` | For every G1B criterion, its source, unit, interval or capture points, `artifactPath`, `missingDataBehavior`, and threshold or explicit calibration status. |
-| `safety` | Approved resource bounds, stop conditions, monitor-loss behavior, bounded cleanup and recovery, and allowed operator actions. Values not yet approved remain unresolved and block execution, including pilots. |
+| `safety` | An approved resource policy (numeric bounds or an explicit lab-owner-approved waiver), stop conditions, monitor-loss behavior, bounded cleanup and recovery, and allowed operator actions. Missing approval blocks execution, including pilots. |
 | `artifacts` | Required and optional artifacts, their device/iteration scope, output paths, and completeness rules. Per-process command lines, stdout, stderr, final summaries, connection and status CSVs, counter series, pool snapshots, verifier evidence, and run configuration are required. |
 | `outcomeRules` | Pass, pilot/characterization, inconclusive, and failure rules, including how observed failures and missing evidence take precedence. |
 
@@ -254,9 +255,9 @@ to a pilot or inconclusive result merely because other evidence is missing.
 The module's preliminary `Test-CtsScenario` reports known blockers, including
 inconsistent workload arguments, measurement coverage, and quiescence settings,
 and always blocks execution; it does not validate the complete contract. The
-draft JSON still lacks approved resource bounds, calibrated thresholds, and
-required measurement details. Phase 4 is not complete and no workload is
-authorized by this section.
+draft JSON records an owner-approved waiver of threshold-based resource aborts,
+but still lacks calibrated work/leak thresholds and other required execution
+details. Phase 4 is not complete and no workload is authorized by this section.
 
 ## Measurement points
 

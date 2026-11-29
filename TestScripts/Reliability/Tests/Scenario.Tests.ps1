@@ -7,14 +7,21 @@ BeforeAll {
 }
 
 Describe 'Test-CtsScenario' {
-    It 'blocks the checked-in draft and reports unresolved safety values' {
+    It 'reports unresolved calibration and execution requirements' {
         $errors = @(Test-CtsScenario -Path $script:ScenarioPath)
         $errors | Should -Contain 'scenario execution validation is incomplete; execution is not supported'
-        $errors | Should -Contain 'safety.resourceBounds is unresolved'
-        $errors | Should -Contain 'safety.stopConditions is unresolved'
-        $errors | Should -Contain 'artifacts.paths is unresolved'
-        $errors | Should -Contain 'measurements.G1B-00.artifactPath is unresolved'
-        $errors | Should -Contain 'measurements.G1B-00.missingDataBehavior is unresolved'
+        $errors | Should -Contain 'measurements.G1B-03.workTarget is unresolved'
+        $errors | Should -Contain 'measurements.G1B-03.workRateTolerance is unresolved'
+        $errors | Should -Contain 'measurements.G1B-04.leakThresholds is unresolved'
+        $errors | Should -Contain 'measurements.G1B-05.leakThresholds is unresolved'
+        $errors | Should -Contain 'measurements.G1B-06.leakThresholds is unresolved'
+        $errors | Should -Contain 'scenario unresolved requirement: Work target, work-rate tolerance and leak thresholds'
+        $errors | Should -Contain 'scenario unresolved requirement: Run-specific identities, addresses, output directories, and other selections'
+        $errors | Should -Not -Contain 'scope.requiredSnapshotFields must include all G1B snapshot fields'
+        $errors | Should -Not -Contain 'artifacts.paths is unresolved'
+        $errors | Should -Not -Contain 'artifacts.completenessRules is unresolved'
+        $errors | Should -Not -Contain 'measurements.G1B-00.artifactPath is unresolved'
+        $errors | Should -Not -Contain 'measurements.G1B-00.missingDataBehavior is unresolved'
         @($errors | Where-Object { $_ -like 'workload.*Arguments must contain*' }) | Should -BeNullOrEmpty
         @($errors | Where-Object { $_ -like 'measurements must contain exactly one*' }) | Should -BeNullOrEmpty
         @($errors | Where-Object { $_ -like 'instrumentation.quiescence.*' }) | Should -BeNullOrEmpty
@@ -81,6 +88,17 @@ Describe 'Test-CtsScenario' {
         $errors | Should -Contain 'measurements.G1B-02.units must contain nonempty strings'
     }
 
+    It 'requires complete snapshot fields, resolved artifact paths, and inconclusive missing-data behavior' {
+        $scenario = $script:ScenarioJson | ConvertFrom-Json
+        $scenario.scope.requiredSnapshotFields = @('identity')
+        $scenario.measurements[0].missingDataBehavior = 'ignore'
+        $scenario.artifacts.paths.closeoutManifest = ''
+        $errors = @(Test-CtsScenario -Scenario $scenario)
+        $errors | Should -Contain 'scope.requiredSnapshotFields must include all G1B snapshot fields'
+        $errors | Should -Contain 'measurements.G1B-00.missingDataBehavior conflicts with outcomeRules.missingEvidence'
+        $errors | Should -Contain 'artifacts.paths.closeoutManifest is unresolved'
+    }
+
     It 'reports invalid leak-series and quiescence conditions' {
         $scenario = $script:ScenarioJson | ConvertFrom-Json
         $scenario.workload.persistentServer = $false
@@ -122,6 +140,15 @@ Describe 'Test-CtsScenario' {
         $errors | Should -Contain 'safety.resourceBounds is unresolved'
         $errors | Should -Contain 'safety.stopConditions is unresolved'
         $errors | Should -Contain 'safety.monitorLossBehavior is unresolved'
+    }
+
+    It 'requires owner approval for a resource-bound waiver and every stop condition' {
+        $scenario = $script:ScenarioJson | ConvertFrom-Json
+        $scenario.safety.resourceBounds.ownerApproved = $false
+        $scenario.safety.stopConditions.systemCrashOrReboot = ''
+        $errors = @(Test-CtsScenario -Scenario $scenario)
+        $errors | Should -Contain 'safety.resourceBounds waiver requires ownerApproved=true and a rationale'
+        $errors | Should -Contain 'safety.stopConditions.systemCrashOrReboot is unresolved'
     }
 
     It 'reports unsupported versions and missing nested settings without throwing' {

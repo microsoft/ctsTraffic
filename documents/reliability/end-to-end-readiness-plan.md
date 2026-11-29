@@ -243,6 +243,20 @@ were collected through this closeout. The G1B scenario and preflight blockers
 remain; do not run ctsTraffic until those gates and a benign full-lifecycle
 rehearsal pass.
 
+### Scenario contract metadata — 2026-11-29
+
+The G1B draft now records the snapshot fields, measurement artifact-path
+templates and missing-evidence behavior, monitor-loss response, cleanup and
+recovery policy, operator actions, and artifact paths/completeness rules.
+The lab owner selected a 60-second noise-floor interval, explicitly waived
+threshold-based resource aborts, and defined stop conditions for normal tool
+completion, either endpoint crashing, or a participating system crashing or
+rebooting. Focused `Scenario.Tests.ps1` passed 13 tests in both PowerShell
+editions. The preliminary validator reports 10 blockers: execution is
+unsupported, the work target/tolerance and three leak thresholds are missing,
+and four declared requirements remain unresolved. These metadata checks and
+the resource-bound waiver do not authorize ctsTraffic.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract
@@ -263,9 +277,9 @@ record:
   duration, and repetitions. Confirm the semantics of CSV outcomes, retries,
   and successful completion before fixing acceptance calculations.
 - Workload-configuration selection and an optional characterization procedure
-  that sets target work, system-specific resource bounds, monitors, stop
-  conditions, and duration without under-stressing or exceeding the approved
-  envelope. Do not require fresh characterization for every preset-based run.
+  that sets target work, monitors, stop conditions, and duration within the
+  approved resource policy (numeric bounds or an explicit owner-approved
+  waiver). Do not require fresh characterization for every preset-based run.
 - Exact sources, units, sampling interval, and capture times for process
   memory, system memory, paged/nonpaged pool, pool-tag snapshots, connection
   outcomes, process status, and crash/reboot evidence.
@@ -488,9 +502,9 @@ before any state-changing action:
    remoting health. Compare with the referenced snapshot and block on
    unexplained drift.
 3. **Show a no-mutation plan:** list target devices, planned configuration
-   changes, exact ctsTraffic commands, resource limits, stop conditions,
-   artifact paths, and recovery actions. Require explicit operator approval
-   before setup.
+   changes, exact ctsTraffic commands, the approved resource policy, stop
+   conditions, artifact paths, and recovery actions. Require explicit operator
+   approval before setup.
 4. **Run the lifecycle:** implement setup, execution, and cooldown as
    defined in [run lifecycle](run-lifecycle.md) Phases 1–3. Provision through
    Phase 3A or verify the retained lab. Record every Phase 5A measurement at
@@ -670,7 +684,8 @@ interpretability is resolved.
 A full run is **NO-GO** if any item is false:
 
 - [ ] Scenario contract, parameters, measurements, thresholds, and stop
-  conditions are approved and have no execution-critical TBDs.
+  conditions are approved and have no execution-critical TBDs; any resource
+  limits or explicit waiver are recorded with owner approval.
 - [ ] Dedicated, recoverable host and guests match a complete reviewed system
   snapshot; snapshot and scenario schemas are versioned.
 - [ ] Hyper-V topology, test addresses, management isolation, remote access,

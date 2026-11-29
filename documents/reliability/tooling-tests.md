@@ -151,6 +151,12 @@ each edition: 30 `EntryScripts`, 10 `PilotSystemDump`, and 10
 `PilotRunCloseout`. This did not exercise guest remoting or collect real dump
 files.
 
+Focused scenario-contract run `20261129T201413Z` passed all 13
+`Scenario.Tests.ps1` tests in each edition. The preliminary G1B validator
+reports 10 blockers: execution is unsupported, five calibration thresholds are
+missing, and four declared requirements remain unresolved. These metadata
+checks do not authorize or exercise ctsTraffic.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

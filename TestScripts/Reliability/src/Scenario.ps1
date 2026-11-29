@@ -118,6 +118,21 @@ function Test-CtsScenario {
 
     $measurements = @(Get-CtsProp $Scenario 'measurements')
     $expectedIds = @(0..8 | ForEach-Object { 'G1B-{0:00}' -f $_ })
+    $requiredSnapshotFields = @(
+        'schemaVersion', 'snapshotId', 'labId', 'captureStartUtc', 'captureEndUtc', 'complete', 'hostOnly', 'topology'
+        'devices.deviceId', 'devices.role', 'devices.vmName', 'devices.status'
+        'devices.inventory.sections.identity', 'devices.inventory.sections.compute', 'devices.inventory.sections.storage'
+        'devices.inventory.sections.adapters', 'devices.inventory.sections.ipAddresses', 'devices.inventory.sections.ipInterfaces'
+        'devices.inventory.sections.routes', 'devices.inventory.sections.dns', 'devices.inventory.sections.firewall'
+        'devices.inventory.sections.verifier', 'devices.inventory.sections.crashControl'
+        'devices.inventory.sections.networkDrivers', 'devices.inventory.sections.tools', 'devices.inventory.sections.debuggers'
+        'devices.inventory.sections.timeSync', 'devices.inventory.sections.health', 'host.inventory.sections.hyperV'
+    )
+    $snapshotFields = @(Get-CtsProp $scope 'requiredSnapshotFields')
+    if (@($snapshotFields | Where-Object { $_ -isnot [string] -or [string]::IsNullOrWhiteSpace($_) }).Count -gt 0 -or
+        @($requiredSnapshotFields | Where-Object { $_ -cnotin $snapshotFields }).Count -gt 0) {
+        'scope.requiredSnapshotFields must include all G1B snapshot fields'
+    }
     foreach ($expectedId in $expectedIds) {
         $matchingMeasurements = @($measurements | Where-Object { (Get-CtsProp $_ 'id') -eq $expectedId })
         if ($matchingMeasurements.Count -ne 1) {
@@ -131,6 +146,11 @@ function Test-CtsScenario {
                 "measurements.$expectedId.$field is unresolved"
             }
         }
+        $missingDataBehavior = Get-CtsProp $measurement 'missingDataBehavior'
+        if ($missingDataBehavior -is [string] -and
+            $missingDataBehavior -cne 'inconclusive unless an observed failure already determines failure') {
+            "measurements.$expectedId.missingDataBehavior conflicts with outcomeRules.missingEvidence"
+        }
         foreach ($field in 'units', 'capturePoints') {
             $values = @(Get-CtsProp $measurement $field)
             if ($values.Count -eq 0 -or @($values | Where-Object { $_ -isnot [string] -or [string]::IsNullOrWhiteSpace($_) }).Count -gt 0) {
@@ -141,6 +161,22 @@ function Test-CtsScenario {
     foreach ($measurement in $measurements) {
         $measurementId = Get-CtsProp $measurement 'id'
         if ($measurementId -notin $expectedIds) { "unsupported measurement id '$measurementId'" }
+    }
+    foreach ($check in @(
+            @{ id = 'G1B-03'; field = 'workTarget' }
+            @{ id = 'G1B-03'; field = 'workRateTolerance' }
+            @{ id = 'G1B-04'; field = 'leakThresholds' }
+            @{ id = 'G1B-05'; field = 'leakThresholds' }
+            @{ id = 'G1B-06'; field = 'leakThresholds' }
+        )) {
+        $measurement = @($measurements | Where-Object { (Get-CtsProp $_ 'id') -eq $check.id }) | Select-Object -First 1
+        $value = Get-CtsProp $measurement $check.field
+        if ($null -eq $value -or
+            ($value -is [string] -and [string]::IsNullOrWhiteSpace($value)) -or
+            ($value -is [System.Collections.ICollection] -and $value.Count -eq 0) -or
+            ($value -is [pscustomobject] -and @($value.PSObject.Properties).Count -eq 0)) {
+            "measurements.$($check.id).$($check.field) is unresolved"
+        }
     }
 
     $requiredArtifacts = @(Get-CtsProp $artifacts 'required')
@@ -193,6 +229,45 @@ function Test-CtsScenario {
             ($value -is [System.Collections.ICollection] -and $value.Count -eq 0) -or
             ($value -is [pscustomobject] -and @($value.PSObject.Properties).Count -eq 0)) {
             "$($check.name) is unresolved"
+        }
+    }
+    $resourceBounds = Get-CtsProp $safety 'resourceBounds'
+    if ((Get-CtsProp $resourceBounds 'status') -eq 'waived' -and
+        ((Get-CtsProp $resourceBounds 'ownerApproved') -isnot [bool] -or
+            -not (Get-CtsProp $resourceBounds 'ownerApproved') -or
+            [string]::IsNullOrWhiteSpace([string](Get-CtsProp $resourceBounds 'rationale')))) {
+        'safety.resourceBounds waiver requires ownerApproved=true and a rationale'
+    }
+    $artifactPaths = Get-CtsProp $artifacts 'paths'
+    foreach ($name in 'hostRunDirectory', 'guestRunDirectory', 'hostArtifactDirectory',
+        'measurementDirectory', 'snapshotDirectory', 'closeoutManifest') {
+        $value = Get-CtsProp $artifactPaths $name
+        if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) {
+            "artifacts.paths.$name is unresolved"
+        }
+    }
+    $completenessRules = @(Get-CtsProp $artifacts 'completenessRules')
+    if ($completenessRules.Count -eq 0 -or
+        @($completenessRules | Where-Object { $_ -isnot [string] -or [string]::IsNullOrWhiteSpace($_) }).Count -gt 0) {
+        'artifacts.completenessRules must contain nonempty strings'
+    }
+    $monitorLoss = Get-CtsProp $safety 'monitorLossBehavior'
+    foreach ($name in 'affectedEndpoint', 'peerEndpoint', 'hostCoordinator') {
+        $value = Get-CtsProp $monitorLoss $name
+        if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) {
+            "safety.monitorLossBehavior.$name is unresolved"
+        }
+    }
+    $stopConditions = Get-CtsProp $safety 'stopConditions'
+    foreach ($name in 'normalCompletion', 'endpointCrash', 'systemCrashOrReboot') {
+        $value = Get-CtsProp $stopConditions $name
+        if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) {
+            "safety.stopConditions.$name is unresolved"
+        }
+    }
+    foreach ($item in @(Get-CtsProp $Scenario 'unresolved')) {
+        if ($item -is [string] -and -not [string]::IsNullOrWhiteSpace($item)) {
+            "scenario unresolved requirement: $item"
         }
     }
 }

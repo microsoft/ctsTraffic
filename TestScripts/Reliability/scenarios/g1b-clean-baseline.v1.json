@@ -13,7 +13,37 @@
     },
     "guestOs": "Windows 11 Pro",
     "architecture": "arm64",
-    "requiredSnapshotFields": null
+    "requiredSnapshotFields": [
+      "schemaVersion",
+      "snapshotId",
+      "labId",
+      "captureStartUtc",
+      "captureEndUtc",
+      "complete",
+      "hostOnly",
+      "topology",
+      "devices.deviceId",
+      "devices.role",
+      "devices.vmName",
+      "devices.status",
+      "devices.inventory.sections.identity",
+      "devices.inventory.sections.compute",
+      "devices.inventory.sections.storage",
+      "devices.inventory.sections.adapters",
+      "devices.inventory.sections.ipAddresses",
+      "devices.inventory.sections.ipInterfaces",
+      "devices.inventory.sections.routes",
+      "devices.inventory.sections.dns",
+      "devices.inventory.sections.firewall",
+      "devices.inventory.sections.verifier",
+      "devices.inventory.sections.crashControl",
+      "devices.inventory.sections.networkDrivers",
+      "devices.inventory.sections.tools",
+      "devices.inventory.sections.debuggers",
+      "devices.inventory.sections.timeSync",
+      "devices.inventory.sections.health",
+      "host.inventory.sections.hyperV"
+    ]
   },
   "workload": {
     "executable": "ctsTraffic.exe",
@@ -62,7 +92,7 @@
     "faultInjection": "none",
     "sampleIntervalMs": 5000,
     "noiseFloorSnapshotCount": 3,
-    "noiseFloorIntervalMs": null,
+    "noiseFloorIntervalMs": 60000,
     "leakSnapshots": ["S0", "S1", "S2", "S3", "S4", "S5"],
     "quiescence": {
       "clientsExited": true,
@@ -79,6 +109,8 @@
       "source": "approved snapshot and live configuration inventory",
       "units": ["configuration values"],
       "capturePoints": ["before setup", "after setup", "after cleanup"],
+      "artifactPath": "snapshots/{snapshotId}/snapshot.json; measurements/G1B-00/{deviceId}/{capturePoint}.json",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
       "criterion": "configuration matches the reviewed scenario with no unapproved drift"
     },
     {
@@ -86,6 +118,8 @@
       "source": "ctsTraffic aggregate output and connection CSV",
       "units": ["count", "percent"],
       "capturePoints": ["each measured iteration"],
+      "artifactPath": "closeout.json; pilot-{transferToken}/g1b-pilot-{role}-stdout.txt; pilot-{transferToken}/g1b-pilot-{role}-connection.csv",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
       "criterion": "account for failures and retries; no unexpected connection failures"
     },
     {
@@ -93,6 +127,8 @@
       "source": "ctsTraffic data verification and error output",
       "units": ["count"],
       "capturePoints": ["execution"],
+      "artifactPath": "pilot-{transferToken}/g1b-pilot-{role}-stdout.txt; pilot-{transferToken}/g1b-pilot-{role}-error.log",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
       "criterion": "completed transfers pass verification with zero integrity errors"
     },
     {
@@ -100,6 +136,8 @@
       "source": "ctsTraffic summary, status time series and connection CSV",
       "units": ["count", "bytes", "bytes per second"],
       "capturePoints": ["each measured iteration"],
+      "artifactPath": "pilot-{transferToken}/g1b-pilot-{role}-stdout.txt; pilot-{transferToken}/g1b-pilot-{role}-status.csv; pilot-{transferToken}/g1b-pilot-{role}-connection.csv",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
       "workTarget": null,
       "workRateTolerance": null
     },
@@ -108,6 +146,8 @@
       "source": "server process snapshots and client process time series",
       "units": ["bytes", "count"],
       "capturePoints": ["S0", "S1", "S2", "S3", "S4", "S5", "each iteration"],
+      "artifactPath": "measurements/G1B-04/{deviceId}/{capturePoint}.csv",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
       "leakThresholds": null
     },
     {
@@ -115,6 +155,8 @@
       "source": "system memory, kernel pool and system handle counters",
       "units": ["bytes", "count"],
       "capturePoints": ["noise floor", "S0", "S1", "S2", "S3", "S4", "S5", "time series"],
+      "artifactPath": "measurements/G1B-05/{deviceId}/{capturePoint}.csv",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
       "leakThresholds": null
     },
     {
@@ -122,6 +164,8 @@
       "source": "pool-tag snapshots",
       "units": ["bytes", "count"],
       "capturePoints": ["noise floor", "S0", "S1", "S2", "S3", "S4", "S5"],
+      "artifactPath": "measurements/G1B-06/{deviceId}/{capturePoint}.csv",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
       "leakThresholds": null
     },
     {
@@ -129,6 +173,8 @@
       "source": "process exit, process monitor, heartbeat, hang probe, dumps and event logs",
       "units": ["exit code", "event count"],
       "capturePoints": ["setup", "execution", "cleanup"],
+      "artifactPath": "closeout.json; pilot-{transferToken}/g1b-pilot-{role}-guardian.jsonl; pilot-{transferToken}/wer-*.dmp; pilot-{transferToken}/system-*; measurements/G1B-07/{deviceId}/events.evtx",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
       "criterion": "no unexplained process failure, bugcheck, hang, reboot or required-monitor loss"
     },
     {
@@ -136,15 +182,40 @@
       "source": "Application Verifier and Driver Verifier configuration",
       "units": ["configuration values"],
       "capturePoints": ["setup", "execution", "cleanup"],
+      "artifactPath": "snapshots/{snapshotId}/snapshot.json#devices[*].inventory.sections.verifier",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
       "criterion": "both verifiers remain disabled"
     }
   ],
   "safety": {
-    "resourceBounds": null,
-    "stopConditions": null,
-    "monitorLossBehavior": null,
-    "cleanupAndRecovery": null,
-    "allowedOperatorActions": null
+    "resourceBounds": {
+      "status": "waived",
+      "ownerApproved": true,
+      "rationale": "The lab owner explicitly waived threshold-based resource aborts for this scenario."
+    },
+    "stopConditions": {
+      "normalCompletion": "Allow both endpoint tools to run to their configured completion and collect their outputs.",
+      "endpointCrash": "If either ctsTraffic endpoint crashes or exits unexpectedly before completion, stop the peer, preserve evidence, and classify the run as failed.",
+      "systemCrashOrReboot": "If a participating system crashes or unexpectedly reboots, do not resume or retry; preserve evidence after recovery and classify the run as failed."
+    },
+    "monitorLossBehavior": {
+      "affectedEndpoint": "terminate its child when the guardian loses required monitoring; record the reason",
+      "peerEndpoint": "continue observing; do not stop solely because the other endpoint failed",
+      "hostCoordinator": "do not launch a client without recent server listener evidence; persist worker events"
+    },
+    "cleanupAndRecovery": [
+      "wait until both launched endpoint workers have finished before guest artifact collection",
+      "preserve run directories, WER originals, system-dump originals, and unknown or partial transfers",
+      "do not retry an uncertain start or closeout in the same reserved run directory",
+      "verify endpoint and host artifacts, hashes, sizes, cleanup state, and final configuration before classifying the run",
+      "retain the dedicated VMs and switches; do not automatically revert checkpoints, reimage guests, or delete resources"
+    ],
+    "allowedOperatorActions": [
+      "review the no-mutation plan and explicitly approve or decline setup",
+      "abort on a declared stop condition and preserve the observed state",
+      "inspect and retain run evidence without modifying reserved artifacts",
+      "perform only the explicitly approved cleanup and recovery actions"
+    ]
   },
   "artifacts": {
     "required": [
@@ -160,8 +231,23 @@
     ],
     "optional": ["TCP info CSV"],
     "conditional": ["crash and WER dumps when generated"],
-    "paths": null,
-    "completenessRules": null
+    "paths": {
+      "hostRunDirectory": "C:\\ctsReliability\\runs\\pilot-{runId}",
+      "guestRunDirectory": "C:\\ctsReliability\\runs\\pilot-{runId}",
+      "hostArtifactDirectory": "pilot-{transferToken}/{fileName}",
+      "measurementDirectory": "measurements/{measurementId}/{deviceId}",
+      "snapshotDirectory": "snapshots/{snapshotId}",
+      "closeoutManifest": "closeout.json"
+    },
+    "completenessRules": [
+      "every required artifact is present, readable, and recorded with its source path, size, and SHA-256",
+      "every transferred guest artifact is verified against the guest size and SHA-256 receipt",
+      "missing, ambiguous, inaccessible, or unknown required evidence prevents an acceptance pass",
+      "guest artifacts are collected only after endpoint workers are confirmed finished",
+      "new or changed WER and system-dump candidates are preserved at source and copied without retrying uncertain transfers",
+      "closeout.json records the worker-event transfer, endpoint artifacts, dump cleanup results, and errors",
+      "a missing final ctsTraffic console summary is recorded as missing and is never replaced with CSV data"
+    ]
   },
   "outcomeRules": {
     "acceptancePassRequiresApprovedThresholds": true,
@@ -171,11 +257,9 @@
     "pilotResults": "never acceptance pass"
   },
   "unresolved": [
-    "Required snapshot fields and exact measurement sources and paths",
-    "Noise-floor interval, resource bounds, stop conditions and recovery",
     "Cutoff-error attribution and persistent baseline server time bound and stop behavior",
     "Separate duplex pilot arguments and remaining evidence requirements are not represented by these templates",
     "Work target, work-rate tolerance and leak thresholds",
-    "Artifact paths, completeness rules and run-specific selections"
+    "Run-specific identities, addresses, output directories, and other selections"
   ]
 }
