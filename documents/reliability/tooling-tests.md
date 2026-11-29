@@ -157,6 +157,11 @@ reports 10 blockers: execution is unsupported, five calibration thresholds are
 missing, and four declared requirements remain unresolved. These metadata
 checks do not authorize or exercise ctsTraffic.
 
+Focused preflight-gate run `20261129T202335Z` passed 50 tests in each edition:
+30 `EntryScripts`, 13 `Scenario`, and 7 `PilotPreflight`. The preflight tests
+use synthetic snapshots; they do not capture live inventory or exercise guest
+remoting.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

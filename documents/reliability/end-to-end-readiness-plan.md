@@ -257,6 +257,20 @@ unsupported, the work target/tolerance and three leak thresholds are missing,
 and four declared requirements remain unresolved. These metadata checks and
 the resource-bound waiver do not authorize ctsTraffic.
 
+### Preflight input and snapshot gate — 2026-11-29
+
+Added `Test-CtsPilotPreflight`, a read-only input-stage gate. It validates the
+scenario, snapshot manifests and schemas, reference ID, system-class selection,
+target allowlist, current VM running states, snapshot chronology and drift, and
+an existing output directory. It does not create run directories or authorize
+a workload. Seven focused preflight tests, plus scenario and entry-script
+coverage, passed in both PowerShell editions (50 tests per edition).
+
+This is not full preflight: it consumes caller-supplied snapshots and does not
+capture fresh inventory or verify clock synchronization, resource observations,
+tool hashes, remoting health, or the exact no-mutation command plan. The
+scenario still blocks the gate, and no ctsTraffic process was started.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

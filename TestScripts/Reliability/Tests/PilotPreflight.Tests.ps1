@@ -1,0 +1,130 @@
+#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
+
+BeforeAll {
+    Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
+    $script:Definition = Get-CtsLabDefinition
+    $script:ScenarioPath = Join-Path $PSScriptRoot '..\scenarios\g1b-clean-baseline.v1.json'
+
+    function New-PreflightSnapshotDirectory {
+        param([string]$Path, [string]$SnapshotId, [int]$CaptureOffsetMinutes = 0, [scriptblock]$Mutate)
+        $topology = Get-CtsLabTopology -Definition $script:Definition -VmCount 2
+        $start = ([DateTimeOffset]::Parse('2026-01-01T00:00:00Z')).AddMinutes($CaptureOffsetMinutes)
+        $captureStart = $start.ToString('o')
+        $captureEnd = $start.AddMinutes(1).ToString('o')
+        $section = [ordered]@{ status = 'ok'; source = 'test'; capturedUtc = $captureEnd; data = @{} }
+        $hyperVData = [ordered]@{
+            missingVms = @()
+            vms = @($topology.Vms | ForEach-Object { [ordered]@{ name = $_.Name; state = 'Running' } })
+        }
+        $hostSections = [ordered]@{
+            identity = $section
+            hyperV = [ordered]@{ status = 'ok'; source = 'test'; capturedUtc = $captureEnd; data = $hyperVData }
+        }
+        $devices = @([ordered]@{
+            deviceId = 'HOST1'; role = 'host'; vmName = $null; status = 'complete'; reason = $null
+            inventory = [ordered]@{ schema = 'ctsReliability.deviceInventory/1'; sections = $hostSections }
+        })
+        foreach ($vm in $topology.Vms) {
+            $devices += [ordered]@{
+                deviceId = $vm.ComputerName; role = 'guest'; vmName = $vm.Name; status = 'complete'; reason = $null
+                inventory = [ordered]@{
+                    schema = 'ctsReliability.deviceInventory/1'
+                    sections = [ordered]@{ identity = $section }
+                }
+            }
+        }
+        $snapshot = [ordered]@{
+            schemaVersion = 1; snapshotId = $SnapshotId; labId = $script:Definition.labId
+            captureStartUtc = $captureStart; captureEndUtc = $captureEnd; complete = $true; hostOnly = $false
+            topology = $topology; devices = $devices
+        }
+        if ($Mutate) { & $Mutate $snapshot }
+        $null = New-Item -ItemType Directory -Path $Path -Force
+        $snapshotPath = Join-Path $Path 'snapshot.json'
+        $json = $snapshot | ConvertTo-Json -Depth 30
+        [IO.File]::WriteAllText($snapshotPath, $json, [Text.UTF8Encoding]::new($false))
+        $file = Get-Item -LiteralPath $snapshotPath
+        $manifest = [ordered]@{
+            createdUtc = $captureEnd
+            files = @([ordered]@{
+                name = 'snapshot.json'; bytes = $file.Length
+                sha256 = (Get-FileHash -LiteralPath $snapshotPath -Algorithm SHA256).Hash
+            })
+        }
+        $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Path 'manifest.json')
+    }
+
+    function Invoke-Preflight($Reference, $Current, [string[]]$Targets = @('ctsRel-A', 'ctsRel-B'), [string]$Output = $TestDrive) {
+        Test-CtsPilotPreflight -ScenarioPath $script:ScenarioPath `
+            -ReferenceSnapshotPath $Reference -CurrentSnapshotPath $Current `
+            -SnapshotId 'snap-20260101T000000Z-HOST1' -SystemClass 'desktop' `
+            -TargetAllowlist $Targets -OutputDirectory $Output -Mode characterization
+    }
+}
+
+Describe 'Test-CtsPilotPreflight' {
+    BeforeEach {
+        $script:Reference = Join-Path $TestDrive 'reference'
+        $script:Current = Join-Path $TestDrive 'current'
+        New-PreflightSnapshotDirectory -Path $script:Reference -SnapshotId 'snap-20260101T000000Z-HOST1'
+        New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20260101T000200Z-HOST1' -CaptureOffsetMinutes 2
+    }
+
+    It 'validates snapshots and targets without mutation, but leaves draft scenario gates blocking' {
+        $result = Invoke-Preflight $script:Reference $script:Current
+        $result.Outcome | Should -Be 'Blocked'
+        $result.Stage | Should -Be 'InputAndSnapshotGate'
+        $result.NoMutation | Should -BeTrue
+        $result.ApprovalRequired | Should -BeTrue
+        $result.WorkloadAuthorized | Should -BeFalse
+        $result.Blockers | Should -Contain 'Scenario: scenario execution validation is incomplete; execution is not supported'
+        $result.Blockers | Should -Not -Contain 'Target allowlist must exactly match the reference snapshot VM set'
+        @(Get-ChildItem -LiteralPath $TestDrive -Directory -Filter 'pilot-*').Count | Should -Be 0
+    }
+
+    It 'blocks a target allowlist that widens beyond the snapshot VM set' {
+        $result = Invoke-Preflight $script:Reference $script:Current -Targets @('ctsRel-A', 'ctsRel-B', 'other-vm')
+        $result.Outcome | Should -Be 'Blocked'
+        $result.Blockers | Should -Contain 'Target allowlist must exactly match the reference snapshot VM set'
+    }
+
+    It 'blocks a target VM that is not running' {
+        New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20260101T000200Z-HOST1' -CaptureOffsetMinutes 2 -Mutate {
+            param($snapshot)
+            $snapshot.devices[0].inventory.sections.hyperV.data.vms[0].state = 'Off'
+        }
+        $result = Invoke-Preflight $script:Reference $script:Current
+        $result.Blockers | Should -Contain "Target VM 'ctsRel-A' must be running"
+    }
+
+    It 'blocks a mismatched reference ID and reports configuration drift' {
+        New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20260101T000200Z-HOST2' -CaptureOffsetMinutes 2 -Mutate {
+            param($snapshot)
+            $snapshot.devices[1].inventory.sections.identity.data.computerName = 'OTHER'
+        }
+        $result = Test-CtsPilotPreflight -ScenarioPath $script:ScenarioPath `
+            -ReferenceSnapshotPath $script:Reference -CurrentSnapshotPath $script:Current `
+            -SnapshotId 'snap-20260101T000200Z-HOST2' -SystemClass 'desktop' `
+            -TargetAllowlist @('ctsRel-A', 'ctsRel-B') -OutputDirectory $TestDrive -Mode acceptance
+        $result.Blockers | Should -Contain 'Requested snapshot ID does not match the reference snapshot'
+        @($result.Blockers | Where-Object { $_ -like 'Unexplained snapshot drift:*' }).Count | Should -BeGreaterThan 0
+    }
+
+    It 'blocks a missing output directory without creating it' {
+        $output = Join-Path $TestDrive 'missing-output'
+        $result = Invoke-Preflight $script:Reference $script:Current -Output $output
+        $result.Blockers | Should -Contain 'Output directory must already exist; preflight does not create it'
+        Test-Path -LiteralPath $output | Should -BeFalse
+    }
+
+    It 'does not accept the same snapshot directory as reference and current state' {
+        $result = Invoke-Preflight $script:Reference $script:Reference
+        $result.Blockers | Should -Contain 'Reference and current snapshots must be separate captures'
+    }
+
+    It 'blocks a current snapshot captured before the reference snapshot' {
+        New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20251231T235800Z-HOST1' -CaptureOffsetMinutes -2
+        $result = Invoke-Preflight $script:Reference $script:Current
+        $result.Blockers | Should -Contain 'Current snapshot must be captured after the reference snapshot'
+    }
+}

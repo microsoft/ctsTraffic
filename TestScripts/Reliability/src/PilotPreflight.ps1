@@ -1,0 +1,181 @@
+# Read-only input and snapshot gate; it never prepares a run directory or starts a process.
+
+function Test-CtsPilotPreflight {
+    <#
+    .SYNOPSIS
+    Checks scenario inputs and supplied reference/current snapshots.
+    .DESCRIPTION
+    Reads existing files only. A successful result clears this input stage, not the
+    remaining environment checks or approval; it does not authorize setup or start ctsTraffic.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ScenarioPath,
+        [Parameter(Mandatory)][string]$ReferenceSnapshotPath,
+        [Parameter(Mandatory)][string]$CurrentSnapshotPath,
+        [Parameter(Mandatory)][string]$SnapshotId,
+        [Parameter(Mandatory)][string]$SystemClass,
+        [Parameter(Mandatory)][string[]]$TargetAllowlist,
+        [Parameter(Mandatory)][string]$OutputDirectory,
+        [Parameter(Mandatory)][ValidateSet('characterization', 'acceptance')][string]$Mode
+    )
+
+    $blockers = [System.Collections.Generic.List[string]]::new()
+    $scenario = $null
+    $reference = $null
+    $current = $null
+    $referenceIsValid = $false
+    $currentIsValid = $false
+
+    if (-not (Test-Path -LiteralPath $ScenarioPath -PathType Leaf)) {
+        $blockers.Add("Scenario file does not exist: $ScenarioPath")
+    }
+    else {
+        $scenario = Get-Content -LiteralPath $ScenarioPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        foreach ($errorMessage in @(Test-CtsScenario -Scenario $scenario)) {
+            $blockers.Add("Scenario: $errorMessage")
+        }
+    }
+
+    foreach ($check in @(
+            @{ name = 'Reference'; path = $ReferenceSnapshotPath }
+            @{ name = 'Current'; path = $CurrentSnapshotPath }
+        )) {
+        if (-not (Test-Path -LiteralPath $check.path -PathType Container)) {
+            $blockers.Add("$($check.name) snapshot directory does not exist: $($check.path)")
+            continue
+        }
+        $snapshotFile = Join-Path $check.path 'snapshot.json'
+        $manifestFile = Join-Path $check.path 'manifest.json'
+        if (-not (Test-Path -LiteralPath $snapshotFile -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $manifestFile -PathType Leaf)) {
+            $blockers.Add("$($check.name) snapshot directory must contain snapshot.json and manifest.json")
+            continue
+        }
+        $snapshotErrors = @(Test-CtsSnapshot -Path $check.path)
+        foreach ($errorMessage in $snapshotErrors) {
+            $blockers.Add("$($check.name) snapshot: $errorMessage")
+        }
+        $loaded = Get-Content -LiteralPath $snapshotFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($check.name -eq 'Reference') {
+            $reference = $loaded
+            $referenceIsValid = $snapshotErrors.Count -eq 0
+        }
+        else {
+            $current = $loaded
+            $currentIsValid = $snapshotErrors.Count -eq 0
+        }
+    }
+
+    if ($null -ne $reference) {
+        if ((Get-CtsProp $reference 'snapshotId') -cne $SnapshotId) {
+            $blockers.Add('Requested snapshot ID does not match the reference snapshot')
+        }
+        if ((Get-CtsProp $reference 'complete') -isnot [bool] -or
+            -not (Get-CtsProp $reference 'complete') -or
+            (Get-CtsProp $reference 'hostOnly') -isnot [bool] -or
+            (Get-CtsProp $reference 'hostOnly')) {
+            $blockers.Add('Reference snapshot must be complete and include guests')
+        }
+    }
+    if ($null -ne $current) {
+        if ((Get-CtsProp $current 'complete') -isnot [bool] -or
+            -not (Get-CtsProp $current 'complete') -or
+            (Get-CtsProp $current 'hostOnly') -isnot [bool] -or
+            (Get-CtsProp $current 'hostOnly')) {
+            $blockers.Add('Current snapshot must be complete and include guests')
+        }
+    }
+    if ($currentIsValid) {
+        $hostDevice = @((Get-CtsProp $current 'devices') | Where-Object { (Get-CtsProp $_ 'role') -eq 'host' })
+        $hyperV = if ($hostDevice.Count -eq 1) {
+            Get-CtsProp (Get-CtsProp (Get-CtsProp $hostDevice[0] 'inventory') 'sections') 'hyperV'
+        }
+        else { $null }
+        if ((Get-CtsProp $hyperV 'status') -ne 'ok') {
+            $blockers.Add('Current snapshot does not contain usable Hyper-V VM state')
+        }
+        else {
+            $vmRecords = @(Get-CtsProp (Get-CtsProp $hyperV 'data') 'vms')
+            foreach ($target in $TargetAllowlist) {
+                $matchingVms = @($vmRecords | Where-Object { (Get-CtsProp $_ 'name') -ieq $target })
+                if ($matchingVms.Count -ne 1) {
+                    $blockers.Add("Current Hyper-V inventory must contain exactly one VM record for '$target'")
+                }
+                elseif ((Get-CtsProp $matchingVms[0] 'state') -cne 'Running') {
+                    $blockers.Add("Target VM '$target' must be running")
+                }
+            }
+        }
+    }
+    if ($null -ne $reference -and $null -ne $current) {
+        if ([IO.Path]::GetFullPath($ReferenceSnapshotPath) -ieq [IO.Path]::GetFullPath($CurrentSnapshotPath)) {
+            $blockers.Add('Reference and current snapshots must be separate captures')
+        }
+        if ((Get-CtsProp $reference 'snapshotId') -ceq (Get-CtsProp $current 'snapshotId')) {
+            $blockers.Add('Reference and current snapshots must have distinct snapshot IDs')
+        }
+        $referenceEnd = [DateTimeOffset]::MinValue
+        $currentEnd = [DateTimeOffset]::MinValue
+        if ([DateTimeOffset]::TryParse([string](Get-CtsProp $reference 'captureEndUtc'), [ref]$referenceEnd) -and
+            [DateTimeOffset]::TryParse([string](Get-CtsProp $current 'captureEndUtc'), [ref]$currentEnd) -and
+            $currentEnd -le $referenceEnd) {
+            $blockers.Add('Current snapshot must be captured after the reference snapshot')
+        }
+        if ((Get-CtsProp $reference 'labId') -cne (Get-CtsProp $current 'labId')) {
+            $blockers.Add('Reference and current snapshots belong to different labs')
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($SystemClass)) {
+        $blockers.Add('System class must not be empty')
+    }
+    if ($null -ne $scenario) {
+        $scope = Get-CtsProp $scenario 'scope'
+        if ((Get-CtsProp $scope 'systemClass') -cne $SystemClass) {
+            $blockers.Add('Requested system class does not match the scenario')
+        }
+    }
+
+    if ($null -ne $reference -and $null -ne $current) {
+        $referenceTargets = @((Get-CtsProp (Get-CtsProp $reference 'topology') 'Vms') | ForEach-Object { Get-CtsProp $_ 'Name' })
+        $currentTargets = @((Get-CtsProp (Get-CtsProp $current 'topology') 'Vms') | ForEach-Object { Get-CtsProp $_ 'Name' })
+        $distinctAllowlist = @($TargetAllowlist | Sort-Object -Unique)
+        if ($TargetAllowlist.Count -eq 0 -or $distinctAllowlist.Count -ne $TargetAllowlist.Count -or
+            @($referenceTargets | Where-Object { $_ -notin $TargetAllowlist }).Count -gt 0 -or
+            @($TargetAllowlist | Where-Object { $_ -notin $referenceTargets }).Count -gt 0) {
+            $blockers.Add('Target allowlist must exactly match the reference snapshot VM set')
+        }
+        if (@($currentTargets | Where-Object { $_ -notin $referenceTargets }).Count -gt 0 -or
+            @($referenceTargets | Where-Object { $_ -notin $currentTargets }).Count -gt 0) {
+            $blockers.Add('Reference and current snapshot VM sets differ')
+        }
+        if ($referenceIsValid -and $currentIsValid) {
+            foreach ($drift in @(Compare-CtsSnapshot -Reference $reference -Difference $current)) {
+                $blockers.Add("Unexplained snapshot drift: $($drift.DeviceId) $($drift.Path) ($($drift.Change))")
+            }
+        }
+    }
+    elseif ($TargetAllowlist.Count -eq 0) {
+        $blockers.Add('Target allowlist must not be empty')
+    }
+
+    if (-not (Test-Path -LiteralPath $OutputDirectory -PathType Container)) {
+        $blockers.Add('Output directory must already exist; preflight does not create it')
+    }
+
+    [pscustomobject]@{
+        Outcome                = if ($blockers.Count -eq 0) { 'InputsValid' } else { 'Blocked' }
+        Stage                  = 'InputAndSnapshotGate'
+        Mode                   = $Mode
+        ScenarioId             = if ($scenario) { Get-CtsProp $scenario 'scenarioId' } else { $null }
+        ReferenceSnapshotId    = if ($reference) { Get-CtsProp $reference 'snapshotId' } else { $null }
+        CurrentSnapshotId      = if ($current) { Get-CtsProp $current 'snapshotId' } else { $null }
+        TargetAllowlist        = @($TargetAllowlist)
+        OutputDirectory        = $OutputDirectory
+        NoMutation             = $true
+        ApprovalRequired       = $true
+        WorkloadAuthorized     = $false
+        Blockers               = @($blockers)
+    }
+}
