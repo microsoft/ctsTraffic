@@ -60,6 +60,53 @@ Describe 'Get-CtsPilotGuestSample' {
     }
 }
 
+Describe 'Live guest update checks' {
+    BeforeAll {
+        $script:UpdateJob = Start-Job -ScriptBlock { }
+        $null = Wait-Job -Job $script:UpdateJob
+    }
+
+    AfterAll {
+        Remove-Job -Job $script:UpdateJob -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'collects service state and policy in the guest script' {
+        Mock -ModuleName CtsReliability Get-CimInstance { [pscustomobject]@{ StartMode = 'Disabled'; State = 'Stopped' } }
+        Mock -ModuleName CtsReliability Get-ItemProperty { [pscustomobject]@{ NoAutoUpdate = 1 } }
+        InModuleScope CtsReliability {
+            $sample = & $script:CtsPilotLiveUpdateScript
+            $sample.Guest | Should -Be $env:COMPUTERNAME
+            $sample.StartMode | Should -Be 'Disabled'
+            $sample.State | Should -Be 'Stopped'
+            $sample.NoAutoUpdate | Should -Be 1
+        }
+    }
+
+    It 'blocks wrong identity, running service, and missing policy' {
+        InModuleScope CtsReliability {
+            $device = [pscustomobject]@{ deviceId = 'GUEST1' }
+            $sample = [pscustomobject]@{ Guest = 'OTHER'; StartMode = 'Disabled'; State = 'Running' }
+            $findings = @(Test-CtsPilotLiveUpdate -Sample $sample -SnapshotDevice $device)
+            $findings | Should -Contain 'Guest computer name does not match the snapshot'
+            $findings | Should -Contain 'Windows Update must be disabled and stopped with NoAutoUpdate=1'
+            $invalid = [pscustomobject]@{ Guest = @('GUEST1', 'GUEST1'); StartMode = 'Disabled'; State = 'Stopped'; NoAutoUpdate = '1' }
+            $findings = @(Test-CtsPilotLiveUpdate -Sample $invalid -SnapshotDevice $device)
+            $findings | Should -Contain 'Guest computer name does not match the snapshot'
+            $findings | Should -Contain 'Windows Update must be disabled and stopped with NoAutoUpdate=1'
+        }
+    }
+
+    It 'cleans up a timed-out update probe' {
+        Mock -ModuleName CtsReliability Invoke-Command { $script:UpdateJob }
+        Mock -ModuleName CtsReliability Wait-Job { }
+        Mock -ModuleName CtsReliability Remove-Job { }
+        InModuleScope CtsReliability -Parameters @{ Guest = $script:Guest } {
+            { Get-CtsPilotLiveUpdate -GuestSession $Guest -TimeoutSeconds 1 } | Should -Throw '*timed out*'
+        }
+        Should -Invoke -ModuleName CtsReliability Remove-Job -Times 1 -Exactly
+    }
+}
+
 Describe 'Test-CtsPilotGuestSample' {
     It 'accepts a matching boot and values at the specified minimums' {
         $findings = @(Test-CtsPilotGuestSample -Sample $script:Sample -ExpectedBootUtc $script:Boot -MinimumFreeMemoryBytes 104857600 -MinimumFreeDiskBytes 10737418240)

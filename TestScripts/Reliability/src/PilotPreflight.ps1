@@ -1,13 +1,13 @@
-# Read-only input, snapshot, update-service, live-binary, and guest-continuity checks.
+# Read-only input, snapshot, live update-service, binary, and guest-continuity checks.
 
 function Test-CtsPilotPreflight {
     <#
     .SYNOPSIS
-    Checks scenario inputs, supplied snapshots, guest update settings, live guest executables and boot continuity.
+    Checks scenario inputs, supplied snapshots, live guest update settings, executables and boot continuity.
     .DESCRIPTION
     Reads existing files and uses caller-supplied PowerShell Direct sessions. A successful result clears this input stage, not the
     remaining environment checks or approval; it does not authorize setup or start ctsTraffic.
-    Guest update settings are checked in the current snapshot, not live.
+    Guest update settings are checked in the current snapshot and in a point-in-time live probe.
     ExecutablePath and ExpectedSha256 identify the approved guest executable.
     ProbeTimeoutSeconds bounds the job wait, not remote submission or cleanup.
     #>
@@ -35,6 +35,7 @@ function Test-CtsPilotPreflight {
     $currentIsValid = $false
     $liveBinaries = [System.Collections.Generic.List[object]]::new()
     $liveGuests = [System.Collections.Generic.List[object]]::new()
+    $liveUpdates = [System.Collections.Generic.List[object]]::new()
 
     if (-not (Test-Path -LiteralPath $ScenarioPath -PathType Leaf)) {
         $blockers.Add("Scenario file does not exist: $ScenarioPath")
@@ -274,6 +275,22 @@ function Test-CtsPilotPreflight {
                 catch {
                     $blockers.Add("Target '$target' live health: $($_.Exception.Message)")
                 }
+                $started = [DateTime]::UtcNow
+                try {
+                    $sample = Get-CtsPilotLiveUpdate -GuestSession $probeSession -TimeoutSeconds $ProbeTimeoutSeconds
+                    $findings = @(Test-CtsPilotLiveUpdate -Sample $sample -SnapshotDevice $device)
+                    foreach ($finding in $findings) {
+                        $blockers.Add("Target '$target' live update: $finding")
+                    }
+                    $liveUpdates.Add([pscustomobject]@{
+                            VMName = $target; Sample = $sample
+                            StartUtc = $started.ToString('o'); EndUtc = [DateTime]::UtcNow.ToString('o')
+                            Valid = ($findings.Count -eq 0)
+                        })
+                }
+                catch {
+                    $blockers.Add("Target '$target' live update: $($_.Exception.Message)")
+                }
             }
         }
     }
@@ -293,5 +310,6 @@ function Test-CtsPilotPreflight {
         Blockers               = @($blockers)
         LiveBinaryObservations = @($liveBinaries)
         LiveGuestObservations  = @($liveGuests)
+        LiveUpdateObservations = @($liveUpdates)
     }
 }

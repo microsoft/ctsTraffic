@@ -406,6 +406,69 @@ snapshot it reports none, but still blocks on 164 drift entries and other
 requirements. Live probes were not attempted in these gate runs. No workload
 was run.
 
+### Live update-service preflight — 2026-11-29
+
+The input gate now also samples each validated guest's Windows Update
+service and policy through its supplied Direct session. A wrong guest,
+service not Disabled and Stopped, missing or invalid policy, probe failure,
+or timeout blocks the gate; observations are retained independently of the
+other live checks. Invalid snapshot or target inputs prevent these probes.
+
+The probe was run separately on both lab guests: both reported Disabled,
+Stopped and `NoAutoUpdate=1`. Evidence from the separate observation is under
+`C:\ctsReliability\runs\live-update-probe-20261129T210613Z`. This is a
+point-in-time check, not continuous monitoring; the setting can change after
+the probe. Its wait timeout does not bound remote submission or cleanup.
+The integrated gate was exercised with mocked sessions; it was not run live
+past the input gate because the retained-reference drift is still unreviewed.
+Full preflight, scenario approval and the benign lifecycle rehearsal remain
+outstanding. No workload was run.
+
+### Host drift review — 2026-11-29
+
+The user accepted the six presented host-change groups for baseline review:
+the lab management adapter index and IPv6 zone, Default Switch addresses/MAC/
+index/metrics, VPN address, Wi-Fi addresses and indices, disappearance of
+the disconnected `Local Area Connection* 2` from IP/DNS/route inventory, and
+other link-local IPv6 zone changes. This review compared the retained
+`snap-20261128T062813Z-DESKTOP-BCUQIHL` with
+`snap-20261129T210018Z-DESKTOP-BCUQIHL`. The firewall migration was
+previously requested by the user. This acceptance does not authorize traffic,
+approve future changes, or establish that uncollected settings are compliant.
+
+A subsequent complete, schema- and manifest-validated snapshot,
+`C:\ctsReliability\snapshots\snap-20261129T212627Z-DESKTOP-BCUQIHL`,
+differs from the reviewed snapshot in three additional Wi-Fi values: link
+speed `1.2 Gbps` to `144.4 Mbps`, and IPv4 and IPv6 interface metrics both
+`30` to `50`. These additional changes were not part of the accepted list.
+Three read-only samples over approximately 21 seconds showed the new values
+and AutomaticMetric enabled on both families. No ignore policy or baseline
+was changed. The user subsequently accepted these three additional Wi-Fi
+changes for baseline review; the acceptance does not cover later changes.
+
+### Reviewed-state input gate — 2026-11-29
+
+The subsequently captured
+`C:\ctsReliability\snapshots\snap-20261129T213034Z-DESKTOP-BCUQIHL`
+is complete and passed schema and manifest validation. It has no drift under
+the default comparison policy against the reviewed
+`snap-20261129T212627Z-DESKTOP-BCUQIHL` snapshot.
+
+For a read-only input-gate exercise, the reviewed snapshot was supplied as the
+comparison reference and the newer snapshot as current. Both live binary
+probes, guest-continuity checks, and update-service checks returned valid
+observations; there were no non-scenario blockers. The executable hash used
+for this check came from the reviewed snapshot, not an independent approval.
+The gate still returned Blocked with 10 scenario findings, including the
+unsupported execution validator and unresolved calibration and run-specific
+requirements. Evidence is in
+`C:\ctsReliability\runs\preflight-input-review-20261129T213202Z`.
+
+This exercise does not authorize traffic or establish a complete approved
+campaign baseline. No ignore policy was changed. Full preflight, scenario
+approval and a benign full-lifecycle rehearsal remain outstanding; no
+ctsTraffic workload was run.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

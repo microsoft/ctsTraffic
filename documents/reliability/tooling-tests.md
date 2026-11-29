@@ -199,6 +199,15 @@ Separate read-only gate runs against the lab snapshots confirmed two update
 blockers before remediation and none afterward; both remained blocked by
 drift and other requirements. These checks do not authorize a workload.
 
+Focused live-update gate run `20261129T210658Z` passed 71 tests in each
+edition: 13 `PilotHealth`, 19 `PilotPreflight`, 9 `PilotBinary`, and 30
+`EntryScripts`. The gate tests mock remote sessions; separate read-only
+Direct probes observed Disabled, Stopped and `NoAutoUpdate=1` on both lab
+guests. A later integrated read-only gate exercise using the reviewed and
+fresh snapshots retained two successful observations for each live check
+and no non-scenario blockers; the 10 scenario findings still blocked it.
+Neither exercise authorizes a workload.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

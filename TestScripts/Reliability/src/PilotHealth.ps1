@@ -55,6 +55,58 @@ function Get-CtsPilotGuestSample {
     }
 }
 
+$script:CtsPilotLiveUpdateScript = {
+    $ErrorActionPreference = 'Stop'
+    $service = Get-CimInstance Win32_Service -Filter "Name='wuauserv'"
+    if ($null -eq $service) { throw 'Windows Update service is unavailable.' }
+    $policy = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -Name NoAutoUpdate -ErrorAction Stop
+    [pscustomobject]@{
+        Guest = $env:COMPUTERNAME
+        StartMode = $service.StartMode
+        State = $service.State
+        NoAutoUpdate = $policy.NoAutoUpdate
+    }
+}
+
+function Get-CtsPilotLiveUpdate {
+    param(
+        [Parameter(Mandatory)]$GuestSession,
+        [Parameter(Mandatory)][ValidateRange(1, 2147483647)][int]$TimeoutSeconds
+    )
+    $job = $null
+    try {
+        $job = Invoke-Command -Session $GuestSession.Session -ScriptBlock $script:CtsPilotLiveUpdateScript -AsJob -ErrorAction Stop
+        if ($null -eq (Wait-Job -Job $job -Timeout $TimeoutSeconds -ErrorAction Stop)) {
+            throw "Guest update probe timed out after $TimeoutSeconds seconds."
+        }
+        if ($job.State -ne 'Completed') { throw "Guest update probe ended in state '$($job.State)'." }
+        $samples = @(Receive-Job -Job $job -ErrorAction Stop)
+        if ($samples.Count -ne 1) { throw 'Guest update probe did not return exactly one sample.' }
+        return $samples[0]
+    }
+    finally {
+        if ($null -ne $job) { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Test-CtsPilotLiveUpdate {
+    param($Sample, $SnapshotDevice)
+    $deviceId = Get-CtsProp $SnapshotDevice 'deviceId'
+    $guestName = Get-CtsProp $Sample 'Guest'
+    if ($deviceId -isnot [string] -or [string]::IsNullOrWhiteSpace($deviceId) -or
+        $guestName -isnot [string] -or $guestName -ine $deviceId) {
+        'Guest computer name does not match the snapshot'
+    }
+    $startMode = Get-CtsProp $Sample 'StartMode'
+    $state = Get-CtsProp $Sample 'State'
+    $policy = Get-CtsProp $Sample 'NoAutoUpdate'
+    if ($startMode -isnot [string] -or $startMode -cne 'Disabled' -or
+        $state -isnot [string] -or $state -cne 'Stopped' -or
+        (($policy -isnot [int] -and $policy -isnot [long]) -or $policy -ne 1)) {
+        'Windows Update must be disabled and stopped with NoAutoUpdate=1'
+    }
+}
+
 function Test-CtsPilotGuestContinuity {
     param($Sample, $SnapshotDevice)
 

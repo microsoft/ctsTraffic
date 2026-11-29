@@ -101,6 +101,9 @@ Describe 'Test-CtsPilotPreflight' {
                 FreeDiskBytes = [long]0
             }
         }
+        Mock -ModuleName CtsReliability Get-CtsPilotLiveUpdate {
+            [pscustomobject]@{ Guest = $GuestSession.Target.ToUpperInvariant(); StartMode = 'Disabled'; State = 'Stopped'; NoAutoUpdate = 1 }
+        }
     }
 
     It 'validates snapshots and targets without mutation, but leaves draft scenario gates blocking' {
@@ -123,11 +126,14 @@ Describe 'Test-CtsPilotPreflight' {
         $result.WorkloadAuthorized | Should -BeFalse
         $result.LiveBinaryObservations.Count | Should -Be 2
         $result.LiveGuestObservations.Count | Should -Be 2
+        $result.LiveUpdateObservations.Count | Should -Be 2
+        @($result.LiveUpdateObservations | Where-Object { -not $_.Valid }).Count | Should -Be 0
         @($result.LiveGuestObservations | Where-Object { -not $_.Valid }).Count | Should -Be 0
         @($result.LiveBinaryObservations.ComputerName) | Should -Contain 'CTSREL-A'
         @($result.LiveBinaryObservations.ComputerName) | Should -Contain 'CTSREL-B'
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 2 -Exactly
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotGuestSample -Times 2 -Exactly -ParameterFilter { $null -eq $GuestSession.LogPath }
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveUpdate -Times 2 -Exactly
     }
 
     It 'clears only the input stage after both live checks, not workload authorization' {
@@ -185,6 +191,24 @@ Describe 'Test-CtsPilotPreflight' {
         $result.LiveGuestObservations.Count | Should -Be 1
     }
 
+    It 'blocks update changes or probe failures after a compliant snapshot and retains other observations' {
+        Mock -ModuleName CtsReliability Test-CtsScenario { }
+        Mock -ModuleName CtsReliability Get-CtsPilotLiveUpdate {
+            if ($GuestSession.Target -eq 'ctsRel-A') {
+                [pscustomobject]@{ Guest = 'CTSREL-A'; StartMode = 'Manual'; State = 'Stopped'; NoAutoUpdate = 1 }
+            }
+            else { throw 'probe failed' }
+        }
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+        $result.Outcome | Should -Be 'Blocked'
+        $result.Blockers | Should -Contain "Target 'ctsRel-A' live update: Windows Update must be disabled and stopped with NoAutoUpdate=1"
+        $result.Blockers | Should -Contain "Target 'ctsRel-B' live update: probe failed"
+        $result.LiveUpdateObservations.Count | Should -Be 1
+        $result.LiveUpdateObservations[0].Valid | Should -BeFalse
+        $result.LiveGuestObservations.Count | Should -Be 2
+        $result.WorkloadAuthorized | Should -BeFalse
+    }
+
     It 'rejects duplicate or shared remote sessions before probing either guest' {
         $script:Sessions[1].Session = $script:Sessions[0].Session
         $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
@@ -240,6 +264,7 @@ Describe 'Test-CtsPilotPreflight' {
             $result.Blockers | Should -Contain 'Live executable checks were not attempted because input validation failed'
         }
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 0
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveUpdate -Times 0
     }
 
     It 'blocks a mismatched reference ID and reports configuration drift' {
