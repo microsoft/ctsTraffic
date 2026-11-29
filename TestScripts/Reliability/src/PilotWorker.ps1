@@ -1,5 +1,29 @@
 # One worker owns one session and guardian; this is not a pilot controller.
 
+function Wait-CtsPilotEndpointCrashObservation {
+    param(
+        [Parameter(Mandatory)]$GuestSession,
+        [Parameter(Mandatory)]$Evidence,
+        [Parameter(Mandatory)]$Context,
+        [Parameter(Mandatory)][ValidateRange(1, 60)][int]$PollSeconds,
+        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
+    )
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        do {
+            $observation = Get-CtsPilotCrashObservation -GuestSession $GuestSession `
+                -ExpectedGuest $Context.ExpectedGuest -ExpectedBootUtc $Context.ExpectedBootUtc `
+                -Executable $Context.Executable -Evidence $Evidence -TimeoutSeconds $TimeoutSeconds
+            if ($observation.Outcome -ne 'NotObserved' -or $clock.Elapsed.TotalSeconds -ge $Context.ObservationSeconds) {
+                return $observation
+            }
+            $remaining = $Context.ObservationSeconds - $clock.Elapsed.TotalSeconds
+            Start-Sleep -Seconds ([Math]::Min($PollSeconds, [Math]::Max(1, [Math]::Ceiling($remaining))))
+        } while ($true)
+    }
+    catch { [pscustomobject]@{ Outcome = 'Unknown'; Error = $_.Exception.Message } }
+}
+
 function Invoke-CtsPilotEndpointMonitor {
     param(
         [Parameter(Mandatory)]$GuestSession,
@@ -7,7 +31,8 @@ function Invoke-CtsPilotEndpointMonitor {
         [Parameter(Mandatory)][ValidateSet('Server', 'Client')][string]$Role,
         [Parameter(Mandatory)]$Launch,
         [Parameter(Mandatory)][ValidateRange(1, 60)][int]$PollSeconds,
-        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
+        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds,
+        $CrashContext = $null
     )
     try {
         while ($true) {
@@ -18,9 +43,15 @@ function Invoke-CtsPilotEndpointMonitor {
                     -ExpectedProcessId $Launch.ProcessId -TimeoutSeconds $TimeoutSeconds
                 $evidence = Get-CtsPilotGuardianResult -GuestSession $GuestSession -Directory $Directory -Role $Role `
                     -Launch $Launch -Completion $completion -TimeoutSeconds $TimeoutSeconds
+                $crashObservation = $null
+                if ($null -ne $CrashContext -and $evidence.Reason -ceq 'Exited' -and $evidence.ChildExitCode -ne 0) {
+                    $crashObservation = Wait-CtsPilotEndpointCrashObservation -GuestSession $GuestSession -Evidence $evidence `
+                        -Context $CrashContext -PollSeconds $PollSeconds -TimeoutSeconds $TimeoutSeconds
+                }
                 return [pscustomobject]@{
-                    Outcome = if ($evidence.Reason -ceq 'Exited') { 'Completed' } else { 'Incomplete' }
-                    Completion = $completion; Evidence = $evidence; Error = $null
+                    Outcome = if ($evidence.Reason -ceq 'Exited' -and
+                        ($null -eq $crashObservation -or $crashObservation.Outcome -ceq 'NotObserved')) { 'Completed' } else { 'Incomplete' }
+                    Completion = $completion; Evidence = $evidence; CrashObservation = $crashObservation; Error = $null
                 }
             }
             $null = Write-CtsPilotHeartbeat -GuestSession $GuestSession -Directory $Directory -Action Pulse -TimeoutSeconds $TimeoutSeconds
@@ -49,7 +80,8 @@ function Start-CtsPilotEndpointWorker {
         [Parameter(Mandatory)][ValidateRange(1, 600)][int]$StartupTimeoutSeconds,
         [string]$ServerAddress = '',
         [ValidateRange(0, 65535)][int]$ServerPort = 0,
-        [string]$LogPath = ''
+        [string]$LogPath = '',
+        $CrashContext = $null
     )
     Assert-CtsPilotGuardianDirectory -Directory $Directory
     if ([string]::IsNullOrWhiteSpace($VMName) -or $Token -cnotmatch '^[0-9a-f]{32}$') { throw 'Invalid worker VM or token.' }
@@ -61,6 +93,7 @@ function Start-CtsPilotEndpointWorker {
         (5 * $TimeoutSeconds + $PollSeconds) -ge $HeartbeatTimeoutSeconds) {
         throw 'Heartbeat timeout is too short for the configured polling and waits.'
     }
+    if ($null -ne $CrashContext) { Assert-CtsPilotCrashContext -Context $CrashContext -Executable $Executable }
     $modulePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'CtsReliability.psm1'
     $options = @{
         VMName = $VMName; Role = $Role; Directory = $Directory; Token = $Token
@@ -68,7 +101,7 @@ function Start-CtsPilotEndpointWorker {
         MinimumFreeMemoryBytes = $MinimumFreeMemoryBytes; MinimumFreeDiskBytes = $MinimumFreeDiskBytes
         HeartbeatTimeoutSeconds = $HeartbeatTimeoutSeconds; GuardianPollMilliseconds = $GuardianPollMilliseconds
         PollSeconds = $PollSeconds; TimeoutSeconds = $TimeoutSeconds; StartupTimeoutSeconds = $StartupTimeoutSeconds
-        ServerAddress = $ServerAddress; ServerPort = $ServerPort; LogPath = $LogPath
+        ServerAddress = $ServerAddress; ServerPort = $ServerPort; LogPath = $LogPath; CrashContext = $CrashContext
     }
     Start-Job -ScriptBlock {
         param($modulePath, $credential, $options)
@@ -107,7 +140,8 @@ function Start-CtsPilotEndpointWorker {
                         }
                         if ($startup.Outcome -eq 'Unknown') { throw "Startup monitoring is unknown: $($startup.Error)" }
                         $result = Invoke-CtsPilotEndpointMonitor -GuestSession $guest -Directory $options.Directory -Role $options.Role `
-                            -Launch $launch -PollSeconds $options.PollSeconds -TimeoutSeconds $options.TimeoutSeconds
+                            -Launch $launch -PollSeconds $options.PollSeconds -TimeoutSeconds $options.TimeoutSeconds `
+                            -CrashContext $options.CrashContext
                         [pscustomobject]@{
                             Event = 'Finished'; Role = $options.Role
                             ObservedUtc = [DateTime]::UtcNow.ToString('o'); Result = $result

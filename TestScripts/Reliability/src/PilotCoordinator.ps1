@@ -206,6 +206,7 @@ function Invoke-CtsPilotCoordinatedWorkers {
 
     $clientCompleted = $null -ne $clientObservation -and $clientObservation.State -eq 'Finished'
     $completed = $serverObservation.State -eq 'Finished' -and $clientCompleted -and
+        $serverObservation.Result.Outcome -ceq 'Completed' -and $clientObservation.Result.Outcome -ceq 'Completed' -and
         $serverObservation.Startup.Outcome -eq 'Listening' -and
         $null -eq $clientStartError -and $null -eq $persistenceError
     [pscustomobject]@{

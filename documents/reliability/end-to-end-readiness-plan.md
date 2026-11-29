@@ -584,11 +584,32 @@ observation does not stop the child when the time is unavailable.
 
 Local benign-child tests matched the recorded FILETIME to the actual tracked
 process, and startup, completion, listener and worker tests passed in both
-PowerShell editions. This identity is only an input for future correlation:
-it neither proves a crash nor verifies Windows crash-event semantics. A
-classifier, reliable crash observation and coordinator integration remain
-outstanding, as do the live benign lifecycle rehearsal and pilot approval.
-No ctsTraffic workload was run.
+PowerShell editions. This identity alone neither proves a crash nor verifies
+Windows crash-event semantics. No ctsTraffic workload was run.
+
+### Application crash observation — 2026-11-29
+
+An opt-in worker observation now checks Application Error event 1000 after an
+abnormal child exit, correlating the event with the child's PID, creation
+FILETIME and executable, the expected guest and boot, and the event time.
+Matched XML is retained in the worker result. A missing match is
+`NotObserved`, not proof that no crash occurred; malformed records, truncated
+queries, changed boots and query failures are `Unknown`. A confirmed match or
+unknown observation makes the worker result incomplete. The coordinator also
+requires both worker results to be complete before reporting completion;
+completion is not an acceptance verdict.
+
+The collector was exercised read-only over PowerShell Direct on both running
+guests: each returned a stable boot and no Application Error events from the
+preceding day. Local existing events were parsed separately. No controlled
+guest crash was induced, so guest event identity, latency and crash correlation
+remain unvalidated. Guest hostname matching uses the first DNS label and is
+not independent guest attestation. The worker does not signal the peer, and
+system crash/reboot detection is not integrated. Automatic peer stopping,
+causal evidence and marker collection, pilot-specific preflight and a full
+benign two-VM lifecycle rehearsal remain necessary. The existing execution
+gates remain blocked; the exact commands and independently verified binary
+hash still need explicit approval. No ctsTraffic workload was run.
 
 ## Work plan
 

@@ -46,6 +46,7 @@ Describe 'coordinated pilot workers' {
         $script:ServerUpdates = 0
         $script:ClientUpdates = 0
         $script:StartupAgeSeconds = 0
+        $script:IncompleteRole = ''
 
         Mock -ModuleName CtsReliability Start-CtsPilotEndpointWorker {
             $script:WorkerStarts.Add($Role)
@@ -72,9 +73,9 @@ Describe 'coordinated pilot workers' {
                     $Observation.State = 'Monitoring'
                 }
                 elseif ($Observation.State -eq 'Monitoring' -and $script:ServerUpdates -ge 3) {
-                    $result = [pscustomobject]@{ Outcome = 'Completed' }
+                    $result = [pscustomobject]@{ Outcome = if ($script:IncompleteRole -eq 'Server') { 'Incomplete' } else { 'Completed' } }
                     $Observation.Events.Add([pscustomobject]@{
-                        Event = 'Finished'; Role = 'Server'; Result = [pscustomobject]@{ Outcome = 'Completed' }
+                        Event = 'Finished'; Role = 'Server'; Result = $result
                     })
                     $Observation.Result = $result
                     $Observation.State = 'Finished'
@@ -99,14 +100,32 @@ Describe 'coordinated pilot workers' {
                     $Observation.State = 'Monitoring'
                 }
                 elseif ($Observation.State -eq 'Monitoring') {
-                    $result = [pscustomobject]@{ Outcome = 'Completed' }
+                    $result = [pscustomobject]@{ Outcome = if ($script:IncompleteRole -eq 'Client') { 'Incomplete' } else { 'Completed' } }
                     $Observation.Events.Add([pscustomobject]@{
-                        Event = 'Finished'; Role = 'Client'; Result = [pscustomobject]@{ Outcome = 'Completed' }
+                        Event = 'Finished'; Role = 'Client'; Result = $result
                     })
                     $Observation.Result = $result
                     $Observation.State = 'Finished'
                     $Observation.Job.State = 'Completed'
                 }
+            }
+        }
+    }
+
+    It 'does not report completion when either finished worker has incomplete evidence' {
+        foreach ($role in @('Server', 'Client')) {
+            $script:IncompleteRole = $role
+            $script:WorkerStarts.Clear()
+            $script:ServerUpdates = 0
+            $script:ClientUpdates = 0
+            $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+            $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+            $path = Join-Path $TestDrive "incomplete-$role.jsonl"
+            InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
+                param($Server, $Client, $Path)
+                $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
+                    -EventLogPath $Path -PollSeconds 1
+                $result.Outcome | Should -Be 'Incomplete'
             }
         }
     }
