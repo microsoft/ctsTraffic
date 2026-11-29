@@ -162,6 +162,11 @@ Focused preflight-gate run `20261129T202335Z` passed 50 tests in each edition:
 use synthetic snapshots; they do not capture live inventory or exercise guest
 remoting.
 
+Focused executable/snapshot-integrity run `20261129T202912Z` passed 79 tests
+in each edition: 36 `Snapshot`, 9 `PilotPreflight`, 4 `PilotBinary`, and
+30 `EntryScripts`. The snapshot suite includes a live host-only capture;
+the executable preflight checks use synthetic guest snapshots.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

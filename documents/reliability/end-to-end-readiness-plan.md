@@ -271,6 +271,18 @@ capture fresh inventory or verify clock synchronization, resource observations,
 tool hashes, remoting health, or the exact no-mutation command plan. The
 scenario still blocks the gate, and no ctsTraffic process was started.
 
+### Executable inventory and snapshot integrity — 2026-11-29
+
+The input gate now requires an approved executable path and SHA-256 and checks
+the recorded executable for each target guest. Snapshot manifest validation
+requires a unique `snapshot.json` entry, valid file names, sizes and hashes,
+and matching file size and hash. Focused snapshot, preflight, binary and
+entry-script tests passed 79 tests in each PowerShell edition.
+
+These are checks of supplied snapshot evidence, not live executable checks:
+the files could change after capture. Fresh inventory, live revalidation and
+all other preflight and lifecycle gates remain required.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

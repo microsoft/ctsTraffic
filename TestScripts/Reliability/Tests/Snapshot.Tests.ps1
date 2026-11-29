@@ -107,6 +107,39 @@ Describe 'Snapshot files and manifest' {
     }
 }
 
+Describe 'Snapshot manifest integrity' {
+    BeforeEach {
+        $script:IntegrityDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $script:IntegrityDir
+        $snapshotPath = Join-Path $script:IntegrityDir 'snapshot.json'
+        (New-SyntheticSnapshot | ConvertTo-Json -Depth 30) | Set-Content -LiteralPath $snapshotPath -Encoding UTF8
+        InModuleScope CtsReliability -Parameters @{ Dir = $script:IntegrityDir } { param($Dir) Write-CtsManifest -Directory $Dir }
+    }
+
+    It 'rejects a manifest that omits snapshot.json' {
+        '{"files":[]}' | Set-Content -LiteralPath (Join-Path $script:IntegrityDir 'manifest.json')
+        @(Test-CtsSnapshot -Path $script:IntegrityDir) | Should -Contain 'manifest must contain snapshot.json'
+    }
+
+    It 'rejects a mismatched size even when the hash is correct' {
+        $path = Join-Path $script:IntegrityDir 'manifest.json'
+        $manifest = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $manifest.files[0].bytes++
+        $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $path
+        @(Test-CtsSnapshot -Path $script:IntegrityDir) | Should -Contain 'size mismatch snapshot.json'
+    }
+
+    It 'rejects duplicate and unsafe manifest file names' {
+        $path = Join-Path $script:IntegrityDir 'manifest.json'
+        $manifest = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $manifest.files = @($manifest.files[0], $manifest.files[0], [pscustomobject]@{ name = '..\outside'; bytes = 0; sha256 = ('A' * 64) })
+        $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $path
+        $errors = @(Test-CtsSnapshot -Path $script:IntegrityDir)
+        $errors | Should -Contain 'duplicate manifest entry snapshot.json'
+        $errors | Should -Contain 'manifest contains an invalid file name'
+    }
+}
+
 Describe 'Compare-CtsSnapshot' {
     It 'reports no drift between identical snapshots' {
         @(Compare-CtsSnapshot -Reference (New-SyntheticSnapshot) -Difference (New-SyntheticSnapshot)) | Should -BeNullOrEmpty

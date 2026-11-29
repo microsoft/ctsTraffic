@@ -29,7 +29,16 @@ BeforeAll {
                 deviceId = $vm.ComputerName; role = 'guest'; vmName = $vm.Name; status = 'complete'; reason = $null
                 inventory = [ordered]@{
                     schema = 'ctsReliability.deviceInventory/1'
-                    sections = [ordered]@{ identity = $section }
+                    sections = [ordered]@{
+                        identity = $section
+                        tools = [ordered]@{
+                            status = 'ok'; source = 'test'; capturedUtc = $captureEnd
+                            data = @([ordered]@{
+                                path = 'C:\ctsReliability\tools\ctsTraffic.exe'
+                                present = $true; bytes = 1024; sha256 = ('A' * 64)
+                            })
+                        }
+                    }
                 }
             }
         }
@@ -58,7 +67,8 @@ BeforeAll {
         Test-CtsPilotPreflight -ScenarioPath $script:ScenarioPath `
             -ReferenceSnapshotPath $Reference -CurrentSnapshotPath $Current `
             -SnapshotId 'snap-20260101T000000Z-HOST1' -SystemClass 'desktop' `
-            -TargetAllowlist $Targets -OutputDirectory $Output -Mode characterization
+            -TargetAllowlist $Targets -OutputDirectory $Output -Mode characterization `
+            -ExecutablePath 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64)
     }
 }
 
@@ -79,6 +89,7 @@ Describe 'Test-CtsPilotPreflight' {
         $result.WorkloadAuthorized | Should -BeFalse
         $result.Blockers | Should -Contain 'Scenario: scenario execution validation is incomplete; execution is not supported'
         $result.Blockers | Should -Not -Contain 'Target allowlist must exactly match the reference snapshot VM set'
+        @($result.Blockers | Where-Object { $_ -like "*executable:*" }).Count | Should -Be 0
         @(Get-ChildItem -LiteralPath $TestDrive -Directory -Filter 'pilot-*').Count | Should -Be 0
     }
 
@@ -126,5 +137,22 @@ Describe 'Test-CtsPilotPreflight' {
         New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20251231T235800Z-HOST1' -CaptureOffsetMinutes -2
         $result = Invoke-Preflight $script:Reference $script:Current
         $result.Blockers | Should -Contain 'Current snapshot must be captured after the reference snapshot'
+    }
+
+    It 'blocks an endpoint with a different executable hash' {
+        New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20260101T000200Z-HOST1' -CaptureOffsetMinutes 2 -Mutate {
+            param($snapshot)
+            $snapshot.devices[2].inventory.sections.tools.data[0].sha256 = 'B' * 64
+        }
+        $result = Invoke-Preflight $script:Reference $script:Current
+        $result.Blockers | Should -Contain "Target 'ctsRel-B' executable: Executable SHA-256 does not match"
+    }
+
+    It 'blocks omitted executable identity' {
+        $result = Test-CtsPilotPreflight -ScenarioPath $script:ScenarioPath `
+            -ReferenceSnapshotPath $script:Reference -CurrentSnapshotPath $script:Current `
+            -SnapshotId 'snap-20260101T000000Z-HOST1' -SystemClass 'desktop' `
+            -TargetAllowlist @('ctsRel-A', 'ctsRel-B') -OutputDirectory $TestDrive -Mode characterization
+        $result.Blockers | Should -Contain 'Approved executable path and SHA-256 are required'
     }
 }

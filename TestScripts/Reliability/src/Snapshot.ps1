@@ -138,15 +138,34 @@ function Write-CtsManifest {
 function Test-CtsSnapshotManifest {
     <#
     .SYNOPSIS
-    Returns errors for files whose hash or size no longer matches manifest.json.
+    Returns errors for missing or invalid manifest entries and mismatched files.
     #>
     param([Parameter(Mandatory)][string]$Directory)
     $manifest = Get-Content -LiteralPath (Join-Path $Directory 'manifest.json') -Raw | ConvertFrom-Json
-    foreach ($f in $manifest.files) {
-        $path = Join-Path $Directory $f.name
-        if (-not (Test-Path -LiteralPath $path)) { "missing file $($f.name)"; continue }
-        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $f.sha256) { "hash mismatch $($f.name)" }
+    $files = @(Get-CtsProp $manifest 'files')
+    $seen = @{}
+    foreach ($f in $files) {
+        $name = Get-CtsProp $f 'name'
+        if ($name -isnot [string] -or $name -notmatch '^[^\\/:*?"<>|\x00-\x1f]+$' -or
+            $name -in '.', '..' -or $name -ieq 'manifest.json') {
+            'manifest contains an invalid file name'
+            continue
+        }
+        if ($seen.ContainsKey($name)) { "duplicate manifest entry $name"; continue }
+        $seen[$name] = $true
+        $hash = Get-CtsProp $f 'sha256'
+        $bytes = Get-CtsProp $f 'bytes'
+        if ($hash -isnot [string] -or $hash -notmatch '^[0-9a-fA-F]{64}$' -or
+            ($bytes -isnot [int] -and $bytes -isnot [long]) -or $bytes -lt 0) {
+            "invalid manifest metadata $name"
+            continue
+        }
+        $path = Join-Path $Directory $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { "missing file $name"; continue }
+        if ((Get-Item -LiteralPath $path -ErrorAction Stop).Length -ne $bytes) { "size mismatch $name" }
+        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $hash) { "hash mismatch $name" }
     }
+    if (-not $seen.ContainsKey('snapshot.json')) { 'manifest must contain snapshot.json' }
 }
 
 function Test-CtsSnapshot {
