@@ -106,13 +106,35 @@ All files are in `TestScripts\Reliability\Tests\`.
 | `DebuggerCache.Tests.ps1` | `src\DebuggerCache.ps1` | Version comparison and MSI property reads. The cache refresh rule: refresh only when the share is reachable and has a newer version, and never downgrade. The previous version is kept. With no source configured, the cache is used with a warning, or setup fails and says how to configure one. Bad signatures and version mismatches are rejected without leaving partial files. Guest install decisions and exit codes, including 3010 reboot. Query of the installed tools on this machine (`Live`). The real share MSI (`Share`). |
 | `IsoCache.Tests.ps1` | `src\IsoCache.ps1` | `{arch}` in the ISO and golden image file names resolves to `amd64` or `arm64`, and only that architecture's pinned hash applies. URL query strings and fragments, which hold the download token, are stripped before anything is shown or recorded. The plan blocks on no source and no cache, plain http, a missing source file, a missing hash without `-AllowUnverified`, a malformed hash, or one that contradicts the hash pinned in the lab definition. Plan mode creates nothing. Apply caches a read-only copy with metadata, records unverified copies as unverified, deletes a leftover partial file, and leaves nothing behind on a hash mismatch. An existing cache is reused without a source, a new source is ignored without `-Refresh`, a changed or mismatched cached ISO is detected, and `-Refresh` replaces the cache and records the old hash. |
 | `GoldenImage.Tests.ps1` | `src\GoldenImage.ps1` | The unattend XML has the right passes and computer name, and the password only in encoded form. XML special characters are escaped. SetupComplete removes unattend copies. The plan blocks on a missing ISO, an existing target, a partial file, or low free space. Apply refuses without elevation or with a blocked plan. A failed build dismounts the ISO and leaves no final VHDX. |
-| `GuestConfig.Tests.ps1` | `src\GuestConfig.ps1` | The desired configuration derived from the lab definition. The guest script's dry-run versus apply behavior, Compliant, WouldChange, Changed, Failed and Blocked statuses, and the reboot flag. Registry sections, run against an HKCU test key. Adapter addressing, firewall rules, and Defender with Tamper Protection reported as Blocked, all mocked. A real read-only dry run on the host (`Live`). |
+| `GuestConfig.Tests.ps1` | `src\GuestConfig.ps1` | The desired configuration derived from the lab definition. The guest script's dry-run versus apply behavior, Compliant, WouldChange, Changed, Failed and Blocked statuses, and the reboot flag. Registry sections, run against an HKCU test key. Adapter addressing, port/IP-only firewall rules (including replacement of legacy application/interface-scoped rules), and Defender with Tamper Protection reported as Blocked, all mocked. A real read-only dry run on the host (`Live`). |
 | `Provision.Tests.ps1` | `src\Provision.ps1` | The pure plan's Create, Keep, Drift and Collision decisions and their blocking rules. The ownership journal: lab-ID check, replacement and atomic write. Hyper-V state capture. Apply orchestration with mocked Hyper-V: refuses when blocked or not elevated, creates only planned items, journals each one, and stops at the first failure while keeping evidence. |
 | `EntryScripts.Tests.ps1` | Every `TestScripts\Reliability\*.ps1` | Coverage checks: every source file and entry script has a test, and every entry script parses and has help. Each entry script loads the lab definition, plans by default, and passes exactly the intended arguments. Credential checks: user-name match, empty password, `-WhatIf`, and the password is never echoed. The snapshot comparison validates both snapshots before comparing. The golden image build defaults to the cached ISO and explains how to get one when none is cached. The local config script prompts for this host's architecture only when no path is given. |
+| `PilotCoordinator.Tests.ps1` | `src\PilotCoordinator.ps1` | The client starts only after recent server-listener evidence; stale or missing readiness prevents launch. The coordinator enforces enough server time for the client plus startup allowance and a safety margin, rejects aliased guest output directories, and persists ordered worker events to a new JSONL file. |
 | `Prototypes.Tests.ps1` | `TestScripts\ctsTraffic_reliability_*.ps1` | The device profile and scenario template scripts fill every token, refuse to overwrite a file, refuse a missing directory or a bad VHDX path, and fail when no processor inventory is returned. |
 | `Invoke-CtsReliabilityTests.ps1` | — | The runner. It is not itself under test; its output is checked by reading `summary.md` after each run. |
 
 ## Recorded results
+
+Latest full suite run: `20261129T054652Z`, on the ARM64 lab host. This run
+started before the coordinator source and tests were added, so the new
+coordinator coverage is recorded separately below.
+
+| Edition | PowerShell | Pester | Passed | Failed | Skipped | NotRun |
+| --- | --- | --- | --- | --- | --- | --- |
+| pwsh | 7.7.0 | 6.2.0 | 434 | 0 | 1 | 2 |
+| powershell | 5.1.29715.1000 | 5.7.1 | 434 | 0 | 1 | 2 |
+
+Focused follow-up after the coordinator change: run `20261129T060252Z` passed
+48 coordinator, worker, and source-test coverage checks in each edition. The
+full suite's one skip is the expected non-elevated-only negative PoolTag case;
+the two `NotRun` cases require the debugger share.
+
+Focused firewall-policy follow-up on 2026-11-29: `GuestConfig.Tests.ps1`
+passed all 30 tests under PowerShell 7.7.0 / Pester 6.2.0 and Windows
+PowerShell 5.1.29715.1000 / Pester 5.7.1.
+
+The earlier baseline below is from 2026-11-25, before the later reliability
+tooling and coordinator tests were added.
 
 Host: the ARM64 lab host, not elevated, not in Hyper-V Administrators.
 Date: 2026-11-25, run `20261125T213059Z`. The `-IncludeShare` row is from
@@ -201,7 +223,7 @@ No unelevated test can prove them. Record each result here when performed.
 | Unattend injection | Part of provisioning Apply | `Set-CtsVhdUnattend` finds the Windows partition. OOBE completes without prompts, including a product key prompt. SetupComplete removes every password-bearing copy. | Done 2026-11-26: both guests completed unattended boot, SetupComplete markers exist, and UnattendCleanup verified compliant |
 | Lab provisioning | `Invoke-CtsLabProvision.ps1 -Apply` | Switches, host address, disks, VMs and journal entries are created. A second run plans only Keep. | Done 2026-11-26: two guests, both switches, clean checkpoints and complete validated snapshot created; follow-up plan has seven Keep, no Create/Drift/Collision |
 | Guest phase | Part of provisioning Apply | Guest configuration applies and verifies. `Restart-VM -Wait -For Heartbeat` works. The High performance power plan exists on ARM64. Defender is Blocked only by Tamper Protection. The debugger MSI installs cdb, ntsd and appverif. | Done with finding 2026-11-26: both guests rebooted, 15 configuration items compliant per guest; debugger 10.0.29680.1004 installed with all three tools; Defender remains Blocked by Tamper Protection in both guests |
-| Elevated tests | Runner from an elevated session | The two Elevated tests pass | Not yet run |
+| Elevated tests | Runner from an elevated session | Real Hyper-V inventory and pool-tag capture | Done 2026-11-28: the elevated full-suite run passed both live checks; the non-elevated-only PoolTag negative case was skipped as expected |
 | WinRM channel | Phase 3B | Host TrustedHosts and the WinRM listener work over NIC-Mgmt | Partially verified on both guests; the [channel evaluation](remote-control-and-firewall.md#interim-two-guest-evaluation) and selection remain incomplete |
 
 ## Maintaining the tests

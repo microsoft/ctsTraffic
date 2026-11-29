@@ -69,9 +69,10 @@ with missing or changed required configuration.
    for configuration, process launch/status/stop, and artifact collection.
    Record the channel and access outcome; do not store credentials in run
    artifacts. Record the firewall state, then create or verify the
-   `ctsTraffic Reliability` rule group on the test adapters (and the WinRM
-   rule on the management adapter when WinRM is used). Verify reachability on
-   every test link. Follow
+   `ctsTraffic Reliability` rule group using only protocol/ports and
+   local/remote IP addresses (and the WinRM rule using its port and management
+   IPs when WinRM is used). Do not scope rules by executable, service, or
+   interface. Verify reachability on every test link. Follow
    [remote control and firewall](remote-control-and-firewall.md), including
    its unattended run rules.
 5. **Configure guest OS, crash capture, and verifiers.** Apply only the

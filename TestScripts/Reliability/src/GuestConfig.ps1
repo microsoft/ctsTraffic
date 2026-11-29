@@ -24,8 +24,9 @@ function Get-CtsGuestConfiguration {
     $vm = $vm[0]
     $root = $Definition.guest.rootPath
     $group = 'ctsTraffic Reliability'
-    $testNames = @($vm.TestNics | ForEach-Object Name)
+    $testLocal = @($vm.TestNics | ForEach-Object { $_.IPv4Address; $_.IPv6Address })
     $testRemote = @($vm.TestNics | ForEach-Object { "192.168.$($_.LinkNumber).0/$($_.IPv4Prefix)"; "fd00:$($_.LinkNumber)::/$($_.IPv6Prefix)" })
+    $managementLocal = @([string]$vm.MgmtNic.IPv4Address)
 
     $adapters = @([ordered]@{
             name = $vm.MgmtNic.Name; role = 'Management'; mac = ConvertTo-CtsMacDisplay $vm.MgmtNic.MacAddress
@@ -38,16 +39,16 @@ function Get-CtsGuestConfiguration {
         }
     }
 
-    $rule = { param($name, $display, $protocol, $port, $icmp, $program, $aliases, $remote)
+    $rule = { param($name, $display, $protocol, $port, $icmp, $local, $remote)
         [ordered]@{ name = $name; displayName = $display; group = $group; direction = 'Inbound'; action = 'Allow'; profile = 'Any'
-            protocol = $protocol; localPort = $port; icmpType = $icmp; program = $program
-            interfaceAlias = @($aliases | Sort-Object); remoteAddress = @($remote | Sort-Object) }
+            protocol = $protocol; localPort = $port; icmpType = $icmp
+            localAddress = @($local | Sort-Object); remoteAddress = @($remote | Sort-Object) }
     }
     $rules = @(
-        & $rule 'ctsRel-ctsTraffic-TCP' 'ctsTraffic TCP' 'TCP' ([string]$Definition.test.ctsTrafficPort) $null (Join-Path $root 'tools\ctsTraffic.exe') $testNames $testRemote
-        & $rule 'ctsRel-ICMPv4-Echo' 'ICMPv4 echo' 'ICMPv4' $null '8' $null $testNames @($testRemote | Where-Object { $_ -notlike '*:*' })
-        & $rule 'ctsRel-ICMPv6-Echo' 'ICMPv6 echo' 'ICMPv6' $null '128' $null $testNames @($testRemote | Where-Object { $_ -like '*:*' })
-        & $rule 'ctsRel-WinRM-HTTP' 'WinRM HTTP (management)' 'TCP' '5985' $null $null @($vm.MgmtNic.Name) @($Definition.management.subnet)
+        & $rule 'ctsRel-ctsTraffic-TCP' 'ctsTraffic TCP' 'TCP' ([string]$Definition.test.ctsTrafficPort) $null $testLocal $testRemote
+        & $rule 'ctsRel-ICMPv4-Echo' 'ICMPv4 echo' 'ICMPv4' $null '8' @($testLocal | Where-Object { $_ -notlike '*:*' }) @($testRemote | Where-Object { $_ -notlike '*:*' })
+        & $rule 'ctsRel-ICMPv6-Echo' 'ICMPv6 echo' 'ICMPv6' $null '128' @($testLocal | Where-Object { $_ -like '*:*' }) @($testRemote | Where-Object { $_ -like '*:*' })
+        & $rule 'ctsRel-WinRM-HTTP' 'WinRM HTTP (management)' 'TCP' '5985' $null $managementLocal @($Definition.management.subnet)
     )
 
     $memoryMB = [int]$Definition.vm.memoryGB * 1024
@@ -220,6 +221,9 @@ foreach ($rule in $Config.firewall.rules) {
         if (-not $fw) { return [pscustomobject]@{ exists = $false } }
         $port = $fw | Get-NetFirewallPortFilter
         $app = $fw | Get-NetFirewallApplicationFilter
+        $service = $fw | Get-NetFirewallServiceFilter
+        $interface = $fw | Get-NetFirewallInterfaceFilter
+        $address = $fw | Get-NetFirewallAddressFilter
         [pscustomobject]@{
             exists         = $true
             enabled        = [string]$fw.Enabled
@@ -231,24 +235,29 @@ foreach ($rule in $Config.firewall.rules) {
             localPort      = (@($port.LocalPort) -join ',')
             icmpType       = (@($port.IcmpType) -join ',')
             program        = [string]$app.Program
-            interfaceAlias = (@(($fw | Get-NetFirewallInterfaceFilter).InterfaceAlias) | Sort-Object) -join ','
-            remoteAddress  = (@(($fw | Get-NetFirewallAddressFilter).RemoteAddress) | Sort-Object) -join ','
+            package        = [string]$app.Package
+            service        = [string]$service.Service
+            interfaceAlias = (@($interface.InterfaceAlias | Sort-Object) -join ',')
+            localAddress   = (@($address.LocalAddress | ForEach-Object { ConvertTo-MaskForm $_ } | Sort-Object) -join ',')
+            remoteAddress  = (@($address.RemoteAddress | ForEach-Object { ConvertTo-MaskForm $_ } | Sort-Object) -join ',')
         }
     } -Test { param($s)
         $s.exists -and $s.enabled -eq 'True' -and $s.group -eq $rule.group -and $s.direction -eq $rule.direction -and $s.action -eq $rule.action -and
         $s.profile -eq $rule.profile -and $s.protocol -eq $rule.protocol -and
         ($null -eq $rule.localPort -or $s.localPort -eq $rule.localPort) -and
         ($null -eq $rule.icmpType -or $s.icmpType -eq $rule.icmpType -or $s.icmpType -like "$($rule.icmpType):*") -and
-        ($null -eq $rule.program -or $s.program -eq $rule.program) -and
-        $s.interfaceAlias -eq ((@($rule.interfaceAlias) | Sort-Object) -join ',') -and
+        ($s.program -eq 'Any' -or [string]::IsNullOrWhiteSpace($s.program)) -and
+        [string]::IsNullOrWhiteSpace($s.package) -and
+        ($s.service -eq 'Any' -or [string]::IsNullOrWhiteSpace($s.service)) -and
+        ($s.interfaceAlias -eq 'Any' -or [string]::IsNullOrWhiteSpace($s.interfaceAlias)) -and
+        $s.localAddress -eq ((@($rule.localAddress | ForEach-Object { ConvertTo-MaskForm $_ }) | Sort-Object) -join ',') -and
         $s.remoteAddress -eq ((@($rule.remoteAddress | ForEach-Object { ConvertTo-MaskForm $_ }) | Sort-Object) -join ',')
     } -Set { param($s)
         if ($s.exists) { Remove-NetFirewallRule -Name $rule.name }
         $p = @{ Name = $rule.name; DisplayName = $rule.displayName; Group = $rule.group; Direction = $rule.direction; Action = $rule.action
-            Profile = $rule.profile; Protocol = $rule.protocol; InterfaceAlias = @($rule.interfaceAlias); RemoteAddress = @($rule.remoteAddress); Enabled = 'True' }
+            Profile = $rule.profile; Protocol = $rule.protocol; LocalAddress = @($rule.localAddress); RemoteAddress = @($rule.remoteAddress); Enabled = 'True' }
         if ($rule.localPort) { $p.LocalPort = $rule.localPort }
         if ($rule.icmpType) { $p.IcmpType = $rule.icmpType }
-        if ($rule.program) { $p.Program = $rule.program }
         $null = New-NetFirewallRule @p
     }
 }

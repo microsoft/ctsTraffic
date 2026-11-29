@@ -29,22 +29,25 @@ Describe 'Get-CtsGuestConfiguration' {
         $c.adapters[1].ipv6Enabled | Should -BeTrue
     }
 
-    It 'scopes the ctsTraffic rule to the staged program, port, test adapters, and test subnets' {
+    It 'scopes the ctsTraffic rule to the port and test IP addresses' {
         $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top3 -VmName 'ctsRel-A'
         $tcp = @($c.firewall.rules | Where-Object name -eq 'ctsRel-ctsTraffic-TCP')[0]
         $tcp.group | Should -Be 'ctsTraffic Reliability'
-        $tcp.program | Should -Be 'C:\ctsReliability\tools\ctsTraffic.exe'
         $tcp.localPort | Should -Be '4444'
-        $tcp.interfaceAlias | Should -Be @('NIC-AB', 'NIC-AC')
+        $tcp.localAddress | Should -Be @('192.168.1.1', '192.168.2.1', 'fd00:1::1', 'fd00:2::1')
         $tcp.remoteAddress | Should -Be @('192.168.1.0/24', '192.168.2.0/24', 'fd00:1::/64', 'fd00:2::/64')
+        $tcp.Contains('program') | Should -BeFalse
+        $tcp.Contains('interfaceAlias') | Should -BeFalse
     }
 
-    It 'splits ICMP rules by family and limits WinRM to the management adapter and subnet' {
+    It 'splits ICMP rules by IP family and scopes WinRM to management IP addresses' {
         $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-B'
         $rules = @{}; foreach ($r in $c.firewall.rules) { $rules[$r.name] = $r }
+        $rules['ctsRel-ICMPv4-Echo'].localAddress | Should -Be @('192.168.1.2')
         $rules['ctsRel-ICMPv4-Echo'].remoteAddress | Should -Be @('192.168.1.0/24')
+        $rules['ctsRel-ICMPv6-Echo'].localAddress | Should -Be @('fd00:1::2')
         $rules['ctsRel-ICMPv6-Echo'].remoteAddress | Should -Be @('fd00:1::/64')
-        $rules['ctsRel-WinRM-HTTP'].interfaceAlias | Should -Be @('NIC-Mgmt')
+        $rules['ctsRel-WinRM-HTTP'].localAddress | Should -Be @('192.168.250.2')
         $rules['ctsRel-WinRM-HTTP'].remoteAddress | Should -Be @('192.168.250.0/24')
         $rules['ctsRel-WinRM-HTTP'].localPort | Should -Be '5985'
     }
@@ -184,27 +187,43 @@ Describe 'Guest script: adapters (mocked)' {
 Describe 'Guest script: firewall rules (mocked)' {
     BeforeAll {
         $script:Rule = [pscustomobject]@{ name = 'ctsRel-ctsTraffic-TCP'; displayName = 'ctsTraffic TCP'; group = 'ctsTraffic Reliability'; direction = 'Inbound'; action = 'Allow'; profile = 'Any'
-            protocol = 'TCP'; localPort = '4444'; icmpType = $null; program = 'C:\ctsReliability\tools\ctsTraffic.exe'
-            interfaceAlias = @('NIC-AB'); remoteAddress = @('192.168.1.0/24', 'fd00:1::/64') }
+            protocol = 'TCP'; localPort = '4444'; icmpType = $null; localAddress = @('192.168.1.1', 'fd00:1::1')
+            remoteAddress = @('192.168.1.0/24', 'fd00:1::/64') }
         $script:Cfg = @{ firewall = @{ rules = @($script:Rule); disableBuiltinWinRMRules = $false } }
     }
     BeforeEach {
         $script:Fw = $null
+        $script:ProgramFilter = 'Any'
+        $script:PackageFilter = $null
+        $script:ServiceFilter = 'Any'
+        $script:InterfaceFilter = 'Any'
+        $script:LocalFilter = @($script:Rule.localAddress)
+        $script:RemoteFilter = @('192.168.1.0/255.255.255.0', 'fd00:1::/64')
+        $script:NewFirewallParameters = $null
         Mock Get-NetFirewallRule { $script:Fw }
         Mock Get-NetFirewallPortFilter { [pscustomobject]@{ Protocol = 'TCP'; LocalPort = '4444'; IcmpType = 'Any' } } -RemoveParameterType AssociatedNetFirewallRule
-        Mock Get-NetFirewallApplicationFilter { [pscustomobject]@{ Program = 'C:\ctsReliability\tools\ctsTraffic.exe' } } -RemoveParameterType AssociatedNetFirewallRule
-        Mock Get-NetFirewallInterfaceFilter { [pscustomobject]@{ InterfaceAlias = @('NIC-AB') } } -RemoveParameterType AssociatedNetFirewallRule
-        Mock Get-NetFirewallAddressFilter { [pscustomobject]@{ RemoteAddress = @('192.168.1.0/255.255.255.0', 'fd00:1::/64') } } -RemoveParameterType AssociatedNetFirewallRule
+        Mock Get-NetFirewallApplicationFilter { [pscustomobject]@{ Program = $script:ProgramFilter; Package = $script:PackageFilter } } -RemoveParameterType AssociatedNetFirewallRule
+        Mock Get-NetFirewallServiceFilter { [pscustomobject]@{ Service = $script:ServiceFilter } } -RemoveParameterType AssociatedNetFirewallRule
+        Mock Get-NetFirewallInterfaceFilter { [pscustomobject]@{ InterfaceAlias = $script:InterfaceFilter } } -RemoveParameterType AssociatedNetFirewallRule
+        Mock Get-NetFirewallAddressFilter { [pscustomobject]@{ LocalAddress = $script:LocalFilter; RemoteAddress = $script:RemoteFilter } } -RemoveParameterType AssociatedNetFirewallRule
         Mock Remove-NetFirewallRule { $script:Fw = $null }
-        Mock New-NetFirewallRule { $script:Fw = [pscustomobject]@{ Enabled = 'True'; Group = $Group; Direction = $Direction; Action = $Action; Profile = $Profile } }
+        Mock New-NetFirewallRule {
+            $script:NewFirewallParameters = $PSBoundParameters
+            $script:Fw = [pscustomobject]@{ Enabled = 'True'; Group = $Group; Direction = $Direction; Action = $Action; Profile = $Profile }
+            $script:ProgramFilter = 'Any'; $script:PackageFilter = $null; $script:ServiceFilter = 'Any'; $script:InterfaceFilter = 'Any'
+            $script:LocalFilter = @($LocalAddress); $script:RemoteFilter = @($RemoteAddress)
+        }
     }
 
-    It 'creates a missing rule with program, port, interface, and remote-address scope' {
+    It 'creates a missing rule with port and IP scope, without application or interface filters' {
         (Get-Item1 (Invoke-Script $script:Cfg $false) 'Firewall:ctsRel-ctsTraffic-TCP').status | Should -Be 'Changed'
         Should -Invoke New-NetFirewallRule -Times 1 -Exactly -ParameterFilter {
-            $Program -eq 'C:\ctsReliability\tools\ctsTraffic.exe' -and ($LocalPort -join ',') -eq '4444' -and $Protocol -eq 'TCP' -and
-            @($InterfaceAlias).Count -eq 1 -and ($RemoteAddress -join ',') -eq '192.168.1.0/24,fd00:1::/64' -and $Group -eq 'ctsTraffic Reliability'
+            ($LocalPort -join ',') -eq '4444' -and $Protocol -eq 'TCP' -and
+            ($LocalAddress -join ',') -eq '192.168.1.1,fd00:1::1' -and
+            ($RemoteAddress -join ',') -eq '192.168.1.0/24,fd00:1::/64' -and $Group -eq 'ctsTraffic Reliability'
         }
+        $script:NewFirewallParameters.ContainsKey('Program') | Should -BeFalse
+        $script:NewFirewallParameters.ContainsKey('InterfaceAlias') | Should -BeFalse
     }
 
     It 'treats an existing rule as Compliant when Windows reports the IPv4 subnet in mask form' {
@@ -215,11 +234,22 @@ Describe 'Guest script: firewall rules (mocked)' {
 
     It 'replaces a rule whose scope drifted' {
         $script:Fw = [pscustomobject]@{ Enabled = 'True'; Group = 'ctsTraffic Reliability'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any' }
-        Mock Get-NetFirewallAddressFilter { [pscustomobject]@{ RemoteAddress = @('Any') } } -RemoveParameterType AssociatedNetFirewallRule
+        Mock Get-NetFirewallAddressFilter { [pscustomobject]@{ LocalAddress = $script:LocalFilter; RemoteAddress = @('Any') } } -RemoveParameterType AssociatedNetFirewallRule
         $r = Get-Item1 (Invoke-Script $script:Cfg $false) 'Firewall:ctsRel-ctsTraffic-TCP'
         Should -Invoke Remove-NetFirewallRule -Times 1 -Exactly
         Should -Invoke New-NetFirewallRule -Times 1 -Exactly
         $r.status | Should -Be 'Failed' -Because 'the mocked address filter still reports Any after the re-create'
+    }
+
+    It 'replaces a legacy application- or interface-scoped rule' {
+        $script:Fw = [pscustomobject]@{ Enabled = 'True'; Group = 'ctsTraffic Reliability'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any' }
+        $script:ProgramFilter = 'C:\ctsReliability\tools\ctsTraffic.exe'
+        $script:InterfaceFilter = 'NIC-AB'
+        (Get-Item1 (Invoke-Script $script:Cfg $false) 'Firewall:ctsRel-ctsTraffic-TCP').status | Should -Be 'Changed'
+        Should -Invoke Remove-NetFirewallRule -Times 1 -Exactly
+        Should -Invoke New-NetFirewallRule -Times 1 -Exactly
+        $script:NewFirewallParameters.ContainsKey('Program') | Should -BeFalse
+        $script:NewFirewallParameters.ContainsKey('InterfaceAlias') | Should -BeFalse
     }
 
     It 'disables enabled built-in WinRM rules' {

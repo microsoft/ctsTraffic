@@ -53,10 +53,11 @@ extensions.
   WinRM authentication, guest bootstrap, and management switch/addressing
   must be reviewed as one deliverable before any system changes; an
   unspecified management design blocks provisioning.
-- **Guest firewall:** keep Windows Firewall enabled and add the scoped
-  `ctsTraffic Reliability` rule group on test adapters (plus a WinRM rule on
-  the management adapter when used). The rules are retained with the lab and
-  verified at setup and cleanup.
+- **Guest firewall:** keep Windows Firewall enabled and add the
+  `ctsTraffic Reliability` rule group scoped only by protocol/ports and
+  local/remote IP addresses (plus a port/IP-scoped WinRM rule when used).
+  Do not scope by application, service, or interface. The rules are retained
+  with the lab and verified at setup and cleanup.
 - **Workload selection:** support an existing versioned configuration or an
   optional system-specific characterization workflow. Both routes produce a
   resolved workload configuration and validate resource limits before use.
@@ -141,6 +142,70 @@ collection into final run cleanup, persist worker events and other required
 artifacts, complete preflight, and exercise the full lifecycle with benign
 processes before considering real traffic. The current workers and helpers
 are building blocks, not a complete or authorized pilot runner.
+
+### Follow-up check — 2026-11-28
+
+The post-reboot read-only check found the dedicated `ctsRel-A` and `ctsRel-B`
+VMs and their management/test switches present, with both guests powered off
+and no active PowerShell sessions. The retained snapshot predates the reboot,
+so it is not current run authorization. The G1B scenario validator still
+reports unresolved measurement artifact paths/completeness rules, required
+snapshot fields, noise-floor interval, resource bounds, stop conditions,
+monitor-loss behavior, cleanup/recovery, and allowed operator actions.
+
+An internal coordinator now sequences the server before the client, requires
+recent listener evidence, enforces a server lifetime margin, and persists
+worker events. Unit tests cover readiness ordering, stale evidence, and
+insufficient server lifetime. This does not close preflight: WER cleanup is
+still not integrated into a full run, system-dump collection and run-artifact
+closeout remain outstanding, and no successful full benign end-to-end
+lifecycle rehearsal or ctsTraffic workload has been run.
+
+### Benign rehearsal attempt — 2026-11-29
+
+A bounded PowerShell ping/pong rehearsal exercised the coordinator on the
+dedicated guests without launching ctsTraffic. The server listener was observed
+on the test address and the client was started only afterward, but both child
+processes exited with code 1 and no ping/pong completed. The guest stdout and
+stderr files were empty. Inspection showed the existing TCP/4444 firewall rule
+is scoped to the ctsTraffic executable, not PowerShell; no firewall settings
+were changed.
+
+The attempt is recorded as **incomplete**, not a pass. Worker events, child
+receipts, hashes, guest output metadata, and before/after WER inventories were
+preserved in the host run evidence. Both WER inventories remained empty and
+unchanged; no system dumps, ctsTraffic processes, test listeners, or child
+processes remained afterward. The system-dump collector and complete
+host-side artifact transfer are still outstanding. Do not retry against these
+reserved directories. The firewall migration and follow-up verification are
+recorded below.
+
+The scenario validator still blocks ctsTraffic execution on unresolved
+scenario and safety requirements. This unsuccessful rehearsal does not satisfy
+the lifecycle-validation gate and does not authorize a traffic workload.
+
+### Port/IP firewall migration and benign verification — 2026-11-29
+
+Updated the firewall policy, guest desired configuration, and tests: rules are
+created using protocol/ports and local/remote IP addresses only. The guest
+configurator also detects and replaces legacy application-, service-, or
+interface-scoped rules. Both guests' four retained rules were updated and
+verified; the TCP/4444 rule now has exact local test IPs and the test subnets
+as remote addresses, with application, package, service, and interface
+filters unrestricted.
+
+A fresh bounded coordinator rehearsal then completed a cross-VM TCP ping/pong:
+the server received `ping`, replied `pong`, and both tracked child processes
+exited with code 0. The independent detail logs and hashes are preserved with
+the run evidence. The worker's stdout files were empty and the short client
+produced a `GuardianExited` startup observation before final exit evidence
+arrived, so this is a successful connectivity check, not a fully validated
+pilot runner. WER cleanup completed with no dumps or reboot; no test listener,
+child process, or ctsTraffic process remained. No ctsTraffic workload was run.
+
+The G1B validator and preflight gates remain open; system-dump collection,
+complete artifact transfer, and full lifecycle validation are still required.
+This benign result does not authorize ctsTraffic execution.
 
 ## Work plan
 
@@ -432,7 +497,7 @@ and the scenario's desired state.
 | SET-01 Device identity and OS | Host and guest IDs, VM IDs, OS edition/version/build/architecture, boot/reboot state, and clock offset | Snapshot and live host/guest inventory; identifiers, version strings, UTC timestamps, clock offset | Every expected participant is present, uniquely identified, healthy, and within the approved clock tolerance. |
 | SET-02 VM configuration | VM state, generation/config version, vCPU count, static/dynamic memory settings, firmware/Secure Boot, integration services, attached disks and recovery point | Hyper-V host configuration query/export compared with approved desired VM configuration | Every owned lab VM matches the approved scenario; missing or unexplained lab resources block execution. Inventory unrelated VMs for capacity but do not modify them. |
 | SET-03 vSwitch and port configuration | Switch ID/name/type, isolation mode, physical-adapter binding, management-OS sharing, extensions, switch ports, VLAN/QoS settings, and attached vNICs | Hyper-V switch/port configuration query/export; record each switch and attachment | Each test link maps to the planned isolated switch and expected endpoints. No test mutation can reach the management path. No unexpected attachment or setting is allowed on owned test switches; unrelated switches are not modified. |
-| SET-04 Guest vNIC, IP, and firewall configuration | vNIC ID/name/MAC, connected switch, link state, VLAN/QoS, guest interface index, address/prefix, routes, neighbors, DNS, gateways, network profile per adapter, firewall profile settings, and the effective `ctsTraffic Reliability` rules | Hyper-V vNIC inventory plus guest network and firewall configuration; values/counts and before/after comparison; ICMP and short ctsTraffic reachability check per test link | Every endpoint has the exact planned test configuration, no duplicate address or unintended route exists, firewall rules match the scenario's ports/adapters/subnets, every test link is reachable, and the separate management connection is reachable. |
+| SET-04 Guest vNIC, IP, and firewall configuration | vNIC ID/name/MAC, connected switch, link state, VLAN/QoS, guest interface index, address/prefix, routes, neighbors, DNS, gateways, network profile per adapter, firewall profile settings, and the effective `ctsTraffic Reliability` rules | Hyper-V vNIC inventory plus guest network and firewall configuration; values/counts and before/after comparison; ICMP and short ctsTraffic reachability check per test link | Every endpoint has the exact planned test configuration, no duplicate address or unintended route exists, firewall rules match the scenario's ports and local/remote IP addresses without application, service, or interface filters, every test link is reachable, and the separate management connection is reachable. |
 | SET-05 Capacity and recovery readiness | Assigned and available CPU/RAM/storage, recovery-point identity, free artifact space, and declared resource envelope | Host/guest inventory and live capacity counters; counts, bytes, percentages | Available capacity meets the calibrated minimum and remains within the approved envelope; recovery path and artifact space are available. |
 | SET-06 Tools, remote operations, verifier state | Declared control channel and session result, ctsTraffic/support-tool versions and hashes, debugger package cache check and installed version with `cdb.exe`/`ntsd.exe`/`appverif.exe` file versions, driver versions, verifier configuration, monitor/counter availability | Remote command result, version/hash records, cache metadata and MSI install log, verifier-state capture; status and exact identifiers | Every device is controllable and has the approved tool/configuration, including the same debugger package version on all guests of an architecture; both verifiers are disabled for G1B; all required monitors can collect data. |
 | SET-07 Baseline evidence readiness | Noise-floor snapshots, event-log position, network state, counter sample timestamps, and process-sampler readiness | Counter/snapshot outputs; bytes/counts and capture timestamps | The persistent servers are running, the noise-floor snapshots defined in [leak detection](leak-detection.md) exist for every applicable device with valid timestamps/units, and sampling begins before the warm-up iteration. |

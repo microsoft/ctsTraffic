@@ -8,6 +8,10 @@ come from [`lab.v1.json`](lab.v1.json) and are explained in
 Every script that changes the system **plans by default** and changes nothing
 until you add `-Apply`.
 
+Guest firewall rules created by provisioning are scoped only by protocol,
+ports, and local/remote IP addresses. Do not set application, package,
+service, or interface filters; the guest configurator detects legacy filters.
+
 | Script | Purpose | Needs elevation |
 | --- | --- | --- |
 | `Set-CtsLocalConfig.ps1 [-DebuggerSourceAmd64 <msi>] [-DebuggerSourceArm64 <msi>] [-Apply]` | Plan or write the internal debugger share paths to `C:\ctsReliability\lab.local.json`, outside the repository. Prompts for this host's architecture if no path is given | No |
@@ -165,6 +169,15 @@ failures unknown without stopping its peer. It retains received events in
 memory; the parent must persist them. It does not fully validate event contents,
 detect a stalled worker, prove continued listener readiness, or authorize a
 client launch.
+
+`Invoke-CtsPilotCoordinatedWorkers` is an internal orchestration building
+block. It starts the server worker first, starts the client only after a
+recent server-listener readiness event, checks that the server time cap leaves
+the client time cap plus startup allowance and a 30-second margin, and
+persists collected worker events to a new JSONL file. It does not validate the
+scenario or environment, perform preflight, collect WER/system dumps, produce
+a complete result bundle, or authorize a workload. Do not use it to start
+ctsTraffic until those gates are implemented and approved.
 
 The internal pilot command resolver produces the documented finite-pilot
 argument vectors and artifact paths without starting traffic. It does not

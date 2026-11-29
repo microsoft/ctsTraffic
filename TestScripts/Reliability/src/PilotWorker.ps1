@@ -88,7 +88,10 @@ function Start-CtsPilotEndpointWorker {
                             -HeartbeatTimeoutSeconds $options.HeartbeatTimeoutSeconds -PollMilliseconds $options.GuardianPollMilliseconds
                         $launch = Start-CtsPilotGuardian -GuestSession $guest -Directory $options.Directory -Role $options.Role `
                             -Token $options.Token -PowerShellPath $options.PowerShellPath -TimeoutSeconds $options.TimeoutSeconds
-                        [pscustomobject]@{ Event = 'Launched'; Role = $options.Role; Launch = $launch }
+                        [pscustomobject]@{
+                            Event = 'Launched'; Role = $options.Role
+                            ObservedUtc = [DateTime]::UtcNow.ToString('o'); Launch = $launch
+                        }
                         if ($options.Role -eq 'Server') {
                             $startup = Wait-CtsPilotServerReadiness -GuestSession $guest -Directory $options.Directory -Launch $launch `
                                 -Address $options.ServerAddress -Port $options.ServerPort -StartupTimeoutSeconds $options.StartupTimeoutSeconds `
@@ -98,19 +101,33 @@ function Start-CtsPilotEndpointWorker {
                             $startup = Wait-CtsPilotGuardianStartup -GuestSession $guest -Directory $options.Directory -Role Client -Launch $launch `
                                 -StartupTimeoutSeconds $options.StartupTimeoutSeconds -PollSeconds $options.PollSeconds -TimeoutSeconds $options.TimeoutSeconds
                         }
-                        [pscustomobject]@{ Event = 'Startup'; Role = $options.Role; Result = $startup }
+                        [pscustomobject]@{
+                            Event = 'Startup'; Role = $options.Role
+                            ObservedUtc = [DateTime]::UtcNow.ToString('o'); Result = $startup
+                        }
                         if ($startup.Outcome -eq 'Unknown') { throw "Startup monitoring is unknown: $($startup.Error)" }
                         $result = Invoke-CtsPilotEndpointMonitor -GuestSession $guest -Directory $options.Directory -Role $options.Role `
                             -Launch $launch -PollSeconds $options.PollSeconds -TimeoutSeconds $options.TimeoutSeconds
-                        [pscustomobject]@{ Event = 'Finished'; Role = $options.Role; Result = $result }
+                        [pscustomobject]@{
+                            Event = 'Finished'; Role = $options.Role
+                            ObservedUtc = [DateTime]::UtcNow.ToString('o'); Result = $result
+                        }
                     }
                     catch {
-                        [pscustomobject]@{ Event = 'Unknown'; Role = $options.Role; Error = $_.Exception.Message }
+                        [pscustomobject]@{
+                            Event = 'Unknown'; Role = $options.Role
+                            ObservedUtc = [DateTime]::UtcNow.ToString('o'); Error = $_.Exception.Message
+                        }
                     }
                 } $guest $options
             }
             finally { Remove-PSSession -Session $guest.Session -ErrorAction SilentlyContinue }
         }
-        catch { [pscustomobject]@{ Event = 'Unknown'; Role = $options.Role; Error = $_.Exception.Message } }
+        catch {
+            [pscustomobject]@{
+                Event = 'Unknown'; Role = $options.Role
+                ObservedUtc = [DateTime]::UtcNow.ToString('o'); Error = $_.Exception.Message
+            }
+        }
     } -ArgumentList @($modulePath, $Credential, $options)
 }

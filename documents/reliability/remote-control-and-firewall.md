@@ -190,26 +190,32 @@ be listed, verified, and removed together.
 
 | Rule | Direction | Scope | Purpose |
 | --- | --- | --- | --- |
-| ctsTraffic TCP | Inbound, allow | Program: staged `ctsTraffic.exe` path; protocol TCP; local ports from the scenario; interface: test adapters only; remote addresses: test subnets | Server listeners |
-| ctsTraffic UDP (deferred) | Inbound, allow | As for TCP, with protocol UDP | Added with UDP scenarios |
-| ICMPv4 echo | Inbound, allow | Echo request; test adapters; test subnets | Reachability checks |
-| ICMPv6 echo | Inbound, allow | Echo request; test adapters; test subnets | Reachability checks |
-| WinRM | Inbound, allow | TCP 5985 or 5986; management adapter only; management subnet | Only when the WinRM channel is used |
+| ctsTraffic TCP | Inbound, allow | Protocol TCP; local ports from the scenario; local test IP addresses; remote test IP subnets | Server listeners |
+| ctsTraffic UDP (deferred) | Inbound, allow | Protocol UDP; scenario ports; local test IP addresses; remote test IP subnets | Added with UDP scenarios |
+| ICMPv4 echo | Inbound, allow | Echo request; local and remote test IPv4 addresses/subnets | Reachability checks |
+| ICMPv6 echo | Inbound, allow | Echo request; local and remote test IPv6 addresses/subnets | Reachability checks |
+| WinRM | Inbound, allow | TCP 5985 or 5986; local management IP addresses; remote management subnet | Only when the WinRM channel is used |
 
 Outbound traffic is allowed by the default policy and needs no rule. IPv6
 Neighbor Discovery is covered by the built-in Core Networking rules; verify
 those rules are enabled rather than adding new ones.
+
+Firewall rule scope is limited to protocol/port and local/remote IP addresses.
+Do not scope rules by executable, package, service, or interface. Direction,
+action, profile, and rule-group identity still describe the rule itself; they
+must not be used as substitutes for the port/IP scope.
 
 ### Setup
 
 1. Read and record each guest's firewall state before any change: profile
    settings per profile, network profile per adapter, and existing rules in
    the `ctsTraffic Reliability` group.
-2. Create or update the rules above from the scenario's ports, adapters, and
-   subnets. Record each change as a setup mutation.
-3. Verify the effective rules: rule enabled, profile, program, port, interface,
-   and address filters. Then verify reachability on every test link with ICMP
-   and a short ctsTraffic connection before the run.
+2. Create or update the rules above from the scenario's ports and local/remote
+   IP addresses. Record each change as a setup mutation.
+3. Verify the effective rules: enabled state, profile, protocol, ports,
+   local/remote addresses, and that application, service, and interface
+   filters are unrestricted. Then verify reachability on every test link with
+   ICMP and a short ctsTraffic connection before the run.
 
 ### Cleanup
 
@@ -221,5 +227,6 @@ needs different rules; record that removal as a mutation.
 ### Diagnostics
 
 If a reachability check fails, check the adapter's network profile and the
-effective rule filters first. Firewall drop logging may be enabled temporarily
-for diagnosis. Record it as a mutation, and turn it off before measured runs.
+effective port/IP rule filters first. Firewall drop logging may be enabled
+temporarily for diagnosis. Record it as a mutation, and turn it off before
+measured runs.

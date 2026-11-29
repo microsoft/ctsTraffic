@@ -60,7 +60,7 @@ on an overlap. The Private test switches are not visible to the host.
 | Memory | 8 GiB, **static** (dynamic memory disabled so memory and pool measurements are not perturbed) |
 | Checkpoints | Automatic checkpoints disabled. One clean checkpoint after provisioning and setup verification; revert is manual only, never automatic |
 | Crash capture | Per [crash capture and triage](crash-capture-and-triage.md) |
-| Guest settings | Applied and verified by provisioning: static adapter addresses by MAC, the `ctsTraffic Reliability` firewall rules, complete dumps with a page file of memory + 1 GiB, WER local dumps, High performance power plan with hibernation off, Windows Update disabled by policy, and Defender real-time protection off. Tamper Protection can block the Defender change; provisioning then records a finding instead of failing. |
+| Guest settings | Applied and verified by provisioning: static adapter addresses by MAC, `ctsTraffic Reliability` firewall rules scoped only by protocol/ports and local/remote IP addresses (no application, service, or interface filters), complete dumps with a page file of memory + 1 GiB, WER local dumps, High performance power plan with hibernation off, Windows Update disabled by policy, and Defender real-time protection off. Tamper Protection can block the Defender change; provisioning then records a finding instead of failing. |
 
 Provisioning usage is in the
 [`TestScripts/Reliability` README](../../TestScripts/Reliability/README.md);

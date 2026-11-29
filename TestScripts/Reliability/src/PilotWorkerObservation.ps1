@@ -11,7 +11,7 @@ function New-CtsPilotWorkerObservation {
     if ($Token -cnotmatch '^[0-9a-f]{32}$') { throw 'Invalid worker observation token.' }
     [pscustomobject]@{
         Job = $Job; Role = $Role; Directory = $Directory; Token = $Token
-        State = 'Starting'; Launch = $null; Startup = $null; Result = $null
+        State = 'Starting'; Launch = $null; Startup = $null; StartupObservedUtc = $null; Result = $null
         Error = $null; Events = [Collections.Generic.List[object]]::new()
     }
 }
@@ -56,6 +56,7 @@ function Add-CtsPilotWorkerObservationEvent {
                 return
             }
             $Observation.Startup = $startup
+            $Observation.StartupObservedUtc = Get-CtsProp $Event 'ObservedUtc'
             if ($outcome -ceq 'Unknown') {
                 $Observation.State = 'Unknown'; $Observation.Error = 'Worker startup monitoring is unknown.'
             }

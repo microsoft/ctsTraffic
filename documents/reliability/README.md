@@ -18,7 +18,8 @@ Current scope, in brief (each item is defined in the linked document):
   IPv6-only runs, ctsTraffic verification mode per goal; see
   [goals and scenarios](goals-and-scenarios.md).
 - **Control and firewall:** PowerShell Direct and WinRM are both evaluated;
-  guest firewalls stay enabled with a scoped rule group; see
+  guest firewalls stay enabled with rules scoped only by protocol/port and
+  local/remote IP addresses; see
   [remote control and firewall](remote-control-and-firewall.md).
 - **Out of initial scope:** custom drivers and bare-metal runs.
 
