@@ -47,4 +47,49 @@ Describe 'finite pilot process specifications' {
             Test-Path -LiteralPath $Run | Should -BeFalse
         }
     }
+
+    It 'checks the separate pilot commands without requiring acceptance thresholds or authorizing execution' {
+        InModuleScope CtsReliability {
+            $options = @{
+                Executable = 'C:\ctsReliability\tools\ctsTraffic.exe'
+                ExpectedSha256 = 'a' * 64
+                ServerAddress = '192.168.1.1'
+                ServerRunDirectory = 'C:\ctsReliability\runs\pilot-test'
+                ClientRunDirectory = 'C:\ctsReliability\runs\pilot-test'
+            }
+            $server = New-CtsPilotProcessSpec -Role Server -Executable $options.Executable `
+                -RunDirectory $options.ServerRunDirectory -ServerAddress $options.ServerAddress
+            $client = New-CtsPilotProcessSpec -Role Client -Executable $options.Executable `
+                -RunDirectory $options.ClientRunDirectory -ServerAddress $options.ServerAddress
+            $blockers = @(Test-CtsPilotCommandPlan -Server $server -Client $client @options)
+            $blockers | Should -Be @('Pilot execution validation is incomplete; execution is not supported')
+            Test-Path -LiteralPath $options.ServerRunDirectory | Should -BeFalse
+        }
+    }
+
+    It 'rejects changed time limits, additional options, and redirected artifact paths' {
+        InModuleScope CtsReliability {
+            $options = @{
+                Executable = 'C:\ctsReliability\tools\ctsTraffic.exe'
+                ExpectedSha256 = 'a' * 64
+                ServerAddress = '192.168.1.1'
+                ServerRunDirectory = 'C:\ctsReliability\runs\pilot-test'
+                ClientRunDirectory = 'C:\ctsReliability\runs\pilot-test'
+            }
+            $server = New-CtsPilotProcessSpec -Role Server -Executable $options.Executable `
+                -RunDirectory $options.ServerRunDirectory -ServerAddress $options.ServerAddress
+            $client = New-CtsPilotProcessSpec -Role Client -Executable $options.Executable `
+                -RunDirectory $options.ClientRunDirectory -ServerAddress $options.ServerAddress
+            $server.Arguments[3] = '-TimeLimit:999999'
+            $client.Arguments += '-Verify:connection'
+            $client.StdoutPath = 'C:\other\output.txt'
+            $blockers = @(Test-CtsPilotCommandPlan -Server $server -Client $client @options)
+            $blockers | Should -Contain 'Server arguments do not match the selected pilot template'
+            $blockers | Should -Contain 'Client arguments do not match the selected pilot template'
+            $blockers | Should -Contain 'Client StdoutPath does not match the selected pilot template'
+            $blockers | Should -Contain 'Pilot execution validation is incomplete; execution is not supported'
+            $options.ExpectedSha256 = 'invalid'
+            { Test-CtsPilotCommandPlan -Server $server -Client $client @options } | Should -Throw '*SHA-256*'
+        }
+    }
 }

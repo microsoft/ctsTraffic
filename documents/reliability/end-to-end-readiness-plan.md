@@ -469,6 +469,34 @@ campaign baseline. No ignore policy was changed. Full preflight, scenario
 approval and a benign full-lifecycle rehearsal remain outstanding; no
 ctsTraffic workload was run.
 
+### Characterization pilot preparation — 2026-11-29
+
+Added a preliminary command-plan check for the separate finite pilot. It
+compares both endpoint specifications, argument vectors, and artifact paths
+with the selected pilot templates without requiring acceptance thresholds.
+It checks executable path and hash syntax only, and always reports execution
+unsupported: it does not validate the environment or approve the binary.
+The existing G1B validator and preflight gate remain unchanged.
+
+The coordinator now accepts the same guest-local run path on different VMs,
+matching the run-layout reservation scheme, while requiring distinct VM names
+and process tokens. This compatibility was tested with mocked workers; it
+does not constitute a full lifecycle rehearsal.
+
+The repository pool-tag reader was exercised separately on the host and both
+guests, producing validated CSV row counts of 3,713, 2,140, and 2,137
+respectively. The files, sizes, and hashes are retained under
+`C:\ctsReliability\runs\pool-capability-20261129T214030Z`. These captures
+demonstrate point-in-time capability, not independent proof of measurement
+accuracy or future availability.
+
+A complete pilot-specific validation and runner, integrated preflight, and
+benign full-lifecycle rehearsal remain outstanding. In particular, the
+runner must implement the selected endpoint-crash stop condition rather than
+assuming every nonzero exit is a crash or silently relying on the existing
+peer-continues behavior. The final commands and executable hash still require
+operator approval. No ctsTraffic workload was run.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

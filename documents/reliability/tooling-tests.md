@@ -208,6 +208,14 @@ fresh snapshots retained two successful observations for each live check
 and no non-scenario blockers; the 10 scenario findings still blocked it.
 Neither exercise authorizes a workload.
 
+Focused pilot command and lifecycle compatibility run `20261129T214107Z`
+passed 59 tests in each edition: 5 `PilotCommand`, 6 `PilotCoordinator`,
+6 `PilotRunLayout`, 10 `PilotRunCloseout`, 13 `Scenario`, and 19
+`PilotPreflight`. The new command check remains fail-closed, and the
+coordinator/layout checks use mocked workers. Separately, read-only host and
+guest pool-tag captures produced nonempty CSVs with matching row counts; they
+were not part of a workload or an end-to-end runner rehearsal.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

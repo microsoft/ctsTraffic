@@ -15,6 +15,7 @@ function New-CtsPilotProcessSpec {
             throw 'Pilot paths must be absolute local paths without whitespace, quotes, wildcards, or dot segments.'
         }
     }
+
     $address = $null
     if (-not [System.Net.IPAddress]::TryParse($ServerAddress, [ref]$address) -or
         $address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork -or
@@ -44,5 +45,54 @@ function New-CtsPilotProcessSpec {
         ConnectionPath = $connection
         ErrorPath = $errorLog
         StatusPath = $status
+    }
+}
+
+function Test-CtsPilotCommandPlan {
+    <#
+    .SYNOPSIS
+    Checks finite characterization-pilot commands against the selected templates.
+    .DESCRIPTION
+    Checks command and artifact paths only. The hash is syntax-checked, not read or approved.
+    This preliminary check always blocks execution; it does not replace preflight,
+    monitoring, lifecycle rehearsal, or operator approval.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Server,
+        [Parameter(Mandatory)]$Client,
+        [Parameter(Mandatory)][string]$Executable,
+        [Parameter(Mandatory)][string]$ExpectedSha256,
+        [Parameter(Mandatory)][string]$ServerAddress,
+        [Parameter(Mandatory)][string]$ServerRunDirectory,
+        [Parameter(Mandatory)][string]$ClientRunDirectory
+    )
+
+    'Pilot execution validation is incomplete; execution is not supported'
+    Assert-CtsPilotBinaryIdentity -Path $Executable -ExpectedSha256 $ExpectedSha256
+    foreach ($entry in @(
+            @{ Role = 'Server'; Actual = $Server; Directory = $ServerRunDirectory }
+            @{ Role = 'Client'; Actual = $Client; Directory = $ClientRunDirectory }
+        )) {
+        $expected = New-CtsPilotProcessSpec -Role $entry.Role -Executable $Executable `
+            -RunDirectory $entry.Directory -ServerAddress $ServerAddress
+        foreach ($name in 'Role', 'FilePath', 'StdoutPath', 'StderrPath', 'ConnectionPath', 'ErrorPath', 'StatusPath') {
+            $actual = Get-CtsProp $entry.Actual $name
+            if ($actual -isnot [string] -or $actual -cne (Get-CtsProp $expected $name)) {
+                "$($entry.Role) $name does not match the selected pilot template"
+            }
+        }
+        $actualArgs = @(Get-CtsProp $entry.Actual 'Arguments')
+        $expectedArgs = @($expected.Arguments)
+        $matches = $actualArgs.Count -eq $expectedArgs.Count
+        if ($matches) {
+            for ($i = 0; $i -lt $expectedArgs.Count; $i++) {
+                if ($actualArgs[$i] -isnot [string] -or $actualArgs[$i] -cne $expectedArgs[$i]) {
+                    $matches = $false
+                    break
+                }
+            }
+        }
+        if (-not $matches) { "$($entry.Role) arguments do not match the selected pilot template" }
     }
 }

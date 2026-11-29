@@ -61,14 +61,17 @@ function Invoke-CtsPilotCoordinatedWorkers {
             if (-not $worker.Contains($name)) { throw "Pilot worker is missing '$name'." }
         }
     }
-    $serverDirectory = [IO.Path]::GetFullPath($ServerWorker.Directory).TrimEnd('\')
-    $clientDirectory = [IO.Path]::GetFullPath($ClientWorker.Directory).TrimEnd('\')
+    foreach ($worker in @($ServerWorker, $ClientWorker)) {
+        Assert-CtsPilotGuardianDirectory -Directory $worker.Directory
+        if ($worker.VMName -isnot [string] -or [string]::IsNullOrWhiteSpace($worker.VMName)) {
+            throw 'Pilot workers require nonempty VM names.'
+        }
+    }
     if ($ServerWorker.Token -cnotmatch '^[0-9a-f]{32}$' -or
         $ClientWorker.Token -cnotmatch '^[0-9a-f]{32}$' -or
         $ServerWorker.Token -ceq $ClientWorker.Token -or
-        $ServerWorker.VMName -ieq $ClientWorker.VMName -or
-        $serverDirectory -ieq $clientDirectory) {
-        throw 'Pilot workers must have distinct tokens, VMs, and guest run directories.'
+        $ServerWorker.VMName -ieq $ClientWorker.VMName) {
+        throw 'Pilot workers must have distinct tokens and VMs.'
     }
     if ($ServerWorker.StartupTimeoutSeconds -isnot [int] -or $ServerWorker.StartupTimeoutSeconds -lt 1) {
         throw 'Server startup timeout must be a positive number of seconds.'

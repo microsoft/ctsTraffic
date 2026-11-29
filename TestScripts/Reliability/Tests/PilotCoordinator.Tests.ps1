@@ -218,7 +218,7 @@ Describe 'coordinated pilot workers' {
         Test-Path -LiteralPath $path | Should -BeFalse
     }
 
-    It 'rejects guest run directories that resolve to the same path' {
+    It 'accepts the same guest-local run path on distinct VMs' {
         $server = New-TestWorker 'ctsRel-A' 'C:\runs\shared' ('a' * 32) Server
         $client = New-TestWorker 'ctsRel-B' 'C:\runs\shared\' ('b' * 32) Client
         $client.Arguments = @('-TimeLimit:300000')
@@ -226,12 +226,32 @@ Describe 'coordinated pilot workers' {
 
         InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
             param($Server, $Client, $Path)
-            {
-                Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
-                    -EventLogPath $Path -PollSeconds 1
-            } | Should -Throw '*distinct tokens, VMs, and guest run directories*'
+            $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
+                -EventLogPath $Path -PollSeconds 1
+            $result.Outcome | Should -Be 'Completed'
         }
 
+        @($script:WorkerStarts) | Should -Be @('Server', 'Client')
+        Test-Path -LiteralPath $path | Should -BeTrue
+    }
+
+    It 'rejects identical VMs or tokens before either worker starts' {
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\shared' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-A' 'C:\runs\shared' ('b' * 32) Client
+        $path = Join-Path $TestDrive 'same-vm.jsonl'
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
+            param($Server, $Client, $Path)
+            { Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client -EventLogPath $Path -PollSeconds 1 } |
+                Should -Throw '*distinct tokens and VMs*'
+            $Client.VMName = 'ctsRel-B'
+            $Client.Token = $Server.Token
+            { Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client -EventLogPath $Path -PollSeconds 1 } |
+                Should -Throw '*distinct tokens and VMs*'
+            $Client.Token = 'b' * 32
+            $Client.VMName = ' '
+            { Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client -EventLogPath $Path -PollSeconds 1 } |
+                Should -Throw '*nonempty VM names*'
+        }
         @($script:WorkerStarts).Count | Should -Be 0
         Test-Path -LiteralPath $path | Should -BeFalse
     }
