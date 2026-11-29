@@ -113,7 +113,9 @@ The preliminary scenario validator still blocks execution.
   `C:\ctsReliability\runs\pilot-<run-id>` on the host and guests. WER writes
   to the shared guest dump folder; cleanup must preserve originals, identify
   pre-existing or ambiguous candidates, collect verified copies, and report
-  missing or incomplete evidence. System-dump collection remains outstanding.
+  missing or incomplete evidence. Configured system-dump candidate collection
+  is now implemented as an isolated helper but is not integrated into run
+  closeout or verified against a real dump.
 - Guardians may terminate a running ctsTraffic process **only for loss of
   required monitoring**. Connection failures, a nonzero peer exit, and
   resource-threshold breaches are evidence, not reasons to terminate it.
@@ -203,9 +205,26 @@ arrived, so this is a successful connectivity check, not a fully validated
 pilot runner. WER cleanup completed with no dumps or reboot; no test listener,
 child process, or ctsTraffic process remained. No ctsTraffic workload was run.
 
-The G1B validator and preflight gates remain open; system-dump collection,
-complete artifact transfer, and full lifecycle validation are still required.
-This benign result does not authorize ctsTraffic execution.
+The G1B validator and preflight gates remain open. System-dump candidate
+collection is implemented below but has not been integrated into run closeout
+or exercised against a real guest dump. Complete artifact transfer and full
+lifecycle validation are still required. This benign result does not authorize
+ctsTraffic execution.
+
+### System-dump collection helper — 2026-11-29
+
+Added internal helpers to inventory caller-supplied configured dump paths,
+compare pre/post metadata, and collect new or changed candidates through
+exclusive guest copies and hash/size-verified host transfers. Missing paths,
+removed files, and guest reboots remain explicit evidence; originals are
+preserved and unknown copies are not retried. Ten focused tests pass under
+PowerShell 7 and Windows PowerShell 5.1.
+
+This is not a full closeout path: validated crash-dump configuration is still
+caller-supplied, candidate attribution and dump-write completion are not
+proven, no actual dump was collected, worker and ctsTraffic artifacts are not
+all transferred, and no manifest or final result bundle is produced. Do not
+run ctsTraffic; complete artifact closeout and preflight remain gated.
 
 ## Work plan
 

@@ -201,8 +201,19 @@ hash verification, without deleting the original. A separate helper transfers
 that copy into a newly reserved host run subdirectory and verifies its hash and
 size. These helpers do not prove attribution, WER completion, directory ACLs,
 or protection against later modification. Failed transfers may leave partial
-files and must not be blindly retried in the same directory. System-dump
-collection is not implemented. Remote calls lack hard deadlines.
+files and must not be blindly retried in the same directory.
+
+Internal system-dump helpers inventory caller-supplied configured dump paths
+before and after a run, retaining missing paths, metadata changes, and guest
+reboots as evidence. New or changed files are candidates, not proof of
+attribution or completed writes. A candidate is copied exclusively into the
+guest run directory, hashed there, transferred to a new host subdirectory, and
+verified again. Originals are not deleted. The caller must supply paths
+validated against the guest crash-dump configuration and ensure the workload
+and dump writes have ended; these helpers do not prove either condition,
+collect dumps from unconfigured locations, or complete the run artifact
+bundle. Failed transfers may leave partial files and must not be retried in the
+same directory. Remote calls lack hard deadlines.
 
 An internal endpoint WER cleanup helper takes a pre-run inventory, inventories
 again after the workload, and attempts one verified guest copy and host transfer

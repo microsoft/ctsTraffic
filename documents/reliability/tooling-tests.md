@@ -110,14 +110,21 @@ All files are in `TestScripts\Reliability\Tests\`.
 | `Provision.Tests.ps1` | `src\Provision.ps1` | The pure plan's Create, Keep, Drift and Collision decisions and their blocking rules. The ownership journal: lab-ID check, replacement and atomic write. Hyper-V state capture. Apply orchestration with mocked Hyper-V: refuses when blocked or not elevated, creates only planned items, journals each one, and stops at the first failure while keeping evidence. |
 | `EntryScripts.Tests.ps1` | Every `TestScripts\Reliability\*.ps1` | Coverage checks: every source file and entry script has a test, and every entry script parses and has help. Each entry script loads the lab definition, plans by default, and passes exactly the intended arguments. Credential checks: user-name match, empty password, `-WhatIf`, and the password is never echoed. The snapshot comparison validates both snapshots before comparing. The golden image build defaults to the cached ISO and explains how to get one when none is cached. The local config script prompts for this host's architecture only when no path is given. |
 | `PilotCoordinator.Tests.ps1` | `src\PilotCoordinator.ps1` | The client starts only after recent server-listener evidence; stale or missing readiness prevents launch. The coordinator enforces enough server time for the client plus startup allowance and a safety margin, rejects aliased guest output directories, and persists ordered worker events to a new JSONL file. |
+| `PilotSystemDump.Tests.ps1` | `src\PilotSystemDump.ps1` | Configured dump-path comparisons identify new/changed candidates, retain removed files and reboot state as incomplete evidence, and reject changed paths or malformed inventories. Cleanup attempts one exclusive guest copy and verified host transfer per candidate, retains unknown outcomes without retry, and refuses mismatched guests or source/destination paths. Host transfers verify length and SHA-256. |
 | `Prototypes.Tests.ps1` | `TestScripts\ctsTraffic_reliability_*.ps1` | The device profile and scenario template scripts fill every token, refuse to overwrite a file, refuse a missing directory or a bad VHDX path, and fail when no processor inventory is returned. |
 | `Invoke-CtsReliabilityTests.ps1` | — | The runner. It is not itself under test; its output is checked by reading `summary.md` after each run. |
 
 ## Recorded results
 
-Latest full suite run: `20261129T054652Z`, on the ARM64 lab host. This run
-started before the coordinator source and tests were added, so the new
-coordinator coverage is recorded separately below.
+Latest full suite run: `20261129T075827Z`, on the ARM64 lab host. It includes
+the system-dump inventory and transfer tests.
+
+| Edition | PowerShell | Pester | Passed | Failed | Skipped | NotRun |
+| --- | --- | --- | --- | --- | --- | --- |
+| pwsh | 7.7.0 | 6.2.0 | 450 | 0 | 1 | 2 |
+| powershell | 5.1.29715.1000 | 5.7.1 | 450 | 0 | 1 | 2 |
+
+Previous full suite before system-dump coverage, run `20261129T054652Z`:
 
 | Edition | PowerShell | Pester | Passed | Failed | Skipped | NotRun |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -132,6 +139,11 @@ the two `NotRun` cases require the debugger share.
 Focused firewall-policy follow-up on 2026-11-29: `GuestConfig.Tests.ps1`
 passed all 30 tests under PowerShell 7.7.0 / Pester 6.2.0 and Windows
 PowerShell 5.1.29715.1000 / Pester 5.7.1.
+
+Focused system-dump follow-up on 2026-11-29: `PilotSystemDump.Tests.ps1`
+passed all 10 tests under PowerShell 7.7.0 / Pester 6.2.0 and Windows
+PowerShell 5.1.29715.1000 / Pester 5.7.1. These are mocked inventory and
+transfer checks; no guest dump was collected.
 
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
