@@ -109,27 +109,27 @@ function Test-CtsPilotPreflight {
                 elseif ((Get-CtsProp $matchingVms[0] 'state') -cne 'Running') {
                     $blockers.Add("Target VM '$target' must be running")
                 }
-                if ([string]::IsNullOrWhiteSpace($ExecutablePath) -or [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
-                    $blockers.Add('Approved executable path and SHA-256 are required')
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($ExecutablePath) -or [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+            $blockers.Add('Approved executable path and SHA-256 are required')
+        }
+        else {
+            foreach ($target in $TargetAllowlist) {
+                $guestDevices = @((Get-CtsProp $current 'devices') | Where-Object {
+                        (Get-CtsProp $_ 'role') -eq 'guest' -and (Get-CtsProp $_ 'vmName') -ieq $target
+                    })
+                if ($guestDevices.Count -ne 1) {
+                    $blockers.Add("Current snapshot must contain exactly one guest device for '$target'")
+                    continue
                 }
-                else {
-                    foreach ($target in $TargetAllowlist) {
-                        $guestDevices = @((Get-CtsProp $current 'devices') | Where-Object {
-                                (Get-CtsProp $_ 'role') -eq 'guest' -and (Get-CtsProp $_ 'vmName') -ieq $target
-                            })
-                        if ($guestDevices.Count -ne 1) {
-                            $blockers.Add("Current snapshot must contain exactly one guest device for '$target'")
-                            continue
-                        }
-                        try {
-                            foreach ($errorMessage in @(Test-CtsPilotBinarySnapshot -Device $guestDevices[0] -Path $ExecutablePath -ExpectedSha256 $ExpectedSha256)) {
-                                $blockers.Add("Target '$target' executable: $errorMessage")
-                            }
-                        }
-                        catch {
-                            $blockers.Add("Target '$target' executable: $($_.Exception.Message)")
-                        }
+                try {
+                    foreach ($errorMessage in @(Test-CtsPilotBinarySnapshot -Device $guestDevices[0] -Path $ExecutablePath -ExpectedSha256 $ExpectedSha256)) {
+                        $blockers.Add("Target '$target' executable: $errorMessage")
                     }
+                }
+                catch {
+                    $blockers.Add("Target '$target' executable: $($_.Exception.Message)")
                 }
             }
         }

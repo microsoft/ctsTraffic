@@ -283,6 +283,21 @@ These are checks of supplied snapshot evidence, not live executable checks:
 the files could change after capture. Fresh inventory, live revalidation and
 all other preflight and lifecycle gates remain required.
 
+### Live guest binary probe — 2026-11-29
+
+Added `Get-CtsPilotLiveBinary`, which reads and hashes an executable through
+an existing PowerShell Direct session and checks the guest computer name,
+path, size, and approved hash. The read holds the file open without write or
+delete sharing while hashing; the file can change after the probe. It does
+not start the executable or authorize a workload. The snapshot preflight's
+binary checks were also moved out of the VM-state loop to avoid repeated
+checks and lost VM-state findings.
+
+The probe is not yet integrated into full preflight and has not been exercised
+against live guests. Remote submission and cleanup are not guaranteed to
+finish within its wait timeout. Fresh inventory, other environment checks,
+operator approval and a benign full-lifecycle rehearsal remain required.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

@@ -1,8 +1,7 @@
-# Checks one captured binary record; it does not authorize or start a workload.
+# Checks captured and live binary evidence; neither check authorizes a workload.
 
-function Test-CtsPilotBinarySnapshot {
+function Assert-CtsPilotBinaryIdentity {
     param(
-        [Parameter(Mandatory)]$Device,
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][string]$ExpectedSha256
     )
@@ -13,6 +12,15 @@ function Test-CtsPilotBinarySnapshot {
         throw 'Pilot executable must be an absolute local executable path without whitespace or dot segments.'
     }
     if ($ExpectedSha256 -notmatch '^[0-9a-fA-F]{64}$') { throw 'Expected SHA-256 must contain 64 hexadecimal characters.' }
+}
+
+function Test-CtsPilotBinarySnapshot {
+    param(
+        [Parameter(Mandatory)]$Device,
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$ExpectedSha256
+    )
+    Assert-CtsPilotBinaryIdentity -Path $Path -ExpectedSha256 $ExpectedSha256
     $inventory = Get-CtsProp $Device 'inventory'
     $sections = Get-CtsProp $inventory 'sections'
     $tools = Get-CtsProp $sections 'tools'
@@ -36,5 +44,86 @@ function Test-CtsPilotBinarySnapshot {
     }
     elseif ($hash -ine $ExpectedSha256) {
         'Executable SHA-256 does not match'
+    }
+}
+
+$script:CtsPilotLiveBinaryScript = {
+    param([string]$Path)
+    $ErrorActionPreference = 'Stop'
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $length = $stream.Length
+        $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256 -ErrorAction Stop).Hash
+        [pscustomobject]@{
+            ComputerName = $env:COMPUTERNAME
+            Path = $Path
+            Bytes = $length
+            Sha256 = $hash
+        }
+    }
+    finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-CtsPilotLiveBinary {
+    <#
+    .SYNOPSIS
+    Verifies a guest's live executable identity without starting it.
+    .DESCRIPTION
+    Reads the file over an existing PowerShell Direct session and checks the guest
+    computer name and caller-approved hash. This observation does not authorize a run.
+    The wait timeout does not bound remote submission or job cleanup.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$GuestSession,
+        [Parameter(Mandatory)][string]$ExpectedComputerName,
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$ExpectedSha256,
+        [Parameter(Mandatory)][ValidateRange(1, 2147483647)][int]$TimeoutSeconds
+    )
+    Assert-CtsPilotBinaryIdentity -Path $Path -ExpectedSha256 $ExpectedSha256
+    $target = Get-CtsProp $GuestSession 'Target'
+    $vmName = Get-CtsProp $GuestSession 'VMName'
+    $session = Get-CtsProp $GuestSession 'Session'
+    if ((Get-CtsProp $GuestSession 'Channel') -cne 'Direct' -or
+        $target -isnot [string] -or [string]::IsNullOrWhiteSpace($target) -or
+        $vmName -isnot [string] -or $target -ine $vmName -or $null -eq $session -or
+        [string]::IsNullOrWhiteSpace($ExpectedComputerName)) {
+        throw 'A named PowerShell Direct guest session and expected computer name are required.'
+    }
+
+    $started = [DateTime]::UtcNow
+    $job = $null
+    try {
+        $job = Invoke-Command -Session $session -ScriptBlock $script:CtsPilotLiveBinaryScript -ArgumentList $Path -AsJob -ErrorAction Stop
+        if ($null -eq (Wait-Job -Job $job -Timeout $TimeoutSeconds -ErrorAction Stop)) {
+            throw "Guest executable probe timed out after $TimeoutSeconds seconds."
+        }
+        if ($job.State -ne 'Completed') { throw "Guest executable probe ended in state '$($job.State)'." }
+        $samples = @(Receive-Job -Job $job -ErrorAction Stop)
+        if ($samples.Count -ne 1) { throw 'Guest executable probe did not return exactly one sample.' }
+        $sample = $samples[0]
+        $bytes = Get-CtsProp $sample 'Bytes'
+        if ((Get-CtsProp $sample 'ComputerName') -ine $ExpectedComputerName -or
+            (Get-CtsProp $sample 'Path') -ine $Path -or
+            ($bytes -isnot [int] -and $bytes -isnot [long]) -or $bytes -le 0 -or
+            (Get-CtsProp $sample 'Sha256') -ine $ExpectedSha256) {
+            throw 'Guest executable identity, size, path, or SHA-256 does not match the approved values.'
+        }
+        [pscustomobject]@{
+            VMName = $vmName
+            ComputerName = Get-CtsProp $sample 'ComputerName'
+            Path = $Path
+            Bytes = $bytes
+            Sha256 = Get-CtsProp $sample 'Sha256'
+            StartUtc = $started.ToString('o')
+            EndUtc = [DateTime]::UtcNow.ToString('o')
+            WorkloadAuthorized = $false
+        }
+    }
+    finally {
+        if ($null -ne $job) { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
     }
 }

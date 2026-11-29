@@ -106,6 +106,7 @@ Describe 'Test-CtsPilotPreflight' {
         }
         $result = Invoke-Preflight $script:Reference $script:Current
         $result.Blockers | Should -Contain "Target VM 'ctsRel-A' must be running"
+        $result.Blockers | Should -Not -Contain "Target VM 'ctsRel-B' must be running"
     }
 
     It 'blocks a mismatched reference ID and reports configuration drift' {
@@ -146,6 +147,7 @@ Describe 'Test-CtsPilotPreflight' {
         }
         $result = Invoke-Preflight $script:Reference $script:Current
         $result.Blockers | Should -Contain "Target 'ctsRel-B' executable: Executable SHA-256 does not match"
+        @($result.Blockers | Where-Object { $_ -eq "Target 'ctsRel-B' executable: Executable SHA-256 does not match" }).Count | Should -Be 1
     }
 
     It 'blocks omitted executable identity' {

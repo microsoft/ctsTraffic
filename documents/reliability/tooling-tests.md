@@ -167,6 +167,11 @@ in each edition: 36 `Snapshot`, 9 `PilotPreflight`, 4 `PilotBinary`, and
 30 `EntryScripts`. The snapshot suite includes a live host-only capture;
 the executable preflight checks use synthetic guest snapshots.
 
+Focused live-binary-probe run `20261129T203535Z` passed 48 tests in each
+edition: 9 `PilotBinary`, 9 `PilotPreflight`, and 30 `EntryScripts`. Remote
+sessions were mocked; a local fixture verified the file-reading and hashing
+script. No live guest probe or traffic workload was run.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 
