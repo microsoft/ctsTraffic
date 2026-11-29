@@ -611,6 +611,25 @@ benign two-VM lifecycle rehearsal remain necessary. The existing execution
 gates remain blocked; the exact commands and independently verified binary
 hash still need explicit approval. No ctsTraffic workload was run.
 
+### Combined capture baselines — 2026-11-29
+
+The read-only capture-baseline step now gathers WER and system-dump inventories
+for both endpoints and checks each against the expected guest and boot used by
+crash observation. It preserves partial evidence when a query fails and does
+not authorize a workload. A mocked lifecycle test passes those baselines into
+worker coordination and closeout; this is not yet a production runner.
+
+On both guests, a read-only configuration query reported complete system dumps
+to `C:\Windows\MEMORY.DMP` and full WER dumps to
+`C:\ctsReliability\dumps`. The combined inventory step returned ready for
+both guests, with no WER dumps and no system dump at that path. These
+point-in-time observations do not verify dump creation, storage sufficiency,
+or configuration at a future run. The current helper accepts dump paths and
+expected guest/boot identities from the caller; a runner must bind them to
+fresh validated configuration and preflight evidence. Peer stopping, online
+system crash/reboot detection, and the full benign lifecycle rehearsal remain
+outstanding; the existing execution gates remain blocked.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

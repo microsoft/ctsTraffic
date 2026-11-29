@@ -277,6 +277,12 @@ Describe 'coordinated pilot workers' {
         Mock -ModuleName CtsReliability Invoke-CtsPilotSystemDumpCleanup {
             [pscustomobject]@{ Outcome = 'Completed'; Copies = @() }
         }
+        Mock -ModuleName CtsReliability Get-CtsPilotWerInventory {
+            [pscustomobject]@{ Target = $GuestSession.Target; Guest = $GuestSession.Target.ToUpperInvariant(); BootUtc = '2026-01-01T00:00:00Z' }
+        }
+        Mock -ModuleName CtsReliability Get-CtsPilotSystemDumpInventory {
+            [pscustomobject]@{ Target = $GuestSession.Target; Guest = $GuestSession.Target.ToUpperInvariant(); BootUtc = '2026-01-01T00:00:00Z' }
+        }
         $guestA = [pscustomobject]@{ VMName = 'ctsRel-A'; Target = 'ctsRel-A'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
         $guestB = [pscustomobject]@{ VMName = 'ctsRel-B'; Target = 'ctsRel-B'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
         $token = [guid]::NewGuid().ToString('N')
@@ -297,6 +303,22 @@ Describe 'coordinated pilot workers' {
             $clientSpec = New-CtsPilotProcessSpec -Role Client -Executable $Client.Executable -RunDirectory $Directory -ServerAddress '192.168.1.1'
             $Server.Arguments = $serverSpec.Arguments
             $Client.Arguments = $clientSpec.Arguments
+            $baselineInputs = @(
+                @{
+                    Role = 'Server'; GuestSession = $GuestA; Executable = $Server.Executable
+                    WerDirectory = 'C:\ctsReliability\dumps'; SystemDumpPaths = @('C:\Windows\MEMORY.DMP')
+                    CrashContext = @{ ExpectedGuest = 'CTSREL-A'; ExpectedBootUtc = '2026-01-01T00:00:00Z'; Executable = $Server.Executable; ObservationSeconds = 10 }
+                },
+                @{
+                    Role = 'Client'; GuestSession = $GuestB; Executable = $Client.Executable
+                    WerDirectory = 'C:\ctsReliability\dumps'; SystemDumpPaths = @('C:\Windows\MEMORY.DMP')
+                    CrashContext = @{ ExpectedGuest = 'CTSREL-B'; ExpectedBootUtc = '2026-01-01T00:00:00Z'; Executable = $Client.Executable; ObservationSeconds = 10 }
+                }
+            )
+            $baselines = Get-CtsPilotCaptureBaselines -Endpoints $baselineInputs -TimeoutSeconds 10
+            $baselines.Outcome | Should -Be 'Ready'
+            $Server.CrashContext = $baselines.Endpoints[0].CrashContext
+            $Client.CrashContext = $baselines.Endpoints[1].CrashContext
             $eventPath = Join-Path $Directory 'events.jsonl'
             $coordinator = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
                 -EventLogPath $eventPath -PollSeconds 1
@@ -305,14 +327,14 @@ Describe 'coordinated pilot workers' {
                 @{
                     Role = 'Server'; GuestSession = $GuestA; GuestRunDirectory = $Directory
                     ProcessSpec = $serverSpec
-                    WerBefore = [pscustomobject]@{ Target = 'ctsRel-A' }
-                    SystemDumpBefore = [pscustomobject]@{ Target = 'ctsRel-A' }
+                    WerBefore = $baselines.Endpoints[0].WerBefore
+                    SystemDumpBefore = $baselines.Endpoints[0].SystemDumpBefore
                 },
                 @{
                     Role = 'Client'; GuestSession = $GuestB; GuestRunDirectory = $Directory
                     ProcessSpec = $clientSpec
-                    WerBefore = [pscustomobject]@{ Target = 'ctsRel-B' }
-                    SystemDumpBefore = [pscustomobject]@{ Target = 'ctsRel-B' }
+                    WerBefore = $baselines.Endpoints[1].WerBefore
+                    SystemDumpBefore = $baselines.Endpoints[1].SystemDumpBefore
                 }
             )
             $result = Invoke-CtsPilotRunCloseout -Coordinator $coordinator -HostRunDirectory $Directory `
@@ -330,6 +352,8 @@ Describe 'coordinated pilot workers' {
         @($script:WorkerStarts) | Should -Be @('Server', 'Client')
         Should -Invoke -ModuleName CtsReliability New-CtsPilotRunDirectory -Times 2 -Exactly
         Should -Invoke -ModuleName CtsReliability Copy-CtsPilotGuestArtifactToHost -Times 26 -Exactly
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotWerInventory -Times 2 -Exactly
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotSystemDumpInventory -Times 2 -Exactly
     }
 
     It 'rejects identical VMs or tokens before either worker starts' {

@@ -80,6 +80,98 @@ BeforeAll {
     }
 }
 
+Describe 'pilot capture baselines' {
+    BeforeEach {
+        $script:BaselineEndpoints = @(
+            @{
+                Role = 'Server'; GuestSession = [pscustomobject]@{
+                    VMName = 'ctsRel-A'; Target = 'ctsRel-A'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = ''
+                }
+                Executable = 'C:\ctsReliability\tools\ctsTraffic.exe'
+                WerDirectory = 'C:\ctsReliability\dumps'; SystemDumpPaths = @('C:\Windows\MEMORY.DMP')
+                CrashContext = @{ ExpectedGuest = 'CTSREL-A'; ExpectedBootUtc = '2026-01-01T00:00:00Z'; Executable = 'C:\ctsReliability\tools\ctsTraffic.exe'; ObservationSeconds = 10 }
+            }
+            @{
+                Role = 'Client'; GuestSession = [pscustomobject]@{
+                    VMName = 'ctsRel-B'; Target = 'ctsRel-B'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = ''
+                }
+                Executable = 'C:\ctsReliability\tools\ctsTraffic.exe'
+                WerDirectory = 'C:\ctsReliability\dumps'; SystemDumpPaths = @('C:\Windows\MEMORY.DMP')
+                CrashContext = @{ ExpectedGuest = 'CTSREL-B'; ExpectedBootUtc = '2026-01-01T00:00:00Z'; Executable = 'C:\ctsReliability\tools\ctsTraffic.exe'; ObservationSeconds = 10 }
+            }
+        )
+        Mock -ModuleName CtsReliability Get-CtsPilotWerInventory {
+            [pscustomobject]@{ Target = $GuestSession.Target; Guest = $GuestSession.Target.ToUpperInvariant(); BootUtc = '2026-01-01T00:00:00Z'; Directory = $Directory }
+        }
+        Mock -ModuleName CtsReliability Get-CtsPilotSystemDumpInventory {
+            [pscustomobject]@{ Target = $GuestSession.Target; Guest = $GuestSession.Target.ToUpperInvariant(); BootUtc = '2026-01-01T00:00:00Z'; Paths = $Paths }
+        }
+    }
+
+    It 'collects both before inventories and crash contexts without authorizing traffic' {
+        InModuleScope CtsReliability -Parameters @{ Endpoints = $script:BaselineEndpoints } {
+            param($Endpoints)
+            $result = Get-CtsPilotCaptureBaselines -Endpoints $Endpoints -TimeoutSeconds 10
+            $result.Outcome | Should -Be 'Ready'
+            $result.NoMutation | Should -BeTrue
+            $result.WorkloadAuthorized | Should -BeFalse
+            $result.Endpoints.Count | Should -Be 2
+            $result.Endpoints[0].WerBefore.Target | Should -Be 'ctsRel-A'
+            $result.Endpoints[1].SystemDumpBefore.Target | Should -Be 'ctsRel-B'
+            $result.Endpoints[1].CrashContext.ExpectedGuest | Should -Be 'CTSREL-B'
+        }
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotWerInventory -Times 2 -Exactly
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotSystemDumpInventory -Times 2 -Exactly
+    }
+
+    It 'retains partial evidence and refuses a changed boot or failed inventory' {
+        Mock -ModuleName CtsReliability Get-CtsPilotSystemDumpInventory {
+            if ($GuestSession.Target -eq 'ctsRel-B') { throw 'inventory unavailable' }
+            [pscustomobject]@{ Target = $GuestSession.Target; Guest = 'CTSREL-A'; BootUtc = '2026-01-01T00:01:00Z' }
+        }
+        InModuleScope CtsReliability -Parameters @{ Endpoints = $script:BaselineEndpoints } {
+            param($Endpoints)
+            $result = Get-CtsPilotCaptureBaselines -Endpoints $Endpoints -TimeoutSeconds 10
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.Endpoints[0].Error | Should -Match 'expected guest and boot'
+            $result.Endpoints[0].WerBefore | Should -Not -BeNullOrEmpty
+            $result.Endpoints[1].Error | Should -Match 'inventory unavailable'
+            $result.Endpoints[1].WerBefore | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    It 'rejects aliased sessions before any inventory' {
+        $script:BaselineEndpoints[1].GuestSession.Session = $script:BaselineEndpoints[0].GuestSession.Session
+        InModuleScope CtsReliability -Parameters @{ Endpoints = $script:BaselineEndpoints } {
+            param($Endpoints)
+            { Get-CtsPilotCaptureBaselines -Endpoints $Endpoints -TimeoutSeconds 10 } | Should -Throw '*distinct targets and sessions*'
+        }
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotWerInventory -Times 0
+    }
+
+    It 'rejects missing system-dump paths before any inventory' {
+        $script:BaselineEndpoints[1].SystemDumpPaths = $null
+        InModuleScope CtsReliability -Parameters @{ Endpoints = $script:BaselineEndpoints } {
+            param($Endpoints)
+            { Get-CtsPilotCaptureBaselines -Endpoints $Endpoints -TimeoutSeconds 10 } | Should -Throw '*System-dump paths are required*'
+        }
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotWerInventory -Times 0
+    }
+
+    It 'does not accept an inventory from a different guest' {
+        Mock -ModuleName CtsReliability Get-CtsPilotWerInventory {
+            [pscustomobject]@{ Target = $GuestSession.Target; Guest = 'WRONG'; BootUtc = '2026-01-01T00:00:00Z' }
+        }
+        InModuleScope CtsReliability -Parameters @{ Endpoints = $script:BaselineEndpoints } {
+            param($Endpoints)
+            $result = Get-CtsPilotCaptureBaselines -Endpoints $Endpoints -TimeoutSeconds 10
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.Endpoints[0].Error | Should -Match 'expected guest and boot'
+            $result.Endpoints[1].Error | Should -Match 'expected guest and boot'
+        }
+    }
+}
+
 Describe 'Test-CtsPilotPreflight' {
     BeforeEach {
         $script:Reference = Join-Path $TestDrive 'reference'

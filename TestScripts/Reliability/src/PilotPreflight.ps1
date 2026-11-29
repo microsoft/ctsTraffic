@@ -1,5 +1,78 @@
 # Read-only input, snapshot, live update-service, binary, and guest-continuity checks.
 
+function Get-CtsPilotCaptureBaselines {
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary[]]$Endpoints,
+        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
+    )
+
+    if ($Endpoints.Count -ne 2) { throw 'Capture baselines require exactly two endpoints.' }
+    $roles = @($Endpoints | ForEach-Object { Get-CtsProp $_ 'Role' })
+    if (@($roles | Where-Object { $_ -cnotin @('Server', 'Client') }).Count -gt 0 -or
+        @($roles | Select-Object -Unique).Count -ne 2) {
+        throw 'Capture baselines require one server and one client.'
+    }
+    foreach ($endpoint in $Endpoints) {
+        $guest = Get-CtsProp $endpoint 'GuestSession'
+        $context = Get-CtsProp $endpoint 'CrashContext'
+        $target = Get-CtsProp $guest 'Target'
+        if ($target -isnot [string] -or [string]::IsNullOrWhiteSpace($target) -or
+            (Get-CtsProp $guest 'VMName') -ine $target -or (Get-CtsProp $guest 'Channel') -cne 'Direct' -or
+            $null -eq (Get-CtsProp $guest 'Session')) {
+            throw 'Capture baselines require named PowerShell Direct guest sessions.'
+        }
+        Assert-CtsPilotCrashContext -Context $context -Executable (Get-CtsProp $endpoint 'Executable')
+        Assert-CtsPilotGuardianDirectory -Directory (Get-CtsProp $endpoint 'WerDirectory')
+        $paths = Get-CtsProp $endpoint 'SystemDumpPaths'
+        if ($null -eq $paths -or @($paths).Count -eq 0 -or
+            @($paths | Where-Object { $_ -isnot [string] -or [string]::IsNullOrWhiteSpace($_) }).Count -gt 0) {
+            throw 'System-dump paths are required.'
+        }
+    }
+    $first = $Endpoints[0].GuestSession
+    $second = $Endpoints[1].GuestSession
+    $firstId = Get-CtsProp $first.Session 'InstanceId'
+    $secondId = Get-CtsProp $second.Session 'InstanceId'
+    if ($first.Target -ieq $second.Target -or [object]::ReferenceEquals($first.Session, $second.Session) -or
+        ($firstId -is [guid] -and $firstId -ne [guid]::Empty -and $firstId -eq $secondId)) {
+        throw 'Capture baselines require distinct targets and sessions.'
+    }
+
+    $records = [Collections.Generic.List[object]]::new()
+    foreach ($endpoint in $Endpoints) {
+        $guest = $endpoint.GuestSession
+        $context = $endpoint.CrashContext
+        $record = [pscustomobject]@{
+            Role = $endpoint.Role; Target = $guest.Target; Outcome = 'Unknown'
+            CrashContext = $context; WerBefore = $null; SystemDumpBefore = $null; Error = $null
+        }
+        $records.Add($record)
+        try {
+            $record.WerBefore = Get-CtsPilotWerInventory -GuestSession $guest -Directory $endpoint.WerDirectory `
+                -TimeoutSeconds $TimeoutSeconds
+            $record.SystemDumpBefore = Get-CtsPilotSystemDumpInventory -GuestSession $guest `
+                -Paths @($endpoint.SystemDumpPaths) -TimeoutSeconds $TimeoutSeconds
+            $expectedBoot = [DateTimeOffset]::Parse($context.ExpectedBootUtc)
+            foreach ($inventory in @($record.WerBefore, $record.SystemDumpBefore)) {
+                $boot = [DateTimeOffset]::MinValue
+                $bootText = Get-CtsProp $inventory 'BootUtc'
+                if ((Get-CtsProp $inventory 'Target') -ine $guest.Target -or
+                    (Get-CtsProp $inventory 'Guest') -ine $context.ExpectedGuest -or
+                    $bootText -isnot [string] -or $bootText -notmatch 'Z$' -or
+                    -not [DateTimeOffset]::TryParse($bootText, [ref]$boot) -or $boot -ne $expectedBoot) {
+                    throw 'Capture inventory does not match the expected guest and boot.'
+                }
+            }
+            $record.Outcome = 'Ready'
+        }
+        catch { $record.Error = $_.Exception.Message }
+    }
+    [pscustomobject]@{
+        Outcome = if (@($records | Where-Object Outcome -ne 'Ready').Count -eq 0) { 'Ready' } else { 'Incomplete' }
+        Endpoints = @($records); NoMutation = $true; WorkloadAuthorized = $false
+    }
+}
+
 function Test-CtsPilotPreflight {
     <#
     .SYNOPSIS

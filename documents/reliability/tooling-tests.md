@@ -262,6 +262,12 @@ neither had matching events from the preceding day and both boot observations
 were stable. Local existing events were parsed read-only; a controlled guest
 crash and end-to-end peer stopping have not been tested.
 
+Combined baseline and mocked lifecycle run `20261129T231718Z` passed 61
+preflight, coordinator, closeout, WER and system-dump tests in each edition.
+Both guests also returned matching read-only WER and system-dump baselines;
+no dumps existed at the observed paths. This does not validate live dump
+creation, automatic peer stopping, or the complete live lifecycle.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 
