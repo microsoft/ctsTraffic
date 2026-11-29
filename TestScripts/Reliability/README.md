@@ -223,6 +223,14 @@ copies. Its caller must ensure the workload has ended and persist the returned
 evidence. Completion describes these operations only, not attribution, WER
 write completion, or full run cleanup.
 
+`Invoke-CtsPilotRunCloseout` transfers the coordinator event log, the expected
+traffic and guardian files from each endpoint, and WER/system-dump candidates
+into unique host subdirectories, then writes a one-shot `closeout.json`
+manifest with hashes, missing files, errors, and a readable summary. Guest
+collection is withheld unless all launched workers are confirmed finished.
+The result describes evidence-transfer completeness only, not traffic success
+or authorization; do not retry an uncertain closeout in the same run directory.
+
 `Get-CtsTrafficTcpSummary -Path <stdout-file>` reads an already-collected
 stdout file and reports whether a complete TCP summary is present. It does not
 run ctsTraffic, collect files, classify the result, or replace the original

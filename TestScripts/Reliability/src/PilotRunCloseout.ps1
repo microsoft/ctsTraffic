@@ -1,0 +1,431 @@
+# Transfers pilot evidence and writes a machine-readable closeout record.
+
+$script:CtsPilotGuestArtifactReceiptScript = {
+    param($Path, $RunDirectory)
+
+    $ErrorActionPreference = 'Stop'
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    if ([IO.Path]::GetDirectoryName($fullPath).TrimEnd('\') -ine
+        [IO.Path]::GetFullPath($RunDirectory).TrimEnd('\')) {
+        throw 'Artifact path is outside the reserved guest run directory.'
+    }
+    if (-not [IO.Directory]::Exists($RunDirectory)) { throw 'Reserved guest run directory is unavailable.' }
+    if (-not [IO.File]::Exists($fullPath)) {
+        return [pscustomobject]@{ Path = $fullPath; Exists = $false }
+    }
+    $item = Get-Item -LiteralPath $fullPath -Force -ErrorAction Stop
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'Guest artifact is not a regular file.'
+    }
+    $stream = [IO.File]::Open($fullPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $opened = Get-Item -LiteralPath $fullPath -Force -ErrorAction Stop
+        if (($opened.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'Guest artifact became a reparse point.'
+        }
+        $bytes = [long]$stream.Length
+        $created = $opened.CreationTimeUtc.ToString('o')
+        $modified = $opened.LastWriteTimeUtc.ToString('o')
+        $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+        $after = Get-Item -LiteralPath $fullPath -Force -ErrorAction Stop
+        if ($after.Length -ne $bytes -or $after.CreationTimeUtc.ToString('o') -cne $created -or
+            $after.LastWriteTimeUtc.ToString('o') -cne $modified) {
+            throw 'Guest artifact changed while hashing.'
+        }
+        [pscustomobject]@{
+            Path = $fullPath; Exists = $true; Bytes = $bytes; Sha256 = $hash
+            CreatedUtc = $created; ModifiedUtc = $modified
+        }
+    }
+    finally { $sha.Dispose(); $stream.Dispose() }
+}
+
+function Get-CtsPilotGuestArtifactReceipt {
+    param(
+        [Parameter(Mandatory)]$GuestSession,
+        [Parameter(Mandatory)][string]$GuestRunDirectory,
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
+    )
+    Assert-CtsPilotGuardianDirectory -Directory $GuestRunDirectory
+    $target = Get-CtsProp $GuestSession 'Target'
+    if ($target -isnot [string] -or [string]::IsNullOrWhiteSpace($target)) { throw 'Guest artifact requires a target.' }
+    try {
+        $values = @(
+            Invoke-CtsLogged -Operation 'PilotArtifact:Inspect' -Channel $GuestSession.Channel -Target $target `
+                -LogPath $GuestSession.LogPath -Action {
+                $job = $null
+                try {
+                    $job = Invoke-Command -Session $GuestSession.Session -ScriptBlock $script:CtsPilotGuestArtifactReceiptScript `
+                        -ArgumentList @($Path, $GuestRunDirectory) -AsJob -ErrorAction Stop
+                    if ($null -eq (Wait-Job -Job $job -Timeout $TimeoutSeconds -ErrorAction Stop)) { throw 'Guest artifact inspection wait timed out.' }
+                    if ($job.State -ne 'Completed') { throw "Guest artifact inspection ended in state '$($job.State)'." }
+                    Receive-Job -Job $job -ErrorAction Stop
+                }
+                finally { if ($null -ne $job) { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } }
+            }
+        )
+        if ($values.Count -ne 1 -or (Get-CtsProp $values[0] 'Path') -ine [IO.Path]::GetFullPath($Path)) {
+            throw 'Guest artifact inspection returned an invalid receipt.'
+        }
+        $receipt = $values[0]
+        if ((Get-CtsProp $receipt 'Exists') -isnot [bool]) { throw 'Guest artifact receipt has an invalid existence state.' }
+        if ($receipt.Exists) {
+            $bytes = Get-CtsProp $receipt 'Bytes'
+            $hash = Get-CtsProp $receipt 'Sha256'
+            if (($bytes -isnot [int] -and $bytes -isnot [long]) -or $bytes -lt 0 -or
+                $hash -isnot [string] -or $hash -cnotmatch '^[0-9A-F]{64}$') {
+                throw 'Guest artifact receipt has invalid size or hash.'
+            }
+        }
+        return $receipt
+    }
+    catch { throw "Guest artifact inspection is unknown: $($_.Exception.Message)" }
+}
+
+function Copy-CtsPilotGuestArtifactToHost {
+    param(
+        [Parameter(Mandatory)]$GuestSession,
+        [Parameter(Mandatory)][string]$GuestRunDirectory,
+        [Parameter(Mandatory)][string]$HostRunDirectory,
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
+    )
+    Assert-CtsPilotGuardianDirectory -Directory $HostRunDirectory
+    $receipt = Get-CtsPilotGuestArtifactReceipt -GuestSession $GuestSession -GuestRunDirectory $GuestRunDirectory `
+        -Path $Path -TimeoutSeconds $TimeoutSeconds
+    if (-not $receipt.Exists) {
+        return [pscustomobject]@{
+            Outcome = 'Missing'; GuestPath = $receipt.Path; HostPath = $null
+            Bytes = $null; Sha256 = $null; Error = 'Expected guest artifact is missing.'
+        }
+    }
+    $token = [guid]::NewGuid().ToString('N')
+    $hostDirectory = New-CtsPilotHostRunDirectory -RootPath $HostRunDirectory -Token $token
+    $hostPath = [IO.Path]::Combine($hostDirectory, [IO.Path]::GetFileName($receipt.Path))
+    try {
+        Copy-CtsPilotGuestFile -GuestSession $GuestSession -SourcePath $receipt.Path -DestinationDirectory $hostDirectory
+        $item = Get-Item -LiteralPath $hostPath -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'Transferred guest artifact is not a regular file.'
+        }
+        $stream = [IO.File]::Open($hostPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            if ($stream.Length -ne $receipt.Bytes) { throw 'Transferred guest artifact length does not match.' }
+            $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+            if ($hash -cne $receipt.Sha256) { throw 'Transferred guest artifact hash does not match.' }
+        }
+        finally { $sha.Dispose(); $stream.Dispose() }
+        [pscustomobject]@{
+            Outcome = 'Transferred'; GuestPath = $receipt.Path; HostDirectory = $hostDirectory
+            HostPath = $hostPath; Bytes = $receipt.Bytes; Sha256 = $receipt.Sha256; Error = $null
+        }
+    }
+    catch { throw "Guest artifact transfer outcome is unknown; preserve '$hostDirectory' and do not retry there: $($_.Exception.Message)" }
+}
+
+function Copy-CtsPilotHostArtifactToRun {
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][string]$HostRunDirectory
+    )
+    Assert-CtsPilotGuardianDirectory -Directory $HostRunDirectory
+    $sourcePath = [IO.Path]::GetFullPath($SourcePath)
+    if (-not [IO.File]::Exists($sourcePath)) {
+        return [pscustomobject]@{ Outcome = 'Missing'; SourcePath = $sourcePath; HostPath = $null; Bytes = $null; Sha256 = $null; Error = 'Expected host artifact is missing.' }
+    }
+    $sourceItem = Get-Item -LiteralPath $sourcePath -Force -ErrorAction Stop
+    if ($sourceItem.PSIsContainer -or ($sourceItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'Host artifact is not a regular file.'
+    }
+    $source = [IO.File]::Open($sourcePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $sourceHash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [long]$source.Length
+        $hash = [BitConverter]::ToString($sourceHash.ComputeHash($source)).Replace('-', '')
+        $source.Position = 0
+        $token = [guid]::NewGuid().ToString('N')
+        $hostDirectory = New-CtsPilotHostRunDirectory -RootPath $HostRunDirectory -Token $token
+        $hostPath = [IO.Path]::Combine($hostDirectory, [IO.Path]::GetFileName($sourcePath))
+        $destination = [IO.File]::Open($hostPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $source.CopyTo($destination); $destination.Flush($true) }
+        finally { $destination.Dispose() }
+        $copy = [IO.File]::Open($hostPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $copyHash = [Security.Cryptography.SHA256]::Create()
+        try {
+            $copiedHash = [BitConverter]::ToString($copyHash.ComputeHash($copy)).Replace('-', '')
+            if ($copy.Length -ne $bytes -or $copiedHash -cne $hash) { throw 'Transferred host artifact does not match its source.' }
+        }
+        finally { $copyHash.Dispose(); $copy.Dispose() }
+        [pscustomobject]@{
+            Outcome = 'Transferred'; SourcePath = $sourcePath; HostDirectory = $hostDirectory
+            HostPath = $hostPath; Bytes = $bytes; Sha256 = $hash; Error = $null
+        }
+    }
+    catch { throw "Host artifact transfer outcome is unknown; preserve the created run subdirectory: $($_.Exception.Message)" }
+    finally { $sourceHash.Dispose(); $source.Dispose() }
+}
+
+function Get-CtsPilotRunEndpointArtifactSpecs {
+    param(
+        [Parameter(Mandatory)][string]$Role,
+        [Parameter(Mandatory)][string]$Directory,
+        [Parameter(Mandatory)]$ProcessSpec,
+        $Launch
+    )
+    $role = $Role.ToLowerInvariant()
+    $prefix = "g1b-pilot-$role"
+    $expected = [ordered]@{
+        StdoutPath = "$prefix-stdout.txt"
+        StderrPath = "$prefix-stderr.txt"
+        ConnectionPath = "$prefix-connection.csv"
+        ErrorPath = "$prefix-error.log"
+        StatusPath = "$prefix-status.csv"
+    }
+    foreach ($name in $expected.Keys) {
+        $path = Get-CtsProp $ProcessSpec $name
+        if ($path -isnot [string] -or $path -ine [IO.Path]::Combine($Directory, $expected[$name])) {
+            throw "Pilot process specification has an invalid $name."
+        }
+    }
+    $executable = Get-CtsProp $ProcessSpec 'FilePath'
+    $arguments = @(Get-CtsProp $ProcessSpec 'Arguments')
+    if ($executable -isnot [string] -or $executable -notmatch '^[A-Za-z]:\\' -or
+        $arguments.Count -eq 0 -or @($arguments | Where-Object { $_ -isnot [string] -or $_ -eq '' }).Count -gt 0) {
+        throw 'Pilot process specification has an invalid executable or argument vector.'
+    }
+    $specs = [Collections.Generic.List[object]]::new()
+    foreach ($name in $expected.Keys) {
+        $specs.Add([pscustomobject]@{ Name = $name; Path = [IO.Path]::Combine($Directory, $expected[$name]); Category = 'TrafficOutput' })
+    }
+    $guardianPrefix = "$prefix-guardian-process"
+    foreach ($name in @("$guardianPrefix-stdout.txt", "$guardianPrefix-stderr.txt")) {
+        $specs.Add([pscustomobject]@{ Name = $name; Path = [IO.Path]::Combine($Directory, $name); Category = 'GuardianOutput' })
+    }
+    foreach ($name in @('heartbeat.txt', "$prefix-guardian.jsonl", "$prefix-guardian-result.json",
+        'spec.json', 'PilotGuardian.ps1', 'PilotSelfJob.cs')) {
+        $specs.Add([pscustomobject]@{ Name = $name; Path = [IO.Path]::Combine($Directory, $name); Category = 'GuardianEvidence' })
+    }
+    if ($null -ne $Launch) {
+        if ((Get-CtsProp $Launch 'HeartbeatPath') -ine [IO.Path]::Combine($Directory, 'heartbeat.txt') -or
+            (Get-CtsProp $Launch 'StdoutPath') -ine [IO.Path]::Combine($Directory, "$guardianPrefix-stdout.txt") -or
+            (Get-CtsProp $Launch 'StderrPath') -ine [IO.Path]::Combine($Directory, "$guardianPrefix-stderr.txt")) {
+            throw 'Guardian launch receipt paths do not match the endpoint run directory.'
+        }
+    }
+    return @($specs)
+}
+
+function Invoke-CtsPilotRunCloseout {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Coordinator,
+        [Parameter(Mandatory)][string]$HostRunDirectory,
+        [Parameter(Mandatory)][System.Collections.IDictionary[]]$Endpoints,
+        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
+    )
+    Assert-CtsPilotGuardianDirectory -Directory $HostRunDirectory
+    $runToken = Get-CtsProp $Coordinator 'RunToken'
+    $eventPath = Get-CtsProp $Coordinator 'EventLogPath'
+    if ($runToken -isnot [string] -or $runToken -cnotmatch '^[0-9a-f]{32}$' -or
+        $eventPath -isnot [string] -or $eventPath -notmatch '^[A-Za-z]:\\' -or
+        [IO.Path]::GetExtension($eventPath) -ine '.jsonl' -or
+        $Endpoints.Count -ne 2) {
+        throw 'Run closeout requires a coordinator receipt, event log, and exactly two endpoints.'
+    }
+    $roles = @($Endpoints | ForEach-Object { Get-CtsProp $_ 'Role' })
+    if (@($roles | Where-Object { $_ -cnotin @('Server', 'Client') }).Count -gt 0 -or
+        @($roles | Select-Object -Unique).Count -ne 2) {
+        throw 'Run closeout endpoints must include one server and one client.'
+    }
+    $targets = @($Endpoints | ForEach-Object { Get-CtsProp (Get-CtsProp $_ 'GuestSession') 'Target' })
+    $directories = @($Endpoints | ForEach-Object { [IO.Path]::GetFullPath([string](Get-CtsProp $_ 'GuestRunDirectory')).TrimEnd('\') })
+    if ($targets.Count -ne 2 -or [string]::IsNullOrWhiteSpace([string]$targets[0]) -or
+        [string]::IsNullOrWhiteSpace([string]$targets[1]) -or $targets[0] -ieq $targets[1] -or
+        $directories[0] -ieq $directories[1]) {
+        throw 'Run closeout endpoints must have distinct guest targets and run directories.'
+    }
+    $observations = @{}
+    foreach ($role in 'Server', 'Client') { $observations[$role] = Get-CtsProp $Coordinator $role }
+    $serverSettled = (Get-CtsProp $observations.Server 'State') -ceq 'Finished'
+    $clientSettled = (Get-CtsProp $observations.Client 'State') -ceq 'Finished' -or
+        ($null -eq $observations.Client -and (Get-CtsProp $Coordinator 'ClientStartAttempted') -eq $true -and
+            -not [string]::IsNullOrWhiteSpace([string](Get-CtsProp $Coordinator 'ClientStartError')))
+    $safeToCollect = $serverSettled -and $clientSettled
+    $workersCompleted = $serverSettled -and
+        (Get-CtsProp (Get-CtsProp $observations.Server 'Result') 'Outcome') -ceq 'Completed' -and
+        $null -ne $observations.Client -and $clientSettled -and
+        (Get-CtsProp (Get-CtsProp $observations.Client 'Result') 'Outcome') -ceq 'Completed'
+    $manifestPath = [IO.Path]::Combine($HostRunDirectory, 'closeout.json')
+    $startPath = [IO.Path]::Combine($HostRunDirectory, 'closeout.started')
+    if ([IO.File]::Exists($manifestPath) -or [IO.File]::Exists($startPath)) {
+        throw 'Run closeout has already been attempted in this run directory; do not retry.'
+    }
+    $startFile = $null
+    try {
+        $startFile = [IO.File]::Open($startPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+        $startBytes = [Text.UTF8Encoding]::new($false).GetBytes("$runToken $([DateTime]::UtcNow.ToString('o'))")
+        $startFile.Write($startBytes, 0, $startBytes.Length)
+        $startFile.Flush($true)
+    }
+    catch { throw "Closeout reservation outcome is unknown; preserve '$startPath' and do not retry: $($_.Exception.Message)" }
+    finally { if ($null -ne $startFile) { $startFile.Dispose() } }
+
+    $artifacts = [Collections.Generic.List[object]]::new()
+    $errors = [Collections.Generic.List[string]]::new()
+    try {
+        $eventCopy = Copy-CtsPilotHostArtifactToRun -SourcePath $eventPath -HostRunDirectory $HostRunDirectory
+        $artifacts.Add([pscustomobject]@{
+            Role = 'Host'; Name = 'worker-events.jsonl'; Category = 'WorkerEvents'
+            SourcePath = $eventPath; Outcome = $eventCopy.Outcome; HostPath = $eventCopy.HostPath
+            Bytes = $eventCopy.Bytes; Sha256 = $eventCopy.Sha256; Error = $eventCopy.Error
+        })
+    }
+    catch {
+        $errors.Add("Worker event transfer is unknown: $($_.Exception.Message)")
+        $artifacts.Add([pscustomobject]@{
+            Role = 'Host'; Name = 'worker-events.jsonl'; Category = 'WorkerEvents'
+            SourcePath = $eventPath; Outcome = 'Unknown'; HostPath = $null; Bytes = $null; Sha256 = $null
+            Error = $_.Exception.Message
+        })
+    }
+    if (-not $safeToCollect) { $errors.Add('Guest collection was withheld because both endpoint workers are not confirmed finished.') }
+
+    $endpointRecords = [Collections.Generic.List[object]]::new()
+    foreach ($endpoint in $Endpoints) {
+        $role = Get-CtsProp $endpoint 'Role'
+        $session = Get-CtsProp $endpoint 'GuestSession'
+        $directory = Get-CtsProp $endpoint 'GuestRunDirectory'
+        $processSpec = Get-CtsProp $endpoint 'ProcessSpec'
+        $observation = $observations[$role]
+        $record = [pscustomobject]@{
+            Role = $role; Target = Get-CtsProp $session 'Target'; GuestRunDirectory = $directory
+            WorkerState = Get-CtsProp $observation 'State'; Startup = Get-CtsProp $observation 'Startup'
+            WorkerResult = Get-CtsProp $observation 'Result'
+            Process = [pscustomobject]@{ FilePath = Get-CtsProp $processSpec 'FilePath'; Arguments = @(Get-CtsProp $processSpec 'Arguments') }
+            Wer = $null; SystemDumps = $null; Errors = [Collections.Generic.List[string]]::new()
+        }
+        $endpointRecords.Add($record)
+        try {
+            Assert-CtsPilotGuardianDirectory -Directory $directory
+            if ((Get-CtsProp $session 'Channel') -cne 'Direct' -or
+                [string]::IsNullOrWhiteSpace([string](Get-CtsProp $session 'Target')) -or
+                (Get-CtsProp $session 'Session') -eq $null) {
+                throw 'Endpoint requires a valid PowerShell Direct guest session.'
+            }
+            $specs = @(Get-CtsPilotRunEndpointArtifactSpecs -Role $role -Directory $directory `
+                -ProcessSpec $processSpec -Launch (Get-CtsProp $observation 'Launch'))
+            foreach ($spec in $specs) {
+                if (-not $safeToCollect) {
+                    $artifact = [pscustomobject]@{
+                        Role = $role; Name = $spec.Name; Category = $spec.Category
+                        SourcePath = $spec.Path; Outcome = 'NotAttempted'; HostPath = $null
+                        Bytes = $null; Sha256 = $null; Error = 'Endpoint workers are not confirmed finished.'
+                    }
+                }
+                else {
+                    try {
+                        $transfer = Copy-CtsPilotGuestArtifactToHost -GuestSession $session -GuestRunDirectory $directory `
+                            -HostRunDirectory $HostRunDirectory -Path $spec.Path -TimeoutSeconds $TimeoutSeconds
+                        $artifact = [pscustomobject]@{
+                            Role = $role; Name = $spec.Name; Category = $spec.Category
+                            SourcePath = $transfer.GuestPath; Outcome = $transfer.Outcome; HostPath = $transfer.HostPath
+                            Bytes = $transfer.Bytes; Sha256 = $transfer.Sha256; Error = $transfer.Error
+                        }
+                    }
+                    catch {
+                        $artifact = [pscustomobject]@{
+                            Role = $role; Name = $spec.Name; Category = $spec.Category
+                            SourcePath = $spec.Path; Outcome = 'Unknown'; HostPath = $null
+                            Bytes = $null; Sha256 = $null; Error = $_.Exception.Message
+                        }
+                    }
+                }
+                $artifacts.Add($artifact)
+                if ($artifact.Outcome -ne 'Transferred') { $record.Errors.Add("$($spec.Name): $($artifact.Error)") }
+            }
+            if ($safeToCollect) {
+                foreach ($entry in @(
+                    [pscustomobject]@{ Name = 'Wer'; Before = Get-CtsProp $endpoint 'WerBefore'; Action = 'WER' },
+                    [pscustomobject]@{ Name = 'SystemDumps'; Before = Get-CtsProp $endpoint 'SystemDumpBefore'; Action = 'SystemDump' }
+                )) {
+                    try {
+                        if ($null -eq $entry.Before) { throw "$($entry.Action) baseline is missing." }
+                        if ($entry.Action -eq 'WER') {
+                            $cleanup = Invoke-CtsPilotWerCleanup -GuestSession $session -Before $entry.Before `
+                                -GuestRunDirectory $directory -HostRunDirectory $HostRunDirectory -TimeoutSeconds $TimeoutSeconds
+                        }
+                        else {
+                            $cleanup = Invoke-CtsPilotSystemDumpCleanup -GuestSession $session -Before $entry.Before `
+                                -GuestRunDirectory $directory -HostRunDirectory $HostRunDirectory -TimeoutSeconds $TimeoutSeconds
+                        }
+                        $record.($entry.Name) = $cleanup
+                        foreach ($copy in $cleanup.Copies) {
+                            $hostReceipt = Get-CtsProp $copy 'HostReceipt'
+                            $artifactOutcome = Get-CtsProp $copy 'Outcome'
+                            $hostPath = Get-CtsProp $hostReceipt 'HostPath'
+                            $artifacts.Add([pscustomobject]@{
+                                Role = $role
+                                Name = if ($entry.Action -eq 'WER') { Get-CtsProp $copy 'Name' } else { [IO.Path]::GetFileName([string](Get-CtsProp $copy 'SourcePath')) }
+                                Category = $entry.Action
+                                SourcePath = if ($entry.Action -eq 'WER') {
+                                    [IO.Path]::Combine([string](Get-CtsProp $entry.Before 'Directory'), [string](Get-CtsProp $copy 'Name'))
+                                } else { Get-CtsProp $copy 'SourcePath' }
+                                Outcome = $artifactOutcome; HostPath = $hostPath
+                                Bytes = Get-CtsProp $hostReceipt 'Bytes'; Sha256 = Get-CtsProp $hostReceipt 'Sha256'
+                                Error = Get-CtsProp $copy 'Error'
+                            })
+                        }
+                        if ($cleanup.Outcome -ne 'Completed') { $record.Errors.Add("$($entry.Action) cleanup is $($cleanup.Outcome).") }
+                    }
+                    catch {
+                        $record.($entry.Name) = [pscustomobject]@{ Outcome = 'Unknown'; Error = $_.Exception.Message }
+                        $record.Errors.Add("$($entry.Action) cleanup is unknown: $($_.Exception.Message)")
+                    }
+                }
+            }
+            else {
+                $record.Wer = [pscustomobject]@{ Outcome = 'NotAttempted'; Error = 'Endpoint workers are not confirmed finished.' }
+                $record.SystemDumps = [pscustomobject]@{ Outcome = 'NotAttempted'; Error = 'Endpoint workers are not confirmed finished.' }
+            }
+        }
+        catch {
+            $record.Errors.Add($_.Exception.Message)
+            $errors.Add("$role endpoint closeout failed: $($_.Exception.Message)")
+        }
+        foreach ($message in $record.Errors) { $errors.Add("${role}: $message") }
+    }
+
+    $coordinatorOutcome = Get-CtsProp $Coordinator 'Outcome'
+    $allTransferred = @($artifacts | Where-Object Outcome -ne 'Transferred').Count -eq 0
+    $endpointCleanupComplete = @($endpointRecords | Where-Object {
+        $_.Errors.Count -gt 0 -or (Get-CtsProp $_.Wer 'Outcome') -ne 'Completed' -or
+            (Get-CtsProp $_.SystemDumps 'Outcome') -ne 'Completed'
+    }).Count -eq 0
+    $outcome = if ($safeToCollect -and $workersCompleted -and $coordinatorOutcome -ceq 'Completed' -and
+        $allTransferred -and $endpointCleanupComplete -and $errors.Count -eq 0) { 'Completed' } else { 'Incomplete' }
+    $summary = "Evidence closeout $outcome for run $runToken. Transferred $(@($artifacts | Where-Object Outcome -eq 'Transferred').Count) of $($artifacts.Count) artifacts. This is not a traffic pass/fail decision."
+    $manifest = [ordered]@{
+        schemaVersion = 1; runToken = $runToken; createdUtc = [DateTime]::UtcNow.ToString('o')
+        outcome = $outcome; summary = $summary; coordinatorOutcome = $coordinatorOutcome
+        workersCompleted = $workersCompleted; collectionSafe = $safeToCollect
+        artifacts = @($artifacts); endpoints = @($endpointRecords)
+        errors = @($errors)
+    }
+    $json = ConvertTo-Json -InputObject $manifest -Depth 20
+    $stream = $null
+    try {
+        $stream = [IO.File]::Open($manifestPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+        $bytes = [Text.UTF8Encoding]::new($false).GetBytes($json)
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    }
+    catch { throw "Closeout manifest write outcome is unknown; preserve '$manifestPath' and do not retry this run directory: $($_.Exception.Message)" }
+    finally { if ($null -ne $stream) { $stream.Dispose() } }
+    [pscustomobject]@{
+        Outcome = $outcome; RunToken = $runToken; ManifestPath = $manifestPath
+        Summary = $summary; Artifacts = @($artifacts); Endpoints = @($endpointRecords); Errors = @($errors)
+    }
+}

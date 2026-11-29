@@ -226,6 +226,23 @@ proven, no actual dump was collected, worker and ctsTraffic artifacts are not
 all transferred, and no manifest or final result bundle is produced. Do not
 run ctsTraffic; complete artifact closeout and preflight remain gated.
 
+### Artifact closeout integration — 2026-11-29
+
+Added `Invoke-CtsPilotRunCloseout` to transfer the worker event log, expected
+traffic outputs, guardian logs/results and staged inputs, and to invoke the
+per-endpoint WER and system-dump cleanup helpers. It verifies transferred file
+hashes and sizes, records missing or uncertain evidence, withholds guest
+collection unless launched workers are finished, and creates a one-shot
+`closeout.json` manifest with a readable summary. Nine focused tests pass under
+PowerShell 7 and Windows PowerShell 5.1.
+
+This is still a helper, not a complete runner or validated full lifecycle:
+preflight must supply trustworthy guest sessions and before-inventories, the
+system-dump paths remain caller-supplied, and no real guest artifacts or dumps
+were collected through this closeout. The G1B scenario and preflight blockers
+remain; do not run ctsTraffic until those gates and a benign full-lifecycle
+rehearsal pass.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract
