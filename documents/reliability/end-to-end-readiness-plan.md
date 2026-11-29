@@ -349,6 +349,37 @@ reviewed or approved, and no new ignore policy or baseline was adopted.
 Preflight remains blocked pending drift review; it was not rerun after this
 comparison change. No ctsTraffic workload was run.
 
+### Drift investigation — 2026-11-29
+
+A second read-only host-plus-two-guest snapshot was captured at
+`C:\ctsReliability\snapshots\snap-20261129T205337Z-DESKTOP-BCUQIHL`.
+It is complete and passed schema and manifest validation. The retained
+reference and both fresh snapshots were revalidated. The two fresh snapshots
+have no drift under the default comparison policy; the retained reference
+versus the second fresh snapshot still reports 166 entries. This is a
+point-in-time comparison, not proof that uncollected settings are unchanged.
+
+The host IP entries include IPv6 zone-index changes, but also address
+additions and removals that cannot be explained solely by a zone index. Other
+host changes include interface indices, a removed disconnected interface,
+and Default Switch MAC and metric changes. Their causes and acceptability
+remain unreviewed. The guest firewall changes are consistent with the
+requested migration; the snapshot does not capture every possible firewall
+filter and is not a complete compliance check.
+
+Both guests' Windows Update service changed from Disabled to Manual, despite
+the desired Disabled setting; `NoAutoUpdate` remains 1 and both services were
+stopped when queried. System event 7040 recorded Disabled to demand start on
+CTSREL-A at `2026-11-29T06:16:34Z` and CTSREL-B at
+`2026-11-29T06:16:03Z`, under LocalSystem. The initiating cause is unknown;
+the events do not establish it. This recurs on guest B after an earlier
+remediation. A five-minute query around the changes found no Task Scheduler
+or Windows Update Client operational events on either guest; absence of
+events does not establish a cause. No setting was changed, no drift was
+approved or ignored, and no new baseline was adopted. Resolve and review this
+drift before preflight; full preflight, scenario approval and the benign
+lifecycle rehearsal remain outstanding. No ctsTraffic workload was run.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

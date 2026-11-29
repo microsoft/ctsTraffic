@@ -132,6 +132,13 @@ recurrence must be checked during preflight. Evidence is in
 Protection findings also remain for the readiness assessment; the checks
 above do not authorize a workload.
 
+On 2026-11-29, read-only snapshots and live queries found the service Manual
+and stopped on both guests, with `NoAutoUpdate=1`. System event 7040 records
+Disabled-to-demand-start changes under LocalSystem at `06:16:34Z` on guest A
+and `06:16:03Z` on guest B. The initiating cause remains unknown, and no
+remediation was made in this investigation. This drift remains a preflight
+blocker.
+
 ## Selection criteria
 
 Choose per operation, in this order:
