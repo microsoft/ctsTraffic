@@ -661,6 +661,37 @@ pilot-specific execution preflight, and a full two-VM lifecycle rehearsal
 remain outstanding. Execution remains blocked pending those checks and
 explicit approval of the exact commands and independently verified hash.
 
+### Two-VM synthetic crash and closeout — 2026-11-29
+
+A separate bounded rehearsal used a synthetic PowerShell server on `ctsRel-A`
+and client on `ctsRel-B`, not ctsTraffic. After listener readiness and a TCP
+connection, the server deliberately crashed its own run-scoped child. The
+worker correlated Application Error record 266 with the child's PID, creation
+FILETIME and executable; the coordinator persisted the crash before signaling
+the client. The client's own guardian reported `StopRequested`. The host
+verified hashes for 22 collected closeout artifacts and both synthetic scripts.
+Both WER and system-dump comparisons completed without a boot change or new
+candidate; no run-related process or test listener remained on either VM.
+
+Evidence, including the controller and exact synthetic commands, is in
+`C:\ctsReliability\runs\pilot-50f41d59e91c4623ac1af91653ff0b3c`.
+The synthetic crash-control check passed, but the coordinator and closeout
+correctly report **Incomplete**: this was a crash, and six ctsTraffic
+connection, error and status files were intentionally absent. This is not a
+normal-completion rehearsal, a real traffic run, or validation of a system
+crash/reboot. Online system crash/reboot detection, pilot-specific execution
+preflight, normal full-lifecycle validation, and explicit exact-command and
+independently verified hash approval remain required. Do not retry into the
+same reserved directories.
+
+After the rehearsal, independent read-only guest file hashes agreed at
+`326FAB9679C5AA9C909CD5D0CD343A92B35AC6ECA0E157B8CCD2264AB68C4D0A`
+(642,048 bytes each) for `C:\ctsReliability\tools\ctsTraffic.exe`. No
+checked-in ARM64 release executable matched that hash. The current binary's
+build provenance and operator approval remain to be established; these
+point-in-time observations do not authorize execution and must be refreshed
+before a pilot.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

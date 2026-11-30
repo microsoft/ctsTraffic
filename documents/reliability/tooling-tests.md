@@ -279,6 +279,19 @@ directory. It did not induce a crash or validate a full two-VM pilot. The
 follow-up worker race test run `20261129T234014Z` passed all 17 tests in each
 edition.
 
+The two-VM synthetic crash rehearsal at
+`C:\ctsReliability\runs\pilot-50f41d59e91c4623ac1af91653ff0b3c`
+correlated a deliberately crashed server child with its real Application
+Error event, signaled the client worker, and recorded the client guardian's
+`StopRequested` result. Twenty-two closeout artifacts and both synthetic
+scripts were hash-verified; WER and system-dump comparisons completed with
+unchanged boots, and no run-related processes or test listener remained.
+Closeout was incomplete because six ctsTraffic output files were deliberately
+absent. No ctsTraffic or system crash was induced.
+After aligning the scenario's peer-stop wording with the confirmed-crash
+policy, run `20261129T234641Z` passed all 37 scenario and preflight tests in
+each edition.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

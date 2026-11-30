@@ -195,7 +195,7 @@
     },
     "stopConditions": {
       "normalCompletion": "Allow both endpoint tools to run to their configured completion and collect their outputs.",
-      "endpointCrash": "If either ctsTraffic endpoint crashes or exits unexpectedly before completion, stop the peer, preserve evidence, and classify the run as failed.",
+      "endpointCrash": "If either ctsTraffic endpoint has a confirmed crash, stop the peer, preserve evidence, and classify the run as failed. An ordinary nonzero exit is not by itself a confirmed crash.",
       "systemCrashOrReboot": "If a participating system crashes or unexpectedly reboots, do not resume or retry; preserve evidence after recovery and classify the run as failed."
     },
     "monitorLossBehavior": {
