@@ -2,6 +2,7 @@
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
+    $global:CtsPilotPinnedBinaries = @{}
     $script:Path = 'C:\ctsReliability\tools\ctsTraffic.exe'
     $script:Hash = 'A' * 64
     function New-BinaryDevice {
@@ -23,6 +24,40 @@ Describe 'pilot binary snapshot check' {
         InModuleScope CtsReliability -Parameters @{ Device = (New-BinaryDevice); Path = $script:Path; Hash = $script:Hash } {
             param($Device, $Path, $Hash)
             @(Test-CtsPilotBinarySnapshot -Device $Device -Path $Path -ExpectedSha256 $Hash.ToLowerInvariant()).Count | Should -Be 0
+        }
+
+    }
+}
+
+Describe 'pilot binary pin' {
+    It 'holds the verified file against writes until released' {
+        $file = Join-Path $TestDrive 'pinned.exe'
+        [IO.File]::WriteAllText($file, 'verified binary')
+        $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+        InModuleScope CtsReliability -Parameters @{ File = $file; Hash = $hash } {
+            param($File, $Hash)
+            $token = [guid]::NewGuid().ToString('N')
+            try {
+                $receipt = & $script:CtsPilotBinaryPinScript 'Pin' $token $File $Hash
+                $receipt.Sha256 | Should -Be $Hash
+                { [IO.File]::Open($File, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite) } | Should -Throw
+                { & $script:CtsPilotBinaryPinScript 'Pin' $token $File $Hash } | Should -Throw '*duplicate*'
+            }
+            finally { & $script:CtsPilotBinaryPinScript 'Release' $token $File $Hash }
+            $stream = [IO.File]::Open($File, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+            $stream.Dispose()
+        }
+    }
+
+    It 'releases the file immediately when the approved hash does not match' {
+        $file = Join-Path $TestDrive 'mismatch.exe'
+        [IO.File]::WriteAllText($file, 'different binary')
+        InModuleScope CtsReliability -Parameters @{ File = $file } {
+            param($File)
+            $token = [guid]::NewGuid().ToString('N')
+            { & $script:CtsPilotBinaryPinScript 'Pin' $token $File ('A' * 64) } | Should -Throw '*hash or size*'
+            $stream = [IO.File]::Open($File, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+            $stream.Dispose()
         }
     }
 }
@@ -108,6 +143,26 @@ Describe 'Get-CtsPilotLiveBinary' {
             $sample = & $script:CtsPilotLiveBinaryScript $File
             $sample.Bytes | Should -Be (Get-Item -LiteralPath $File).Length
             $sample.Sha256 | Should -Be (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash
+        }
+    }
+
+    It 'rejects a pin receipt for another guest or invalid size' {
+        $script:PinSample = [pscustomobject]@{
+            Guest = 'CTSREL-A'; Path = $script:Path; Token = ('a' * 32); Bytes = 100L; Sha256 = $script:Hash
+        }
+        Mock -ModuleName CtsReliability Receive-Job { $script:PinSample }
+        InModuleScope CtsReliability -Parameters @{ Guest = $script:Guest; Path = $script:Path; Hash = $script:Hash; PinSample = $script:PinSample } {
+            param($Guest, $Path, $Hash, $PinSample)
+            $pinArgs = @{
+                GuestSession = $Guest; Action = 'Pin'; Token = ('a' * 32); Path = $Path
+                ExpectedSha256 = $Hash; ExpectedGuest = 'CTSREL-A'; TimeoutSeconds = 10
+            }
+            (Invoke-CtsPilotBinaryPin @pinArgs).Sha256 | Should -Be $Hash
+            $PinSample.Guest = 'OTHER'
+            { Invoke-CtsPilotBinaryPin @pinArgs } | Should -Throw '*receipt*'
+            $PinSample.Guest = 'CTSREL-A'
+            $PinSample.Bytes = '100'
+            { Invoke-CtsPilotBinaryPin @pinArgs } | Should -Throw '*receipt*'
         }
     }
 }

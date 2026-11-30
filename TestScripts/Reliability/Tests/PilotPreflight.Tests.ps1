@@ -263,6 +263,63 @@ Describe 'Test-CtsPilotPreflight' {
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotCrashCaptureSample -Times 2 -Exactly
     }
 
+    It 'checks the finite pilot environment without requiring acceptance thresholds or authorizing traffic' {
+        Mock -ModuleName CtsReliability Test-CtsScenario { throw 'acceptance scenario must not be used' }
+        InModuleScope CtsReliability -Parameters @{
+            Reference = $script:Reference; Current = $script:Current; Sessions = $script:Sessions; Output = $TestDrive
+        } {
+            param($Reference, $Current, $Sessions, $Output)
+            $result = Test-CtsFinitePilotPreflight -ReferenceSnapshotPath $Reference -CurrentSnapshotPath $Current `
+                -SnapshotId 'snap-20260101T000000Z-HOST1' -SystemClass 'desktop' `
+                -TargetAllowlist @('ctsRel-A', 'ctsRel-B') -OutputDirectory $Output `
+                -ExecutablePath 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64) -GuestSessions $Sessions
+            $result.Outcome | Should -Be 'InputsValid'
+            $result.Mode | Should -Be 'characterization'
+            $result.WorkloadAuthorized | Should -BeFalse
+            $result.ApprovalRequired | Should -BeTrue
+            @($result.Blockers).Count | Should -Be 0
+            $result.LiveBinaryObservations.Count | Should -Be 2
+            $result.LiveCrashCaptures.Count | Should -Be 2
+        }
+        Should -Invoke -ModuleName CtsReliability Test-CtsScenario -Times 0
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 2 -Exactly
+    }
+
+    It 'retains environment safety checks for finite-pilot preflight' {
+        Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureSample {
+            $sample = New-PreflightCaptureSample $GuestSession.Target
+            if ($GuestSession.Target -eq 'ctsRel-A') { $sample.DumpFile = 'C:\other.dmp' }
+            $sample
+        }
+        InModuleScope CtsReliability -Parameters @{
+            Reference = $script:Reference; Current = $script:Current; Sessions = $script:Sessions; Output = $TestDrive
+        } {
+            param($Reference, $Current, $Sessions, $Output)
+            $result = Test-CtsFinitePilotPreflight -ReferenceSnapshotPath $Reference -CurrentSnapshotPath $Current `
+                -SnapshotId 'snap-20260101T000000Z-HOST1' -SystemClass 'desktop' `
+                -TargetAllowlist @('ctsRel-A', 'ctsRel-B') -OutputDirectory $Output `
+                -ExecutablePath 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64) -GuestSessions $Sessions
+            $result.Blockers | Should -Contain "Target 'ctsRel-A' crash capture: Crash-capture dump path must be C:\Windows\MEMORY.DMP"
+            $result.Outcome | Should -Be 'Blocked'
+            $result.WorkloadAuthorized | Should -BeFalse
+        }
+    }
+
+    It 'rejects a finite pilot with the wrong system class before live probes' {
+        InModuleScope CtsReliability -Parameters @{
+            Reference = $script:Reference; Current = $script:Current; Sessions = $script:Sessions; Output = $TestDrive
+        } {
+            param($Reference, $Current, $Sessions, $Output)
+            $result = Test-CtsFinitePilotPreflight -ReferenceSnapshotPath $Reference -CurrentSnapshotPath $Current `
+                -SnapshotId 'snap-20260101T000000Z-HOST1' -SystemClass 'server' `
+                -TargetAllowlist @('ctsRel-A', 'ctsRel-B') -OutputDirectory $Output `
+                -ExecutablePath 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64) -GuestSessions $Sessions
+            $result.Blockers | Should -Contain 'Finite pilot requires characterization mode, desktop system class, and exactly two targets'
+            $result.Blockers | Should -Contain 'Live executable checks were not attempted because input validation failed'
+        }
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 0
+    }
+
     It 'blocks an incorrect dump path or insufficient host capacity' {
         Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureSample {
             $sample = New-PreflightCaptureSample $GuestSession.Target
@@ -521,6 +578,16 @@ Describe 'combined pilot run review' {
                 -ServerRunDirectory 'C:\ctsReliability\runs\pilot-test' -ClientRunDirectory 'C:\ctsReliability\runs\pilot-test' `
                 -WerDirectory 'C:\ctsReliability\dumps' -SystemDumpPaths @('C:\Windows\MEMORY.DMP')
         }
+        function Invoke-FiniteRunReview {
+            Test-CtsPilotRunReview -FinitePilot -ReferenceSnapshotPath $script:Reference `
+                -CurrentSnapshotPath $script:Current -SnapshotId 'snap-20260101T000000Z-HOST1' `
+                -SystemClass 'desktop' -OutputDirectory $TestDrive -ServerSession $script:Sessions[0] `
+                -ClientSession $script:Sessions[1] -ServerSpec $script:Specs[0] -ClientSpec $script:Specs[1] `
+                -Executable 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64) `
+                -ServerAddress '192.168.1.1' -ClientAddress '192.168.1.2' `
+                -ServerRunDirectory 'C:\ctsReliability\runs\pilot-test' -ClientRunDirectory 'C:\ctsReliability\runs\pilot-test' `
+                -WerDirectory 'C:\ctsReliability\dumps' -SystemDumpPaths @('C:\Windows\MEMORY.DMP')
+        }
     }
 
     It 'combines endpoint evidence and command checks without authorizing execution' {
@@ -536,6 +603,29 @@ Describe 'combined pilot run review' {
         $result.CaptureBaselines.Endpoints[1].CrashContext.ExpectedGuest | Should -Be 'CTSREL-B'
         $result.CaptureBaselines.Endpoints[1].RebootBaseline.Guest | Should -Be 'CTSREL-B'
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotNetworkSample -Times 2 -Exactly
+    }
+
+    It 'combines finite-pilot preflight, network, commands, and capture baselines without acceptance thresholds' {
+        Mock -ModuleName CtsReliability Test-CtsScenario { throw 'acceptance scenario must not be used' }
+        $result = Invoke-FiniteRunReview
+        $result.ReviewKind | Should -Be 'FiniteCharacterizationPilot'
+        $result.Outcome | Should -Be 'ReviewInputsValid'
+        $result.WorkloadAuthorized | Should -BeFalse
+        @($result.Blockers).Count | Should -Be 0
+        $result.Preflight.LiveBinaryObservations.Count | Should -Be 2
+        $result.NetworkObservations.Count | Should -Be 2
+        $result.CaptureBaselines.Outcome | Should -Be 'Ready'
+        Should -Invoke -ModuleName CtsReliability Test-CtsScenario -Times 0
+    }
+
+    It 'preserves finite-pilot command and network blockers' {
+        $script:Specs[1].Arguments = @('-TimeLimit:1')
+        Mock -ModuleName CtsReliability Get-CtsPilotNetworkSample { [pscustomobject]@{ Guest = 'WRONG' } }
+        $result = Invoke-FiniteRunReview
+        $result.Blockers | Should -Contain 'Command: Client arguments do not match the selected pilot template'
+        $result.Blockers | Should -Contain 'Client network: Network sample guest does not match the live guest observation'
+        $result.Outcome | Should -Be 'Blocked'
+        $result.WorkloadAuthorized | Should -BeFalse
     }
 
     It 'reports altered commands and mismatched network identity' {

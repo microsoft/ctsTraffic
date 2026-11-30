@@ -304,7 +304,8 @@ function Invoke-CtsPilotRunCloseout {
     foreach ($role in 'Server', 'Client') { $observations[$role] = Get-CtsProp $Coordinator $role }
     $serverSettled = (Get-CtsProp $observations.Server 'State') -ceq 'Finished'
     $clientSettled = (Get-CtsProp $observations.Client 'State') -ceq 'Finished' -or
-        ($null -eq $observations.Client -and (Get-CtsProp $Coordinator 'ClientStartAttempted') -eq $true -and
+        ($null -eq $observations.Client -and (Get-CtsProp $Coordinator 'ClientWorkerStartInvoked') -is [bool] -and
+            -not (Get-CtsProp $Coordinator 'ClientWorkerStartInvoked') -and
             -not [string]::IsNullOrWhiteSpace([string](Get-CtsProp $Coordinator 'ClientStartError')))
     $safeToCollect = $serverSettled -and $clientSettled
     $workersCompleted = $serverSettled -and

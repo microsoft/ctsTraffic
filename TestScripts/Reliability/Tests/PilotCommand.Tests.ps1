@@ -92,4 +92,55 @@ Describe 'finite pilot process specifications' {
             { Test-CtsPilotCommandPlan -Server $server -Client $client @options } | Should -Throw '*SHA-256*'
         }
     }
+
+    It 'binds operator approval to the exact commands, endpoints, directory, and hash' {
+        InModuleScope CtsReliability {
+            $run = 'C:\ctsReliability\runs\pilot-0123456789abcdef0123456789abcdef'
+            $exe = 'C:\ctsReliability\tools\ctsTraffic.exe'
+            $server = New-CtsPilotProcessSpec -Role Server -Executable $exe -RunDirectory $run -ServerAddress '192.168.1.1'
+            $client = New-CtsPilotProcessSpec -Role Client -Executable $exe -RunDirectory $run -ServerAddress '192.168.1.1'
+            $approval = @{
+                ServerVMName = 'ctsRel-A'; ClientVMName = 'ctsRel-B'
+                ServerAddress = '192.168.1.1'; ClientAddress = '192.168.1.2'
+                RunDirectory = $run; Sha256 = 'A' * 64
+                ServerCommand = "$exe -Listen:192.168.1.1 -Pattern:duplex -ServerExitLimit:1024 -TimeLimit:420000 -ConsoleVerbosity:0 -ConnectionFilename:$run\g1b-pilot-server-connection.csv -ErrorFilename:$run\g1b-pilot-server-error.log -StatusFilename:$run\g1b-pilot-server-status.csv"
+                ClientCommand = "$exe -Target:192.168.1.1 -Pattern:duplex -Iterations:128 -TimeLimit:300000 -ConsoleVerbosity:0 -ConnectionFilename:$run\g1b-pilot-client-connection.csv -ErrorFilename:$run\g1b-pilot-client-error.log -StatusFilename:$run\g1b-pilot-client-status.csv"
+            }
+            $inputs = @{
+                Approval = $approval; Server = $server; Client = $client; Executable = $exe; ExpectedSha256 = 'a' * 64
+                ServerVMName = 'ctsRel-A'; ClientVMName = 'ctsRel-B'
+                ServerAddress = '192.168.1.1'; ClientAddress = '192.168.1.2'; RunDirectory = $run
+            }
+            @(Test-CtsPilotApprovedPlan @inputs).Count | Should -Be 0
+            $approval.ClientCommand += ' -Verify:connection'
+            @(Test-CtsPilotApprovedPlan @inputs) | Should -Contain 'Approval ClientCommand does not match the proposed pilot'
+            $approval.ClientCommand = "$exe $($client.Arguments -join ' ')"
+            $approval.Sha256 = 'B' * 64
+            @(Test-CtsPilotApprovedPlan @inputs) | Should -Contain 'Approval Sha256 does not match the proposed pilot'
+            $approval.Sha256 = 'A' * 64
+            $approval.ClientVMName = 'other-vm'
+            @(Test-CtsPilotApprovedPlan @inputs) | Should -Contain 'Approval ClientVMName does not match the proposed pilot'
+        }
+    }
+
+    It 'rejects altered templates and non-tokenized run directories even with matching approval text' {
+        InModuleScope CtsReliability {
+            $run = 'C:\ctsReliability\runs\pilot-manual'
+            $exe = 'C:\ctsReliability\tools\ctsTraffic.exe'
+            $server = New-CtsPilotProcessSpec -Role Server -Executable $exe -RunDirectory $run -ServerAddress '192.168.1.1'
+            $client = New-CtsPilotProcessSpec -Role Client -Executable $exe -RunDirectory $run -ServerAddress '192.168.1.1'
+            $client.Arguments += '-Verify:connection'
+            $approval = @{
+                ServerVMName = 'ctsRel-A'; ClientVMName = 'ctsRel-B'
+                ServerAddress = '192.168.1.1'; ClientAddress = '192.168.1.2'
+                RunDirectory = $run; Sha256 = 'A' * 64
+                ServerCommand = "$exe $($server.Arguments -join ' ')"; ClientCommand = "$exe $($client.Arguments -join ' ')"
+            }
+            $findings = @(Test-CtsPilotApprovedPlan -Approval $approval -Server $server -Client $client -Executable $exe `
+                -ExpectedSha256 ('A' * 64) -ServerVMName 'ctsRel-A' -ClientVMName 'ctsRel-B' `
+                -ServerAddress '192.168.1.1' -ClientAddress '192.168.1.2' -RunDirectory $run)
+            $findings | Should -Contain 'Command: Client arguments do not match the selected pilot template'
+            $findings | Should -Contain 'Pilot directory must be a run-token path under C:\ctsReliability\runs'
+        }
+    }
 }

@@ -334,6 +334,20 @@ two-VM rehearsal passed at
 `C:\ctsReliability\runs\pilot-e15aeb07003642c788b727bb5f2490e4`;
 it did not induce a reboot or validate real dump creation or recovery.
 
+The shared scenario preflight and finite-pilot review tests passed 53 tests in
+each edition in run `20261130T222742Z`. A subsequent read-only live review
+passed both guest binary, network and capture-baseline checks but remained
+blocked on pilot execution validation and the runner.
+
+The revised finite review can return `ReviewInputsValid` when its inputs pass,
+but never authorizes traffic. Binary pinning and VM-bound worker integration
+were also exercised in a benign two-VM lifecycle rehearsal at
+`C:\ctsReliability\runs\pilot-1c7d6cb0213f424d8df4f704c3d730de`.
+This was not a ctsTraffic run, reboot, or real dump-recovery test.
+The binary, command, preflight, worker, coordinator, closeout and reboot
+recovery suites passed 123 tests in each PowerShell edition in run
+`20261130T230910Z`, including uncertain client starts and withheld collection.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

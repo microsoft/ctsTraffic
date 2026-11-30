@@ -310,4 +310,25 @@ Describe 'endpoint worker validation' {
         }
         Should -Invoke -ModuleName CtsReliability Start-Job -Times 0
     }
+
+    It 'requires a matching VM-bound reboot baseline when pinning a binary' {
+        InModuleScope CtsReliability {
+            $workerArgs = @{
+                VMName = 'A'; Credential = [pscredential]::new('user', [Security.SecureString]::new())
+                Role = 'Client'; Directory = 'C:\runs\pilot'; Token = ('a' * 32)
+                Executable = 'C:\Windows\powershell.exe'; Arguments = @('-NoProfile')
+                PowerShellPath = 'C:\Windows\powershell.exe'; MinimumFreeMemoryBytes = 1; MinimumFreeDiskBytes = 1
+                HeartbeatTimeoutSeconds = 60; GuardianPollMilliseconds = 200; PollSeconds = 1
+                TimeoutSeconds = 2; StartupTimeoutSeconds = 10; ExpectedSha256 = ('A' * 64)
+                CrashContext = @{
+                    ExpectedGuest = 'GUEST'; ExpectedBootUtc = '2024-01-01T00:00:00Z'
+                    Executable = 'C:\Windows\powershell.exe'; ObservationSeconds = 1
+                }
+            }
+            { Start-CtsPilotEndpointWorker @workerArgs } | Should -Throw '*requires a VM-bound reboot baseline*'
+            $workerArgs.RebootBaseline = [pscustomobject]@{ Target = 'B'; Guest = 'GUEST' }
+            { Start-CtsPilotEndpointWorker @workerArgs } | Should -Throw '*does not match*'
+        }
+        Should -Invoke -ModuleName CtsReliability Start-Job -Times 0
+    }
 }

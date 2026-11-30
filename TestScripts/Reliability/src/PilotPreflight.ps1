@@ -108,6 +108,44 @@ function Test-CtsPilotPreflight {
         [ValidateRange(1, 2147483647)][int]$ProbeTimeoutSeconds = 30
     )
 
+    Test-CtsPilotPreflightCore @PSBoundParameters
+}
+
+function Test-CtsFinitePilotPreflight {
+    param(
+        [Parameter(Mandatory)][string]$ReferenceSnapshotPath,
+        [Parameter(Mandatory)][string]$CurrentSnapshotPath,
+        [Parameter(Mandatory)][string]$SnapshotId,
+        [Parameter(Mandatory)][string]$SystemClass,
+        [Parameter(Mandatory)][string[]]$TargetAllowlist,
+        [Parameter(Mandatory)][string]$OutputDirectory,
+        [Parameter(Mandatory)][string]$ExecutablePath,
+        [Parameter(Mandatory)][string]$ExpectedSha256,
+        [object[]]$GuestSessions = @(),
+        [ValidateRange(1, 2147483647)][int]$ProbeTimeoutSeconds = 30
+    )
+
+    Test-CtsPilotPreflightCore @PSBoundParameters -Mode characterization -FinitePilot
+}
+
+function Test-CtsPilotPreflightCore {
+    [CmdletBinding()]
+    param(
+        [string]$ScenarioPath,
+        [Parameter(Mandatory)][string]$ReferenceSnapshotPath,
+        [Parameter(Mandatory)][string]$CurrentSnapshotPath,
+        [Parameter(Mandatory)][string]$SnapshotId,
+        [Parameter(Mandatory)][string]$SystemClass,
+        [Parameter(Mandatory)][string[]]$TargetAllowlist,
+        [Parameter(Mandatory)][string]$OutputDirectory,
+        [Parameter(Mandatory)][ValidateSet('characterization', 'acceptance')][string]$Mode,
+        [string]$ExecutablePath,
+        [string]$ExpectedSha256,
+        [object[]]$GuestSessions = @(),
+        [ValidateRange(1, 2147483647)][int]$ProbeTimeoutSeconds = 30,
+        [switch]$FinitePilot
+    )
+
     $blockers = [System.Collections.Generic.List[string]]::new()
     $scenario = $null
     $reference = $null
@@ -120,13 +158,20 @@ function Test-CtsPilotPreflight {
     $liveCrashCaptures = [System.Collections.Generic.List[object]]::new()
     $hostCrashCapacity = $null
 
-    if (-not (Test-Path -LiteralPath $ScenarioPath -PathType Leaf)) {
-        $blockers.Add("Scenario file does not exist: $ScenarioPath")
+    if ($FinitePilot) {
+        if ($Mode -cne 'characterization' -or $SystemClass -cne 'desktop' -or $TargetAllowlist.Count -ne 2) {
+            $blockers.Add('Finite pilot requires characterization mode, desktop system class, and exactly two targets')
+        }
     }
     else {
-        $scenario = Get-Content -LiteralPath $ScenarioPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        foreach ($errorMessage in @(Test-CtsScenario -Scenario $scenario)) {
-            $blockers.Add("Scenario: $errorMessage")
+        if (-not (Test-Path -LiteralPath $ScenarioPath -PathType Leaf)) {
+            $blockers.Add("Scenario file does not exist: $ScenarioPath")
+        }
+        else {
+            $scenario = Get-Content -LiteralPath $ScenarioPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            foreach ($errorMessage in @(Test-CtsScenario -Scenario $scenario)) {
+                $blockers.Add("Scenario: $errorMessage")
+            }
         }
     }
 
@@ -446,10 +491,13 @@ function Test-CtsPilotRunReview {
     Combines existing checks and capture baselines without reserving directories,
     starting processes, or authorizing a workload. Observations are point-in-time;
     this is not an execution preflight or a substitute for operator approval.
+    FinitePilot selects the separate characterization-pilot input contract;
+    ReviewInputsValid clears only these inputs and never authorizes traffic.
     #>
-    [CmdletBinding()]
+    [CmdletBinding(DefaultParameterSetName = 'Scenario')]
     param(
-        [Parameter(Mandatory)][string]$ScenarioPath,
+        [Parameter(Mandatory, ParameterSetName = 'Scenario')][string]$ScenarioPath,
+        [Parameter(Mandatory, ParameterSetName = 'FinitePilot')][switch]$FinitePilot,
         [Parameter(Mandatory)][string]$ReferenceSnapshotPath,
         [Parameter(Mandatory)][string]$CurrentSnapshotPath,
         [Parameter(Mandatory)][string]$SnapshotId,
@@ -490,21 +538,34 @@ function Test-CtsPilotRunReview {
     }
 
     try {
-        foreach ($finding in @(Test-CtsPilotCommandPlan -Server $ServerSpec -Client $ClientSpec `
-                -Executable $Executable -ExpectedSha256 $ExpectedSha256 -ServerAddress $ServerAddress `
-                -ServerRunDirectory $ServerRunDirectory -ClientRunDirectory $ClientRunDirectory)) {
+        $commandArguments = @{
+            Server = $ServerSpec; Client = $ClientSpec; Executable = $Executable; ExpectedSha256 = $ExpectedSha256
+            ServerAddress = $ServerAddress; ServerRunDirectory = $ServerRunDirectory; ClientRunDirectory = $ClientRunDirectory
+        }
+        $commandFindings = @(if ($FinitePilot) {
+            Test-CtsPilotCommandTemplate @commandArguments
+        } else {
+            Test-CtsPilotCommandPlan @commandArguments
+        })
+        foreach ($finding in $commandFindings) {
             $blockers.Add("Command: $finding")
         }
     }
     catch { $blockers.Add("Command review failed: $($_.Exception.Message)") }
 
     try {
-        $preflight = Test-CtsPilotPreflight -ScenarioPath $ScenarioPath `
-            -ReferenceSnapshotPath $ReferenceSnapshotPath -CurrentSnapshotPath $CurrentSnapshotPath `
-            -SnapshotId $SnapshotId -SystemClass $SystemClass -TargetAllowlist @($serverTarget, $clientTarget) `
-            -OutputDirectory $OutputDirectory -Mode characterization -ExecutablePath $Executable `
-            -ExpectedSha256 $ExpectedSha256 -GuestSessions @($ServerSession, $ClientSession) `
-            -ProbeTimeoutSeconds $ProbeTimeoutSeconds
+        $preflightArguments = @{
+            ReferenceSnapshotPath = $ReferenceSnapshotPath; CurrentSnapshotPath = $CurrentSnapshotPath
+            SnapshotId = $SnapshotId; SystemClass = $SystemClass; TargetAllowlist = @($serverTarget, $clientTarget)
+            OutputDirectory = $OutputDirectory; ExecutablePath = $Executable; ExpectedSha256 = $ExpectedSha256
+            GuestSessions = @($ServerSession, $ClientSession); ProbeTimeoutSeconds = $ProbeTimeoutSeconds
+        }
+        $preflight = if ($FinitePilot) {
+            Test-CtsFinitePilotPreflight @preflightArguments
+        }
+        else {
+            Test-CtsPilotPreflight -ScenarioPath $ScenarioPath @preflightArguments -Mode characterization
+        }
         foreach ($finding in @($preflight.Blockers)) { $blockers.Add("Preflight: $finding") }
     }
     catch { $blockers.Add("Preflight failed: $($_.Exception.Message)") }
@@ -553,7 +614,9 @@ function Test-CtsPilotRunReview {
     else { $blockers.Add('Capture baselines were not attempted without both live guest observations') }
 
     [pscustomobject]@{
-        Outcome = 'Blocked'; NoMutation = $true; WorkloadAuthorized = $false; ApprovalRequired = $true
+        Outcome = if ($FinitePilot -and $blockers.Count -eq 0) { 'ReviewInputsValid' } else { 'Blocked' }
+        NoMutation = $true; WorkloadAuthorized = $false; ApprovalRequired = $true
+        ReviewKind = if ($FinitePilot) { 'FiniteCharacterizationPilot' } else { 'Scenario' }
         StartUtc = $start; EndUtc = [DateTime]::UtcNow.ToString('o')
         ServerTarget = $serverTarget; ClientTarget = $clientTarget
         Executable = $Executable; ExpectedSha256 = $ExpectedSha256

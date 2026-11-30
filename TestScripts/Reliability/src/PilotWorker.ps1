@@ -101,7 +101,9 @@ function Start-CtsPilotEndpointWorker {
         [ValidateRange(0, 65535)][int]$ServerPort = 0,
         [string]$LogPath = '',
         $CrashContext = $null,
-        $PeerStopControl = $null
+        $PeerStopControl = $null,
+        $RebootBaseline = $null,
+        [string]$ExpectedSha256 = ''
     )
     Assert-CtsPilotGuardianDirectory -Directory $Directory
     if ([string]::IsNullOrWhiteSpace($VMName) -or $Token -cnotmatch '^[0-9a-f]{32}$') { throw 'Invalid worker VM or token.' }
@@ -114,6 +116,15 @@ function Start-CtsPilotEndpointWorker {
         throw 'Heartbeat timeout is too short for the configured polling and waits.'
     }
     if ($null -ne $CrashContext) { Assert-CtsPilotCrashContext -Context $CrashContext -Executable $Executable }
+    if ($null -ne $RebootBaseline -and
+        ((Get-CtsProp $RebootBaseline 'Target') -ine $VMName -or $null -eq $CrashContext -or
+            (Get-CtsProp $RebootBaseline 'Guest') -ine $CrashContext.ExpectedGuest)) {
+        throw 'Worker reboot baseline does not match the endpoint and crash context.'
+    }
+    if ($ExpectedSha256 -cne '') {
+        Assert-CtsPilotBinaryIdentity -Path $Executable -ExpectedSha256 $ExpectedSha256
+        if ($null -eq $RebootBaseline) { throw 'Binary pinning requires a VM-bound reboot baseline.' }
+    }
     if ($null -ne $PeerStopControl) {
         $sourceRole = if ($Role -eq 'Server') { 'Client' } else { 'Server' }
         if ($null -eq $CrashContext -or
@@ -133,20 +144,42 @@ function Start-CtsPilotEndpointWorker {
         HeartbeatTimeoutSeconds = $HeartbeatTimeoutSeconds; GuardianPollMilliseconds = $GuardianPollMilliseconds
         PollSeconds = $PollSeconds; TimeoutSeconds = $TimeoutSeconds; StartupTimeoutSeconds = $StartupTimeoutSeconds
         ServerAddress = $ServerAddress; ServerPort = $ServerPort; LogPath = $LogPath; CrashContext = $CrashContext
-        PeerStopControl = $PeerStopControl
+        PeerStopControl = $PeerStopControl; RebootBaseline = $RebootBaseline; ExpectedSha256 = $ExpectedSha256
     }
     Start-Job -ScriptBlock {
         param($modulePath, $credential, $options)
         $ErrorActionPreference = 'Stop'
         try {
             Import-Module $modulePath -Force -ErrorAction Stop
-            $guest = New-CtsGuestSession -VMName $options.VMName -Channel Direct -Credential $credential -LogPath $options.LogPath
+            $guest = if ($null -ne $options.RebootBaseline) {
+                & (Get-Module CtsReliability) {
+                    param($baseline, $credential)
+                    New-CtsPilotRebootSession -Baseline $baseline -Credential $credential
+                } $options.RebootBaseline $credential
+            }
+            else {
+                New-CtsGuestSession -VMName $options.VMName -Channel Direct -Credential $credential -LogPath $options.LogPath
+            }
             $credential = $null
             try {
                 & (Get-Module CtsReliability) {
                     param($guest, $options)
                     $ErrorActionPreference = 'Stop'
+                    $pinHeld = $false
                     try {
+                        if ($null -ne $options.RebootBaseline) {
+                            $sample = Get-CtsPilotRebootSample -GuestSession $guest `
+                                -AnchorRecordId $options.RebootBaseline.RecordId -TimeoutSeconds $options.TimeoutSeconds
+                            $reboot = Test-CtsPilotRebootSample -Baseline $options.RebootBaseline -Target $options.VMName -Sample $sample
+                            if ($reboot.Outcome -cne 'NotObserved') { throw 'Worker reboot baseline is stale or unavailable before launch.' }
+                        }
+                        $binaryPin = $null
+                        if ($options.ExpectedSha256 -cne '') {
+                            $binaryPin = Invoke-CtsPilotBinaryPin -GuestSession $guest -Action Pin -Token $options.Token `
+                                -Path $options.Executable -ExpectedSha256 $options.ExpectedSha256 `
+                                -ExpectedGuest $options.CrashContext.ExpectedGuest -TimeoutSeconds $options.TimeoutSeconds
+                            $pinHeld = $true
+                        }
                         $null = New-CtsPilotGuardianStage -GuestSession $guest -Directory $options.Directory -Role $options.Role `
                             -Executable $options.Executable -Arguments $options.Arguments `
                             -MinimumFreeMemoryBytes $options.MinimumFreeMemoryBytes -MinimumFreeDiskBytes $options.MinimumFreeDiskBytes `
@@ -154,6 +187,7 @@ function Start-CtsPilotEndpointWorker {
                             -StopToken $(if ($null -ne $options.PeerStopControl) { $options.PeerStopControl.StopToken } else { '' })
                         $launch = Start-CtsPilotGuardian -GuestSession $guest -Directory $options.Directory -Role $options.Role `
                             -Token $options.Token -PowerShellPath $options.PowerShellPath -TimeoutSeconds $options.TimeoutSeconds
+                        $launch | Add-Member -NotePropertyName BinaryPin -NotePropertyValue $binaryPin
                         [pscustomobject]@{
                             Event = 'Launched'; Role = $options.Role
                             ObservedUtc = [DateTime]::UtcNow.ToString('o'); Launch = $launch
@@ -175,6 +209,12 @@ function Start-CtsPilotEndpointWorker {
                         $result = Invoke-CtsPilotEndpointMonitor -GuestSession $guest -Directory $options.Directory -Role $options.Role `
                             -Launch $launch -PollSeconds $options.PollSeconds -TimeoutSeconds $options.TimeoutSeconds `
                             -CrashContext $options.CrashContext -PeerStopControl $options.PeerStopControl
+                        if ($pinHeld) {
+                            $pinHeld = $false
+                            Invoke-CtsPilotBinaryPin -GuestSession $guest -Action Release -Token $options.Token `
+                                -Path $options.Executable -ExpectedSha256 $options.ExpectedSha256 `
+                                -ExpectedGuest $options.CrashContext.ExpectedGuest -TimeoutSeconds $options.TimeoutSeconds
+                        }
                         [pscustomobject]@{
                             Event = 'Finished'; Role = $options.Role
                             ObservedUtc = [DateTime]::UtcNow.ToString('o'); Result = $result
@@ -184,6 +224,22 @@ function Start-CtsPilotEndpointWorker {
                         [pscustomobject]@{
                             Event = 'Unknown'; Role = $options.Role
                             ObservedUtc = [DateTime]::UtcNow.ToString('o'); Error = $_.Exception.Message
+                        }
+                    }
+                    finally {
+                        if ($pinHeld) {
+                            try {
+                                Invoke-CtsPilotBinaryPin -GuestSession $guest -Action Release -Token $options.Token `
+                                    -Path $options.Executable -ExpectedSha256 $options.ExpectedSha256 `
+                                    -ExpectedGuest $options.CrashContext.ExpectedGuest -TimeoutSeconds $options.TimeoutSeconds
+                            }
+                            catch {
+                                [pscustomobject]@{
+                                    Event = 'Unknown'; Role = $options.Role
+                                    ObservedUtc = [DateTime]::UtcNow.ToString('o')
+                                    Error = "Binary pin release is unknown: $($_.Exception.Message)"
+                                }
+                            }
                         }
                     }
                 } $guest $options

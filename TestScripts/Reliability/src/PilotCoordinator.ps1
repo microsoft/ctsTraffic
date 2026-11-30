@@ -39,6 +39,7 @@ function Write-CtsPilotCoordinatorEvent {
         'Finished' { $record.result = Get-CtsProp $Event 'Result' }
         'Unknown' { $record.error = Get-CtsProp $Event 'Error' }
         'ClientNotLaunched' { $record.error = Get-CtsProp $Event 'Error' }
+        'ClientStartUnknown' { $record.error = Get-CtsProp $Event 'Error' }
         'PeerStopSignal' { $record.result = Get-CtsProp $Event 'Result' }
         'RebootObservation' { $record.result = Get-CtsProp $Event 'Result' }
         default { throw 'Cannot persist an unrecognized pilot worker event.' }
@@ -199,6 +200,7 @@ function Invoke-CtsPilotCoordinatedWorkers {
     $serverObservation = $null
     $clientObservation = $null
     $clientStartAttempted = $false
+    $clientWorkerStartInvoked = $false
     $clientStartError = $null
     $persistenceError = $null
     $nextServerEvent = 0
@@ -227,6 +229,7 @@ function Invoke-CtsPilotCoordinatedWorkers {
         foreach ($key in $ServerWorker.Keys) { $serverParameters[$key] = $ServerWorker[$key] }
         $serverParameters.Role = 'Server'
         if ($EnableCrashPeerStop) { $serverParameters.PeerStopControl = $controls.Server }
+        if ($EnableRebootPeerStop) { $serverParameters.RebootBaseline = $RebootBaselines.Server }
         $serverJob = Start-CtsPilotEndpointWorker @serverParameters
         if ($null -eq $serverJob) { throw 'Server worker did not return a job.' }
         $serverObservation = New-CtsPilotWorkerObservation -Job $serverJob -Role Server `
@@ -282,6 +285,8 @@ function Invoke-CtsPilotCoordinatedWorkers {
                         foreach ($key in $ClientWorker.Keys) { $clientParameters[$key] = $ClientWorker[$key] }
                         $clientParameters.Role = 'Client'
                         if ($EnableCrashPeerStop) { $clientParameters.PeerStopControl = $controls.Client }
+                        if ($EnableRebootPeerStop) { $clientParameters.RebootBaseline = $RebootBaselines.Client }
+                        $clientWorkerStartInvoked = $true
                         $clientJob = Start-CtsPilotEndpointWorker @clientParameters
                         if ($null -eq $clientJob) { throw 'Client worker did not return a job.' }
                         $clientObservation = New-CtsPilotWorkerObservation -Job $clientJob -Role Client `
@@ -446,7 +451,10 @@ function Invoke-CtsPilotCoordinatedWorkers {
     if ($null -ne $clientStartError -and $null -eq $persistenceError) {
         try {
             Write-CtsPilotCoordinatorEvent -Path $EventLogPath -RunToken $runToken -Role Client `
-                -Event ([pscustomobject]@{ Event = 'ClientNotLaunched'; Error = $clientStartError })
+                -Event ([pscustomobject]@{
+                    Event = if ($clientWorkerStartInvoked) { 'ClientStartUnknown' } else { 'ClientNotLaunched' }
+                    Error = $clientStartError
+                })
         }
         catch { $persistenceError = $_.Exception.Message }
     }
@@ -470,6 +478,7 @@ function Invoke-CtsPilotCoordinatedWorkers {
         Server = $serverObservation
         Client = $clientObservation
         ClientStartAttempted = $clientStartAttempted
+        ClientWorkerStartInvoked = $clientWorkerStartInvoked
         ClientStartError = $clientStartError
         PersistenceError = $persistenceError
         PeerStopSignals = @($stopSignals)

@@ -77,6 +77,13 @@ returns `Blocked`, and does not approve the binary or commands. Snapshot drift,
 stale observations, end-to-end execution validation, and operator approval
 remain separate gates.
 
+Its `-FinitePilot` parameter set reviews the separate finite characterization
+pilot without requiring the unfinished acceptance-scenario thresholds. It
+still checks the shared snapshot, live binary, update, crash-capture, network
+and baseline inputs. A successful review returns `ReviewInputsValid`, not
+authorization; pilot execution validation and a runner remain outstanding.
+It does not authorize or start a workload.
+
 Guest setup specifies `C:\Windows\MEMORY.DMP`. The live input check verifies
 complete-dump settings, auto-reboot, NMI configuration, guest/boot identity,
 the configured and active fixed `C:\pagefile.sys`, and free space for the dump
@@ -110,7 +117,10 @@ is not yet automatically classified.
 An internal binary check compares one guest snapshot's recorded executable
 size and SHA-256 with an expected hash. The snapshot is point-in-time evidence:
 the check does not verify its provenance or prevent later binary replacement,
-and does not authorize a run.
+and does not authorize a run. VM-bound workers can also hold a read-only
+binary pin after hashing the executable; this prevents write sharing while
+the guest session remains open. Session loss releases the handle. This has
+been rehearsed with a benign executable, not ctsTraffic.
 
 Internal pilot-process helpers retain process handles in a guest session and
 create stdout/stderr files exclusively. Forced stop targets the tracked PID
@@ -214,7 +224,9 @@ the client time cap plus startup allowance and a 30-second margin, and
 persists collected worker events to a new JSONL file. It does not validate the
 scenario or environment, perform preflight, collect WER/system dumps, produce
 a complete result bundle, or authorize a workload. Do not use it to start
-ctsTraffic until those gates are implemented and approved.
+ctsTraffic until those gates are implemented and approved. A client worker
+start that was invoked but failed is recorded as `ClientStartUnknown`, not
+proof that the client did not start; it must not be blindly retried.
 
 The internal pilot command resolver produces the documented finite-pilot
 argument vectors and artifact paths without starting traffic. It does not
@@ -264,7 +276,9 @@ write completion, or full run cleanup.
 traffic and guardian files from each endpoint, and WER/system-dump candidates
 into unique host subdirectories, then writes a one-shot `closeout.json`
 manifest with hashes, missing files, errors, and a readable summary. Guest
-collection is withheld unless all launched workers are confirmed finished.
+collection is withheld unless workers are confirmed finished or the
+coordinator explicitly records that the client worker was never invoked.
+An uncertain client start is not proof it did not launch.
 The result describes evidence-transfer completeness only, not traffic success
 or authorization; do not retry an uncertain closeout in the same run directory.
 

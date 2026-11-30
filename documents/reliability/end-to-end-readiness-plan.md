@@ -841,6 +841,61 @@ The pilot-specific execution validation and runner, remaining reboot-control
 limitations, fresh observations, and explicit command and binary approval
 still block the pilot.
 
+### Finite-pilot input review — 2026-11-30
+
+The run review now has an explicit finite characterization-pilot route. It
+shares the snapshot, live binary and guest health, update, crash-capture,
+network and capture-baseline checks without requiring the acceptance
+scenario's unfinished work-rate and leak thresholds. The original scenario
+route is unchanged. Both routes remain non-authorizing; a successful finite
+review now returns `ReviewInputsValid`, which clears only the review inputs.
+This is not the execution validator or runner.
+
+The finite-pilot route was exercised against the approved reference and fresh
+snapshot `snap-20261130T223640Z-DESKTOP-BCUQIHL`. Both live binary checks and
+network samples succeeded and both capture baselines were ready. The only
+reported blockers were the incomplete pilot command/execution validation and
+runner. The read-only review is retained at
+`C:\ctsReliability\runs\pilot-cefc29d1c003449aa21fad9fabd87aed\finite-pilot-review.json`.
+No workload was authorized or started, and the proposed run directory was not
+reserved. These observations must be refreshed before a real run.
+
+### Conditional pilot approval — 2026-11-30
+
+The operator approved one characterization pilot with the exact commands
+below and SHA-256
+`326FAB9679C5AA9C909CD5D0CD343A92B35AC6ECA0E157B8CCD2264AB68C4D0A`,
+accepting that the executable is unsigned and retained build evidence does not
+independently prove a clean source tree. Approval is conditional on completing
+the runner and safety checks, freshly rechecking these same commands and hash,
+and newly reserving the specified currently unreserved directory. A changed
+command, hash or directory requires renewed approval. This approval does not
+cover a deliberate reboot or bugcheck and does not make the pilot an
+acceptance pass.
+
+```text
+C:\ctsReliability\tools\ctsTraffic.exe -Listen:192.168.1.1 -Pattern:duplex -ServerExitLimit:1024 -TimeLimit:420000 -ConsoleVerbosity:0 -ConnectionFilename:C:\ctsReliability\runs\pilot-0cc68b3a228b4acb81161f250c7fafd9\g1b-pilot-server-connection.csv -ErrorFilename:C:\ctsReliability\runs\pilot-0cc68b3a228b4acb81161f250c7fafd9\g1b-pilot-server-error.log -StatusFilename:C:\ctsReliability\runs\pilot-0cc68b3a228b4acb81161f250c7fafd9\g1b-pilot-server-status.csv
+C:\ctsReliability\tools\ctsTraffic.exe -Target:192.168.1.1 -Pattern:duplex -Iterations:128 -TimeLimit:300000 -ConsoleVerbosity:0 -ConnectionFilename:C:\ctsReliability\runs\pilot-0cc68b3a228b4acb81161f250c7fafd9\g1b-pilot-client-connection.csv -ErrorFilename:C:\ctsReliability\runs\pilot-0cc68b3a228b4acb81161f250c7fafd9\g1b-pilot-client-error.log -StatusFilename:C:\ctsReliability\runs\pilot-0cc68b3a228b4acb81161f250c7fafd9\g1b-pilot-client-status.csv
+```
+
+The runner, execution validation and remaining safety checks still block
+traffic. No ctsTraffic workload has been started under this approval.
+
+The worker can now connect using the VM-bound reboot baseline, recheck the
+event anchor before launch, and hold a SHA-256-verified executable read handle
+through its guest session. A benign two-VM rehearsal using pinned PowerShell
+executables completed at
+`C:\ctsReliability\runs\pilot-1c7d6cb0213f424d8df4f704c3d730de`;
+it did not run ctsTraffic or induce a reboot. The pin is lost with its
+session and does not validate real bugcheck recovery.
+
+Closeout now distinguishes a client worker that was never invoked from an
+uncertain start. It withholds normal guest collection for uncertain starts or
+older receipts that cannot establish this distinction. These changes do not
+complete the runner or remove the execution gate. A failed client-worker
+invocation is recorded as an unknown start rather than a non-launch; it must
+not be retried on that assumption.
+
 ## Work plan
 
 ### Pilot crash capture and recovery

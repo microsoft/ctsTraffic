@@ -69,6 +69,21 @@ function Test-CtsPilotCommandPlan {
     )
 
     'Pilot execution validation is incomplete; execution is not supported'
+    Test-CtsPilotCommandTemplate @PSBoundParameters
+}
+
+function Test-CtsPilotCommandTemplate {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Server,
+        [Parameter(Mandatory)]$Client,
+        [Parameter(Mandatory)][string]$Executable,
+        [Parameter(Mandatory)][string]$ExpectedSha256,
+        [Parameter(Mandatory)][string]$ServerAddress,
+        [Parameter(Mandatory)][string]$ServerRunDirectory,
+        [Parameter(Mandatory)][string]$ClientRunDirectory
+    )
+
     Assert-CtsPilotBinaryIdentity -Path $Executable -ExpectedSha256 $ExpectedSha256
     foreach ($entry in @(
             @{ Role = 'Server'; Actual = $Server; Directory = $ServerRunDirectory }
@@ -82,6 +97,7 @@ function Test-CtsPilotCommandPlan {
                 "$($entry.Role) $name does not match the selected pilot template"
             }
         }
+
         $actualArgs = @(Get-CtsProp $entry.Actual 'Arguments')
         $expectedArgs = @($expected.Arguments)
         $matches = $actualArgs.Count -eq $expectedArgs.Count
@@ -94,5 +110,49 @@ function Test-CtsPilotCommandPlan {
             }
         }
         if (-not $matches) { "$($entry.Role) arguments do not match the selected pilot template" }
+    }
+}
+
+function Test-CtsPilotApprovedPlan {
+    param(
+        [Parameter(Mandatory)]$Approval,
+        [Parameter(Mandatory)]$Server,
+        [Parameter(Mandatory)]$Client,
+        [Parameter(Mandatory)][string]$Executable,
+        [Parameter(Mandatory)][string]$ExpectedSha256,
+        [Parameter(Mandatory)][string]$ServerVMName,
+        [Parameter(Mandatory)][string]$ClientVMName,
+        [Parameter(Mandatory)][string]$ServerAddress,
+        [Parameter(Mandatory)][string]$ClientAddress,
+        [Parameter(Mandatory)][string]$RunDirectory
+    )
+
+    foreach ($finding in @(Test-CtsPilotCommandTemplate -Server $Server -Client $Client `
+            -Executable $Executable -ExpectedSha256 $ExpectedSha256 -ServerAddress $ServerAddress `
+            -ServerRunDirectory $RunDirectory -ClientRunDirectory $RunDirectory)) {
+        "Command: $finding"
+    }
+    Assert-CtsPilotListenerAddress -Address $ClientAddress
+    if ($ServerAddress -ceq $ClientAddress -or [string]::IsNullOrWhiteSpace($ServerVMName) -or
+        [string]::IsNullOrWhiteSpace($ClientVMName) -or $ServerVMName -ieq $ClientVMName) {
+        'Pilot endpoints must have distinct VM names and addresses'
+    }
+    if ($RunDirectory -cnotmatch '^C:\\ctsReliability\\runs\\pilot-[0-9a-f]{32}$') {
+        'Pilot directory must be a run-token path under C:\ctsReliability\runs'
+    }
+    foreach ($entry in @(
+        @{ Name = 'ServerVMName'; Expected = $ServerVMName },
+        @{ Name = 'ClientVMName'; Expected = $ClientVMName },
+        @{ Name = 'ServerAddress'; Expected = $ServerAddress },
+        @{ Name = 'ClientAddress'; Expected = $ClientAddress },
+        @{ Name = 'RunDirectory'; Expected = $RunDirectory },
+        @{ Name = 'Sha256'; Expected = $ExpectedSha256.ToUpperInvariant() },
+        @{ Name = 'ServerCommand'; Expected = "$((Get-CtsProp $Server 'FilePath')) $(@(Get-CtsProp $Server 'Arguments') -join ' ')" },
+        @{ Name = 'ClientCommand'; Expected = "$((Get-CtsProp $Client 'FilePath')) $(@(Get-CtsProp $Client 'Arguments') -join ' ')" }
+    )) {
+        $actual = Get-CtsProp $Approval $entry.Name
+        if ($actual -isnot [string] -or $actual -cne $entry.Expected) {
+            "Approval $($entry.Name) does not match the proposed pilot"
+        }
     }
 }

@@ -170,6 +170,49 @@ Describe 'pilot run artifact closeout' {
         Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotSystemDumpCleanup -Times 0
     }
 
+    It 'withholds guest collection for an uncertain client worker start' {
+        $script:Fixture.Coordinator.Client = $null
+        $script:Fixture.Coordinator.ClientStartError = 'start outcome unknown'
+        $script:Fixture.Coordinator | Add-Member -NotePropertyName ClientWorkerStartInvoked -NotePropertyValue $true
+        InModuleScope CtsReliability -Parameters @{ Fixture = $script:Fixture; Root = $script:HostDirectory } {
+            param($Fixture, $Root)
+            $result = Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                -Endpoints $Fixture.Endpoints -TimeoutSeconds 10
+            $result.Outcome | Should -Be 'Incomplete'
+            @($result.Artifacts | Where-Object Outcome -eq 'NotAttempted').Count | Should -BeGreaterThan 0
+        }
+        Should -Invoke -ModuleName CtsReliability Copy-CtsPilotGuestArtifactToHost -Times 0
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotWerCleanup -Times 0
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotSystemDumpCleanup -Times 0
+    }
+
+    It 'allows collection when the coordinator confirms no client worker was invoked' {
+        $script:Fixture.Coordinator.Client = $null
+        $script:Fixture.Coordinator.ClientStartError = 'server was not ready'
+        $script:Fixture.Coordinator | Add-Member -NotePropertyName ClientWorkerStartInvoked -NotePropertyValue $false
+        InModuleScope CtsReliability -Parameters @{ Fixture = $script:Fixture; Root = $script:HostDirectory } {
+            param($Fixture, $Root)
+            $result = Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                -Endpoints $Fixture.Endpoints -TimeoutSeconds 10
+            $result.Outcome | Should -Be 'Incomplete'
+            @($result.Artifacts | Where-Object Outcome -eq 'NotAttempted').Count | Should -Be 0
+        }
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotWerCleanup -Times 2 -Exactly
+    }
+
+    It 'withholds collection when an older receipt does not establish whether client start was invoked' {
+        $script:Fixture.Coordinator.Client = $null
+        $script:Fixture.Coordinator.ClientStartError = 'start outcome unknown'
+        InModuleScope CtsReliability -Parameters @{ Fixture = $script:Fixture; Root = $script:HostDirectory } {
+            param($Fixture, $Root)
+            $result = Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                -Endpoints $Fixture.Endpoints -TimeoutSeconds 10
+            $result.Outcome | Should -Be 'Incomplete'
+            @($result.Artifacts | Where-Object Outcome -eq 'NotAttempted').Count | Should -BeGreaterThan 0
+        }
+        Should -Invoke -ModuleName CtsReliability Copy-CtsPilotGuestArtifactToHost -Times 0
+    }
+
     It 'recovers a confirmed reboot independently of unknown worker closeout' {
         $script:Fixture.Coordinator.Server.State = 'Unknown'
         foreach ($endpoint in $script:Fixture.Endpoints) {

@@ -582,6 +582,7 @@ Describe 'coordinated pilot workers' {
             $result.Client.State | Should -Be 'Finished'
             $result.PersistenceError | Should -BeNullOrEmpty
             $result.ClientStartError | Should -BeNullOrEmpty
+            $result.ClientWorkerStartInvoked | Should -BeTrue
             $result.Outcome | Should -Be 'Completed'
             $result.RunToken | Should -Match '^[0-9a-f]{32}$'
             $result.ServerVMName | Should -Be $Server.VMName
@@ -638,6 +639,7 @@ Describe 'coordinated pilot workers' {
             $result.Client | Should -BeNullOrEmpty
             $result.ClientVMName | Should -Be $Client.VMName
             $result.ClientDirectory | Should -Be $Client.Directory
+            $result.ClientWorkerStartInvoked | Should -BeFalse
         }
         @($script:WorkerStarts) | Should -Be @('Server')
         (Get-Content -LiteralPath $path -Raw) | Should -Match 'ListenerTimeout'
@@ -657,9 +659,32 @@ Describe 'coordinated pilot workers' {
             $result.Outcome | Should -Be 'Incomplete'
             $result.Client | Should -BeNullOrEmpty
             $result.ClientStartError | Should -Match 'stale'
+            $result.ClientWorkerStartInvoked | Should -BeFalse
         }
         @($script:WorkerStarts) | Should -Be @('Server')
         (Get-Content -LiteralPath $path -Raw) | Should -Match 'workerObservedUtc'
+        (Get-Content -LiteralPath $path -Raw) | Should -Match 'ClientNotLaunched'
+    }
+
+    It 'records an uncertain client worker start as invoked' {
+        Mock -ModuleName CtsReliability Start-CtsPilotEndpointWorker {
+            if ($Role -eq 'Client') { throw 'start outcome unknown' }
+            [pscustomobject]@{ State = 'Running' }
+        }
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $path = Join-Path $TestDrive 'unknown-client-start.jsonl'
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
+            param($Server, $Client, $Path)
+            $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
+                -EventLogPath $Path -PollSeconds 1
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.Client | Should -BeNullOrEmpty
+            $result.ClientWorkerStartInvoked | Should -BeTrue
+            $result.ClientStartError | Should -Match 'start outcome unknown'
+        }
+        (Get-Content -LiteralPath $path -Raw) | Should -Match 'ClientStartUnknown'
+        (Get-Content -LiteralPath $path -Raw) | Should -Not -Match 'ClientNotLaunched'
     }
 
     It 'requires enough server lifetime before starting either worker' {
