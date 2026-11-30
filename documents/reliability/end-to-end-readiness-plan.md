@@ -692,6 +692,37 @@ build provenance and operator approval remain to be established; these
 point-in-time observations do not authorize execution and must be refreshed
 before a pilot.
 
+### Normal two-VM lifecycle and binary provenance — 2026-11-29
+
+The normal-completion rehearsal at
+`C:\ctsReliability\runs\pilot-52159702b4e449b2b20ad48c297bfb73`
+used a synthetic TCP exchange, not ctsTraffic. Server listener readiness
+preceded client launch; both children exited with code zero, with no peer-stop
+signal, and the coordinator and closeout reported `Completed`. The six files
+occupying the connection, error and status artifact slots contain explicit
+synthetic labels, not ctsTraffic output. All 27 closeout artifacts and both
+synthetic scripts passed independent host-side size and hash verification.
+WER and system-dump comparisons on both guests completed with unchanged boots
+and no new candidates. Post-checks found no processes referencing the run
+directory and no TCP/4444 listeners on either guest. The controller and run
+summary are retained in the evidence directory. This exercises the normal
+collection lifecycle, not real traffic, real CSV parsing, or online
+system-crash/reboot detection.
+
+The earlier binary-provenance question is partially resolved by retained
+evidence in `C:\ctsReliability\lab\build-20261127T000147Z`. Its `build.json`
+records a local Release ARM64 build at commit
+`f3d734e3971e0d7232aa92ce7300a2a685afb050`, and `staging.json` records that
+binary copied and checked on both guests. A fresh host hash of the retained
+build and fresh independent guest hashes all matched
+`326FAB9679C5AA9C909CD5D0CD343A92B35AC6ECA0E157B8CCD2264AB68C4D0A`;
+the guest files are unsigned. The retained metadata does not independently
+prove that the build source tree was clean. Operator approval of the exact
+commands and hash remains required, and binary and environment observations
+must be refreshed before a pilot. Online system crash/reboot handling and a
+pilot-specific execution preflight also remain outstanding; existing
+execution gates remain blocked.
+
 ## Work plan
 
 ### Phase 1 — Close the first scenario contract

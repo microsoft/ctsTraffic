@@ -292,6 +292,16 @@ After aligning the scenario's peer-stop wording with the confirmed-crash
 policy, run `20261129T234641Z` passed all 37 scenario and preflight tests in
 each edition.
 
+The synthetic normal-completion rehearsal at
+`C:\ctsReliability\runs\pilot-52159702b4e449b2b20ad48c297bfb73`
+completed coordinated startup, both zero-exit workers and closeout. All 27
+closeout artifacts and both scripts passed independent host size/hash checks;
+the six traffic-output placeholder files were verified as explicitly labeled
+synthetic. Both WER and system-dump comparisons completed without a boot
+change or new candidate, and neither guest retained a run-related process or
+TCP/4444 listener. This does not validate ctsTraffic output or system-reboot
+handling.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 
