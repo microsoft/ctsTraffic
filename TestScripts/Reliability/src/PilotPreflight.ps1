@@ -386,3 +386,126 @@ function Test-CtsPilotPreflight {
         LiveUpdateObservations = @($liveUpdates)
     }
 }
+
+function Test-CtsPilotRunReview {
+    <#
+    .SYNOPSIS
+    Collects a read-only review of the proposed characterization pilot.
+    .DESCRIPTION
+    Combines existing checks and capture baselines without reserving directories,
+    starting processes, or authorizing a workload. Observations are point-in-time;
+    this is not an execution preflight or a substitute for operator approval.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ScenarioPath,
+        [Parameter(Mandatory)][string]$ReferenceSnapshotPath,
+        [Parameter(Mandatory)][string]$CurrentSnapshotPath,
+        [Parameter(Mandatory)][string]$SnapshotId,
+        [Parameter(Mandatory)][string]$SystemClass,
+        [Parameter(Mandatory)][string]$OutputDirectory,
+        [Parameter(Mandatory)]$ServerSession,
+        [Parameter(Mandatory)]$ClientSession,
+        [Parameter(Mandatory)]$ServerSpec,
+        [Parameter(Mandatory)]$ClientSpec,
+        [Parameter(Mandatory)][string]$Executable,
+        [Parameter(Mandatory)][string]$ExpectedSha256,
+        [Parameter(Mandatory)][string]$ServerAddress,
+        [Parameter(Mandatory)][string]$ClientAddress,
+        [Parameter(Mandatory)][string]$ServerRunDirectory,
+        [Parameter(Mandatory)][string]$ClientRunDirectory,
+        [Parameter(Mandatory)][string]$WerDirectory,
+        [Parameter(Mandatory)][string[]]$SystemDumpPaths,
+        [ValidateRange(1, 600)][int]$ProbeTimeoutSeconds = 30
+    )
+
+    $start = [DateTime]::UtcNow.ToString('o')
+    $blockers = [Collections.Generic.List[string]]::new()
+    $network = [Collections.Generic.List[object]]::new()
+    $baselines = $null
+    $preflight = $null
+    $serverTarget = Get-CtsProp $ServerSession 'VMName'
+    $clientTarget = Get-CtsProp $ClientSession 'VMName'
+    if ($serverTarget -isnot [string] -or [string]::IsNullOrWhiteSpace($serverTarget) -or
+        $clientTarget -isnot [string] -or [string]::IsNullOrWhiteSpace($clientTarget) -or
+        $serverTarget -ieq $clientTarget) {
+        throw 'Run review requires distinct named server and client sessions.'
+    }
+    Assert-CtsPilotListenerAddress -Address $ServerAddress
+    Assert-CtsPilotListenerAddress -Address $ClientAddress
+    if ($ServerAddress -ceq $ClientAddress) { throw 'Pilot network addresses must be distinct.' }
+
+    try {
+        foreach ($finding in @(Test-CtsPilotCommandPlan -Server $ServerSpec -Client $ClientSpec `
+                -Executable $Executable -ExpectedSha256 $ExpectedSha256 -ServerAddress $ServerAddress `
+                -ServerRunDirectory $ServerRunDirectory -ClientRunDirectory $ClientRunDirectory)) {
+            $blockers.Add("Command: $finding")
+        }
+    }
+    catch { $blockers.Add("Command review failed: $($_.Exception.Message)") }
+
+    try {
+        $preflight = Test-CtsPilotPreflight -ScenarioPath $ScenarioPath `
+            -ReferenceSnapshotPath $ReferenceSnapshotPath -CurrentSnapshotPath $CurrentSnapshotPath `
+            -SnapshotId $SnapshotId -SystemClass $SystemClass -TargetAllowlist @($serverTarget, $clientTarget) `
+            -OutputDirectory $OutputDirectory -Mode characterization -ExecutablePath $Executable `
+            -ExpectedSha256 $ExpectedSha256 -GuestSessions @($ServerSession, $ClientSession) `
+            -ProbeTimeoutSeconds $ProbeTimeoutSeconds
+        foreach ($finding in @($preflight.Blockers)) { $blockers.Add("Preflight: $finding") }
+    }
+    catch { $blockers.Add("Preflight failed: $($_.Exception.Message)") }
+
+    $baselineInputs = [Collections.Generic.List[object]]::new()
+    foreach ($entry in @(
+        @{ Role = 'Server'; Session = $ServerSession; Target = $serverTarget; Address = $ServerAddress },
+        @{ Role = 'Client'; Session = $ClientSession; Target = $clientTarget; Address = $ClientAddress }
+    )) {
+        $observations = @(if ($null -ne $preflight) {
+            $preflight.LiveGuestObservations | Where-Object { $_.VMName -ieq $entry.Target -and $_.Valid -eq $true }
+        })
+        if ($observations.Count -ne 1) {
+            $blockers.Add("$($entry.Role): a valid live guest and boot observation is required")
+            continue
+        }
+        $sample = $observations[0].Sample
+        try {
+            $networkSample = Get-CtsPilotNetworkSample -GuestSession $entry.Session -Role $entry.Role `
+                -ServerAddress $ServerAddress -TimeoutSeconds $ProbeTimeoutSeconds
+            $findings = @(Test-CtsPilotNetworkSample -Sample $networkSample -Role $entry.Role `
+                -ServerAddress $ServerAddress -ExpectedAddress $entry.Address)
+            if ((Get-CtsProp $networkSample 'Guest') -ine (Get-CtsProp $sample 'Guest')) {
+                $findings += 'Network sample guest does not match the live guest observation'
+            }
+            foreach ($finding in $findings) { $blockers.Add("$($entry.Role) network: $finding") }
+            $network.Add([pscustomobject]@{ Role = $entry.Role; Target = $entry.Target; Sample = $networkSample; Findings = $findings })
+        }
+        catch { $blockers.Add("$($entry.Role) network: $($_.Exception.Message)") }
+        $baselineInputs.Add(@{
+            Role = $entry.Role; GuestSession = $entry.Session; Executable = $Executable
+            WerDirectory = $WerDirectory; SystemDumpPaths = $SystemDumpPaths
+            CrashContext = @{
+                ExpectedGuest = (Get-CtsProp $sample 'Guest'); ExpectedBootUtc = (Get-CtsProp $sample 'BootUtc')
+                Executable = $Executable; ObservationSeconds = 30
+            }
+        })
+    }
+    if ($baselineInputs.Count -eq 2) {
+        try {
+            $baselines = Get-CtsPilotCaptureBaselines -Endpoints @($baselineInputs) -TimeoutSeconds $ProbeTimeoutSeconds
+            if ($baselines.Outcome -cne 'Ready') { $blockers.Add('Capture baselines are incomplete') }
+        }
+        catch { $blockers.Add("Capture baselines: $($_.Exception.Message)") }
+    }
+    else { $blockers.Add('Capture baselines were not attempted without both live guest observations') }
+
+    [pscustomobject]@{
+        Outcome = 'Blocked'; NoMutation = $true; WorkloadAuthorized = $false; ApprovalRequired = $true
+        StartUtc = $start; EndUtc = [DateTime]::UtcNow.ToString('o')
+        ServerTarget = $serverTarget; ClientTarget = $clientTarget
+        Executable = $Executable; ExpectedSha256 = $ExpectedSha256
+        ServerAddress = $ServerAddress; ClientAddress = $ClientAddress
+        ServerSpec = $ServerSpec; ClientSpec = $ClientSpec
+        Preflight = $preflight; NetworkObservations = @($network); CaptureBaselines = $baselines
+        Blockers = @($blockers)
+    }
+}

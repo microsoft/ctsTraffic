@@ -17,7 +17,8 @@ how run failures are classified.
 
 Setup applies and records:
 
-- Crash-dump type set to complete memory dump, a fixed dump file path, and
+- Crash-dump type set to complete memory dump, the fixed dump file path
+  `C:\Windows\MEMORY.DMP`, and
   automatic reboot after the dump is written so the runner can detect the
   bugcheck and recover the VM.
 - A page file or dedicated dump file large enough for a complete dump.
@@ -27,10 +28,15 @@ Setup applies and records:
 
 Detection and collection:
 
-- The runner detects a bugcheck by an unexpected change in guest boot time,
-  the system's bugcheck event after reboot, or the presence of a new dump file.
-- Before the next run, the runner copies the dump and the event-log evidence
-  into the run's result bundle and records the bugcheck code.
+- The runner detects an unexpected reboot and reconnects to the recovered
+  guest. A changed boot time or a new dump alone does not establish a bugcheck;
+  collect the relevant system event evidence and record the code if available.
+- Before the next run, copy a new or changed `C:\Windows\MEMORY.DMP` and
+  available event-log evidence into the run's result bundle. Verify dump size
+  and hash, preserve the original, and record missing or uncertain evidence.
+- Test recovery and verified dump transfer, including missing and uncertain
+  evidence. Deliberately inducing a real bugcheck requires separate explicit
+  operator approval; synthetic tests do not prove dump creation.
 
 ### Kernel debugger over KDNET (optional)
 

@@ -723,7 +723,56 @@ must be refreshed before a pilot. Online system crash/reboot handling and a
 pilot-specific execution preflight also remain outstanding; existing
 execution gates remain blocked.
 
+### Combined run-input review — 2026-11-29
+
+`Test-CtsPilotRunReview` combines the existing scenario/snapshot/live-input
+checks and command-template validation with per-guest network observations and
+WER/system-dump baselines. It derives the capture contexts from validated
+guest/boot observations, records partial evidence and blockers, does not reserve
+the proposed run directories, and always reports `Blocked` with no workload
+authorization. It is not a completed execution preflight or online monitor.
+
+The retained current snapshot no longer matches either guest's boot time.
+A fresh complete snapshot at
+`C:\ctsReliability\snapshots\snap-20261130T035605Z-DESKTOP-BCUQIHL`
+also differs from the previously reviewed reference in host Wi-Fi link speed
+and interface metrics and a host VPN address. The operator reviewed and
+accepted these changes and the changed guest boot times, and approved
+`snap-20261130T035605Z-DESKTOP-BCUQIHL` as the reference for subsequent
+preflight comparisons. This approval does not cover later drift or authorize
+traffic. The diagnostic review at
+`C:\ctsReliability\runs\diagnostic-review-6071f8fc38d144578f3e7473cb867ce2\review.json`
+used two fresh snapshots solely to exercise the combined checks before this
+approval. Both guest binary hashes, network observations and capture baselines
+matched their supplied expectations in that diagnostic. The existing scenario
+and command validators still blocked execution. Online system crash/reboot
+handling, execution preflight, and explicit approval of exact commands and hash
+remain necessary. All observations must be refreshed for the actual run.
+The operator selected a peer-stop request after a confirmed guest reboot;
+session loss alone is not confirmation. This response is not yet implemented
+or tested.
+
 ## Work plan
+
+### Pilot crash capture and recovery
+
+Complete these steps together before authorizing the pilot:
+
+1. Configure each guest for complete memory dumps at
+   `C:\Windows\MEMORY.DMP` and automatic reboot. Before traffic, verify the
+   effective dump settings and path, a sufficiently sized active pagefile or
+   dedicated dump file, and free space for the dump and its preserved copies.
+   Record the live observations and baseline the dump path.
+2. Detect a confirmed unexpected reboot, request a stop of the still-running
+   peer, and reconnect to the recovered guest without resuming or retrying the
+   workload. Collect the new or changed `C:\Windows\MEMORY.DMP` and available
+   bugcheck event evidence into the run bundle; verify dump size and hash,
+   preserve the original, and record missing or uncertain evidence. A lost
+   session alone is not confirmation of a reboot or bugcheck.
+3. Test the recovery and verified dump-transfer workflow, including unknown
+   outcomes and missing evidence. A test that deliberately induces a real
+   bugcheck requires separate explicit operator approval; synthetic tests do
+   not prove that Windows can create a complete dump.
 
 ### Phase 1 — Close the first scenario contract
 

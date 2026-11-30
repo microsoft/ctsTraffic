@@ -302,6 +302,13 @@ change or new candidate, and neither guest retained a run-related process or
 TCP/4444 listener. This does not validate ctsTraffic output or system-reboot
 handling.
 
+The combined run-review and scenario tests passed 53 tests in both PowerShell
+7.7.0 / Pester 6.2.0 and Windows PowerShell 5.1 / Pester 5.7.1.
+The non-authorizing two-VM diagnostic review recorded matching live binaries,
+network samples and WER/system-dump baselines; its fresh reference snapshot was
+used for diagnostics before the operator subsequently reviewed and accepted it
+for future preflight comparisons. This did not approve traffic.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

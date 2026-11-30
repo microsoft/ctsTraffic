@@ -182,10 +182,13 @@ verified before use.
 
 The operator selected observation thresholds of 100 MiB free memory and 10 GiB
 free disk on each guest. The latter leaves a nominal margin over the 8 GiB
-guest memory size for a complete dump. Guardians may terminate a running
-ctsTraffic instance only on loss of required monitoring, such as a lost
-heartbeat or observer failure. Connection failures, a nonzero peer exit, and
-resource-threshold breaches must not themselves terminate a running instance.
+guest memory size for a complete dump. A guardian may terminate its child on
+loss of required monitoring, such as a lost heartbeat or observer failure.
+The operator also selected a peer-stop request after a confirmed endpoint
+crash or guest reboot; reboot detection and response are not yet implemented.
+Session loss alone is not confirmation of a reboot. Connection failures, a
+nonzero peer exit, and resource-threshold breaches must not themselves
+terminate a running instance.
 Record those conditions as evidence; the configured ctsTraffic time limits
 remain in effect. Resource exhaustion remains possible, and sampling cannot
 prevent breaches between observations.

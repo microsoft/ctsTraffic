@@ -70,6 +70,13 @@ address, route, and adapter findings against supplied expectations. These
 are point-in-time observations, not proof of firewall reachability, VM identity,
 future route selection, complete preflight, or authorization to run.
 
+`Test-CtsPilotRunReview` combines the existing input and command checks with
+network samples and WER/system-dump baselines for a proposed characterization
+run. It does not reserve the proposed run directories or start traffic, always
+returns `Blocked`, and does not approve the binary or commands. Snapshot drift,
+stale observations, online reboot handling, and execution validation remain
+separate gates.
+
 An internal binary check compares one guest snapshot's recorded executable
 size and SHA-256 with an expected hash. The snapshot is point-in-time evidence:
 the check does not verify its provenance or prevent later binary replacement,

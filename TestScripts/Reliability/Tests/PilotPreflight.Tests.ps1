@@ -185,6 +185,7 @@ Describe 'Test-CtsPilotPreflight' {
         Mock -ModuleName CtsReliability Get-CtsPilotLiveBinary {
             [pscustomobject]@{ VMName = $GuestSession.VMName; ComputerName = $ExpectedComputerName; WorkloadAuthorized = $false }
         }
+
         Mock -ModuleName CtsReliability Get-CtsPilotGuestSample {
             [pscustomobject]@{
                 Guest = $GuestSession.Target.ToUpperInvariant()
@@ -406,5 +407,100 @@ Describe 'Test-CtsPilotPreflight' {
             -SnapshotId 'snap-20260101T000000Z-HOST1' -SystemClass 'desktop' `
             -TargetAllowlist @('ctsRel-A', 'ctsRel-B') -OutputDirectory $TestDrive -Mode characterization
         $result.Blockers | Should -Contain 'Approved executable path and SHA-256 are required'
+    }
+}
+
+Describe 'combined pilot run review' {
+    BeforeEach {
+        $script:Reference = Join-Path $TestDrive 'review-reference'
+        $script:Current = Join-Path $TestDrive 'review-current'
+        New-PreflightSnapshotDirectory -Path $script:Reference -SnapshotId 'snap-20260101T000000Z-HOST1'
+        New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20260101T000200Z-HOST1' -CaptureOffsetMinutes 2
+        $script:Sessions = @(
+            [pscustomobject]@{ VMName = 'ctsRel-A'; Target = 'ctsRel-A'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
+            [pscustomobject]@{ VMName = 'ctsRel-B'; Target = 'ctsRel-B'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
+        )
+        $script:Specs = & (Get-Module CtsReliability) {
+            foreach ($role in 'Server', 'Client') {
+                New-CtsPilotProcessSpec -Role $role -Executable 'C:\ctsReliability\tools\ctsTraffic.exe' `
+                    -RunDirectory 'C:\ctsReliability\runs\pilot-test' -ServerAddress '192.168.1.1'
+            }
+        }
+        Mock -ModuleName CtsReliability Get-CtsPilotLiveBinary {
+            [pscustomobject]@{ VMName = $GuestSession.VMName; ComputerName = $ExpectedComputerName }
+        }
+        Mock -ModuleName CtsReliability Get-CtsPilotGuestSample {
+            [pscustomobject]@{
+                Guest = $GuestSession.Target.ToUpperInvariant(); BootUtc = '2025-12-31T12:00:00Z'
+                FreeMemoryBytes = 1L; FreeDiskBytes = 1L
+            }
+        }
+        Mock -ModuleName CtsReliability Get-CtsPilotLiveUpdate {
+            [pscustomobject]@{ Guest = $GuestSession.Target.ToUpperInvariant(); StartMode = 'Disabled'; State = 'Stopped'; NoAutoUpdate = 1 }
+        }
+        Mock -ModuleName CtsReliability Get-CtsPilotNetworkSample {
+            [pscustomobject]@{
+                Role = $Role; Guest = $GuestSession.Target.ToUpperInvariant(); ObservedUtc = '2026-01-01T00:00:00Z'
+                ServerAddress = $ServerAddress; SelectedAddress = if ($Role -eq 'Server') { '192.168.1.1' } else { '192.168.1.2' }
+                AddressState = 'Preferred'; InterfaceIndex = 4; InterfaceAlias = 'test'; AdapterStatus = 'Up'
+                RoutePrefix = '192.168.1.0/24'; NextHop = '0.0.0.0'; RouteMetric = 1
+            }
+        }
+        Mock -ModuleName CtsReliability Get-CtsPilotWerInventory {
+            [pscustomobject]@{ Target = $GuestSession.Target; Guest = $GuestSession.Target.ToUpperInvariant(); BootUtc = '2025-12-31T12:00:00Z' }
+        }
+        Mock -ModuleName CtsReliability Get-CtsPilotSystemDumpInventory {
+            [pscustomobject]@{ Target = $GuestSession.Target; Guest = $GuestSession.Target.ToUpperInvariant(); BootUtc = '2025-12-31T12:00:00Z' }
+        }
+        function Invoke-RunReview {
+            Test-CtsPilotRunReview -ScenarioPath $script:ScenarioPath -ReferenceSnapshotPath $script:Reference `
+                -CurrentSnapshotPath $script:Current -SnapshotId 'snap-20260101T000000Z-HOST1' `
+                -SystemClass 'desktop' -OutputDirectory $TestDrive -ServerSession $script:Sessions[0] `
+                -ClientSession $script:Sessions[1] -ServerSpec $script:Specs[0] -ClientSpec $script:Specs[1] `
+                -Executable 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64) `
+                -ServerAddress '192.168.1.1' -ClientAddress '192.168.1.2' `
+                -ServerRunDirectory 'C:\ctsReliability\runs\pilot-test' -ClientRunDirectory 'C:\ctsReliability\runs\pilot-test' `
+                -WerDirectory 'C:\ctsReliability\dumps' -SystemDumpPaths @('C:\Windows\MEMORY.DMP')
+        }
+    }
+
+    It 'combines endpoint evidence and command checks without authorizing execution' {
+        $result = Invoke-RunReview
+        $result.Outcome | Should -Be 'Blocked'
+        $result.WorkloadAuthorized | Should -BeFalse
+        $result.NoMutation | Should -BeTrue
+        $result.ApprovalRequired | Should -BeTrue
+        $result.Blockers | Should -Contain 'Command: Pilot execution validation is incomplete; execution is not supported'
+        $result.Preflight.LiveBinaryObservations.Count | Should -Be 2
+        $result.NetworkObservations.Count | Should -Be 2
+        $result.CaptureBaselines.Outcome | Should -Be 'Ready'
+        $result.CaptureBaselines.Endpoints[1].CrashContext.ExpectedGuest | Should -Be 'CTSREL-B'
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotNetworkSample -Times 2 -Exactly
+    }
+
+    It 'reports altered commands and mismatched network identity' {
+        $script:Specs[1].Arguments = @('-TimeLimit:1')
+        Mock -ModuleName CtsReliability Get-CtsPilotNetworkSample {
+            [pscustomobject]@{ Guest = 'WRONG' }
+        }
+        $result = Invoke-RunReview
+        $result.Blockers | Should -Contain 'Command: Client arguments do not match the selected pilot template'
+        $result.Blockers | Should -Contain 'Client network: Network sample guest does not match the live guest observation'
+        $result.Outcome | Should -Be 'Blocked'
+    }
+
+    It 'withholds capture baselines when boot continuity is invalid' {
+        Mock -ModuleName CtsReliability Get-CtsPilotGuestSample {
+            [pscustomobject]@{
+                Guest = $GuestSession.Target.ToUpperInvariant()
+                BootUtc = if ($GuestSession.Target -eq 'ctsRel-A') { '2026-01-01T01:00:00Z' } else { '2025-12-31T12:00:00Z' }
+                FreeMemoryBytes = 1L; FreeDiskBytes = 1L
+            }
+        }
+        $result = Invoke-RunReview
+        $result.Blockers | Should -Contain 'Server: a valid live guest and boot observation is required'
+        $result.Blockers | Should -Contain 'Capture baselines were not attempted without both live guest observations'
+        $result.CaptureBaselines | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotWerInventory -Times 0
     }
 }
