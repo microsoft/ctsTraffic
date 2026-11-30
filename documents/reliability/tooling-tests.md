@@ -323,6 +323,16 @@ live-tagged test was excluded. Run: `20261130T215323Z`.
 The late-reboot closeout check, recovery, and coordinator tests passed 46
 tests in each edition in run `20261130T220117Z`. These checks use mocked
 reboot evidence and do not exercise a real reboot or automatic dump recovery.
+The subsequent two-VM benign lifecycle rehearsal at
+`C:\ctsReliability\runs\pilot-b45622ee04584a5bb5aca9531b5bcc89`
+also exercised the live reboot watchers and final anchor checks, all reporting
+`NotObserved`. No reboot or ctsTraffic workload was run.
+
+After adding handling for queued reports after a peer finishes, 50 focused
+tests passed in each edition in run `20261130T221102Z`. A second benign
+two-VM rehearsal passed at
+`C:\ctsReliability\runs\pilot-e15aeb07003642c788b727bb5f2490e4`;
+it did not induce a reboot or validate real dump creation or recovery.
 
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.

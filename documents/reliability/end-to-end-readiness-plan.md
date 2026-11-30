@@ -788,10 +788,12 @@ can reconnect by VM ID and collect System events and a verified copy of
 `C:\Windows\MEMORY.DMP` even with an unknown worker. An unchanged dump is
 preserved but is not attributed to the run; originals and failed copies are
 retained. Recovery and peer-stop requests are one-shot where outcomes may be
-uncertain. Sampling can miss a reboot after the peer stops being monitored,
-and watcher reports are not drained after that point. With reboot recovery
-enabled, closeout checks finished endpoints against their anchors and attempts
-recovery if a reboot is confirmed; an unavailable check is incomplete. This
+uncertain. Once started, watchers can report a reboot after the peer finishes;
+the coordinator persists that evidence but does not signal a finished peer.
+Reports that arrive after the coordinator exits can still be missed. With
+reboot recovery enabled, closeout checks finished endpoints against their
+anchors and attempts recovery if a reboot is confirmed; an unavailable check
+is incomplete. This
 point-in-time check cannot identify a later reboot or prove that one occurred
 during the workload, and cannot retroactively request peer stop. Reconnection
 and transfers are not hard-bounded by their wait timeouts, and host standby
@@ -820,6 +822,24 @@ baselines; its evidence is
 `C:\ctsReliability\runs\pilot-c3a7327fe66943e1b96fa7e318fc1358\run-review.json`.
 Execution validation, the caller integration, fresh run-specific inputs,
 and explicit command and binary approval remain outstanding.
+
+### Reboot-monitor lifecycle rehearsal — 2026-11-30
+
+A two-VM benign TCP rehearsal enabled both crash and reboot peer control and
+the reboot-aware closeout. Both workers completed normally, both live reboot
+watchers and both closeout anchor checks reported `NotObserved`, and no peer
+stop was requested. Closeout completed; all 27 artifacts and both synthetic
+scripts passed independent host-side size and hash checks. Post-checks found
+no process referencing the rehearsal directory and no TCP/4444 listener on
+either guest. The controller and summary are retained under
+`C:\ctsReliability\runs\pilot-b45622ee04584a5bb5aca9531b5bcc89`.
+After the watcher-report change, the same checks passed again at
+`C:\ctsReliability\runs\pilot-e15aeb07003642c788b727bb5f2490e4`.
+The traffic and artifact contents were synthetic, not ctsTraffic. This did not
+reboot a guest or exercise the confirmed-reboot or real-dump recovery path.
+The pilot-specific execution validation and runner, remaining reboot-control
+limitations, fresh observations, and explicit command and binary approval
+still block the pilot.
 
 ## Work plan
 

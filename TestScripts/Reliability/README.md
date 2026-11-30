@@ -98,10 +98,11 @@ run. Missing evidence, event-log truncation, timeouts, and monitor loss remain
 incomplete or unknown. These options require fresh baselines and explicit
 caller integration; they are not a complete or authorized pilot runner.
 Remote session creation, job cleanup, and file transfer are not hard-bounded
-by their wait timeouts. Watcher reports are only consumed while the peer is
-monitored, so a late reboot may not trigger a peer stop. With recovery enabled,
-closeout also checks finished endpoints against their reboot anchors and
-attempts recovery on confirmation; an unavailable check makes closeout
+by their wait timeouts. Once started, watchers can report a reboot after the
+peer finishes, but no peer-stop request is made to a finished worker. Reports
+not received before the coordinator exits can still be missed. With recovery
+enabled, closeout also checks finished endpoints against their reboot anchors
+and attempts recovery on confirmation; an unavailable check makes closeout
 incomplete. This is a point-in-time check and cannot detect a later reboot or
 prove that a reboot occurred during the workload. Host standby during a run
 is not yet automatically classified.

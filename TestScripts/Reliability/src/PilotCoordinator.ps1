@@ -306,11 +306,12 @@ function Invoke-CtsPilotCoordinatedWorkers {
                     @{ Source = $serverObservation; SourceRole = 'Server'; Worker = $ServerWorker; Target = $clientObservation; TargetRole = 'Client' },
                     @{ Source = $clientObservation; SourceRole = 'Client'; Worker = $ClientWorker; Target = $serverObservation; TargetRole = 'Server' }
                 )) {
-                    if ($null -eq $entry.Source -or $null -eq $entry.Target -or
-                        $entry.Target.State -cne 'Monitoring' -or
-                        $entry.Target.Job.State -cne 'Running' -or
-                        @($stopSignals | Where-Object TargetRole -eq $entry.TargetRole).Count -gt 0) { continue }
+                    if ($null -eq $entry.Source -or $rebootHealth[$entry.SourceRole] -ceq 'RebootConfirmed') { continue }
+                    $targetActive = $null -ne $entry.Target -and $entry.Target.State -ceq 'Monitoring' -and
+                        $entry.Target.Job.State -ceq 'Running' -and
+                        @($stopSignals | Where-Object TargetRole -eq $entry.TargetRole).Count -eq 0
                     if (-not $rebootJobs.ContainsKey($entry.SourceRole)) {
+                        if (-not $targetActive) { continue }
                         try {
                             $rebootJobs[$entry.SourceRole] = Start-CtsPilotRebootWatch `
                                 -Baseline $RebootBaselines[$entry.SourceRole] -Credential $entry.Worker.Credential `
@@ -349,6 +350,7 @@ function Invoke-CtsPilotCoordinatedWorkers {
                                     -Event ([pscustomobject]@{ Event = 'RebootObservation'; Result = $confirmation })
                             }
                             catch { $persistenceError = $_.Exception.Message; throw }
+                            if (-not $targetActive) { break }
                             $control = $controls[$entry.TargetRole]
                             $signal = [pscustomobject]@{
                                 SourceRole = $control.SourceRole; TargetRole = $entry.TargetRole
