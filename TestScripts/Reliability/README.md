@@ -99,9 +99,12 @@ incomplete or unknown. These options require fresh baselines and explicit
 caller integration; they are not a complete or authorized pilot runner.
 Remote session creation, job cleanup, and file transfer are not hard-bounded
 by their wait timeouts. Watcher reports are only consumed while the peer is
-monitored, so a late reboot can be missed, and closeout does not probe every
-finished worker for a missed reboot. Host standby during a run is not yet
-automatically classified.
+monitored, so a late reboot may not trigger a peer stop. With recovery enabled,
+closeout also checks finished endpoints against their reboot anchors and
+attempts recovery on confirmation; an unavailable check makes closeout
+incomplete. This is a point-in-time check and cannot detect a later reboot or
+prove that a reboot occurred during the workload. Host standby during a run
+is not yet automatically classified.
 
 An internal binary check compares one guest snapshot's recorded executable
 size and SHA-256 with an expected hash. The snapshot is point-in-time evidence:

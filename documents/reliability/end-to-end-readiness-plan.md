@@ -789,11 +789,14 @@ can reconnect by VM ID and collect System events and a verified copy of
 preserved but is not attributed to the run; originals and failed copies are
 retained. Recovery and peer-stop requests are one-shot where outcomes may be
 uncertain. Sampling can miss a reboot after the peer stops being monitored,
-and watcher reports are not drained after that point. Closeout does not probe
-every finished worker for a missed reboot. Reconnection and transfers are not
-hard-bounded by their wait timeouts, and host standby during a run is not
-automatically classified. These gaps must be addressed before treating
-automatic recovery as complete.
+and watcher reports are not drained after that point. With reboot recovery
+enabled, closeout checks finished endpoints against their anchors and attempts
+recovery if a reboot is confirmed; an unavailable check is incomplete. This
+point-in-time check cannot identify a later reboot or prove that one occurred
+during the workload, and cannot retroactively request peer stop. Reconnection
+and transfers are not hard-bounded by their wait timeouts, and host standby
+during a run is not automatically classified. These gaps must be addressed
+before treating automatic recovery as complete.
 
 The fresh VM-bound capture baselines are recorded at
 `C:\ctsReliability\runs\pilot-69f10bf8d0264689934f606640029145\capture-baselines.json`.

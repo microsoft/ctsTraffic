@@ -358,7 +358,8 @@ function Invoke-CtsPilotRunCloseout {
             WorkerState = Get-CtsProp $observation 'State'; Startup = Get-CtsProp $observation 'Startup'
             WorkerResult = Get-CtsProp $observation 'Result'
             Process = [pscustomobject]@{ FilePath = Get-CtsProp $processSpec 'FilePath'; Arguments = @(Get-CtsProp $processSpec 'Arguments') }
-            Wer = $null; SystemDumps = $null; RebootRecovery = $null; Errors = [Collections.Generic.List[string]]::new()
+            Wer = $null; SystemDumps = $null; RebootObservation = $null; RebootRecovery = $null
+            Errors = [Collections.Generic.List[string]]::new()
         }
         $endpointRecords.Add($record)
         try {
@@ -452,35 +453,53 @@ function Invoke-CtsPilotRunCloseout {
         $confirmedReboot = @((Get-CtsProp $Coordinator 'RebootObservations') | Where-Object {
             (Get-CtsProp $_ 'Role') -ceq $role -and (Get-CtsProp $_ 'Outcome') -ceq 'RebootConfirmed'
         }).Count -gt 0
-        if ($EnableRebootRecovery -and ((Get-CtsProp $observation 'State') -ceq 'Unknown' -or $confirmedReboot)) {
+        if ($EnableRebootRecovery) {
             $recoverySession = $null
             try {
                 $baseline = Get-CtsProp $endpoint 'RebootBaseline'
-                $reconnected = Wait-CtsPilotRebootRecoverySession -Baseline $baseline `
-                    -Credential (Get-CtsProp $endpoint 'RecoveryCredential') -WaitSeconds $RecoveryWaitSeconds `
-                    -ProbeTimeoutSeconds $TimeoutSeconds
-                if ($reconnected.Outcome -cne 'RebootConfirmed') {
-                    throw "Reboot recovery is unknown: $($reconnected.Error)"
+                if ((Get-CtsProp $observation 'State') -ceq 'Unknown' -or $confirmedReboot) {
+                    $reconnected = Wait-CtsPilotRebootRecoverySession -Baseline $baseline `
+                        -Credential (Get-CtsProp $endpoint 'RecoveryCredential') -WaitSeconds $RecoveryWaitSeconds `
+                        -ProbeTimeoutSeconds $TimeoutSeconds
+                    if ($reconnected.Outcome -cne 'RebootConfirmed') {
+                        throw "Reboot recovery is unknown: $($reconnected.Error)"
+                    }
+                    $recoverySession = $reconnected.GuestSession
+                    $record.RebootObservation = Get-CtsProp $reconnected 'Observation'
                 }
-                $recoverySession = $reconnected.GuestSession
-                $record.RebootRecovery = Invoke-CtsPilotRebootRecovery -Coordinator $Coordinator -Role $role `
+                else {
+                    $recoverySession = New-CtsPilotRebootSession -Baseline $baseline `
+                        -Credential (Get-CtsProp $endpoint 'RecoveryCredential')
+                    $sample = Get-CtsPilotRebootSample -GuestSession $recoverySession `
+                        -AnchorRecordId (Get-CtsProp $baseline 'RecordId') -TimeoutSeconds $TimeoutSeconds
+                    $record.RebootObservation = Test-CtsPilotRebootSample -Baseline $baseline `
+                        -Target $session.Target -Sample $sample
+                    if ($record.RebootObservation.Outcome -cnotin @('NotObserved', 'RebootConfirmed')) {
+                        throw "Reboot closeout check is unknown: $($record.RebootObservation.Error)"
+                    }
+                    $confirmedReboot = $record.RebootObservation.Outcome -ceq 'RebootConfirmed'
+                }
+                if ($confirmedReboot -or (Get-CtsProp $observation 'State') -ceq 'Unknown') {
+                    $record.Errors.Add('A reboot was confirmed after the capture baseline; the run is incomplete.')
+                    $record.RebootRecovery = Invoke-CtsPilotRebootRecovery -Coordinator $Coordinator -Role $role `
                     -GuestSession $recoverySession -RebootBaseline $baseline -HostRunDirectory $HostRunDirectory `
                     -TimeoutSeconds $TimeoutSeconds
-                $hostCopy = Get-CtsProp $record.RebootRecovery 'HostCopy'
-                if ($null -ne $hostCopy) {
-                    $artifacts.Add([pscustomobject]@{
-                        Role = $role; Name = 'MEMORY.DMP'; Category = 'SystemDumpRecovery'
-                        SourcePath = 'C:\Windows\MEMORY.DMP'
-                        Outcome = if ((Get-CtsProp $record.RebootRecovery 'DumpVerified') -eq $true) { 'Transferred' } else { 'Unknown' }
-                        HostPath = Get-CtsProp $hostCopy 'HostPath'; Bytes = Get-CtsProp $hostCopy 'Bytes'
-                        Sha256 = Get-CtsProp $hostCopy 'Sha256'
-                        Error = if ((Get-CtsProp $record.RebootRecovery 'DumpVerified') -eq $true) {
-                            Get-CtsProp $hostCopy 'Error'
-                        } else { Get-CtsProp $record.RebootRecovery 'Error' }
-                    })
-                }
-                if ($record.RebootRecovery.Outcome -cne 'EvidencePreserved') {
-                    $record.Errors.Add('Reboot recovery evidence is incomplete.')
+                    $hostCopy = Get-CtsProp $record.RebootRecovery 'HostCopy'
+                    if ($null -ne $hostCopy) {
+                        $artifacts.Add([pscustomobject]@{
+                            Role = $role; Name = 'MEMORY.DMP'; Category = 'SystemDumpRecovery'
+                            SourcePath = 'C:\Windows\MEMORY.DMP'
+                            Outcome = if ((Get-CtsProp $record.RebootRecovery 'DumpVerified') -eq $true) { 'Transferred' } else { 'Unknown' }
+                            HostPath = Get-CtsProp $hostCopy 'HostPath'; Bytes = Get-CtsProp $hostCopy 'Bytes'
+                            Sha256 = Get-CtsProp $hostCopy 'Sha256'
+                            Error = if ((Get-CtsProp $record.RebootRecovery 'DumpVerified') -eq $true) {
+                                Get-CtsProp $hostCopy 'Error'
+                            } else { Get-CtsProp $record.RebootRecovery 'Error' }
+                        })
+                    }
+                    if ($record.RebootRecovery.Outcome -cne 'EvidencePreserved') {
+                        $record.Errors.Add('Reboot recovery evidence is incomplete.')
+                    }
                 }
             }
             catch {

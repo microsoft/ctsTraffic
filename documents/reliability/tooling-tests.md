@@ -320,6 +320,10 @@ After adding a guard against enabling reboot peer stopping without crash peer
 control, a nine-file targeted run passed 124 tests in each edition; one
 live-tagged test was excluded. Run: `20261130T215323Z`.
 
+The late-reboot closeout check, recovery, and coordinator tests passed 46
+tests in each edition in run `20261130T220117Z`. These checks use mocked
+reboot evidence and do not exercise a real reboot or automatic dump recovery.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 
