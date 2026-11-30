@@ -64,7 +64,10 @@ function Get-CtsGuestConfiguration {
         winrm          = [ordered]@{ enable = $true }
         crashControl   = [ordered]@{
             registryPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl'
-            values       = [ordered]@{ CrashDumpEnabled = 1; AutoReboot = 1; Overwrite = 1; NMICrashDump = 1; AlwaysKeepMemoryDump = 1 }
+            values       = [ordered]@{
+                CrashDumpEnabled = 1; DumpFile = 'C:\Windows\MEMORY.DMP'; AutoReboot = 1
+                Overwrite = 1; NMICrashDump = 1; AlwaysKeepMemoryDump = 1
+            }
         }
         pageFile       = [ordered]@{ path = 'C:\pagefile.sys'; initialMB = $memoryMB + 1024; maximumMB = $memoryMB + 1024 }
         werLocalDumps  = @([ordered]@{

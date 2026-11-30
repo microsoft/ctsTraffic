@@ -40,6 +40,7 @@ function Write-CtsPilotCoordinatorEvent {
         'Unknown' { $record.error = Get-CtsProp $Event 'Error' }
         'ClientNotLaunched' { $record.error = Get-CtsProp $Event 'Error' }
         'PeerStopSignal' { $record.result = Get-CtsProp $Event 'Result' }
+        'RebootObservation' { $record.result = Get-CtsProp $Event 'Result' }
         default { throw 'Cannot persist an unrecognized pilot worker event.' }
     }
     $line = ConvertTo-Json -InputObject ([pscustomobject]$record) -Compress -Depth 12
@@ -130,7 +131,9 @@ function Invoke-CtsPilotCoordinatedWorkers {
         [Parameter(Mandatory)][System.Collections.IDictionary]$ClientWorker,
         [Parameter(Mandatory)][string]$EventLogPath,
         [Parameter(Mandatory)][ValidateRange(1, 60)][int]$PollSeconds,
-        [switch]$EnableCrashPeerStop
+        [switch]$EnableCrashPeerStop,
+        [switch]$EnableRebootPeerStop,
+        [System.Collections.IDictionary]$RebootBaselines
     )
 
     foreach ($worker in @($ServerWorker, $ClientWorker)) {
@@ -162,10 +165,23 @@ function Invoke-CtsPilotCoordinatedWorkers {
     if ($serverLimit -le $minimumServerLimit) {
         throw 'Server time limit must exceed the client time limit, server startup allowance, and 30-second margin.'
     }
+    if ($EnableRebootPeerStop -and (-not $EnableCrashPeerStop -or $null -eq $RebootBaselines)) {
+        throw 'Reboot peer stopping requires crash peer control and both reboot baselines.'
+    }
     if ($EnableCrashPeerStop) {
         foreach ($worker in @($ServerWorker, $ClientWorker)) {
             if (-not $worker.Contains('CrashContext')) { throw 'Crash peer stopping requires both crash contexts.' }
             Assert-CtsPilotCrashContext -Context $worker.CrashContext -Executable $worker.Executable
+        }
+        if ($EnableRebootPeerStop) {
+            foreach ($entry in @(
+                @{ Role = 'Server'; Worker = $ServerWorker },
+                @{ Role = 'Client'; Worker = $ClientWorker }
+            )) {
+                if (-not $RebootBaselines.Contains($entry.Role)) { throw 'Both reboot baselines are required.' }
+                Assert-CtsPilotRebootBeforeStart -Baseline $RebootBaselines[$entry.Role] `
+                    -Worker $entry.Worker -TimeoutSeconds $entry.Worker.TimeoutSeconds
+            }
         }
     }
 
@@ -190,6 +206,10 @@ function Invoke-CtsPilotCoordinatedWorkers {
     $controls = @{}
     $signalHandles = @{}
     $stopSignals = [Collections.Generic.List[object]]::new()
+    $rebootJobs = @{}
+    $rebootObservations = [Collections.Generic.List[object]]::new()
+    $rebootHealth = @{ Server = 'NotStarted'; Client = 'NotStarted' }
+    $rebootMonitoringIncomplete = $false
 
     try {
         if ($EnableCrashPeerStop) {
@@ -281,6 +301,95 @@ function Invoke-CtsPilotCoordinatedWorkers {
                 $clientStartError = 'Client was not launched because server readiness is unknown.'
             }
 
+            if ($EnableRebootPeerStop -and $null -eq $persistenceError) {
+                foreach ($entry in @(
+                    @{ Source = $serverObservation; SourceRole = 'Server'; Worker = $ServerWorker; Target = $clientObservation; TargetRole = 'Client' },
+                    @{ Source = $clientObservation; SourceRole = 'Client'; Worker = $ClientWorker; Target = $serverObservation; TargetRole = 'Server' }
+                )) {
+                    if ($null -eq $entry.Source -or $null -eq $entry.Target -or
+                        $entry.Target.State -cne 'Monitoring' -or
+                        $entry.Target.Job.State -cne 'Running' -or
+                        @($stopSignals | Where-Object TargetRole -eq $entry.TargetRole).Count -gt 0) { continue }
+                    if (-not $rebootJobs.ContainsKey($entry.SourceRole)) {
+                        try {
+                            $rebootJobs[$entry.SourceRole] = Start-CtsPilotRebootWatch `
+                                -Baseline $RebootBaselines[$entry.SourceRole] -Credential $entry.Worker.Credential `
+                                -TimeoutSeconds $entry.Worker.TimeoutSeconds -PollSeconds $PollSeconds
+                        }
+                        catch {
+                            $rebootJobs[$entry.SourceRole] = $null
+                            $rebootHealth[$entry.SourceRole] = 'Unknown'
+                            $rebootMonitoringIncomplete = $true
+                            $rebootObservations.Add([pscustomobject]@{ Role = $entry.SourceRole; Outcome = 'Unknown'; Error = $_.Exception.Message })
+                        }
+                    }
+                    $watch = $rebootJobs[$entry.SourceRole]
+                    if ($null -eq $watch) { continue }
+                    try {
+                        $reports = @(Receive-Job -Job $watch -ErrorAction Stop)
+                        foreach ($report in $reports) {
+                            $watchOutcome = Get-CtsProp $report 'Outcome'
+                            if ($watchOutcome -ceq 'Unknown') {
+                                $rebootHealth[$entry.SourceRole] = 'Unknown'
+                                $rebootMonitoringIncomplete = $true
+                                $rebootObservations.Add([pscustomobject]@{
+                                    Role = $entry.SourceRole; Outcome = 'Unknown'; Error = Get-CtsProp $report 'Error'
+                                })
+                                continue
+                            }
+                            if ($watchOutcome -cnotin @('NotObserved', 'RebootConfirmed')) { throw 'Invalid reboot monitor report.' }
+                            $confirmation = Test-CtsPilotRebootSample -Baseline $RebootBaselines[$entry.SourceRole] `
+                                -Target $entry.Worker.VMName -Sample (Get-CtsProp $report 'Sample')
+                            if ($confirmation.Outcome -cne $watchOutcome) { throw 'Reboot watcher evidence is invalid.' }
+                            $rebootHealth[$entry.SourceRole] = $watchOutcome
+                            if ($watchOutcome -ceq 'NotObserved') { continue }
+                            $rebootObservations.Add([pscustomobject]@{ Role = $entry.SourceRole; Outcome = 'RebootConfirmed'; Evidence = $confirmation })
+                            try {
+                                Write-CtsPilotCoordinatorEvent -Path $EventLogPath -RunToken $runToken -Role $entry.SourceRole `
+                                    -Event ([pscustomobject]@{ Event = 'RebootObservation'; Result = $confirmation })
+                            }
+                            catch { $persistenceError = $_.Exception.Message; throw }
+                            $control = $controls[$entry.TargetRole]
+                            $signal = [pscustomobject]@{
+                                SourceRole = $control.SourceRole; TargetRole = $entry.TargetRole
+                                SignalName = $control.SignalName; Outcome = 'Unknown'; Error = $null
+                            }
+                            $stopSignals.Add($signal)
+                            try {
+                                try {
+                                    Write-CtsPilotCoordinatorEvent -Path $EventLogPath -RunToken $runToken -Role $entry.TargetRole `
+                                        -Event ([pscustomobject]@{ Event = 'PeerStopSignal'; Result = $signal })
+                                }
+                                catch { $persistenceError = $_.Exception.Message; throw }
+                                Set-CtsPilotPeerSignal -Handle $signalHandles[$entry.TargetRole]
+                                $signal.Outcome = 'Signaled'
+                            }
+                            catch { $signal.Error = $_.Exception.Message }
+                            try {
+                                Write-CtsPilotCoordinatorEvent -Path $EventLogPath -RunToken $runToken -Role $entry.TargetRole `
+                                    -Event ([pscustomobject]@{ Event = 'PeerStopSignal'; Result = $signal })
+                            }
+                            catch { $persistenceError = $_.Exception.Message }
+                            break
+                        }
+                        if ($watch.State -notin @('Running', 'NotStarted') -and $rebootHealth[$entry.SourceRole] -cne 'RebootConfirmed') {
+                            throw 'Reboot watcher ended without confirmation.'
+                        }
+                    }
+                    catch {
+                        $rebootHealth[$entry.SourceRole] = 'Unknown'
+                        $rebootMonitoringIncomplete = $true
+                        $rebootObservations.Add([pscustomobject]@{ Role = $entry.SourceRole; Outcome = 'Unknown'; Error = $_.Exception.Message })
+                    }
+                    finally {
+                        if ($watch.State -notin @('Running', 'NotStarted')) {
+                            $rebootJobs[$entry.SourceRole] = $null
+                            if ($watch -is [Management.Automation.Job]) { Remove-Job -Job $watch -Force -ErrorAction SilentlyContinue }
+                        }
+                    }
+                }
+            }
+
             if ($EnableCrashPeerStop -and $null -eq $persistenceError) {
                 foreach ($entry in @(
                     @{ Source = $serverObservation; Worker = $ServerWorker; Target = $clientObservation; TargetRole = 'Client' },
@@ -319,6 +428,9 @@ function Invoke-CtsPilotCoordinatedWorkers {
     }
     finally {
         foreach ($handle in $signalHandles.Values) { $handle.Dispose() }
+        foreach ($watch in $rebootJobs.Values) {
+            if ($watch -is [Management.Automation.Job]) { Remove-Job -Job $watch -Force -ErrorAction SilentlyContinue }
+        }
         foreach ($job in @($serverJob, $clientJob)) {
             if ($job -is [Management.Automation.Job] -and $job.State -notin @('Running', 'NotStarted')) {
                 Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
@@ -341,7 +453,10 @@ function Invoke-CtsPilotCoordinatedWorkers {
     $completed = $serverObservation.State -eq 'Finished' -and $clientCompleted -and
         $serverObservation.Result.Outcome -ceq 'Completed' -and $clientObservation.Result.Outcome -ceq 'Completed' -and
         $serverObservation.Startup.Outcome -eq 'Listening' -and
-        $null -eq $clientStartError -and $null -eq $persistenceError
+        $null -eq $clientStartError -and $null -eq $persistenceError -and $stopSignals.Count -eq 0 -and
+        (-not $EnableRebootPeerStop -or
+            (-not $rebootMonitoringIncomplete -and $rebootHealth.Server -ceq 'NotObserved' -and
+                $rebootHealth.Client -ceq 'NotObserved'))
     [pscustomobject]@{
         Outcome = if ($completed) { 'Completed' } else { 'Incomplete' }
         RunToken = $runToken
@@ -356,5 +471,8 @@ function Invoke-CtsPilotCoordinatedWorkers {
         ClientStartError = $clientStartError
         PersistenceError = $persistenceError
         PeerStopSignals = @($stopSignals)
+        RebootObservations = @($rebootObservations)
+        RebootMonitorHealth = $rebootHealth
+        RebootMonitoringIncomplete = $rebootMonitoringIncomplete
     }
 }

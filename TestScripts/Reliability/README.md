@@ -74,8 +74,34 @@ future route selection, complete preflight, or authorization to run.
 network samples and WER/system-dump baselines for a proposed characterization
 run. It does not reserve the proposed run directories or start traffic, always
 returns `Blocked`, and does not approve the binary or commands. Snapshot drift,
-stale observations, online reboot handling, and execution validation remain
-separate gates.
+stale observations, end-to-end execution validation, and operator approval
+remain separate gates.
+
+Guest setup specifies `C:\Windows\MEMORY.DMP`. The live input check verifies
+complete-dump settings, auto-reboot, NMI configuration, guest/boot identity,
+the configured and active fixed `C:\pagefile.sys`, and free space for the dump
+and copies. It checks host free space on the supplied evidence-directory drive.
+Paths traversing reparse points and network drives are rejected. This is a
+point-in-time setup gate, not a resource-threshold abort or proof of dump
+creation. It does not validate backing VHDX capacity or prove that a different
+host output path has sufficient space.
+
+The experimental reboot monitor binds a System startup-event baseline to the
+Hyper-V VM ID and requires the original event to remain in the log. It does
+not infer reboot from session loss or a changed wall-clock boot time. When
+enabled, the coordinator requests peer stopping only after confirming and
+persisting a newer startup event; a request does not prove termination.
+Closeout can reconnect by VM ID and preserve `C:\Windows\MEMORY.DMP` and
+available System events independently of unsettled workers. Copies are
+verified and originals retained; an unchanged dump is not attributed to the
+run. Missing evidence, event-log truncation, timeouts, and monitor loss remain
+incomplete or unknown. These options require fresh baselines and explicit
+caller integration; they are not a complete or authorized pilot runner.
+Remote session creation, job cleanup, and file transfer are not hard-bounded
+by their wait timeouts. Watcher reports are only consumed while the peer is
+monitored, so a late reboot can be missed, and closeout does not probe every
+finished worker for a missed reboot. Host standby during a run is not yet
+automatically classified.
 
 An internal binary check compares one guest snapshot's recorded executable
 size and SHA-256 with an expected hash. The snapshot is point-in-time evidence:

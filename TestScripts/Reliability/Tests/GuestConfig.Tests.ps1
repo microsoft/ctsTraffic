@@ -52,11 +52,12 @@ Describe 'Get-CtsGuestConfiguration' {
         $rules['ctsRel-WinRM-HTTP'].localPort | Should -Be '5985'
     }
 
-    It 'sizes the page file for a complete dump (memory + 1 GiB) and enables complete dumps with NMI' {
+    It 'sizes the page file and selects the required complete dump path' {
         $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A'
         $c.pageFile.initialMB | Should -Be 9216
         $c.pageFile.maximumMB | Should -Be 9216
         $c.crashControl.values.CrashDumpEnabled | Should -Be 1
+        $c.crashControl.values.DumpFile | Should -Be 'C:\Windows\MEMORY.DMP'
         $c.crashControl.values.NMICrashDump | Should -Be 1
     }
 
@@ -98,8 +99,10 @@ Describe 'Guest script: registry sections (HKCU test key)' {
     BeforeAll { $script:Key = "HKCU:\Software\ctsReliabilityPester-$([guid]::NewGuid().ToString('n'))" }
     AfterAll { Remove-Item -LiteralPath $script:Key -Recurse -Force -ErrorAction SilentlyContinue }
 
-    It 'writes crash-control DWORDs, flags a reboot, and is compliant afterwards' {
-        $cfg = @{ crashControl = @{ registryPath = "$script:Key\Crash"; values = [ordered]@{ CrashDumpEnabled = 1; NMICrashDump = 1 } } }
+    It 'writes crash-control settings, flags a reboot, and is compliant afterwards' {
+        $cfg = @{ crashControl = @{ registryPath = "$script:Key\Crash"; values = [ordered]@{
+            CrashDumpEnabled = 1; NMICrashDump = 1; DumpFile = 'C:\Windows\MEMORY.DMP'
+        } } }
         $dry = Get-Item1 (Invoke-Script $cfg $true) 'CrashControl'
         $dry.status | Should -Be 'WouldChange'
         Test-Path -LiteralPath "$script:Key\Crash" | Should -BeFalse
@@ -108,6 +111,8 @@ Describe 'Guest script: registry sections (HKCU test key)' {
         $applied.rebootRequired | Should -BeTrue
         (Get-ItemProperty -LiteralPath "$script:Key\Crash").NMICrashDump | Should -Be 1
         (Get-Item -LiteralPath "$script:Key\Crash").GetValueKind('NMICrashDump') | Should -Be 'DWord'
+        (Get-Item -LiteralPath "$script:Key\Crash").GetValueKind('DumpFile') | Should -Be 'ExpandString'
+        (Get-ItemProperty -LiteralPath "$script:Key\Crash").DumpFile | Should -Be 'C:\Windows\MEMORY.DMP'
         (Get-Item1 (Invoke-Script $cfg $false) 'CrashControl').status | Should -Be 'Compliant'
     }
 

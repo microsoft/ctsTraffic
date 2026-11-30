@@ -237,7 +237,9 @@ function Invoke-CtsPilotRunCloseout {
         [Parameter(Mandatory)]$Coordinator,
         [Parameter(Mandatory)][string]$HostRunDirectory,
         [Parameter(Mandatory)][System.Collections.IDictionary[]]$Endpoints,
-        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
+        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds,
+        [switch]$EnableRebootRecovery,
+        [ValidateRange(1, 600)][int]$RecoveryWaitSeconds = 60
     )
     Assert-CtsPilotGuardianDirectory -Directory $HostRunDirectory
     $runToken = Get-CtsProp $Coordinator 'RunToken'
@@ -266,6 +268,12 @@ function Invoke-CtsPilotRunCloseout {
             throw 'Run closeout endpoints require named PowerShell Direct guest sessions and local run directories.'
         }
         Assert-CtsPilotGuardianDirectory -Directory $directory
+        if ($EnableRebootRecovery -and
+            ((Get-CtsProp $endpoint 'RecoveryCredential') -isnot [pscredential] -or
+                $null -eq (Get-CtsProp $endpoint 'RebootBaseline') -or
+                (Get-CtsProp (Get-CtsProp $endpoint 'RebootBaseline') 'Target') -ine $target)) {
+            throw 'Reboot recovery requires a matching baseline and credential for each endpoint.'
+        }
     }
     $first = Get-CtsProp $sessions[0] 'Session'
     $second = Get-CtsProp $sessions[1] 'Session'
@@ -350,7 +358,7 @@ function Invoke-CtsPilotRunCloseout {
             WorkerState = Get-CtsProp $observation 'State'; Startup = Get-CtsProp $observation 'Startup'
             WorkerResult = Get-CtsProp $observation 'Result'
             Process = [pscustomobject]@{ FilePath = Get-CtsProp $processSpec 'FilePath'; Arguments = @(Get-CtsProp $processSpec 'Arguments') }
-            Wer = $null; SystemDumps = $null; Errors = [Collections.Generic.List[string]]::new()
+            Wer = $null; SystemDumps = $null; RebootRecovery = $null; Errors = [Collections.Generic.List[string]]::new()
         }
         $endpointRecords.Add($record)
         try {
@@ -441,6 +449,48 @@ function Invoke-CtsPilotRunCloseout {
             $record.Errors.Add($_.Exception.Message)
             $errors.Add("$role endpoint closeout failed: $($_.Exception.Message)")
         }
+        $confirmedReboot = @((Get-CtsProp $Coordinator 'RebootObservations') | Where-Object {
+            (Get-CtsProp $_ 'Role') -ceq $role -and (Get-CtsProp $_ 'Outcome') -ceq 'RebootConfirmed'
+        }).Count -gt 0
+        if ($EnableRebootRecovery -and ((Get-CtsProp $observation 'State') -ceq 'Unknown' -or $confirmedReboot)) {
+            $recoverySession = $null
+            try {
+                $baseline = Get-CtsProp $endpoint 'RebootBaseline'
+                $reconnected = Wait-CtsPilotRebootRecoverySession -Baseline $baseline `
+                    -Credential (Get-CtsProp $endpoint 'RecoveryCredential') -WaitSeconds $RecoveryWaitSeconds `
+                    -ProbeTimeoutSeconds $TimeoutSeconds
+                if ($reconnected.Outcome -cne 'RebootConfirmed') {
+                    throw "Reboot recovery is unknown: $($reconnected.Error)"
+                }
+                $recoverySession = $reconnected.GuestSession
+                $record.RebootRecovery = Invoke-CtsPilotRebootRecovery -Coordinator $Coordinator -Role $role `
+                    -GuestSession $recoverySession -RebootBaseline $baseline -HostRunDirectory $HostRunDirectory `
+                    -TimeoutSeconds $TimeoutSeconds
+                $hostCopy = Get-CtsProp $record.RebootRecovery 'HostCopy'
+                if ($null -ne $hostCopy) {
+                    $artifacts.Add([pscustomobject]@{
+                        Role = $role; Name = 'MEMORY.DMP'; Category = 'SystemDumpRecovery'
+                        SourcePath = 'C:\Windows\MEMORY.DMP'
+                        Outcome = if ((Get-CtsProp $record.RebootRecovery 'DumpVerified') -eq $true) { 'Transferred' } else { 'Unknown' }
+                        HostPath = Get-CtsProp $hostCopy 'HostPath'; Bytes = Get-CtsProp $hostCopy 'Bytes'
+                        Sha256 = Get-CtsProp $hostCopy 'Sha256'
+                        Error = if ((Get-CtsProp $record.RebootRecovery 'DumpVerified') -eq $true) {
+                            Get-CtsProp $hostCopy 'Error'
+                        } else { Get-CtsProp $record.RebootRecovery 'Error' }
+                    })
+                }
+                if ($record.RebootRecovery.Outcome -cne 'EvidencePreserved') {
+                    $record.Errors.Add('Reboot recovery evidence is incomplete.')
+                }
+            }
+            catch {
+                $record.RebootRecovery = [pscustomobject]@{ Outcome = 'Unknown'; Error = $_.Exception.Message }
+                $record.Errors.Add("Reboot recovery is unknown: $($_.Exception.Message)")
+            }
+            finally {
+                if ($null -ne $recoverySession) { Remove-PSSession -Session $recoverySession.Session -ErrorAction SilentlyContinue }
+            }
+        }
         foreach ($message in $record.Errors) { $errors.Add("${role}: $message") }
     }
 
@@ -457,6 +507,9 @@ function Invoke-CtsPilotRunCloseout {
         schemaVersion = 1; runToken = $runToken; createdUtc = [DateTime]::UtcNow.ToString('o')
         outcome = $outcome; summary = $summary; coordinatorOutcome = $coordinatorOutcome
         workersCompleted = $workersCompleted; collectionSafe = $safeToCollect
+        rebootMonitorHealth = Get-CtsProp $Coordinator 'RebootMonitorHealth'
+        rebootMonitoringIncomplete = Get-CtsProp $Coordinator 'RebootMonitoringIncomplete'
+        rebootObservations = @(Get-CtsProp $Coordinator 'RebootObservations')
         artifacts = @($artifacts); endpoints = @($endpointRecords)
         errors = @($errors)
     }

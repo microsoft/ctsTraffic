@@ -749,8 +749,74 @@ and command validators still blocked execution. Online system crash/reboot
 handling, execution preflight, and explicit approval of exact commands and hash
 remain necessary. All observations must be refreshed for the actual run.
 The operator selected a peer-stop request after a confirmed guest reboot;
-session loss alone is not confirmation. This response is not yet implemented
-or tested.
+session loss alone is not confirmation.
+
+### Crash-capture readiness — 2026-11-30
+
+Guest setup now specifies `C:\Windows\MEMORY.DMP`. The read-only input gate
+checks the effective dump and reboot settings, NMI setting, guest identity and
+boot continuity, configured and active fixed `C:\pagefile.sys`, and guest
+and host free space. It requires the pagefile to cover physical memory plus
+1 GiB, guest free space for two memory-sized files plus 1 GiB, and free space
+on the supplied host evidence drive for one memory-sized copy per guest plus
+1 GiB. The host check rejects network drives and paths traversing reparse
+points. These are pre-run crash-capture checks, not resource-threshold aborts;
+they do not check host VHDX backing capacity or a different result drive.
+The run review also blocks a dump baseline that omits the required path.
+
+A read-only check on both guests passed these checks, with evidence in
+`C:\ctsReliability\runs\capture-review-9805266a4c614835b5a035ca0ce3b5e9\readiness.json`.
+No configuration was applied and no bugcheck was induced. Both guests' reported
+boot times have changed since the approved reference; current Hyper-V uptimes
+and recent System startup events do not show a corresponding recent restart.
+Treat this discrepancy as unknown, not as a confirmed reboot, and resolve it
+before using boot observations to trigger peer stopping. A subsequent read-only
+sample at 2026-11-30 21:14 UTC recorded guest boot times around 13:10 UTC and
+guest-reported uptimes around 8 hours, while Hyper-V uptime and the latest
+Kernel-General startup events point to 2026-11-29 around 06:06 UTC. The
+cause is unknown. The event metadata and uptime sample are retained as
+`C:\ctsReliability\runs\capture-review-9805266a4c614835b5a035ca0ce3b5e9\boot-evidence.json`.
+The host recorded Modern Standby from 09:02 to 21:10 UTC on November 30.
+This is a plausible contributor to the discrepancy, not proof of its cause.
+Actual dump creation remains unvalidated; execution remains blocked.
+
+The experimental coordinator can now compare a retained System startup-event
+anchor with newer events from the same guest and VM ID. While the peer is
+monitored, a confirmed newer startup event is persisted before requesting peer
+stop; unavailable or inconsistent evidence is unknown. The closeout option
+can reconnect by VM ID and collect System events and a verified copy of
+`C:\Windows\MEMORY.DMP` even with an unknown worker. An unchanged dump is
+preserved but is not attributed to the run; originals and failed copies are
+retained. Recovery and peer-stop requests are one-shot where outcomes may be
+uncertain. Sampling can miss a reboot after the peer stops being monitored,
+and watcher reports are not drained after that point. Closeout does not probe
+every finished worker for a missed reboot. Reconnection and transfers are not
+hard-bounded by their wait timeouts, and host standby during a run is not
+automatically classified. These gaps must be addressed before treating
+automatic recovery as complete.
+
+The fresh VM-bound capture baselines are recorded at
+`C:\ctsReliability\runs\pilot-69f10bf8d0264689934f606640029145\capture-baselines.json`.
+Live reboot watchers produced `NotObserved` samples on both guests. A synthetic
+file-copy rehearsal verified guest and host hashes on both endpoints at
+`C:\ctsReliability\runs\pilot-05511d0e12a64d4587221ba8f3d026da\synthetic-recovery.json`.
+This did not exercise a real reboot or bugcheck, nor the full automatic
+recovery path against a real dump.
+
+Two later complete snapshots and a diagnostic review verified both binaries,
+network samples, dump baselines, and crash-capture readiness without authorizing
+traffic. The diagnostic review is retained at
+`C:\ctsReliability\runs\pilot-f8d90556ea5b4ec9b4b12a06df5511aa\diagnostic-review.json`.
+The approved reference comparison instead blocked on a changed host VPN
+address. The operator accepted that observed change and approved
+`snap-20261130T212824Z-DESKTOP-BCUQIHL` as the new reference for future
+preflight comparisons, not as traffic approval. A follow-up review using that
+reference and `snap-20261130T213011Z-DESKTOP-BCUQIHL` confirmed both guest
+binaries, network observations, crash-capture settings and VM-bound capture
+baselines; its evidence is
+`C:\ctsReliability\runs\pilot-c3a7327fe66943e1b96fa7e318fc1358\run-review.json`.
+Execution validation, the caller integration, fresh run-specific inputs,
+and explicit command and binary approval remain outstanding.
 
 ## Work plan
 

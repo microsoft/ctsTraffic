@@ -44,7 +44,7 @@ function Get-CtsPilotCaptureBaselines {
         $context = $endpoint.CrashContext
         $record = [pscustomobject]@{
             Role = $endpoint.Role; Target = $guest.Target; Outcome = 'Unknown'
-            CrashContext = $context; WerBefore = $null; SystemDumpBefore = $null; Error = $null
+            CrashContext = $context; WerBefore = $null; SystemDumpBefore = $null; RebootBaseline = $null; Error = $null
         }
         $records.Add($record)
         try {
@@ -63,6 +63,14 @@ function Get-CtsPilotCaptureBaselines {
                     throw 'Capture inventory does not match the expected guest and boot.'
                 }
             }
+            $vm = Get-VM -Name $guest.Target -ErrorAction Stop
+            $vmId = Get-CtsProp $vm 'Id'
+            if ($vmId -isnot [guid] -or $vmId -eq [guid]::Empty -or (Get-CtsProp $vm 'Name') -ine $guest.Target) {
+                throw 'Capture baseline cannot establish the Hyper-V VM identity.'
+            }
+            $rebootSample = Get-CtsPilotRebootSample -GuestSession $guest -TimeoutSeconds $TimeoutSeconds
+            $record.RebootBaseline = New-CtsPilotRebootBaseline -Target $guest.Target `
+                -ExpectedGuest $context.ExpectedGuest -Sample $rebootSample -VMId $vmId
             $record.Outcome = 'Ready'
         }
         catch { $record.Error = $_.Exception.Message }
@@ -76,7 +84,7 @@ function Get-CtsPilotCaptureBaselines {
 function Test-CtsPilotPreflight {
     <#
     .SYNOPSIS
-    Checks scenario inputs, supplied snapshots, live guest update settings, executables and boot continuity.
+    Checks scenario inputs, snapshots, live executables, boot continuity and crash-capture readiness.
     .DESCRIPTION
     Reads existing files and uses caller-supplied PowerShell Direct sessions. A successful result clears this input stage, not the
     remaining environment checks or approval; it does not authorize setup or start ctsTraffic.
@@ -109,6 +117,8 @@ function Test-CtsPilotPreflight {
     $liveBinaries = [System.Collections.Generic.List[object]]::new()
     $liveGuests = [System.Collections.Generic.List[object]]::new()
     $liveUpdates = [System.Collections.Generic.List[object]]::new()
+    $liveCrashCaptures = [System.Collections.Generic.List[object]]::new()
+    $hostCrashCapacity = $null
 
     if (-not (Test-Path -LiteralPath $ScenarioPath -PathType Leaf)) {
         $blockers.Add("Scenario file does not exist: $ScenarioPath")
@@ -332,10 +342,14 @@ function Test-CtsPilotPreflight {
                 $probeSession = [pscustomobject]@{
                     Channel = 'Direct'; Target = $target; Session = (Get-CtsProp $guest 'Session'); LogPath = $null
                 }
+                $guestSample = $null
+                $guestValid = $false
                 $started = [DateTime]::UtcNow
                 try {
                     $sample = Get-CtsPilotGuestSample -GuestSession $probeSession -TimeoutSeconds $ProbeTimeoutSeconds
                     $findings = @(Test-CtsPilotGuestContinuity -Sample $sample -SnapshotDevice $device)
+                    $guestSample = $sample
+                    $guestValid = $findings.Count -eq 0
                     foreach ($finding in $findings) {
                         $blockers.Add("Target '$target' live health: $finding")
                     }
@@ -364,7 +378,42 @@ function Test-CtsPilotPreflight {
                 catch {
                     $blockers.Add("Target '$target' live update: $($_.Exception.Message)")
                 }
+                if (-not $guestValid) {
+                    $blockers.Add("Target '$target' crash capture: valid guest and boot evidence is required")
+                }
+                else {
+                    $started = [DateTime]::UtcNow
+                    try {
+                        $sample = Get-CtsPilotCrashCaptureSample -GuestSession $probeSession -TimeoutSeconds $ProbeTimeoutSeconds
+                        $findings = @(Test-CtsPilotCrashCaptureSample -Sample $sample -GuestSample $guestSample)
+                        foreach ($finding in $findings) { $blockers.Add("Target '$target' crash capture: $finding") }
+                        $liveCrashCaptures.Add([pscustomobject]@{
+                            VMName = $target; Sample = $sample; Findings = $findings
+                            StartUtc = $started.ToString('o'); EndUtc = [DateTime]::UtcNow.ToString('o')
+                            Valid = ($findings.Count -eq 0)
+                        })
+                    }
+                    catch { $blockers.Add("Target '$target' crash capture: $($_.Exception.Message)") }
+                }
             }
+            if ($liveCrashCaptures.Count -eq $TargetAllowlist.Count -and
+                @($liveCrashCaptures | Where-Object { -not $_.Valid }).Count -eq 0) {
+                try {
+                    $required = [long]1GB
+                    foreach ($capture in $liveCrashCaptures) {
+                        $memory = [long]$capture.Sample.TotalMemoryBytes
+                        if ($memory -gt ([long]::MaxValue - $required)) { throw 'Required host capacity is too large.' }
+                        $required += $memory
+                    }
+                    $free = Get-CtsPilotCrashCaptureHostFreeBytes -OutputDirectory $OutputDirectory
+                    $hostCrashCapacity = [pscustomobject]@{
+                        Directory = [IO.Path]::GetFullPath($OutputDirectory); FreeBytes = $free; RequiredBytes = $required
+                    }
+                    if ($free -lt $required) { $blockers.Add('Host evidence drive lacks space for guest dump copies and a 1 GiB margin') }
+                }
+                catch { $blockers.Add("Host crash-capture capacity: $($_.Exception.Message)") }
+            }
+            else { $blockers.Add('Host crash-capture capacity was not checked without valid guest crash-capture samples') }
         }
     }
 
@@ -384,6 +433,8 @@ function Test-CtsPilotPreflight {
         LiveBinaryObservations = @($liveBinaries)
         LiveGuestObservations  = @($liveGuests)
         LiveUpdateObservations = @($liveUpdates)
+        LiveCrashCaptures      = @($liveCrashCaptures)
+        HostCrashCapacity      = $hostCrashCapacity
     }
 }
 
@@ -434,6 +485,9 @@ function Test-CtsPilotRunReview {
     Assert-CtsPilotListenerAddress -Address $ServerAddress
     Assert-CtsPilotListenerAddress -Address $ClientAddress
     if ($ServerAddress -ceq $ClientAddress) { throw 'Pilot network addresses must be distinct.' }
+    if (@($SystemDumpPaths | Where-Object { $_ -ieq 'C:\Windows\MEMORY.DMP' }).Count -ne 1) {
+        $blockers.Add('System-dump baseline must include C:\Windows\MEMORY.DMP exactly once')
+    }
 
     try {
         foreach ($finding in @(Test-CtsPilotCommandPlan -Server $ServerSpec -Client $ClientSpec `

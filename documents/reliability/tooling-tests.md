@@ -309,6 +309,17 @@ network samples and WER/system-dump baselines; its fresh reference snapshot was
 used for diagnostics before the operator subsequently reviewed and accepted it
 for future preflight comparisons. This did not approve traffic.
 
+The crash-capture, reboot monitoring and recovery integration passed 130
+targeted tests in each PowerShell edition, excluding one live-tagged test.
+Separate live checks passed the configured dump-path, pagefile, guest-space,
+boot-bracketing and reboot-event probes on both guests. Synthetic files were
+copied and verified on both guests and the host. No real reboot, bugcheck or
+real dump transfer was tested.
+
+After adding a guard against enabling reboot peer stopping without crash peer
+control, a nine-file targeted run passed 124 tests in each edition; one
+live-tagged test was excluded. Run: `20261130T215323Z`.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

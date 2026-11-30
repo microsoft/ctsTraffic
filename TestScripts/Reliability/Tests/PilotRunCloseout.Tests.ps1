@@ -163,6 +163,90 @@ Describe 'pilot run artifact closeout' {
         Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotSystemDumpCleanup -Times 0
     }
 
+    It 'recovers a confirmed reboot independently of unknown worker closeout' {
+        $script:Fixture.Coordinator.Server.State = 'Unknown'
+        foreach ($endpoint in $script:Fixture.Endpoints) {
+            $endpoint.RebootBaseline = [pscustomobject]@{ Target = $endpoint.GuestSession.Target }
+            $endpoint.RecoveryCredential = [PSCredential]::new('test', [Security.SecureString]::new())
+        }
+        $recovered = [pscustomobject]@{
+            Target = 'ctsRel-A'; VMName = 'ctsRel-A'; Channel = 'Direct'
+            Session = (New-MockObject -Type ([Management.Automation.Runspaces.PSSession]))
+        }
+        Mock -ModuleName CtsReliability Wait-CtsPilotRebootRecoverySession {
+            [pscustomobject]@{ Outcome = 'RebootConfirmed'; GuestSession = $recovered }
+        }
+        Mock -ModuleName CtsReliability Invoke-CtsPilotRebootRecovery {
+            [pscustomobject]@{
+                Outcome = 'EvidencePreserved'; DumpVerified = $true
+                HostCopy = [pscustomobject]@{ Outcome = 'Transferred'; HostPath = 'C:\runs\copy\MEMORY.DMP'; Bytes = 12L; Sha256 = 'B' * 64 }
+            }
+        }
+        Mock -ModuleName CtsReliability Remove-PSSession { }
+        InModuleScope CtsReliability -Parameters @{ Fixture = $script:Fixture; Root = $script:HostDirectory } {
+            param($Fixture, $Root)
+            $result = Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                -Endpoints $Fixture.Endpoints -TimeoutSeconds 10 -EnableRebootRecovery -RecoveryWaitSeconds 1
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.Endpoints[0].RebootRecovery.Outcome | Should -Be 'EvidencePreserved'
+            @($result.Artifacts | Where-Object Category -eq 'SystemDumpRecovery').Count | Should -Be 1
+            $result.Endpoints[0].SystemDumps.Outcome | Should -Be 'NotAttempted'
+        }
+        Should -Invoke -ModuleName CtsReliability Wait-CtsPilotRebootRecoverySession -Times 1 -Exactly
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotRebootRecovery -Times 1 -Exactly
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotSystemDumpCleanup -Times 0
+    }
+
+    It 'does not recover a dump when reconnection cannot confirm reboot' {
+        $script:Fixture.Coordinator.Server.State = 'Unknown'
+        foreach ($endpoint in $script:Fixture.Endpoints) {
+            $endpoint.RebootBaseline = [pscustomobject]@{ Target = $endpoint.GuestSession.Target }
+            $endpoint.RecoveryCredential = [PSCredential]::new('test', [Security.SecureString]::new())
+        }
+        Mock -ModuleName CtsReliability Wait-CtsPilotRebootRecoverySession {
+            [pscustomobject]@{ Outcome = 'Unknown'; Error = 'session unavailable' }
+        }
+        Mock -ModuleName CtsReliability Invoke-CtsPilotRebootRecovery { throw 'must not recover' }
+        InModuleScope CtsReliability -Parameters @{ Fixture = $script:Fixture; Root = $script:HostDirectory } {
+            param($Fixture, $Root)
+            $result = Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                -Endpoints $Fixture.Endpoints -TimeoutSeconds 10 -EnableRebootRecovery -RecoveryWaitSeconds 1
+            $result.Endpoints[0].RebootRecovery.Outcome | Should -Be 'Unknown'
+            $result.Outcome | Should -Be 'Incomplete'
+        }
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotRebootRecovery -Times 0
+    }
+
+    It 'does not report a mismatched recovery copy as transferred' {
+        $script:Fixture.Coordinator.Server.State = 'Unknown'
+        foreach ($endpoint in $script:Fixture.Endpoints) {
+            $endpoint.RebootBaseline = [pscustomobject]@{ Target = $endpoint.GuestSession.Target }
+            $endpoint.RecoveryCredential = [PSCredential]::new('test', [Security.SecureString]::new())
+        }
+        $recovered = [pscustomobject]@{
+            Target = 'ctsRel-A'; VMName = 'ctsRel-A'; Channel = 'Direct'
+            Session = (New-MockObject -Type ([Management.Automation.Runspaces.PSSession]))
+        }
+        Mock -ModuleName CtsReliability Wait-CtsPilotRebootRecoverySession {
+            [pscustomobject]@{ Outcome = 'RebootConfirmed'; GuestSession = $recovered }
+        }
+        Mock -ModuleName CtsReliability Invoke-CtsPilotRebootRecovery {
+            [pscustomobject]@{
+                Outcome = 'Incomplete'; DumpVerified = $false; Error = 'hash mismatch'
+                HostCopy = [pscustomobject]@{ Outcome = 'Transferred'; HostPath = 'C:\runs\copy\MEMORY.DMP'; Bytes = 12L; Sha256 = 'B' * 64 }
+            }
+        }
+        Mock -ModuleName CtsReliability Remove-PSSession { }
+        InModuleScope CtsReliability -Parameters @{ Fixture = $script:Fixture; Root = $script:HostDirectory } {
+            param($Fixture, $Root)
+            $result = Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                -Endpoints $Fixture.Endpoints -TimeoutSeconds 10 -EnableRebootRecovery -RecoveryWaitSeconds 1
+            $artifact = @($result.Artifacts | Where-Object Category -eq 'SystemDumpRecovery')[0]
+            $artifact.Outcome | Should -Be 'Unknown'
+            $artifact.Error | Should -Be 'hash mismatch'
+        }
+    }
+
     It 'does not report completed closeout when a finished worker reports incomplete evidence' {
         $script:Fixture.Coordinator.Server.Result.Outcome = 'Incomplete'
         InModuleScope CtsReliability -Parameters @{ Fixture = $script:Fixture; Root = $script:HostDirectory } {

@@ -70,6 +70,16 @@ BeforeAll {
         $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Path 'manifest.json')
     }
 
+    function New-PreflightCaptureSample($Target) {
+        [pscustomobject]@{
+            Guest = $Target.ToUpperInvariant(); BootBeforeUtc = '2025-12-31T12:00:00Z'; BootAfterUtc = '2025-12-31T12:00:00Z'
+            CrashDumpEnabled = 1; DumpFile = 'C:\Windows\MEMORY.DMP'; AutoReboot = 1; NMICrashDump = 1
+            TotalMemoryBytes = 1L; FreeDiskBytes = 3GB; AutomaticManagedPagefile = $false
+            PageFileSettings = @([pscustomobject]@{ Name = 'C:\pagefile.sys'; InitialMB = 1025L; MaximumMB = 1025L })
+            ActivePageFiles = @([pscustomobject]@{ Name = 'C:\pagefile.sys'; AllocatedMB = 1025L })
+        }
+    }
+
     function Invoke-Preflight($Reference, $Current, [string[]]$Targets = @('ctsRel-A', 'ctsRel-B'), [string]$Output = $TestDrive, [object[]]$Sessions = @()) {
         Test-CtsPilotPreflight -ScenarioPath $script:ScenarioPath `
             -ReferenceSnapshotPath $Reference -CurrentSnapshotPath $Current `
@@ -106,6 +116,14 @@ Describe 'pilot capture baselines' {
         Mock -ModuleName CtsReliability Get-CtsPilotSystemDumpInventory {
             [pscustomobject]@{ Target = $GuestSession.Target; Guest = $GuestSession.Target.ToUpperInvariant(); BootUtc = '2026-01-01T00:00:00Z'; Paths = $Paths }
         }
+        Mock -ModuleName CtsReliability Get-VM { [pscustomobject]@{ Name = $Name; Id = [guid]::NewGuid() } }
+        Mock -ModuleName CtsReliability Get-CtsPilotRebootSample {
+            $guest = $GuestSession.Target.ToUpperInvariant()
+            [pscustomobject]@{
+                Guest = $guest; ObservedUtc = '2026-01-01T00:00:00Z'
+                LatestXml = "<Event><System><Provider Name='Microsoft-Windows-Kernel-General'/><EventID>12</EventID><EventRecordID>100</EventRecordID><Channel>System</Channel><Computer>$guest</Computer></System></Event>"
+            }
+        }
     }
 
     It 'collects both before inventories and crash contexts without authorizing traffic' {
@@ -119,6 +137,7 @@ Describe 'pilot capture baselines' {
             $result.Endpoints[0].WerBefore.Target | Should -Be 'ctsRel-A'
             $result.Endpoints[1].SystemDumpBefore.Target | Should -Be 'ctsRel-B'
             $result.Endpoints[1].CrashContext.ExpectedGuest | Should -Be 'CTSREL-B'
+            $result.Endpoints[1].RebootBaseline.VMId | Should -Not -Be ([guid]::Empty)
         }
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotWerInventory -Times 2 -Exactly
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotSystemDumpInventory -Times 2 -Exactly
@@ -170,6 +189,16 @@ Describe 'pilot capture baselines' {
             $result.Endpoints[1].Error | Should -Match 'expected guest and boot'
         }
     }
+
+    It 'marks baselines incomplete when reboot evidence cannot be captured' {
+        Mock -ModuleName CtsReliability Get-CtsPilotRebootSample { throw 'event log unavailable' }
+        InModuleScope CtsReliability -Parameters @{ Endpoints = $script:BaselineEndpoints } {
+            param($Endpoints)
+            $result = Get-CtsPilotCaptureBaselines -Endpoints $Endpoints -TimeoutSeconds 10
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.Endpoints[0].Error | Should -Match 'event log unavailable'
+        }
+    }
 }
 
 Describe 'Test-CtsPilotPreflight' {
@@ -197,6 +226,8 @@ Describe 'Test-CtsPilotPreflight' {
         Mock -ModuleName CtsReliability Get-CtsPilotLiveUpdate {
             [pscustomobject]@{ Guest = $GuestSession.Target.ToUpperInvariant(); StartMode = 'Disabled'; State = 'Stopped'; NoAutoUpdate = 1 }
         }
+        Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureSample { New-PreflightCaptureSample $GuestSession.Target }
+        Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureHostFreeBytes { 10GB }
     }
 
     It 'validates snapshots and targets without mutation, but leaves draft scenario gates blocking' {
@@ -220,6 +251,8 @@ Describe 'Test-CtsPilotPreflight' {
         $result.LiveBinaryObservations.Count | Should -Be 2
         $result.LiveGuestObservations.Count | Should -Be 2
         $result.LiveUpdateObservations.Count | Should -Be 2
+        $result.LiveCrashCaptures.Count | Should -Be 2
+        $result.HostCrashCapacity.FreeBytes | Should -Be 10GB
         @($result.LiveUpdateObservations | Where-Object { -not $_.Valid }).Count | Should -Be 0
         @($result.LiveGuestObservations | Where-Object { -not $_.Valid }).Count | Should -Be 0
         @($result.LiveBinaryObservations.ComputerName) | Should -Contain 'CTSREL-A'
@@ -227,6 +260,22 @@ Describe 'Test-CtsPilotPreflight' {
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 2 -Exactly
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotGuestSample -Times 2 -Exactly -ParameterFilter { $null -eq $GuestSession.LogPath }
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveUpdate -Times 2 -Exactly
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotCrashCaptureSample -Times 2 -Exactly
+    }
+
+    It 'blocks an incorrect dump path or insufficient host capacity' {
+        Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureSample {
+            $sample = New-PreflightCaptureSample $GuestSession.Target
+            if ($GuestSession.Target -eq 'ctsRel-A') { $sample.DumpFile = 'C:\other.dmp' }
+            $sample
+        }
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+        $result.Blockers | Should -Contain "Target 'ctsRel-A' crash capture: Crash-capture dump path must be C:\Windows\MEMORY.DMP"
+        $result.Blockers | Should -Contain 'Host crash-capture capacity was not checked without valid guest crash-capture samples'
+        Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureSample { New-PreflightCaptureSample $GuestSession.Target }
+        Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureHostFreeBytes { 1L }
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+        $result.Blockers | Should -Contain 'Host evidence drive lacks space for guest dump copies and a 1 GiB margin'
     }
 
     It 'clears only the input stage after both live checks, not workload authorization' {
@@ -438,6 +487,8 @@ Describe 'combined pilot run review' {
         Mock -ModuleName CtsReliability Get-CtsPilotLiveUpdate {
             [pscustomobject]@{ Guest = $GuestSession.Target.ToUpperInvariant(); StartMode = 'Disabled'; State = 'Stopped'; NoAutoUpdate = 1 }
         }
+        Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureSample { New-PreflightCaptureSample $GuestSession.Target }
+        Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureHostFreeBytes { 10GB }
         Mock -ModuleName CtsReliability Get-CtsPilotNetworkSample {
             [pscustomobject]@{
                 Role = $Role; Guest = $GuestSession.Target.ToUpperInvariant(); ObservedUtc = '2026-01-01T00:00:00Z'
@@ -451,6 +502,14 @@ Describe 'combined pilot run review' {
         }
         Mock -ModuleName CtsReliability Get-CtsPilotSystemDumpInventory {
             [pscustomobject]@{ Target = $GuestSession.Target; Guest = $GuestSession.Target.ToUpperInvariant(); BootUtc = '2025-12-31T12:00:00Z' }
+        }
+        Mock -ModuleName CtsReliability Get-VM { [pscustomobject]@{ Name = $Name; Id = [guid]::NewGuid() } }
+        Mock -ModuleName CtsReliability Get-CtsPilotRebootSample {
+            $guest = $GuestSession.Target.ToUpperInvariant()
+            [pscustomobject]@{
+                Guest = $guest; ObservedUtc = '2026-01-01T00:00:00Z'
+                LatestXml = "<Event><System><Provider Name='Microsoft-Windows-Kernel-General'/><EventID>12</EventID><EventRecordID>100</EventRecordID><Channel>System</Channel><Computer>$guest</Computer></System></Event>"
+            }
         }
         function Invoke-RunReview {
             Test-CtsPilotRunReview -ScenarioPath $script:ScenarioPath -ReferenceSnapshotPath $script:Reference `
@@ -475,6 +534,7 @@ Describe 'combined pilot run review' {
         $result.NetworkObservations.Count | Should -Be 2
         $result.CaptureBaselines.Outcome | Should -Be 'Ready'
         $result.CaptureBaselines.Endpoints[1].CrashContext.ExpectedGuest | Should -Be 'CTSREL-B'
+        $result.CaptureBaselines.Endpoints[1].RebootBaseline.Guest | Should -Be 'CTSREL-B'
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotNetworkSample -Times 2 -Exactly
     }
 
@@ -487,6 +547,20 @@ Describe 'combined pilot run review' {
         $result.Blockers | Should -Contain 'Command: Client arguments do not match the selected pilot template'
         $result.Blockers | Should -Contain 'Client network: Network sample guest does not match the live guest observation'
         $result.Outcome | Should -Be 'Blocked'
+    }
+
+    It 'blocks a baseline that omits the required system dump path' {
+        $args = @{
+            ScenarioPath = $script:ScenarioPath; ReferenceSnapshotPath = $script:Reference; CurrentSnapshotPath = $script:Current
+            SnapshotId = 'snap-20260101T000000Z-HOST1'; SystemClass = 'desktop'; OutputDirectory = $TestDrive
+            ServerSession = $script:Sessions[0]; ClientSession = $script:Sessions[1]
+            ServerSpec = $script:Specs[0]; ClientSpec = $script:Specs[1]
+            Executable = 'C:\ctsReliability\tools\ctsTraffic.exe'; ExpectedSha256 = ('A' * 64)
+            ServerAddress = '192.168.1.1'; ClientAddress = '192.168.1.2'
+            ServerRunDirectory = 'C:\ctsReliability\runs\pilot-test'; ClientRunDirectory = 'C:\ctsReliability\runs\pilot-test'
+            WerDirectory = 'C:\ctsReliability\dumps'; SystemDumpPaths = @('C:\other.dmp')
+        }
+        (Test-CtsPilotRunReview @args).Blockers | Should -Contain 'System-dump baseline must include C:\Windows\MEMORY.DMP exactly once'
     }
 
     It 'withholds capture baselines when boot continuity is invalid' {

@@ -258,6 +258,179 @@ Describe 'crash-triggered peer control' {
     }
 }
 
+Describe 'reboot-triggered peer control' {
+    BeforeEach {
+        $script:Updates = @{ Server = 0; Client = 0 }
+        $script:WatchJob = Start-Job -ScriptBlock { }
+        $null = Wait-Job -Job $script:WatchJob
+        $script:Anchor = '<Event><System><Provider Name="Microsoft-Windows-Kernel-General"/><EventID>12</EventID><EventRecordID>100</EventRecordID><Channel>System</Channel><Computer>CTSREL-A</Computer></System></Event>'
+        $script:NewEvent = $script:Anchor.Replace('>100<', '>101<')
+        $script:RebootSample = [pscustomobject]@{
+            Guest = 'CTSREL-A'; ObservedUtc = '2026-01-01T01:00:00Z'; AnchorXml = $script:Anchor; LatestXml = $script:NewEvent
+        }
+        $script:Baselines = @{
+            Server = [pscustomobject]@{ Target = 'ctsRel-A'; Guest = 'CTSREL-A'; VMId = [guid]::NewGuid(); ObservedUtc = '2026-01-01T00:00:00Z'; RecordId = 100L; EventXml = $script:Anchor }
+            Client = [pscustomobject]@{ Target = 'ctsRel-B'; Guest = 'CTSREL-B'; VMId = [guid]::NewGuid(); ObservedUtc = '2026-01-01T00:00:00Z'; RecordId = 100L; EventXml = $script:Anchor.Replace('CTSREL-A', 'CTSREL-B') }
+        }
+        Mock -ModuleName CtsReliability Assert-CtsPilotRebootBeforeStart { }
+        Mock -ModuleName CtsReliability Start-CtsPilotRebootWatch { $script:WatchJob }
+        Mock -ModuleName CtsReliability Receive-Job {
+            [pscustomobject]@{ Outcome = 'RebootConfirmed'; Sample = $script:RebootSample }
+        }
+        Mock -ModuleName CtsReliability Start-CtsPilotEndpointWorker { [pscustomobject]@{ State = 'Running' } }
+        Mock -ModuleName CtsReliability Update-CtsPilotWorkerObservation {
+            $role = $Observation.Role
+            $script:Updates[$role]++
+            if ($Observation.State -eq 'Starting') {
+                $launch = New-TestLaunch $role $Observation.Directory $Observation.Token
+                $startup = [pscustomobject]@{ Outcome = if ($role -eq 'Server') { 'Listening' } else { 'ChildStarted' } }
+                $now = [DateTime]::UtcNow.ToString('o')
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Launched'; Role = $role; Launch = $launch })
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Startup'; Role = $role; Result = $startup; ObservedUtc = $now })
+                $Observation.Launch = $launch; $Observation.Startup = $startup
+                $Observation.StartupObservedUtc = $now; $Observation.State = 'Monitoring'
+            }
+            elseif ($role -eq 'Server' -and $script:Updates.Server -ge 3 -and $Observation.State -eq 'Monitoring') {
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Unknown'; Role = $role; Error = 'session lost' })
+                $Observation.State = 'Unknown'; $Observation.Job.State = 'Completed'
+            }
+            elseif ($role -eq 'Client' -and $script:Updates.Client -ge 3 -and $Observation.State -eq 'Monitoring') {
+                $Observation.Result = [pscustomobject]@{ Outcome = 'Completed' }
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Finished'; Role = $role; Result = $Observation.Result })
+                $Observation.State = 'Finished'; $Observation.Job.State = 'Completed'
+            }
+        }
+    }
+    AfterEach {
+        if ($null -ne (Get-Job -Id $script:WatchJob.Id -ErrorAction SilentlyContinue)) {
+            Microsoft.PowerShell.Core\Remove-Job -Job $script:WatchJob -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'persists a confirmed reboot before signaling the live peer' {
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $server.CrashContext = @{ ExpectedGuest = 'CTSREL-A'; ExpectedBootUtc = '2026-01-01T00:00:00Z'; Executable = $server.Executable; ObservationSeconds = 10 }
+        $client.CrashContext = @{ ExpectedGuest = 'CTSREL-B'; ExpectedBootUtc = '2026-01-01T00:00:00Z'; Executable = $client.Executable; ObservationSeconds = 10 }
+        $path = Join-Path $TestDrive 'reboot-confirmed.jsonl'
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Baselines = $script:Baselines; Path = $path } {
+            param($Server, $Client, $Baselines, $Path)
+            $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client -EventLogPath $Path `
+                -PollSeconds 1 -EnableCrashPeerStop -EnableRebootPeerStop -RebootBaselines $Baselines
+            $result.Outcome | Should -Be 'Incomplete'
+            @($result.RebootObservations | Where-Object Role -eq 'Server')[0].Outcome | Should -Be 'RebootConfirmed'
+            $result.PeerStopSignals.Count | Should -Be 1
+            $result.PeerStopSignals[0].Outcome | Should -Be 'Signaled'
+        }
+        $names = @(Get-Content -LiteralPath $path | ForEach-Object { (ConvertFrom-Json $_).event })
+        [array]::IndexOf($names, 'RebootObservation') | Should -BeLessThan ([array]::IndexOf($names, 'PeerStopSignal'))
+        Should -Invoke -ModuleName CtsReliability Assert-CtsPilotRebootBeforeStart -Times 2 -Exactly
+    }
+
+    It 'does not signal on session loss and uncorroborated reboot evidence' {
+        $script:RebootSample.AnchorXml = $null
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $server.CrashContext = @{ ExpectedGuest = 'CTSREL-A'; ExpectedBootUtc = '2026-01-01T00:00:00Z'; Executable = $server.Executable; ObservationSeconds = 10 }
+        $client.CrashContext = @{ ExpectedGuest = 'CTSREL-B'; ExpectedBootUtc = '2026-01-01T00:00:00Z'; Executable = $client.Executable; ObservationSeconds = 10 }
+        $path = Join-Path $TestDrive 'reboot-unknown.jsonl'
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Baselines = $script:Baselines; Path = $path } {
+            param($Server, $Client, $Baselines, $Path)
+            $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client -EventLogPath $Path `
+                -PollSeconds 1 -EnableCrashPeerStop -EnableRebootPeerStop -RebootBaselines $Baselines
+            @($result.RebootObservations | Where-Object Role -eq 'Server')[0].Outcome | Should -Be 'Unknown'
+            $result.PeerStopSignals.Count | Should -Be 0
+        }
+    }
+
+    It 'still detects reboot after the source worker finished while its peer runs' {
+        Mock -ModuleName CtsReliability Update-CtsPilotWorkerObservation {
+            $role = $Observation.Role
+            $script:Updates[$role]++
+            if ($Observation.State -eq 'Starting') {
+                $launch = New-TestLaunch $role $Observation.Directory $Observation.Token
+                $startup = [pscustomobject]@{ Outcome = if ($role -eq 'Server') { 'Listening' } else { 'ChildStarted' } }
+                $now = [DateTime]::UtcNow.ToString('o')
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Launched'; Role = $role; Launch = $launch })
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Startup'; Role = $role; Result = $startup; ObservedUtc = $now })
+                $Observation.Launch = $launch; $Observation.Startup = $startup
+                $Observation.StartupObservedUtc = $now; $Observation.State = 'Monitoring'
+            }
+            elseif ($Observation.State -eq 'Monitoring' -and
+                (($role -eq 'Server' -and $script:Updates.Server -ge 2) -or
+                    ($role -eq 'Client' -and $script:Updates.Client -ge 3))) {
+                $Observation.Result = [pscustomobject]@{ Outcome = 'Completed' }
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Finished'; Role = $role; Result = $Observation.Result })
+                $Observation.State = 'Finished'; $Observation.Job.State = 'Completed'
+            }
+        }
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $server.CrashContext = @{ ExpectedGuest = 'CTSREL-A'; ExpectedBootUtc = '2026-01-01T00:00:00Z'; Executable = $server.Executable; ObservationSeconds = 10 }
+        $client.CrashContext = @{ ExpectedGuest = 'CTSREL-B'; ExpectedBootUtc = '2026-01-01T00:00:00Z'; Executable = $client.Executable; ObservationSeconds = 10 }
+        $path = Join-Path $TestDrive 'reboot-after-finish.jsonl'
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Baselines = $script:Baselines; Path = $path } {
+            param($Server, $Client, $Baselines, $Path)
+            $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client -EventLogPath $Path `
+                -PollSeconds 1 -EnableCrashPeerStop -EnableRebootPeerStop -RebootBaselines $Baselines
+            $result.Server.State | Should -Be 'Finished'
+            $result.PeerStopSignals.Count | Should -Be 1
+            $result.Outcome | Should -Be 'Incomplete'
+        }
+    }
+
+    It 'does not start workers when the reboot baseline is stale' {
+        Mock -ModuleName CtsReliability Assert-CtsPilotRebootBeforeStart { throw 'baseline stale' }
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $server.CrashContext = @{ ExpectedGuest = 'CTSREL-A'; ExpectedBootUtc = '2026-01-01T00:00:00Z'; Executable = $server.Executable; ObservationSeconds = 10 }
+        $client.CrashContext = @{ ExpectedGuest = 'CTSREL-B'; ExpectedBootUtc = '2026-01-01T00:00:00Z'; Executable = $client.Executable; ObservationSeconds = 10 }
+        $path = Join-Path $TestDrive 'stale-reboot.jsonl'
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Baselines = $script:Baselines; Path = $path } {
+            param($Server, $Client, $Baselines, $Path)
+            { Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client -EventLogPath $Path `
+                -PollSeconds 1 -EnableCrashPeerStop -EnableRebootPeerStop -RebootBaselines $Baselines } | Should -Throw '*baseline stale*'
+            Test-Path -LiteralPath $Path | Should -BeFalse
+        }
+        Should -Invoke -ModuleName CtsReliability Start-CtsPilotEndpointWorker -Times 0
+    }
+
+    It 'does not report completion when reboot monitoring ended without evidence' {
+        Mock -ModuleName CtsReliability Receive-Job { }
+        Mock -ModuleName CtsReliability Update-CtsPilotWorkerObservation {
+            $role = $Observation.Role
+            if ($Observation.State -eq 'Starting') {
+                $launch = New-TestLaunch $role $Observation.Directory $Observation.Token
+                $startup = [pscustomobject]@{ Outcome = if ($role -eq 'Server') { 'Listening' } else { 'ChildStarted' } }
+                $now = [DateTime]::UtcNow.ToString('o')
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Launched'; Role = $role; Launch = $launch })
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Startup'; Role = $role; Result = $startup; ObservedUtc = $now })
+                $Observation.Launch = $launch; $Observation.Startup = $startup
+                $Observation.StartupObservedUtc = $now; $Observation.State = 'Monitoring'
+            }
+            elseif ($Observation.State -eq 'Monitoring') {
+                $Observation.Result = [pscustomobject]@{ Outcome = 'Completed' }
+                $Observation.Events.Add([pscustomobject]@{ Event = 'Finished'; Role = $role; Result = $Observation.Result })
+                $Observation.State = 'Finished'; $Observation.Job.State = 'Completed'
+            }
+        }
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $server.CrashContext = @{ ExpectedGuest = 'CTSREL-A'; ExpectedBootUtc = '2026-01-01T00:00:00Z'; Executable = $server.Executable; ObservationSeconds = 10 }
+        $client.CrashContext = @{ ExpectedGuest = 'CTSREL-B'; ExpectedBootUtc = '2026-01-01T00:00:00Z'; Executable = $client.Executable; ObservationSeconds = 10 }
+        $path = Join-Path $TestDrive 'reboot-monitor-lost.jsonl'
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Baselines = $script:Baselines; Path = $path } {
+            param($Server, $Client, $Baselines, $Path)
+            $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client -EventLogPath $Path `
+                -PollSeconds 1 -EnableCrashPeerStop -EnableRebootPeerStop -RebootBaselines $Baselines
+            $result.Server.State | Should -Be 'Finished'
+            $result.Client.State | Should -Be 'Finished'
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.RebootMonitorHealth.Server | Should -Be 'Unknown'
+        }
+    }
+}
+
 Describe 'coordinated pilot workers' {
     BeforeEach {
         $script:WorkerStarts = [Collections.Generic.List[string]]::new()
@@ -461,6 +634,23 @@ Describe 'coordinated pilot workers' {
         Test-Path -LiteralPath $path | Should -BeFalse
     }
 
+    It 'rejects reboot peer stopping without crash peer control before starting workers' {
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $path = Join-Path $TestDrive 'reboot-without-crash-control.jsonl'
+
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
+            param($Server, $Client, $Path)
+            {
+                Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
+                    -EventLogPath $Path -PollSeconds 1 -EnableRebootPeerStop -RebootBaselines @{}
+            } | Should -Throw '*requires crash peer control*'
+        }
+
+        @($script:WorkerStarts).Count | Should -Be 0
+        Test-Path -LiteralPath $path | Should -BeFalse
+    }
+
     It 'accepts the same guest-local run path on distinct VMs' {
         $server = New-TestWorker 'ctsRel-A' 'C:\runs\shared' ('a' * 32) Server
         $client = New-TestWorker 'ctsRel-B' 'C:\runs\shared\' ('b' * 32) Client
@@ -500,6 +690,14 @@ Describe 'coordinated pilot workers' {
         }
         Mock -ModuleName CtsReliability Get-CtsPilotSystemDumpInventory {
             [pscustomobject]@{ Target = $GuestSession.Target; Guest = $GuestSession.Target.ToUpperInvariant(); BootUtc = '2026-01-01T00:00:00Z' }
+        }
+        Mock -ModuleName CtsReliability Get-VM { [pscustomobject]@{ Name = $Name; Id = [guid]::NewGuid() } }
+        Mock -ModuleName CtsReliability Get-CtsPilotRebootSample {
+            $guest = $GuestSession.Target.ToUpperInvariant()
+            [pscustomobject]@{
+                Guest = $guest; ObservedUtc = '2026-01-01T00:00:00Z'
+                LatestXml = "<Event><System><Provider Name='Microsoft-Windows-Kernel-General'/><EventID>12</EventID><EventRecordID>100</EventRecordID><Channel>System</Channel><Computer>$guest</Computer></System></Event>"
+            }
         }
         $guestA = [pscustomobject]@{ VMName = 'ctsRel-A'; Target = 'ctsRel-A'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
         $guestB = [pscustomobject]@{ VMName = 'ctsRel-B'; Target = 'ctsRel-B'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
