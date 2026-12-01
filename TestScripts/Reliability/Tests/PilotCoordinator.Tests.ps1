@@ -600,6 +600,57 @@ Describe 'coordinated pilot workers' {
             Should -Be @('Listening', 'ChildStarted')
     }
 
+    It 'uses the caller-provided run token in the receipt and event log' {
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $path = Join-Path $TestDrive 'caller-token.jsonl'
+        $token = 'd' * 32
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path; Token = $token } {
+            param($Server, $Client, $Path, $Token)
+            $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
+                -EventLogPath $Path -PollSeconds 1 -RunToken $Token
+            $result.RunToken | Should -BeExactly $Token
+        }
+        @((Get-Content -LiteralPath $path | ConvertFrom-Json) | Where-Object { $_.runToken -cne $token }).Count | Should -Be 0
+    }
+
+    It 'rejects an invalid caller token before starting workers' {
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $path = Join-Path $TestDrive 'invalid-caller-token.jsonl'
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
+            param($Server, $Client, $Path)
+            { Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
+                -EventLogPath $Path -PollSeconds 1 -RunToken 'invalid' } | Should -Throw '*run token*'
+        }
+        $path | Should -Not -Exist
+        Should -Invoke -ModuleName CtsReliability Start-CtsPilotEndpointWorker -Times 0
+    }
+
+    It 'requests worker-job shutdown if coordination throws after launch' {
+        $script:FailureJob = Start-Job -ScriptBlock { Start-Sleep -Seconds 60 }
+        Mock -ModuleName CtsReliability Start-CtsPilotEndpointWorker { $script:FailureJob }
+        Mock -ModuleName CtsReliability Stop-Job { }
+        Mock -ModuleName CtsReliability Update-CtsPilotWorkerObservation {
+            throw 'unexpected coordinator failure'
+        }
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $path = Join-Path $TestDrive 'coordinator-failure.jsonl'
+        try {
+            InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
+                param($Server, $Client, $Path)
+                { Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
+                    -EventLogPath $Path -PollSeconds 1 -RunToken ('e' * 32) } | Should -Throw '*unexpected coordinator failure*'
+            }
+            Should -Invoke -ModuleName CtsReliability Stop-Job -Times 1 -Exactly
+        }
+        finally {
+            Stop-Job -Job $script:FailureJob -ErrorAction SilentlyContinue
+            Remove-Job -Job $script:FailureJob -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     It 'does not launch the client when server readiness is not established' {
         Mock -ModuleName CtsReliability Update-CtsPilotWorkerObservation {
             $script:ServerUpdates++

@@ -134,7 +134,8 @@ function Invoke-CtsPilotCoordinatedWorkers {
         [Parameter(Mandatory)][ValidateRange(1, 60)][int]$PollSeconds,
         [switch]$EnableCrashPeerStop,
         [switch]$EnableRebootPeerStop,
-        [System.Collections.IDictionary]$RebootBaselines
+        [System.Collections.IDictionary]$RebootBaselines,
+        [string]$RunToken = ''
     )
 
     foreach ($worker in @($ServerWorker, $ClientWorker)) {
@@ -169,6 +170,9 @@ function Invoke-CtsPilotCoordinatedWorkers {
     if ($EnableRebootPeerStop -and (-not $EnableCrashPeerStop -or $null -eq $RebootBaselines)) {
         throw 'Reboot peer stopping requires crash peer control and both reboot baselines.'
     }
+    if ($RunToken -cne '' -and $RunToken -cnotmatch '^[0-9a-f]{32}$') {
+        throw 'Invalid coordinator run token.'
+    }
     if ($EnableCrashPeerStop) {
         foreach ($worker in @($ServerWorker, $ClientWorker)) {
             if (-not $worker.Contains('CrashContext')) { throw 'Crash peer stopping requires both crash contexts.' }
@@ -194,7 +198,7 @@ function Invoke-CtsPilotCoordinatedWorkers {
     $eventFile = [IO.File]::Open($EventLogPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
     $eventFile.Dispose()
 
-    $runToken = [guid]::NewGuid().ToString('N')
+    if ($RunToken -ceq '') { $RunToken = [guid]::NewGuid().ToString('N') }
     $serverJob = $null
     $clientJob = $null
     $serverObservation = $null
@@ -432,6 +436,15 @@ function Invoke-CtsPilotCoordinatedWorkers {
             if ($serverDone -and $clientDone) { break }
             if (-not $progress) { Start-Sleep -Seconds $PollSeconds }
         }
+    }
+    catch {
+        foreach ($job in @($serverJob, $clientJob)) {
+            if ($null -ne $job -and $job.State -in @('Running', 'NotStarted')) {
+                try { Stop-Job -Job $job -ErrorAction Stop }
+                catch { }
+            }
+        }
+        throw
     }
     finally {
         foreach ($handle in $signalHandles.Values) { $handle.Dispose() }

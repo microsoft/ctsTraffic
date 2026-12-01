@@ -156,6 +156,7 @@ function Test-CtsPilotPreflightCore {
     $liveGuests = [System.Collections.Generic.List[object]]::new()
     $liveUpdates = [System.Collections.Generic.List[object]]::new()
     $liveCrashCaptures = [System.Collections.Generic.List[object]]::new()
+    $nonBlockingDrift = [System.Collections.Generic.List[object]]::new()
     $hostCrashCapacity = $null
 
     if ($FinitePilot) {
@@ -322,8 +323,23 @@ function Test-CtsPilotPreflightCore {
             $blockers.Add('Reference and current snapshot VM sets differ')
         }
         if ($referenceIsValid -and $currentIsValid) {
+            $referenceHosts = @((Get-CtsProp $reference 'devices') | Where-Object { (Get-CtsProp $_ 'role') -eq 'host' })
+            $currentHosts = @((Get-CtsProp $current 'devices') | Where-Object { (Get-CtsProp $_ 'role') -eq 'host' })
+            $hostId = if ($referenceHosts.Count -eq 1 -and $currentHosts.Count -eq 1 -and
+                -not [string]::IsNullOrWhiteSpace([string](Get-CtsProp $referenceHosts[0] 'deviceId')) -and
+                (Get-CtsProp $referenceHosts[0] 'deviceId') -ieq (Get-CtsProp $currentHosts[0] 'deviceId')) {
+                [string](Get-CtsProp $referenceHosts[0] 'deviceId')
+            } else { $null }
+            $vpnAddressPath = if ($hostId) {
+                '^{0}\.sections\.ipAddresses\.data\[MSFT-AzVPN-Auto\|[^\]]+\]\.(addressFamily|addressState|interfaceAlias|ipAddress|prefixLength|prefixOrigin|suffixOrigin)$' -f [regex]::Escape($hostId)
+            } else { $null }
             foreach ($drift in @(Compare-CtsSnapshot -Reference $reference -Difference $current)) {
-                $blockers.Add("Unexplained snapshot drift: $($drift.DeviceId) $($drift.Path) ($($drift.Change))")
+                if ($vpnAddressPath -and $drift.Path -match $vpnAddressPath) {
+                    $nonBlockingDrift.Add($drift)
+                }
+                else {
+                    $blockers.Add("Unexplained snapshot drift: $($drift.DeviceId) $($drift.Path) ($($drift.Change))")
+                }
             }
         }
     }
@@ -475,6 +491,7 @@ function Test-CtsPilotPreflightCore {
         ApprovalRequired       = $true
         WorkloadAuthorized     = $false
         Blockers               = @($blockers)
+        NonBlockingDrift       = @($nonBlockingDrift)
         LiveBinaryObservations = @($liveBinaries)
         LiveGuestObservations  = @($liveGuests)
         LiveUpdateObservations = @($liveUpdates)

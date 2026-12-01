@@ -878,8 +878,8 @@ C:\ctsReliability\tools\ctsTraffic.exe -Listen:192.168.1.1 -Pattern:duplex -Serv
 C:\ctsReliability\tools\ctsTraffic.exe -Target:192.168.1.1 -Pattern:duplex -Iterations:128 -TimeLimit:300000 -ConsoleVerbosity:0 -ConnectionFilename:C:\ctsReliability\runs\pilot-0cc68b3a228b4acb81161f250c7fafd9\g1b-pilot-client-connection.csv -ErrorFilename:C:\ctsReliability\runs\pilot-0cc68b3a228b4acb81161f250c7fafd9\g1b-pilot-client-error.log -StatusFilename:C:\ctsReliability\runs\pilot-0cc68b3a228b4acb81161f250c7fafd9\g1b-pilot-client-status.csv
 ```
 
-The runner, execution validation and remaining safety checks still block
-traffic. No ctsTraffic workload has been started under this approval.
+At approval time, the runner and execution validation still blocked traffic;
+the later pilot result is recorded below.
 
 The worker can now connect using the VM-bound reboot baseline, recheck the
 event anchor before launch, and hold a SHA-256-verified executable read handle
@@ -895,6 +895,99 @@ older receipts that cannot establish this distinction. These changes do not
 complete the runner or remove the execution gate. A failed client-worker
 invocation is recorded as an unknown start rather than a non-launch; it must
 not be retried on that assumption.
+
+### Integrated finite-pilot runner — 2026-11-30
+
+The internal finite-pilot runner now joins the approval comparison, fresh
+snapshot and live review, VM-bound sessions, listener-port checks, exclusive
+run reservations, before/after pool-tag captures, pinned workers, peer controls,
+and reboot-aware closeout. It plans by default. Approval is supplied by the
+caller, not authenticated by the runner. After an unexpected coordinator
+exception, shutdown of run-owned worker jobs is requested and the runner
+attempts conservative closeout with unknown worker outcomes; this is not proof
+that a guest process stopped. Partial or unknown operations are not retried.
+
+A benign integrated rehearsal used a synthetic one-byte TCP exchange and
+placeholder output files, not ctsTraffic, at
+`C:\ctsReliability\runs\pilot-700588a698d5495bbbef96b5782a76b6`;
+snapshot and controller evidence is under
+`C:\ctsReliability\runs\pilot-2493235ebce141438a8061bc9863e2f5`.
+Both pinned workers exited zero, live and final reboot checks were clear, all
+27 collected artifacts passed independent size/hash verification, and six
+pool snapshots were retained. No synthetic process, executable, or TCP/4444
+listener remained. This does not exercise a real reboot or bugcheck, prove
+dump creation, or eliminate the documented watcher and remoting limitations.
+
+### Approved finite-pilot result — 2026-11-30
+
+The approved commands ran once with a fresh snapshot and review, the exact
+approved SHA-256 pinned on both guests, and the specified newly reserved run
+directory:
+`C:\ctsReliability\runs\pilot-0cc68b3a228b4acb81161f250c7fafd9`.
+The snapshot and controller are retained under
+`C:\ctsReliability\runs\pilot-e5c9221e2dec4af0beb88291c5e8d103`.
+This was characterization, not an acceptance pass.
+
+The client reached its 300-second limit with 451 successful connections,
+zero summary network or protocol errors, and eight connections in flight.
+The server reached its 420-second limit with 451 successes, eight network
+errors, zero protocol errors, and exit code 8. Client error-log 10053 aborts
+occurred at its time limit; server 10054 resets occurred at the corresponding
+time. This timing supports a cutoff explanation but does not prove causation.
+The 1,024-connection target was not reached.
+
+Both reboot watchers and final checks reported `NotObserved`; no new or
+ambiguous WER/system dumps, resource warnings, or host sleep/wake events in
+the inspected run interval were found. Both VMs remained running; no run-owned
+processes or TCP/4444 listeners remained. Closeout completed, all 27
+transferred artifacts independently matched size and SHA-256, and six pool
+snapshots were retained. Detailed summaries and hashes are in
+`independent-verification.json` in the run directory. The run did not test a
+real reboot, bugcheck, or memory-dump recovery.
+
+For the next finite pilot, the operator selected a 600,000 ms client cap and
+a 720,000 ms server cap. These replace the previous five- and seven-minute
+templates, not the separate G1B measured-iteration duration. The previous
+one-run approval and directory remain historical and must not be reused.
+
+### Second finite-pilot approval — 2026-11-30
+
+The operator approved one characterization run with the following exact
+commands, guest roles and addresses, and binary SHA-256
+`326FAB9679C5AA9C909CD5D0CD343A92B35AC6ECA0E157B8CCD2264AB68C4D0A`.
+Approval requires fresh safety checks and exclusive reservation of the new
+directory. It does not include a deliberate reboot or bugcheck.
+
+```text
+C:\ctsReliability\tools\ctsTraffic.exe -Listen:192.168.1.1 -Pattern:duplex -ServerExitLimit:1024 -TimeLimit:720000 -ConsoleVerbosity:0 -ConnectionFilename:C:\ctsReliability\runs\pilot-c4fb0ba9188e4e6989879636f3c34523\g1b-pilot-server-connection.csv -ErrorFilename:C:\ctsReliability\runs\pilot-c4fb0ba9188e4e6989879636f3c34523\g1b-pilot-server-error.log -StatusFilename:C:\ctsReliability\runs\pilot-c4fb0ba9188e4e6989879636f3c34523\g1b-pilot-server-status.csv
+C:\ctsReliability\tools\ctsTraffic.exe -Target:192.168.1.1 -Pattern:duplex -Iterations:128 -TimeLimit:600000 -ConsoleVerbosity:0 -ConnectionFilename:C:\ctsReliability\runs\pilot-c4fb0ba9188e4e6989879636f3c34523\g1b-pilot-client-connection.csv -ErrorFilename:C:\ctsReliability\runs\pilot-c4fb0ba9188e4e6989879636f3c34523\g1b-pilot-client-error.log -StatusFilename:C:\ctsReliability\runs\pilot-c4fb0ba9188e4e6989879636f3c34523\g1b-pilot-client-status.csv
+```
+
+The first attempt stopped during preflight before directory reservation or
+traffic. Evidence is retained in
+`C:\ctsReliability\runs\pilot-14c47ee5df6c45e4879536818b0a31b4`.
+The operator clarified that host VPN addressing does not configure the VMs.
+Preflight now records address-entry changes on the host's
+`MSFT-AzVPN-Auto` interface as nonblocking drift; guest addresses, the lab
+management interface, other host interfaces, and other configuration drift
+remain subject to the existing checks. This exception does not authorize
+traffic or replace fresh live checks.
+
+The subsequent approved run completed 1,024 successful connections on each
+endpoint with zero reported network or data errors and exit code 0 on both
+processes. The client status recorded completion at 588.046 seconds, leaving
+approximately 12 seconds under its 600-second cap; this single characterization
+run does not establish a safe duration for other conditions. No reboot was
+observed. Closeout transferred 27 artifacts, all independently verified by size
+and SHA-256; both VMs remained running with no ctsTraffic process or TCP/4444
+listener observed afterward. Evidence is under
+`C:\ctsReliability\runs\pilot-c4fb0ba9188e4e6989879636f3c34523`.
+Guest clocks were not corrected for this run, so cross-machine absolute
+timestamps may be inaccurate.
+
+For future finite pilots, the operator selected a 720,000 ms client cap and
+a 780,000 ms server cap. These changed commands require approval for a new
+run; the preceding approval and results remain historical.
 
 ## Work plan
 
@@ -1159,7 +1252,9 @@ before any state-changing action:
    topology, addresses, management isolation, verifier state, image/tool
    versions, clock synchronization, recovery point, free disk/resources, and
    remoting health. Compare with the referenced snapshot and block on
-   unexplained drift.
+   unexplained drift. Record guest-to-host clock offsets before setup; an
+   offset outside tolerance may proceed only to the explicitly planned clock
+   correction, not to the workload.
 3. **Show a no-mutation plan:** list target devices, planned configuration
    changes, exact ctsTraffic commands, the approved resource policy, stop
    conditions, artifact paths, and recovery actions. Require explicit operator
@@ -1176,6 +1271,21 @@ before any state-changing action:
 
 The first runner must not enable verifiers or inject faults. Those paths need
 separate reviewed scenario definitions and safety gates.
+
+**Clock setup deliverable:** create a plan-by-default setup script that, on
+explicit apply, sets every participating test VM's UTC clock to the host's
+current UTC time after setup reboots. Use the declared management channel and
+VM identities; never target unrelated VMs or change the host clock. Capture
+before/after host and guest times, offsets, measurement uncertainty and
+outcomes; recheck every guest immediately before traffic against an
+operator-approved tolerance. Fail closed on unreachable guests, uncertain
+changes, excessive offsets, or Windows Time or Hyper-V synchronization undoing
+the correction. Preserve time-zone and synchronization settings unless
+separately approved, record the host time source and health, and do not assume
+the host is externally accurate.
+Test plan-only operation, all-target selection, successful correction,
+latency/offset measurement, and failed or uncertain changes before integrating
+the script into setup.
 
 **Exit gate:** preflight performs no mutation; invalid inputs, wrong targets,
 drift, missing tools, insufficient resources, inaccessible monitoring, or
@@ -1203,14 +1313,14 @@ and the scenario's desired state.
 
 | Measurement ID | What to verify and record | Source / unit / timing | Setup gate |
 | --- | --- | --- | --- |
-| SET-01 Device identity and OS | Host and guest IDs, VM IDs, OS edition/version/build/architecture, boot/reboot state, and clock offset | Snapshot and live host/guest inventory; identifiers, version strings, UTC timestamps, clock offset | Every expected participant is present, uniquely identified, healthy, and within the approved clock tolerance. |
+| SET-01 Device identity and OS | Host and guest IDs, VM IDs, OS edition/version/build/architecture, boot/reboot state, and guest-to-host clock offset | Snapshot and live host/guest inventory; UTC times, offsets and measurement uncertainty before and after clock setup and immediately before execution | Every expected participant is present, uniquely identified, healthy, and within the approved clock tolerance. A failed, uncertain, or undone clock correction blocks traffic. |
 | SET-02 VM configuration | VM state, generation/config version, vCPU count, static/dynamic memory settings, firmware/Secure Boot, integration services, attached disks and recovery point | Hyper-V host configuration query/export compared with approved desired VM configuration | Every owned lab VM matches the approved scenario; missing or unexplained lab resources block execution. Inventory unrelated VMs for capacity but do not modify them. |
 | SET-03 vSwitch and port configuration | Switch ID/name/type, isolation mode, physical-adapter binding, management-OS sharing, extensions, switch ports, VLAN/QoS settings, and attached vNICs | Hyper-V switch/port configuration query/export; record each switch and attachment | Each test link maps to the planned isolated switch and expected endpoints. No test mutation can reach the management path. No unexpected attachment or setting is allowed on owned test switches; unrelated switches are not modified. |
 | SET-04 Guest vNIC, IP, and firewall configuration | vNIC ID/name/MAC, connected switch, link state, VLAN/QoS, guest interface index, address/prefix, routes, neighbors, DNS, gateways, network profile per adapter, firewall profile settings, and the effective `ctsTraffic Reliability` rules | Hyper-V vNIC inventory plus guest network and firewall configuration; values/counts and before/after comparison; ICMP and short ctsTraffic reachability check per test link | Every endpoint has the exact planned test configuration, no duplicate address or unintended route exists, firewall rules match the scenario's ports and local/remote IP addresses without application, service, or interface filters, every test link is reachable, and the separate management connection is reachable. |
 | SET-05 Capacity and recovery readiness | Assigned and available CPU/RAM/storage, recovery-point identity, free artifact space, and declared resource envelope | Host/guest inventory and live capacity counters; counts, bytes, percentages | Available capacity meets the calibrated minimum and remains within the approved envelope; recovery path and artifact space are available. |
 | SET-06 Tools, remote operations, verifier state | Declared control channel and session result, ctsTraffic/support-tool versions and hashes, debugger package cache check and installed version with `cdb.exe`/`ntsd.exe`/`appverif.exe` file versions, driver versions, verifier configuration, monitor/counter availability | Remote command result, version/hash records, cache metadata and MSI install log, verifier-state capture; status and exact identifiers | Every device is controllable and has the approved tool/configuration, including the same debugger package version on all guests of an architecture; both verifiers are disabled for G1B; all required monitors can collect data. |
 | SET-07 Baseline evidence readiness | Noise-floor snapshots, event-log position, network state, counter sample timestamps, and process-sampler readiness | Counter/snapshot outputs; bytes/counts and capture timestamps | The persistent servers are running, the noise-floor snapshots defined in [leak detection](leak-detection.md) exist for every applicable device with valid timestamps/units, and sampling begins before the warm-up iteration. |
-| SET-08 Setup mutation audit | Actual changes made by setup versus the approved plan, including VM, vSwitch, vNIC, IP, route, firewall rule, WinRM/host trust, debugger package install/upgrade, host package cache refresh, and verifier changes | Before/after configuration diff and setup operation log | Every change is declared and applied successfully; no unapproved change or unexplained drift remains. |
+| SET-08 Setup mutation audit | Actual changes made by setup versus the approved plan, including guest clock corrections, VM, vSwitch, vNIC, IP, route, firewall rule, WinRM/host trust, debugger package install/upgrade, host package cache refresh, and verifier changes | Before/after configuration diff and setup operation log | Every change is declared and applied successfully; no unapproved change or unexplained drift remains. |
 | SET-09 Crash and hang capture readiness | Complete-dump configuration, dump path and free space, injected-NMI dump setting, WER local-dump settings, heartbeat/probe availability, and KDNET connection if the campaign opted in | Guest configuration query, free-space check, host heartbeat and PowerShell Direct probe | Every guest can write a complete dump and be probed for hangs; an opted-in debugger is connected. Otherwise setup fails. |
 
 #### Execution phase

@@ -10,8 +10,8 @@ Describe 'finite pilot process specifications' {
             $common = @{ Executable = 'C:\ctsReliability\tools\ctsTraffic.exe'; RunDirectory = 'C:\ctsReliability\runs\pilot'; ServerAddress = '192.168.1.1' }
             $server = New-CtsPilotProcessSpec -Role Server @common
             $client = New-CtsPilotProcessSpec -Role Client @common
-            $server.Arguments | Should -Be @('-Listen:192.168.1.1', '-Pattern:duplex', '-ServerExitLimit:1024', '-TimeLimit:420000', '-ConsoleVerbosity:0', "-ConnectionFilename:$($server.ConnectionPath)", "-ErrorFilename:$($server.ErrorPath)", "-StatusFilename:$($server.StatusPath)")
-            $client.Arguments | Should -Be @('-Target:192.168.1.1', '-Pattern:duplex', '-Iterations:128', '-TimeLimit:300000', '-ConsoleVerbosity:0', "-ConnectionFilename:$($client.ConnectionPath)", "-ErrorFilename:$($client.ErrorPath)", "-StatusFilename:$($client.StatusPath)")
+            $server.Arguments | Should -Be @('-Listen:192.168.1.1', '-Pattern:duplex', '-ServerExitLimit:1024', '-TimeLimit:780000', '-ConsoleVerbosity:0', "-ConnectionFilename:$($server.ConnectionPath)", "-ErrorFilename:$($server.ErrorPath)", "-StatusFilename:$($server.StatusPath)")
+            $client.Arguments | Should -Be @('-Target:192.168.1.1', '-Pattern:duplex', '-Iterations:128', '-TimeLimit:720000', '-ConsoleVerbosity:0', "-ConnectionFilename:$($client.ConnectionPath)", "-ErrorFilename:$($client.ErrorPath)", "-StatusFilename:$($client.StatusPath)")
             $paths = @($server.StdoutPath, $server.StderrPath, $server.ConnectionPath, $server.ErrorPath, $server.StatusPath,
                 $client.StdoutPath, $client.StderrPath, $client.ConnectionPath, $client.ErrorPath, $client.StatusPath)
             @($paths | Select-Object -Unique).Count | Should -Be 10
@@ -103,8 +103,8 @@ Describe 'finite pilot process specifications' {
                 ServerVMName = 'ctsRel-A'; ClientVMName = 'ctsRel-B'
                 ServerAddress = '192.168.1.1'; ClientAddress = '192.168.1.2'
                 RunDirectory = $run; Sha256 = 'A' * 64
-                ServerCommand = "$exe -Listen:192.168.1.1 -Pattern:duplex -ServerExitLimit:1024 -TimeLimit:420000 -ConsoleVerbosity:0 -ConnectionFilename:$run\g1b-pilot-server-connection.csv -ErrorFilename:$run\g1b-pilot-server-error.log -StatusFilename:$run\g1b-pilot-server-status.csv"
-                ClientCommand = "$exe -Target:192.168.1.1 -Pattern:duplex -Iterations:128 -TimeLimit:300000 -ConsoleVerbosity:0 -ConnectionFilename:$run\g1b-pilot-client-connection.csv -ErrorFilename:$run\g1b-pilot-client-error.log -StatusFilename:$run\g1b-pilot-client-status.csv"
+                ServerCommand = "$exe -Listen:192.168.1.1 -Pattern:duplex -ServerExitLimit:1024 -TimeLimit:780000 -ConsoleVerbosity:0 -ConnectionFilename:$run\g1b-pilot-server-connection.csv -ErrorFilename:$run\g1b-pilot-server-error.log -StatusFilename:$run\g1b-pilot-server-status.csv"
+                ClientCommand = "$exe -Target:192.168.1.1 -Pattern:duplex -Iterations:128 -TimeLimit:720000 -ConsoleVerbosity:0 -ConnectionFilename:$run\g1b-pilot-client-connection.csv -ErrorFilename:$run\g1b-pilot-client-error.log -StatusFilename:$run\g1b-pilot-client-status.csv"
             }
             $inputs = @{
                 Approval = $approval; Server = $server; Client = $client; Executable = $exe; ExpectedSha256 = 'a' * 64
@@ -112,6 +112,13 @@ Describe 'finite pilot process specifications' {
                 ServerAddress = '192.168.1.1'; ClientAddress = '192.168.1.2'; RunDirectory = $run
             }
             @(Test-CtsPilotApprovedPlan @inputs).Count | Should -Be 0
+            $approval.ServerCommand = $approval.ServerCommand.Replace('-TimeLimit:780000', '-TimeLimit:720000')
+            $approval.ClientCommand = $approval.ClientCommand.Replace('-TimeLimit:720000', '-TimeLimit:600000')
+            $oldFindings = @(Test-CtsPilotApprovedPlan @inputs)
+            $oldFindings | Should -Contain 'Approval ServerCommand does not match the proposed pilot'
+            $oldFindings | Should -Contain 'Approval ClientCommand does not match the proposed pilot'
+            $approval.ServerCommand = "$exe $($server.Arguments -join ' ')"
+            $approval.ClientCommand = "$exe $($client.Arguments -join ' ')"
             $approval.ClientCommand += ' -Verify:connection'
             @(Test-CtsPilotApprovedPlan @inputs) | Should -Contain 'Approval ClientCommand does not match the proposed pilot'
             $approval.ClientCommand = "$exe $($client.Arguments -join ' ')"

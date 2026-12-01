@@ -29,10 +29,10 @@ function New-CtsPilotProcessSpec {
     $errorLog = Join-Path $RunDirectory "$prefix-error.log"
     $status = Join-Path $RunDirectory "$prefix-status.csv"
     $arguments = if ($Role -eq 'Server') {
-        @("-Listen:$ServerAddress", '-Pattern:duplex', '-ServerExitLimit:1024', '-TimeLimit:420000')
+        @("-Listen:$ServerAddress", '-Pattern:duplex', '-ServerExitLimit:1024', '-TimeLimit:780000')
     }
     else {
-        @("-Target:$ServerAddress", '-Pattern:duplex', '-Iterations:128', '-TimeLimit:300000')
+        @("-Target:$ServerAddress", '-Pattern:duplex', '-Iterations:128', '-TimeLimit:720000')
     }
     $arguments += @('-ConsoleVerbosity:0', "-ConnectionFilename:$connection", "-ErrorFilename:$errorLog", "-StatusFilename:$status")
 

@@ -78,9 +78,9 @@ are in [lab configuration](../lab-configuration.md). This scenario adds:
 | Concurrent connections | 8 (ctsTraffic default) |
 | Bytes per connection | 1 GiB / 1,073,741,824 bytes (ctsTraffic default) |
 | Measured iteration length | 5 minutes (`-TimeLimit:300000`) |
-| Pilot | 1,024 connection attempts, with a five-minute client time cap; see the separate pilot below |
+| Pilot | 1,024 connection attempts, with a twelve-minute client time cap; see the separate pilot below |
 | Iterations | 1 warm-up plus 5 measured, on one boot, persistent server |
-| Server lifetime | Persistent for the baseline series; a safe time bound and stop procedure are unresolved. The pilot alone uses a seven-minute watchdog. |
+| Server lifetime | Persistent for the baseline series; a safe time bound and stop procedure are unresolved. The pilot alone uses a thirteen-minute watchdog. |
 | Counter sampling | Every 5 seconds |
 | Status updates | `-StatusUpdate:5000`, matching the counter interval |
 
@@ -136,14 +136,14 @@ the number of completed connections per iteration remains to be measured.
 
 The operator selected a separate pilot targeting 1,024 connection attempts,
 using duplex, explicit logging, and otherwise the tool's defaults. The
-five-minute client and seven-minute server caps remain safety limits, so the
+twelve-minute client and thirteen-minute server caps remain safety limits, so the
 pilot may stop before reaching its target. Subject to verifying the test
 addresses and resolving the unique guest output directory, the proposed
 commands are:
 
 ```text
-C:\ctsReliability\tools\ctsTraffic.exe -Listen:192.168.1.1 -Pattern:duplex -ServerExitLimit:1024 -TimeLimit:420000 -ConsoleVerbosity:0 -ConnectionFilename:<run-dir>\g1b-pilot-server-connection.csv -ErrorFilename:<run-dir>\g1b-pilot-server-error.log -StatusFilename:<run-dir>\g1b-pilot-server-status.csv
-C:\ctsReliability\tools\ctsTraffic.exe -Target:192.168.1.1 -Pattern:duplex -Iterations:128 -TimeLimit:300000 -ConsoleVerbosity:0 -ConnectionFilename:<run-dir>\g1b-pilot-client-connection.csv -ErrorFilename:<run-dir>\g1b-pilot-client-error.log -StatusFilename:<run-dir>\g1b-pilot-client-status.csv
+C:\ctsReliability\tools\ctsTraffic.exe -Listen:192.168.1.1 -Pattern:duplex -ServerExitLimit:1024 -TimeLimit:780000 -ConsoleVerbosity:0 -ConnectionFilename:<run-dir>\g1b-pilot-server-connection.csv -ErrorFilename:<run-dir>\g1b-pilot-server-error.log -StatusFilename:<run-dir>\g1b-pilot-server-status.csv
+C:\ctsReliability\tools\ctsTraffic.exe -Target:192.168.1.1 -Pattern:duplex -Iterations:128 -TimeLimit:720000 -ConsoleVerbosity:0 -ConnectionFilename:<run-dir>\g1b-pilot-client-connection.csv -ErrorFilename:<run-dir>\g1b-pilot-client-error.log -StatusFilename:<run-dir>\g1b-pilot-client-status.csv
 ```
 
 `<run-dir>` is a separately resolved, unique directory on each guest; these
@@ -166,7 +166,7 @@ prove dump attribution or completion. Do not delete or overwrite the original
 dumps during collection.
 
 VM-A is the server and VM-B is the client. The client time limit begins after
-its own launch; it does not stop the server. The server's seven-minute time
+its own launch; it does not stop the server. The server's thirteen-minute time
 limit is an operator-selected watchdog and starts when the server starts, so
 the controller must ensure enough server time remains for the client.
 The server and client `-TimeLimit` options are abort caps, not guarantees of
@@ -179,6 +179,11 @@ attempts, not necessarily 1,024 successes. Completing all 1,024 transfers
 would transfer 1 TiB in total per endpoint. The client
 does not specify a bind address, so the chosen source interface must be
 verified before use.
+
+These are revised templates for a separate finite pilot. The previous pilot's
+one-run approval and directory are not reusable. The G1B scenario's
+`pilotTimeLimitMs` is a separate scenario setting and does not configure these
+commands.
 
 The operator selected observation thresholds of 100 MiB free memory and 10 GiB
 free disk on each guest. The latter leaves a nominal margin over the 8 GiB

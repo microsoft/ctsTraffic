@@ -81,8 +81,7 @@ Its `-FinitePilot` parameter set reviews the separate finite characterization
 pilot without requiring the unfinished acceptance-scenario thresholds. It
 still checks the shared snapshot, live binary, update, crash-capture, network
 and baseline inputs. A successful review returns `ReviewInputsValid`, not
-authorization; pilot execution validation and a runner remain outstanding.
-It does not authorize or start a workload.
+authorization. It does not authorize or start a workload.
 
 Guest setup specifies `C:\Windows\MEMORY.DMP`. The live input check verifies
 complete-dump settings, auto-reboot, NMI configuration, guest/boot identity,
@@ -241,6 +240,18 @@ under a supplied existing root. It records partial or unknown reservations and
 never deletes them or retries. It does not check directory access controls,
 prove guest identity, prevent later modification, bound remote calls, or
 authorize a run.
+
+The internal finite-pilot runner combines approval matching, a recent snapshot
+and live review, VM-bound sessions, port checks, exclusive reservations,
+pool-tag capture, pinned workers, peer controls, and reboot-aware closeout.
+It plans unless explicitly applied. Caller-supplied approval data is not
+authentication, and a valid input review alone is not authorization. A failed
+or uncertain reservation, start, or closeout is not retried. After an
+unexpected coordinator exception, it requests shutdown of its own worker jobs
+and treats their outcomes as unknown; shutdown is not proof of child exit.
+Port and preflight checks are point-in-time, and remoting operations are not
+hard-bounded. This runner is for finite characterization, not an acceptance
+scenario or a traffic pass/fail decision.
 Internal WER inventories compare dump names and metadata before and after a run,
 flagging changed or missing pre-existing files and guest reboots. New or changed
 files are candidates, not proof of attribution or completed writes; unchanged

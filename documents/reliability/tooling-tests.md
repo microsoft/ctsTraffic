@@ -348,6 +348,23 @@ The binary, command, preflight, worker, coordinator, closeout and reboot
 recovery suites passed 123 tests in each PowerShell edition in run
 `20261130T230910Z`, including uncertain client starts and withheld collection.
 
+The combined pilot and scenario suites passed 151 tests per PowerShell edition
+in run `20261130T232118Z`. Subsequent runner gate tests passed 15 per edition
+in run `20261130T232621Z`, and 16 per edition in run `20261201T023514Z`.
+The integrated synthetic runner rehearsal at
+`C:\ctsReliability\runs\pilot-700588a698d5495bbbef96b5782a76b6`
+exercised two VM-bound pinned workers, pool snapshots, reboot monitoring and
+closeout; all 27 artifacts passed independent hash and size checks. It did
+not run ctsTraffic or induce a reboot.
+
+The separately approved real finite pilot subsequently ran at
+`C:\ctsReliability\runs\pilot-0cc68b3a228b4acb81161f250c7fafd9`.
+Closeout completed and all 27 transferred artifacts matched their hashes and
+sizes. It recorded 451 successful connections per endpoint, eight server
+network errors near the client time cap, and no observed reboot; see the
+[pilot result](end-to-end-readiness-plan.md#approved-finite-pilot-result--2026-11-30)
+for limitations and evidence.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 

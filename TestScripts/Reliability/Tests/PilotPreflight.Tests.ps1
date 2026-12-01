@@ -479,6 +479,65 @@ Describe 'Test-CtsPilotPreflight' {
         @($result.Blockers | Where-Object { $_ -like 'Unexplained snapshot drift:*' }).Count | Should -BeGreaterThan 0
     }
 
+    It 'records host VPN address churn without blocking live checks' {
+        Mock -ModuleName CtsReliability Test-CtsScenario { }
+        $makeAddress = {
+            param($snapshot, $address)
+            $snapshot.devices[0].inventory.sections.ipAddresses = [ordered]@{
+                status = 'ok'; source = 'test'; capturedUtc = $snapshot.captureEndUtc
+                data = @([ordered]@{
+                    interfaceAlias = 'MSFT-AzVPN-Auto'; ipAddress = $address; addressFamily = 'IPv4'
+                    addressState = 'Preferred'; prefixLength = 32; prefixOrigin = 'Manual'; suffixOrigin = 'Manual'
+                })
+            }
+        }
+        New-PreflightSnapshotDirectory -Path $script:Reference -SnapshotId 'snap-20260101T000000Z-HOST1' -Mutate {
+            param($snapshot) & $makeAddress $snapshot '100.94.64.187'
+        }
+        New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20260101T000200Z-HOST1' -CaptureOffsetMinutes 2 -Mutate {
+            param($snapshot) & $makeAddress $snapshot '100.94.32.27'
+        }
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+        $result.Outcome | Should -Be 'InputsValid'
+        $result.WorkloadAuthorized | Should -BeFalse
+        $result.NonBlockingDrift.Count | Should -Be 14
+        @($result.NonBlockingDrift | Where-Object Change -eq 'added').Count | Should -Be 7
+        @($result.NonBlockingDrift | Where-Object Change -eq 'removed').Count | Should -Be 7
+        $result.LiveBinaryObservations.Count | Should -Be 2
+    }
+
+    It 'still blocks guest VPN, host management IP, and host VPN section drift' {
+        Mock -ModuleName CtsReliability Test-CtsScenario { }
+        foreach ($case in @('guest-vpn', 'host-management', 'host-vpn-status')) {
+            New-PreflightSnapshotDirectory -Path $script:Reference -SnapshotId 'snap-20260101T000000Z-HOST1' -Mutate {
+                param($snapshot)
+                $index = if ($case -eq 'guest-vpn') { 1 } else { 0 }
+                $alias = if ($case -eq 'host-management') { 'vEthernet (ctsRel-Mgmt)' } else { 'MSFT-AzVPN-Auto' }
+                $snapshot.devices[$index].inventory.sections.ipAddresses = [ordered]@{
+                    status = 'ok'; source = 'test'; capturedUtc = $snapshot.captureEndUtc
+                    data = @([ordered]@{ interfaceAlias = $alias; ipAddress = '192.0.2.1'; addressFamily = 'IPv4' })
+                }
+            }
+            New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20260101T000200Z-HOST1' -CaptureOffsetMinutes 2 -Mutate {
+                param($snapshot)
+                $index = if ($case -eq 'guest-vpn') { 1 } else { 0 }
+                $alias = if ($case -eq 'host-management') { 'vEthernet (ctsRel-Mgmt)' } else { 'MSFT-AzVPN-Auto' }
+                $snapshot.devices[$index].inventory.sections.ipAddresses = [ordered]@{
+                    status = 'ok'; source = $(if ($case -eq 'host-vpn-status') { 'different' } else { 'test' })
+                    capturedUtc = $snapshot.captureEndUtc
+                    data = @([ordered]@{
+                        interfaceAlias = $alias; ipAddress = $(if ($case -eq 'host-vpn-status') { '192.0.2.1' } else { '192.0.2.2' })
+                        addressFamily = 'IPv4'
+                    })
+                }
+            }
+            $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+            @($result.Blockers | Where-Object { $_ -like 'Unexplained snapshot drift:*' }).Count | Should -BeGreaterThan 0 -Because $case
+            $result.Blockers | Should -Contain 'Live executable checks were not attempted because input validation failed' -Because $case
+        }
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 0
+    }
+
     It 'blocks a missing output directory without creating it' {
         $output = Join-Path $TestDrive 'missing-output'
         $result = Invoke-Preflight $script:Reference $script:Current -Output $output
