@@ -989,6 +989,34 @@ For future finite pilots, the operator selected a 720,000 ms client cap and
 a 780,000 ms server cap. These changed commands require approval for a new
 run; the preceding approval and results remain historical.
 
+### Continuation handoff — 2026-11-30
+
+The second pilot's fresh snapshot, controller copy, and result are retained at
+`C:\ctsReliability\runs\pilot-6975e031527e42dfb52c50901e2c4c92`.
+Its reference snapshot was
+`C:\ctsReliability\snapshots\snap-20261130T212824Z-DESKTOP-BCUQIHL`.
+The locally collected CSVs for the completed run are:
+
+| Endpoint | Connection CSV | Status CSV |
+| --- | --- | --- |
+| Client | `pilot-71e7023d0a454803a9146f81e5835607\g1b-pilot-client-connection.csv` | `pilot-9f53090d55584fad8a55b2acf23385fe\g1b-pilot-client-status.csv` |
+| Server | `pilot-3e88d00d51ec47e4afe66ae17d7266a2\g1b-pilot-server-connection.csv` | `pilot-b5e6a29b5abb4de18d18fde682e1ea36\g1b-pilot-server-status.csv` |
+
+Paths in the table are relative to the completed run directory above. These
+CSV files, snapshots, controller copy, and other run artifacts are local lab
+evidence, not files checked into this repository; retain them separately.
+The controller copy and approvals are historical, not reusable authorization.
+
+The next implementation work is the planned clock setup script, followed by
+the general G1B scenario runner and its setup, measurement, cleanup, and
+validation gates. Guest clock correction has not been implemented or applied;
+the operator must choose a clock tolerance before its execution gate can pass.
+Acceptance thresholds and the complete scenario contract remain unresolved.
+Before any future workload, refresh the environment and obtain approval for
+its exact commands, binary hash, and new run directory. Do not retry an
+uncertain start or reservation. A deliberate reboot or bugcheck requires
+separate approval.
+
 ## Work plan
 
 ### Pilot crash capture and recovery

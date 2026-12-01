@@ -365,6 +365,18 @@ network errors near the client time cap, and no observed reboot; see the
 [pilot result](end-to-end-readiness-plan.md#approved-finite-pilot-result--2026-11-30)
 for limitations and evidence.
 
+After the host VPN drift policy change, the preflight, pilot runner, and
+snapshot suites passed 86 tests in each PowerShell edition, with five tests
+not run (Live and Share tags excluded), in run `20261201T041022Z`. The
+retained pilot snapshots were also checked read-only: the 14 host VPN address
+changes were recorded as nonblocking, with no other snapshot-drift blocker.
+This did not perform live
+guest checks. The subsequently approved second pilot completed 1,024
+successful connections per endpoint; its local evidence and limitations are
+recorded in the [continuation handoff](end-to-end-readiness-plan.md#continuation-handoff--2026-11-30).
+Afterward, the client/server pilot limits and corresponding test expectations
+were changed to 12/13 minutes; tests were not rerun at the operator's request.
+
 The earlier baseline below is from 2026-11-25, before the later reliability
 tooling and coordinator tests were added.
 
