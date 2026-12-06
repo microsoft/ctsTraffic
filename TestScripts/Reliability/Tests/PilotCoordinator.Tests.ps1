@@ -757,6 +757,27 @@ Describe 'coordinated pilot workers' {
         Test-Path -LiteralPath $path | Should -BeFalse
     }
 
+    It 'accepts the production process pair with the production startup allowance' {
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        $path = Join-Path $TestDrive 'production-limits.jsonl'
+
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
+            param($Server, $Client, $Path)
+            $serverSpec = New-CtsPilotProcessSpec -Role Server -Executable $Server.Executable -RunDirectory $Server.Directory -ServerAddress '192.168.1.1'
+            $clientSpec = New-CtsPilotProcessSpec -Role Client -Executable $Client.Executable -RunDirectory $Client.Directory -ServerAddress '192.168.1.1'
+            $Server.Arguments = $serverSpec.Arguments
+            $Client.Arguments = $clientSpec.Arguments
+            # PilotRunner passes 30 seconds; the server must outlive client + startup allowance + 30 s margin.
+            $Server.StartupTimeoutSeconds = 30
+            $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
+                -EventLogPath $Path -PollSeconds 1
+            $result.Outcome | Should -Be 'Completed'
+        }
+
+        @($script:WorkerStarts) | Should -Be @('Server', 'Client')
+    }
+
     It 'rejects reboot peer stopping without crash peer control before starting workers' {
         $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
         $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
@@ -840,6 +861,8 @@ Describe 'coordinated pilot workers' {
 
             $serverSpec = New-CtsPilotProcessSpec -Role Server -Executable $Server.Executable -RunDirectory $Directory -ServerAddress '192.168.1.1'
             $clientSpec = New-CtsPilotProcessSpec -Role Client -Executable $Client.Executable -RunDirectory $Directory -ServerAddress '192.168.1.1'
+            # Production workers (PilotRunner) use a 30-second server startup allowance.
+            $Server.StartupTimeoutSeconds = 30
             $Server.Arguments = $serverSpec.Arguments
             $Client.Arguments = $clientSpec.Arguments
             $baselineInputs = @(

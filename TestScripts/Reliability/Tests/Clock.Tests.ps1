@@ -1,0 +1,1461 @@
+#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
+# Focused, offline tests for clock math, all-target plan construction, and fail-closed apply behavior.
+
+BeforeAll {
+    Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
+    $script:Definition = Get-CtsLabDefinition -Path (Join-Path $PSScriptRoot '..\lab.v1.json') `
+        -LocalPath (Join-Path $TestDrive 'no-local-overrides.json')
+}
+
+Describe 'Clock offset and tolerance' {
+    It 'brackets host and guest readings and includes half-round-trip uncertainty' {
+        InModuleScope CtsReliability {
+            $t0 = [DateTimeOffset]::Parse('2026-01-01T00:00:00.000Z')
+            $t2 = [DateTimeOffset]::Parse('2026-01-01T00:00:00.105Z')
+            $t3 = [DateTimeOffset]::Parse('2026-01-01T00:00:00.155Z')
+            $t4 = [DateTimeOffset]::Parse('2026-01-01T00:00:00.200Z')
+            $sample = Get-CtsClockOffsetMeasurement -HostSendUtc $t0 -GuestReceiveUtc $t2 -GuestSendUtc $t3 -HostReceiveUtc $t4
+            $sample.OffsetMilliseconds | Should -Be 30
+            $sample.NetworkDelayMilliseconds | Should -Be 150
+            $sample.UncertaintyMilliseconds | Should -Be 139
+            (Test-CtsClockWithinTolerance -OffsetMilliseconds $sample.OffsetMilliseconds `
+                -UncertaintyMilliseconds $sample.UncertaintyMilliseconds -ToleranceMilliseconds 169) | Should -BeTrue
+            (Test-CtsClockWithinTolerance -OffsetMilliseconds $sample.OffsetMilliseconds `
+                -UncertaintyMilliseconds $sample.UncertaintyMilliseconds -ToleranceMilliseconds 168) | Should -BeFalse
+        }
+    }
+
+    It 'rejects inconsistent ordering and host wall/monotonic discontinuity' {
+        InModuleScope CtsReliability {
+            $t0 = [DateTimeOffset]::Parse('2026-01-01T00:00:00.200Z')
+            $t1 = [DateTimeOffset]::Parse('2026-01-01T00:00:00.100Z')
+            { Get-CtsClockOffsetMeasurement -HostSendUtc $t0 -GuestReceiveUtc $t1 -GuestSendUtc $t1 -HostReceiveUtc $t1 } |
+                Should -Throw '*inconsistent*'
+            { Get-CtsClockOffsetMeasurement -HostSendUtc $t1 -GuestReceiveUtc $t1 -GuestSendUtc $t1 `
+                -HostReceiveUtc $t0 -MonotonicHostMilliseconds 1 } | Should -Throw '*inconsistent*'
+        }
+    }
+
+    It 'rejects a guest wall-clock step that makes an otherwise passing uncertainty bound invalid' {
+        InModuleScope CtsReliability {
+            $t0 = [DateTimeOffset]::Parse('2026-01-01T00:00:00.000Z')
+            $hostReceive = $t0.AddMilliseconds(1000)
+            $guestReceive = $t0.AddMilliseconds(100)
+            $guestSend = $t0.AddMilliseconds(1000)
+            $unchecked = Get-CtsClockOffsetMeasurement -HostSendUtc $t0 -GuestReceiveUtc $guestReceive `
+                -GuestSendUtc $guestSend -HostReceiveUtc $hostReceive -MonotonicHostMilliseconds 1000
+            $unchecked.OffsetMilliseconds | Should -Be 50
+            $unchecked.UncertaintyMilliseconds | Should -Be 114
+            (Test-CtsClockWithinTolerance -OffsetMilliseconds $unchecked.OffsetMilliseconds `
+                -UncertaintyMilliseconds $unchecked.UncertaintyMilliseconds -ToleranceMilliseconds 250) | Should -BeTrue
+
+            {
+                Get-CtsClockOffsetMeasurement -HostSendUtc $t0 -GuestReceiveUtc $guestReceive `
+                    -GuestSendUtc $guestSend -HostReceiveUtc $hostReceive `
+                    -MonotonicHostMilliseconds 1000 -MonotonicGuestMilliseconds 300
+            } | Should -Throw '*inconsistent*'
+        }
+    }
+
+    It 'accounts for opposite host and guest steps when applying the uncertainty boundary' {
+        InModuleScope CtsReliability {
+            $t0 = [DateTimeOffset]::Parse('2026-01-01T00:00:00.000Z')
+            $hostReceive = $t0.AddMilliseconds(1000)
+            $guestReceive = $t0.AddMilliseconds(190)
+            $guestSend = $t0.AddMilliseconds(1090)
+
+            $sample = $null
+            try {
+                $sample = Get-CtsClockOffsetMeasurement -HostSendUtc $t0 -GuestReceiveUtc $guestReceive `
+                    -GuestSendUtc $guestSend -HostReceiveUtc $hostReceive `
+                    -MonotonicHostMilliseconds 1032 -MonotonicGuestMilliseconds 868
+            } catch {
+                $_.Exception.Message | Should -Match 'inconsistent'
+            }
+
+            if ($sample) {
+                $sample.OffsetMilliseconds | Should -Be 140
+                $sample.UncertaintyMilliseconds | Should -BeGreaterOrEqual 114
+                (Test-CtsClockWithinTolerance -OffsetMilliseconds $sample.OffsetMilliseconds `
+                    -UncertaintyMilliseconds $sample.UncertaintyMilliseconds -ToleranceMilliseconds 250) |
+                    Should -BeFalse
+            }
+        }
+    }
+
+    It 'accepts the guest monotonic discrepancy boundary but rejects values beyond it' {
+        InModuleScope CtsReliability {
+            $t0 = [DateTimeOffset]::Parse('2026-01-01T00:00:00.000Z')
+            $arguments = @{
+                HostSendUtc = $t0
+                GuestReceiveUtc = $t0.AddMilliseconds(100)
+                GuestSendUtc = $t0.AddMilliseconds(200)
+                HostReceiveUtc = $t0.AddMilliseconds(200)
+                MonotonicHostMilliseconds = 200
+            }
+            { Get-CtsClockOffsetMeasurement @arguments -MonotonicGuestMilliseconds 132 } | Should -Not -Throw
+            { Get-CtsClockOffsetMeasurement @arguments -MonotonicGuestMilliseconds 132.001 } |
+                Should -Throw '*inconsistent*'
+        }
+    }
+}
+
+Describe 'Clock observation monotonic evidence' {
+    It 'rejects <Case> guest monotonic elapsed through the observation path' -ForEach @(
+        @{ Case = 'missing'; IncludeValue = $false; Value = $null; ExpectedError = 'missing' }
+        @{ Case = 'nonnumeric'; IncludeValue = $true; Value = 'not-a-number'; ExpectedError = 'invalid' }
+        @{ Case = 'NaN'; IncludeValue = $true; Value = [double]::NaN; ExpectedError = 'invalid' }
+        @{ Case = 'infinite'; IncludeValue = $true; Value = [double]::PositiveInfinity; ExpectedError = 'invalid' }
+        @{ Case = 'negative'; IncludeValue = $true; Value = -1.0; ExpectedError = 'invalid' }
+        @{ Case = 'wall-clock mismatch'; IncludeValue = $true; Value = 33.0; ExpectedError = 'inconsistent' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            Case = $Case; IncludeValue = $IncludeValue; Value = $Value; ExpectedError = $ExpectedError
+        } {
+            param($Case, $IncludeValue, $Value, $ExpectedError)
+            $script:ClockObservationMonotonicFixture = @{
+                IncludeValue = $IncludeValue; Value = $Value
+            }
+            Mock Invoke-CtsClockGuestOperation {
+                param(
+                    $GuestSession, $ExpectedComputerName, $ExpectedMachineGuid, $ExpectedTimeZoneId,
+                    $ExpectedWindowsTimeState, $ExpectedWindowsTimeStartMode, $SetClock,
+                    $TargetUtcTicks, $TimeoutSeconds
+                )
+                $instant = [DateTimeOffset]::UtcNow.ToString('o')
+                $state = [pscustomobject]@{
+                    computerName = $ExpectedComputerName; machineGuid = $ExpectedMachineGuid; utc = $instant
+                }
+                $data = [pscustomobject]@{ before = $state; after = $state }
+                if ($script:ClockObservationMonotonicFixture.IncludeValue) {
+                    $data | Add-Member -NotePropertyName monotonicGuestMilliseconds `
+                        -NotePropertyValue $script:ClockObservationMonotonicFixture.Value
+                }
+                [pscustomobject]@{ outcome = 'Completed'; data = $data }
+            }
+
+            {
+                Get-CtsClockObservation -GuestSession ([pscustomobject]@{ Session = $null }) `
+                    -ExpectedComputerName 'CTSREL-A' -ExpectedMachineGuid 'machine-guid'
+            } | Should -Throw "*$ExpectedError*"
+            Should -Invoke Invoke-CtsClockGuestOperation -Times 1 -Exactly
+        }
+    }
+
+    It 'returns a valid guest monotonic elapsed measurement' {
+        InModuleScope CtsReliability {
+            Mock Invoke-CtsClockGuestOperation {
+                param(
+                    $GuestSession, $ExpectedComputerName, $ExpectedMachineGuid, $ExpectedTimeZoneId,
+                    $ExpectedWindowsTimeState, $ExpectedWindowsTimeStartMode, $SetClock,
+                    $TargetUtcTicks, $TimeoutSeconds
+                )
+                $instant = [DateTimeOffset]::UtcNow.ToString('o')
+                $state = [pscustomobject]@{
+                    computerName = $ExpectedComputerName; machineGuid = $ExpectedMachineGuid; utc = $instant
+                }
+                [pscustomobject]@{
+                    outcome = 'Completed'
+                    data = [pscustomobject]@{
+                        before = $state; after = $state; monotonicGuestMilliseconds = 0
+                    }
+                }
+            }
+
+            $sample = Get-CtsClockObservation -GuestSession ([pscustomobject]@{ Session = $null }) `
+                -ExpectedComputerName 'CTSREL-A' -ExpectedMachineGuid 'machine-guid'
+            $sample.monotonicGuestMilliseconds | Should -Be 0
+            $sample.guestState.computerName | Should -Be 'CTSREL-A'
+        }
+    }
+}
+
+Describe 'UTC clock plan and apply safeguards' {
+    It 'plans every declared VM and does not invoke a guest mutation' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition } {
+            param($D)
+            Mock Get-CtsClockHostIdentity {
+                [pscustomobject]@{
+                    name = 'HOST'; computerName = 'HOST'; machineUuid = 'HOST-UUID'
+                    timeZoneId = 'UTC'; windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
+                }
+            }
+            Mock Get-CtsClockHostHealth { [pscustomobject]@{ source = 'time.example'; stratum = 3; status = 'healthy'; externalAccuracyProven = $false } }
+            Mock Get-CtsStoredCredential {
+                param($Target)
+                [pscredential]::new('ctsadmin', (ConvertTo-SecureString 'not-used' -AsPlainText -Force))
+            }
+            Mock Get-CtsClockHyperVTarget {
+                param($Vm, $ExpectedVmName)
+                [pscustomobject]@{
+                    name = $ExpectedVmName; id = ([guid]::NewGuid()).ToString(); state = 'Running'
+                    timeSyncEnabled = $true; timeSyncStatus = 'OK'; vm = $null
+                }
+            }
+            Mock New-CtsGuestSession {
+                param($VMName, $Channel, $Credential, $ComputerName, $LogPath)
+                [pscustomobject]@{ Session = [pscustomobject]@{} }
+            }
+            Mock Get-CtsClockObservation {
+                param($GuestSession, $ExpectedComputerName, $ExpectedMachineGuid, $TimeoutSeconds)
+                [pscustomobject]@{
+                    hostSendUtc = '2026-01-01T00:00:00Z'; hostReceiveUtc = '2026-01-01T00:00:00.010Z'
+                    guestReceiveUtc = '2026-01-01T00:00:00Z'; guestSendUtc = '2026-01-01T00:00:00.001Z'
+                    offsetMilliseconds = 0; uncertaintyMilliseconds = 36; networkDelayMilliseconds = 9; monotonicHostMilliseconds = 10
+                    guestState = [pscustomobject]@{
+                        computerName = $ExpectedComputerName; machineGuid = ([guid]::NewGuid()).ToString()
+                        timeZoneId = 'UTC'; windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
+                    }
+                }
+            }
+            Mock Invoke-CtsClockGuestOperation { throw 'plan must not call a mutation operation' }
+            Mock Remove-PSSession { } -RemoveParameterType Session
+
+            $plan = Get-CtsGuestClockPlan -Definition $D -ToleranceMilliseconds 250
+            @($plan.targets).Count | Should -Be $D.vm.count
+            @($plan.targets | ForEach-Object vmName) | Should -Be @('ctsRel-A', 'ctsRel-B')
+            $plan.targets[0].vmId | Should -Not -BeNullOrEmpty
+            $plan.targets[0].guestMachineGuid | Should -Not -BeNullOrEmpty
+            Should -Invoke Get-CtsClockHyperVTarget -Times $D.vm.count -Exactly
+            Should -Invoke Invoke-CtsClockGuestOperation -Times 0
+        }
+    }
+
+    It 'allows a stable unsynchronized host for relative planning and records health without accuracy proof' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition } {
+            param($D)
+            Mock Get-CtsClockHostIdentity {
+                [pscustomobject]@{
+                    name = 'HOST'; computerName = 'HOST'; machineUuid = 'HOST-UUID'
+                    timeZoneId = 'UTC'; windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
+                }
+            }
+            Mock w32tm.exe {
+                if ($args -contains '/source') {
+                    $global:LASTEXITCODE = 0
+                    return 'Local CMOS Clock'
+                }
+                $global:LASTEXITCODE = 0
+                @('Leap Indicator: 3 (not synchronized)', 'Stratum: 0 (unspecified)')
+            }
+            Mock Get-CtsStoredCredential {
+                [pscredential]::new('ctsadmin', (ConvertTo-SecureString 'not-used' -AsPlainText -Force))
+            }
+            Mock Get-CtsClockHyperVTarget {
+                param($Vm, $ExpectedVmName)
+                [pscustomobject]@{
+                    name = $ExpectedVmName; id = ([guid]::NewGuid()).ToString(); state = 'Running'
+                    timeSyncEnabled = $true; timeSyncStatus = 'OK'; vm = $null
+                }
+            }
+            Mock New-CtsGuestSession { [pscustomobject]@{ Session = [pscustomobject]@{} } }
+            Mock Get-CtsClockObservation {
+                param($GuestSession, $ExpectedComputerName, $ExpectedMachineGuid, $TimeoutSeconds)
+                [pscustomobject]@{
+                    hostSendUtc = '2026-01-01T00:00:00Z'; hostReceiveUtc = '2026-01-01T00:00:00.010Z'
+                    guestReceiveUtc = '2026-01-01T00:00:00Z'; guestSendUtc = '2026-01-01T00:00:00.001Z'
+                    offsetMilliseconds = 0; uncertaintyMilliseconds = 36; networkDelayMilliseconds = 9
+                    monotonicHostMilliseconds = 10
+                    guestState = [pscustomobject]@{
+                        computerName = $ExpectedComputerName; machineGuid = ([guid]::NewGuid()).ToString()
+                        timeZoneId = 'UTC'; windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
+                    }
+                }
+            }
+            Mock Remove-PSSession { } -RemoveParameterType Session
+
+            $plan = Get-CtsGuestClockPlan -Definition $D -ToleranceMilliseconds 250
+
+            @($plan.targets).Count | Should -Be $D.vm.count
+            $plan.hostTimeHealth.source | Should -Be 'Local CMOS Clock'
+            $plan.hostTimeHealth.stratum | Should -Be 0
+            $plan.hostTimeHealth.status | Should -Match 'Leap Indicator: 3'
+            $plan.hostTimeHealth.externalAccuracyProven | Should -BeFalse
+        }
+    }
+
+    It 'blocks <Case> W32Time query results before guest access' -ForEach @(
+        @{
+            Case = 'failed source query'; SourceExit = 1; SourceOutput = 'simulated query failure'
+            StatusExit = 0; StatusOutput = "Leap Indicator: 0`nStratum: 3"
+        }
+        @{
+            Case = 'unavailable status'; SourceExit = 0; SourceOutput = 'time.example'
+            StatusExit = 0; StatusOutput = ''
+        }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            D = $script:Definition; SourceExit = $SourceExit; SourceOutput = $SourceOutput
+            StatusExit = $StatusExit; StatusOutput = $StatusOutput
+        } {
+            param($D, $SourceExit, $SourceOutput, $StatusExit, $StatusOutput)
+            $script:ClockW32TimeFixture = @{
+                SourceExit = $SourceExit; SourceOutput = $SourceOutput
+                StatusExit = $StatusExit; StatusOutput = $StatusOutput
+            }
+            Mock Get-CtsClockHostIdentity {
+                [pscustomobject]@{
+                    name = 'HOST'; computerName = 'HOST'; machineUuid = 'HOST-UUID'
+                    timeZoneId = 'UTC'; windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
+                }
+            }
+            Mock w32tm.exe {
+                if ($args -contains '/source') {
+                    $global:LASTEXITCODE = $script:ClockW32TimeFixture.SourceExit
+                    return $script:ClockW32TimeFixture.SourceOutput
+                }
+                $global:LASTEXITCODE = $script:ClockW32TimeFixture.StatusExit
+                $script:ClockW32TimeFixture.StatusOutput
+            }
+            Mock New-CtsGuestSession { throw 'W32Time health failure must precede guest access.' }
+
+            { Get-CtsGuestClockPlan -Definition $D -ToleranceMilliseconds 250 } |
+                Should -Throw '*Host Windows Time health is unavailable*'
+            Should -Invoke New-CtsGuestSession -Times 0
+        }
+    }
+
+    It 'refuses a plan with a missing declared VM or a mismatched approval hash' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            $topology = Get-CtsLabTopology -Definition $D
+            $targets = @($topology.Vms | ForEach-Object {
+                [ordered]@{
+                    vmName = $_.Name; vmId = ([guid]::NewGuid()).ToString()
+                    guestComputerName = $_.ComputerName; guestMachineGuid = ([guid]::NewGuid()).ToString()
+                }
+            })
+            $plan = [ordered]@{
+                schema = 'ctsReliability.clockAlignmentPlan/1'; createdUtc = '2026-01-01T00:00:00Z'
+                labId = $D.labId; toleranceMilliseconds = 250
+                host = [ordered]@{ name = 'HOST'; computerName = 'HOST'; machineUuid = 'HOST-UUID' }
+                hostTimeHealth = [ordered]@{ source = 'time.example' }; targets = @($targets | Select-Object -First ($targets.Count - 1))
+            }
+            $path = Join-Path $Root 'incomplete-plan.json'
+            $saved = Save-CtsGuestClockPlan -Plan $plan -Path $path
+            { Read-CtsApprovedClockPlan -PlanPath $path -ApprovedPlanSha256 $saved.ApprovalSha256 `
+                -ToleranceMilliseconds 250 -Definition $D } | Should -Throw '*every declared lab VM*'
+            { Read-CtsApprovedClockPlan -PlanPath $path -ApprovedPlanSha256 ('0' * 64) `
+                -ToleranceMilliseconds 250 -Definition $D } | Should -Throw '*hash does not match*'
+        }
+    }
+
+    It 'classifies a failed clock-command submission as unknown and does not retry' {
+        InModuleScope CtsReliability {
+            Mock Invoke-Command { throw 'simulated transport timeout' } -RemoveParameterType Session
+            Mock Remove-Job { }
+            $result = Invoke-CtsClockGuestOperation -GuestSession ([pscustomobject]@{ Session = [pscustomobject]@{} }) `
+                -ExpectedComputerName 'CTSREL-A' -ExpectedMachineGuid 'machine-guid' -SetClock -TargetUtcTicks 638712864000000000
+            $result.outcome | Should -Be 'Unknown'
+            Should -Invoke Invoke-Command -Times 1 -Exactly
+        }
+    }
+
+    It 'sets only the pinned guest clock and refuses policy drift before Set-Date' {
+        InModuleScope CtsReliability {
+            Mock Get-CimInstance { [pscustomobject]@{ State = 'Running'; StartMode = 'Auto' } }
+            Mock Get-ItemProperty { [pscustomobject]@{ MachineGuid = 'guest-machine-guid' } }
+            Mock Get-TimeZone { [pscustomobject]@{ Id = 'Pacific Standard Time' } }
+            Mock Set-Date { }
+            $expectedGuest = $env:COMPUTERNAME
+            $ticks = [DateTimeOffset]::Parse('2026-03-08T10:00:00Z').UtcDateTime.Ticks
+
+            $result = & $script:CtsClockGuestScript $expectedGuest 'guest-machine-guid' `
+                'Pacific Standard Time' 'Running' 'Auto' $true $ticks
+            $result.before.computerName | Should -Be $expectedGuest
+            Should -Invoke Set-Date -Times 1 -Exactly
+
+            { & $script:CtsClockGuestScript $expectedGuest 'guest-machine-guid' `
+                'UTC' 'Running' 'Auto' $true $ticks } | Should -Throw '*policy changed*'
+            Should -Invoke Set-Date -Times 1 -Exactly
+        }
+    }
+
+    It 'creates a one-shot apply claim and blocks a blind retry of the same plan' {
+        InModuleScope CtsReliability -Parameters @{ Root = $TestDrive } {
+            param($Root)
+            $first = New-CtsClockApplyClaim -LabRoot $Root -PlanHash ('A' * 64)
+            $first.State.status | Should -Be 'Applying'
+            { New-CtsClockApplyClaim -LabRoot $Root -PlanHash ('A' * 64) } | Should -Throw '*outcome may be unknown*'
+            { New-CtsClockApplyClaim -LabRoot $Root -PlanHash ('B' * 64) } | Should -Throw '*unresolved*'
+        }
+    }
+
+    It 'retains an interrupted replacement marker and blocks repeat or competing claims' {
+        InModuleScope CtsReliability -Parameters @{ Root = $TestDrive } {
+            param($Root)
+            $violations = @()
+            Mock Write-CtsClockEvidence {
+                param($Path, $Evidence, $Create)
+                $marker = "$Path.$([guid]::NewGuid().ToString('N')).writing"
+                [IO.File]::WriteAllText($marker, 'interrupted replacement')
+                [IO.File]::Delete($Path)
+                $script:ClockReplacementFailureFixture.marker = $marker
+                $script:ClockReplacementFailureFixture.originalRemoved = -not [IO.File]::Exists($Path)
+                if ($script:ClockReplacementFailureFixture.mode -eq 'nonterminating') {
+                    Write-Error 'simulated non-terminating replacement failure'
+                    return
+                }
+                throw 'simulated replacement failure after original removal'
+            }
+
+            foreach ($scenario in @(
+                [pscustomobject]@{ Kind = 'repeat'; FailureMode = 'terminating'; RetryHash = 'A' * 64 }
+                [pscustomobject]@{ Kind = 'competing'; FailureMode = 'nonterminating'; RetryHash = 'B' * 64 }
+            )) {
+                $labRoot = Join-Path $Root "replacement-$($scenario.Kind)"
+                $claim = New-CtsClockApplyClaim -LabRoot $labRoot -PlanHash ('A' * 64)
+                $script:ClockReplacementFailureFixture = @{
+                    marker = $null; originalRemoved = $false; mode = $scenario.FailureMode
+                }
+                $previousErrorActionPreference = $ErrorActionPreference
+                $updateFailed = $false
+                try {
+                    if ($scenario.FailureMode -eq 'nonterminating') { $ErrorActionPreference = 'Continue' }
+                    Update-CtsClockApplyClaim -Claim $claim -Status 'Ready'
+                } catch { $updateFailed = $true }
+                finally { $ErrorActionPreference = $previousErrorActionPreference }
+
+                if (-not $updateFailed) { $violations += "$($scenario.Kind) replacement failure was not surfaced" }
+                if (-not $script:ClockReplacementFailureFixture.originalRemoved) {
+                    $violations += "$($scenario.Kind) failure did not remove the original claim"
+                }
+                if (-not $script:ClockReplacementFailureFixture.marker -or
+                    -not (Test-Path -LiteralPath $script:ClockReplacementFailureFixture.marker)) {
+                    $violations += "$($scenario.Kind) failure did not retain the writing marker"
+                }
+                $retryBlocked = $false
+                try { $null = New-CtsClockApplyClaim -LabRoot $labRoot -PlanHash $scenario.RetryHash }
+                catch { $retryBlocked = $true }
+                if (-not $retryBlocked) { $violations += "$($scenario.Kind) claim retry was allowed" }
+            }
+
+            ($violations -join '; ') | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'serializes clock operations and refuses malformed claims' {
+        InModuleScope CtsReliability -Parameters @{ Root = $TestDrive } {
+            param($Root)
+            $root = Join-Path $Root 'lock-test'
+            $lock = Enter-CtsClockOperation -LabRoot $root
+            try { { Enter-CtsClockOperation -LabRoot $root } | Should -Throw '*operation lock*' }
+            finally { $lock.Dispose() }
+            $claimDirectory = Join-Path $root 'clock-alignment\claims'
+            $null = New-Item -ItemType Directory -Path $claimDirectory -Force
+            '{"status":"Ready"}' | Set-Content -LiteralPath (Join-Path $claimDirectory 'bad.json')
+            { Assert-CtsClockNoUnresolvedClaim -LabRoot $root } | Should -Throw '*outcome is unknown*'
+        }
+    }
+
+    It 'requires explicit apply on the exported mutation function' {
+        { Set-CtsGuestClock -Definition $script:Definition -PlanPath 'unused' `
+            -ApprovedPlanSha256 ('A' * 64) -ToleranceMilliseconds 250 -EvidencePath 'unused' } |
+            Should -Throw '*explicit -Apply*'
+    }
+
+    It 'refuses an existing <Operation> evidence file under a caller Continue preference' -ForEach @(
+        @{ Operation = 'apply' }
+        @{ Operation = 'preTrafficCheck' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive; Operation = $Operation } {
+            param($D, $Root, $Operation)
+            $evidencePath = Join-Path $Root "existing-$Operation-evidence.json"
+            # Known bytes: ASCII {"kept":1} followed by CR LF.
+            $originalBytes = [byte[]](0x7B, 0x22, 0x6B, 0x65, 0x70, 0x74, 0x22, 0x3A, 0x31, 0x7D, 0x0D, 0x0A)
+            [IO.File]::WriteAllBytes($evidencePath, $originalBytes)
+            $script:ClockExistingEvidenceApproved = [pscustomobject]@{
+                Hash = 'A' * 64
+                Plan = [pscustomobject]@{
+                    host = [pscustomobject]@{ name = 'HOST'; machineUuid = 'HOST-UUID' }
+                    hostTimeHealth = [pscustomobject]@{ source = 'time.example' }
+                    targets = @([pscustomobject]@{ vmName = 'ctsRel-A'; vmId = 'vm-id'; guestComputerName = 'CTSREL-A' })
+                }
+            }
+            $script:ClockExistingEvidenceProbe = @{ returned = $false }
+            Mock Read-CtsApprovedClockPlan { $script:ClockExistingEvidenceApproved }
+            Mock Enter-CtsClockOperation { throw 'operation lock must not be requested' }
+            Mock New-CtsClockApplyClaim { throw 'apply claim must not be created' }
+            Mock Open-CtsApprovedClockTargets { throw 'guests must not be contacted' }
+            Mock Invoke-CtsClockGuestOperation { throw 'guest clock must not be changed' }
+            $common = @{
+                Definition = $D; PlanPath = (Join-Path $Root 'unused-plan.json'); ApprovedPlanSha256 = 'A' * 64
+                ToleranceMilliseconds = 250; EvidencePath = $evidencePath
+            }
+            $body = {
+                param($Operation, $Common)
+                $ErrorActionPreference = 'Continue'
+                if ($Operation -eq 'apply') { $null = Set-CtsGuestClock @Common -Apply }
+                else { $null = Test-CtsGuestClock @Common }
+                $script:ClockExistingEvidenceProbe.returned = $true
+            }
+            # It runs inside try/catch, which makes statement-terminating errors abort the caller anyway; a nested
+            # pipeline on the current runspace has no enclosing handler, so the caller's Continue preference applies.
+            $failure = $null
+            $nested = [powershell]::Create([System.Management.Automation.RunspaceMode]::CurrentRunspace)
+            try {
+                $null = $nested.AddScript('param($Body, $Operation, $Common) & $Body $Operation $Common').
+                    AddArgument($body).AddArgument($Operation).AddArgument($common)
+                try { $null = $nested.Invoke() } catch { $failure = $_.Exception.GetBaseException() }
+            } finally { $nested.Dispose() }
+
+            $script:ClockExistingEvidenceProbe.returned | Should -BeFalse
+            $failure | Should -Not -BeNullOrEmpty
+            $failure.Message | Should -BeExactly "Evidence file '$evidencePath' already exists; evidence is never overwritten."
+            [BitConverter]::ToString([IO.File]::ReadAllBytes($evidencePath)) |
+                Should -BeExactly ([BitConverter]::ToString($originalBytes))
+            @(Get-ChildItem -LiteralPath $Root | Where-Object Name -like "existing-$Operation-evidence.json?*").Count | Should -Be 0
+            Should -Invoke Enter-CtsClockOperation -Times 0 -Exactly
+            Should -Invoke New-CtsClockApplyClaim -Times 0 -Exactly
+            Should -Invoke Open-CtsApprovedClockTargets -Times 0 -Exactly
+            Should -Invoke Invoke-CtsClockGuestOperation -Times 0 -Exactly
+        }
+    }
+
+    It 'resolves relative plan and evidence paths against the PowerShell location' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            $location = Join-Path $Root 'ps-location'
+            $processDirectory = Join-Path $Root 'process-directory'
+            $null = New-Item -ItemType Directory -Path $location, $processDirectory -Force
+            $targets = @((Get-CtsLabTopology -Definition $D).Vms | ForEach-Object {
+                [ordered]@{
+                    vmName = $_.Name; vmId = ([guid]::NewGuid()).ToString()
+                    guestComputerName = $_.ComputerName; guestMachineGuid = ([guid]::NewGuid()).ToString()
+                }
+            })
+            $plan = [ordered]@{
+                schema = 'ctsReliability.clockAlignmentPlan/1'; labId = $D.labId; toleranceMilliseconds = 250
+                host = [ordered]@{ name = 'HOST'; machineUuid = 'HOST-UUID' }
+                hostTimeHealth = [ordered]@{ source = 'time.example' }; targets = $targets
+            }
+            $planPath = Join-Path $location 'relative-plan.json'
+            $evidencePath = Join-Path $location 'relative-evidence.json'
+            $violations = @()
+            $previousDirectory = [Environment]::CurrentDirectory
+            Push-Location -LiteralPath $location
+            try {
+                [Environment]::CurrentDirectory = $processDirectory
+                $saved = Save-CtsGuestClockPlan -Plan $plan -Path 'relative-plan.json'
+                if ($saved.Path -cne $planPath) { $violations += "saved plan path was '$($saved.Path)'" }
+                if (-not (Test-Path -LiteralPath $planPath -PathType Leaf)) { $violations += 'plan was not written at the PowerShell location' }
+                try {
+                    $approved = Read-CtsApprovedClockPlan -PlanPath 'relative-plan.json' -ApprovedPlanSha256 $saved.ApprovalSha256 `
+                        -ToleranceMilliseconds 250 -Definition $D
+                    if ($approved.Hash -cne $saved.ApprovalSha256.ToUpperInvariant()) { $violations += 'approved hash changed' }
+                } catch { $violations += "relative plan read failed: $($_.Exception.Message)" }
+                try {
+                    Write-CtsClockEvidence -Path 'relative-evidence.json' -Evidence ([ordered]@{ status = 'Checking' }) -Create
+                    Write-CtsClockEvidence -Path 'relative-evidence.json' -Evidence ([ordered]@{ status = 'Ready' })
+                } catch { $violations += "relative evidence write failed: $($_.Exception.Message)" }
+                if (-not (Test-Path -LiteralPath $evidencePath -PathType Leaf) -or
+                    (Get-Content -LiteralPath $evidencePath -Raw | ConvertFrom-Json).status -cne 'Ready') {
+                    $violations += 'evidence was not written at the PowerShell location'
+                }
+                $stray = @(Get-ChildItem -LiteralPath $processDirectory -Force | ForEach-Object Name)
+                if ($stray.Count -gt 0) { $violations += "files written to the process directory: $($stray -join ', ')" }
+                $unsaved = Save-CtsGuestClockPlan -Plan $plan
+                if ($null -ne $unsaved.Path) { $violations += "unsaved plan path was '$($unsaved.Path)' instead of null" }
+            } finally {
+                [Environment]::CurrentDirectory = $previousDirectory
+                Pop-Location
+            }
+
+            ($violations -join '; ') | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'blocks pre-traffic checks without a successful apply claim before contacting a guest' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            $D = $D | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+            $D.labRoot = Join-Path $Root 'no-apply'
+            $targets = @(Get-CtsLabTopology -Definition $D | ForEach-Object { $_.Vms } | ForEach-Object {
+                [ordered]@{
+                    vmName = $_.Name; vmId = ([guid]::NewGuid()).ToString()
+                    guestComputerName = $_.ComputerName; guestMachineGuid = ([guid]::NewGuid()).ToString()
+                }
+            })
+            $plan = [ordered]@{
+                schema = 'ctsReliability.clockAlignmentPlan/1'; labId = $D.labId; toleranceMilliseconds = 250
+                host = [ordered]@{ name = 'HOST'; machineUuid = 'HOST-UUID' }
+                hostTimeHealth = [ordered]@{ source = 'time.example' }; targets = $targets
+            }
+            $planPath = Join-Path $Root 'pretraffic-plan.json'
+            $saved = Save-CtsGuestClockPlan -Plan $plan -Path $planPath
+            Mock Open-CtsApprovedClockTargets { throw 'must not contact guest' }
+            $result = Test-CtsGuestClock -Definition $D -PlanPath $planPath `
+                -ApprovedPlanSha256 $saved.ApprovalSha256 -ToleranceMilliseconds 250 `
+                -EvidencePath (Join-Path $Root 'pretraffic-evidence.json')
+            $result.status | Should -Be 'Blocked'
+            $result.failure | Should -Match 'completed stability-checked apply'
+            Should -Invoke Open-CtsApprovedClockTargets -Times 0
+        }
+    }
+
+    It 'blocks readiness when host UTC progression disagrees with monotonic time between guests' {
+        InModuleScope CtsReliability {
+            $wallBase = [DateTimeOffset]::UtcNow.AddMilliseconds(-200)
+            $tickBase = [Diagnostics.Stopwatch]::GetTimestamp() -
+                [long][Math]::Round([Diagnostics.Stopwatch]::Frequency * 200.0 / 1000.0)
+            $sampleTicks = [long][Math]::Round([Diagnostics.Stopwatch]::Frequency * 5.0 / 1000.0)
+            $betweenTicks = [long][Math]::Round([Diagnostics.Stopwatch]::Frequency * 100.0 / 1000.0)
+            $firstReceiveUtc = $wallBase
+            $secondReceiveUtc = $wallBase.AddMilliseconds(-100)
+            $targets = @(
+                [pscustomobject]@{
+                    Vm = [pscustomobject]@{ Name = 'ctsRel-A' }
+                    Observation = [pscustomobject]@{
+                        hostSendUtc = $firstReceiveUtc.AddMilliseconds(-5).ToString('o')
+                        hostReceiveUtc = $firstReceiveUtc.ToString('o')
+                        guestReceiveUtc = $firstReceiveUtc.AddMilliseconds(-5).ToString('o')
+                        guestSendUtc = $firstReceiveUtc.ToString('o')
+                        offsetMilliseconds = 0; uncertaintyMilliseconds = 32
+                        hostSendMonotonicTimestamp = $tickBase - $sampleTicks
+                        hostReceiveMonotonicTimestamp = $tickBase
+                        monotonicHostMilliseconds = 5; monotonicGuestMilliseconds = 5
+                    }
+                }
+
+                [pscustomobject]@{
+                    Vm = [pscustomobject]@{ Name = 'ctsRel-B' }
+                    Observation = [pscustomobject]@{
+                        hostSendUtc = $secondReceiveUtc.AddMilliseconds(-5).ToString('o')
+                        hostReceiveUtc = $secondReceiveUtc.ToString('o')
+                        guestReceiveUtc = $wallBase.AddMilliseconds(95).ToString('o')
+                        guestSendUtc = $wallBase.AddMilliseconds(100).ToString('o')
+                        offsetMilliseconds = 200; uncertaintyMilliseconds = 32
+                        hostSendMonotonicTimestamp = $tickBase + $betweenTicks - $sampleTicks
+                        hostReceiveMonotonicTimestamp = $tickBase + $betweenTicks
+                        monotonicHostMilliseconds = 5; monotonicGuestMilliseconds = 5
+                    }
+                }
+            )
+
+            $freshness = Test-CtsClockSampleFreshness -Targets $targets
+
+            foreach ($target in $targets) {
+                (Test-CtsClockWithinTolerance -OffsetMilliseconds $target.Observation.offsetMilliseconds `
+                    -UncertaintyMilliseconds $target.Observation.uncertaintyMilliseconds `
+                    -ToleranceMilliseconds 250) | Should -BeTrue
+            }
+            $freshness.sampleSpanPassed | Should -BeTrue
+            $freshness.targets.Count | Should -Be 2
+            $freshness.passed | Should -BeFalse
+        }
+    }
+
+    It 'blocks readiness when host UTC steps before the final freshness decision' {
+        InModuleScope CtsReliability {
+            $sampleReceiveUtc = [DateTimeOffset]::UtcNow.AddMilliseconds(-200)
+            $sampleReceiveTick = [Diagnostics.Stopwatch]::GetTimestamp() -
+                [long][Math]::Round([Diagnostics.Stopwatch]::Frequency * 5.0 / 1000.0)
+            $sampleTicks = [long][Math]::Round([Diagnostics.Stopwatch]::Frequency * 5.0 / 1000.0)
+            $target = [pscustomobject]@{
+                Vm = [pscustomobject]@{ Name = 'ctsRel-A' }
+                Observation = [pscustomobject]@{
+                    hostSendUtc = $sampleReceiveUtc.AddMilliseconds(-5).ToString('o')
+                    hostReceiveUtc = $sampleReceiveUtc.ToString('o')
+                    guestReceiveUtc = $sampleReceiveUtc.AddMilliseconds(-5).ToString('o')
+                    guestSendUtc = $sampleReceiveUtc.ToString('o')
+                    hostSendMonotonicTimestamp = $sampleReceiveTick - $sampleTicks
+                    hostReceiveMonotonicTimestamp = $sampleReceiveTick
+                    monotonicHostMilliseconds = 5; monotonicGuestMilliseconds = 5
+                }
+            }
+
+            $freshness = Test-CtsClockSampleFreshness -Targets @($target)
+
+            $freshness.targets[0].sampleAgeMilliseconds |
+                Should -BeLessThan $script:CtsClockPreTrafficMaxSampleAgeMilliseconds
+            $freshness.hostClockContinuityPassed | Should -BeFalse
+            $freshness.passed | Should -BeFalse
+            $freshness.reason | Should -Match 'Host UTC progression'
+        }
+    }
+
+    It 'handles <Case> apply evidence safely' -ForEach @(
+        @{ Case = 'successful'; ApplyOutcome = 'Completed'; ExpectedStatus = 'Ready'; ExpectedWrites = 2 }
+        @{ Case = 'unknown'; ApplyOutcome = 'Unknown'; ExpectedStatus = 'Unknown'; ExpectedWrites = 1 }
+        @{ Case = 'unsafe-immediate-after'; ApplyOutcome = 'Completed'; ExpectedStatus = $null; ExpectedWrites = 1 }
+        @{ Case = 'orphaned-claim-update'; ApplyOutcome = 'Completed'; ExpectedStatus = 'Blocked'; ExpectedWrites = 0 }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            D = $script:Definition; Root = $TestDrive; Case = $Case
+            ApplyOutcome = $ApplyOutcome; ExpectedStatus = $ExpectedStatus; ExpectedWrites = $ExpectedWrites
+        } {
+            param($D, $Root, $Case, $ApplyOutcome, $ExpectedStatus, $ExpectedWrites)
+            $D = $D | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+            $D.labRoot = Join-Path $Root "apply-$Case"
+            $topology = Get-CtsLabTopology -Definition $D
+            $hostIdentity = [pscustomobject]@{
+                name = 'HOST'; machineUuid = 'HOST-UUID'; timeZoneId = 'UTC'
+                windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
+            }
+            $hostHealth = [pscustomobject]@{ source = 'time.example'; status = 'healthy' }
+            $targets = @($topology.Vms | ForEach-Object {
+                [pscustomobject]@{
+                    vmName = $_.Name; vmId = ([guid]::NewGuid()).ToString()
+                    guestComputerName = $_.ComputerName; guestMachineGuid = ([guid]::NewGuid()).ToString()
+                    timeZoneId = 'UTC'; windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
+                    hyperVTimeSyncEnabled = $true
+                }
+            })
+            $plan = [ordered]@{
+                schema = 'ctsReliability.clockAlignmentPlan/1'; labId = $D.labId; toleranceMilliseconds = 250
+                host = $hostIdentity; hostTimeHealth = $hostHealth; targets = @($targets[1], $targets[0])
+            }
+            $contextTargets = @(for ($i = 0; $i -lt $topology.Vms.Count; $i++) {
+                $target = $targets[$i]
+                $sample = [pscustomobject]@{
+                    offsetMilliseconds = 0; uncertaintyMilliseconds = 32
+                    guestState = [pscustomobject]@{
+                        computerName = $target.guestComputerName; machineGuid = $target.guestMachineGuid
+                        timeZoneId = 'UTC'; windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
+                    }
+                }
+                [pscustomobject]@{
+                    Vm = $topology.Vms[$i]; Live = [pscustomobject]@{ id = $target.vmId }
+                    Approved = $target; Session = [pscustomobject]@{ Session = $null }; Observation = $sample
+                }
+            })
+            $script:ClockFixtureContext = [pscustomobject]@{
+                HostIdentity = $hostIdentity; HostHealth = $hostHealth; Targets = $contextTargets
+            }
+            $script:ClockFixtureOutcome = $ApplyOutcome
+            $script:ClockFixtureCase = $Case
+            $script:ClockObservationCount = 0
+            $script:ClockMutationGuests = @()
+            $script:ClockOpenTargetCount = 0
+            Mock Open-CtsApprovedClockTargets {
+                $script:ClockOpenTargetCount++
+                foreach ($target in $script:ClockFixtureContext.Targets) {
+                    $receiveUtc = [DateTimeOffset]::UtcNow
+                    $receiveTick = [Diagnostics.Stopwatch]::GetTimestamp()
+                    $elapsedTicks = [long][Math]::Round([Diagnostics.Stopwatch]::Frequency * 5.0 / 1000.0)
+                    $sendUtc = $receiveUtc.AddMilliseconds(-5)
+                    $sendTick = $receiveTick - $elapsedTicks
+                    $target.Observation = [pscustomobject]@{
+                        hostSendUtc = $sendUtc.ToString('o')
+                        hostReceiveUtc = $receiveUtc.ToString('o')
+                        hostSendMonotonicTimestamp = $sendTick
+                        hostReceiveMonotonicTimestamp = $receiveTick
+                        guestReceiveUtc = $sendUtc.ToString('o')
+                        guestSendUtc = $receiveUtc.ToString('o')
+                        offsetMilliseconds = 0; uncertaintyMilliseconds = 32
+                        networkDelayMilliseconds = 0; monotonicHostMilliseconds = 5
+                        monotonicGuestMilliseconds = 5
+                        guestState = $target.Observation.guestState
+                    }
+                }
+                $script:ClockFixtureContext
+            }
+            Mock Get-CtsClockHostIdentity { $script:ClockFixtureContext.HostIdentity }
+            Mock Get-CtsClockHostHealth { $script:ClockFixtureContext.HostHealth }
+            Mock Get-CtsClockHyperVTarget {
+                param($Vm, $ExpectedVmName)
+                $t = @($script:ClockFixtureContext.Targets | Where-Object { $_.Vm.Name -eq $ExpectedVmName })[0]
+                [pscustomobject]@{ id = $t.Live.id; timeSyncEnabled = $true }
+            }
+            Mock Invoke-CtsClockGuestOperation {
+                param(
+                    $GuestSession, $ExpectedComputerName, $ExpectedMachineGuid, $ExpectedTimeZoneId,
+                    $ExpectedWindowsTimeState, $ExpectedWindowsTimeStartMode, $SetClock,
+                    $TargetUtcTicks, $TimeoutSeconds
+                )
+                $script:ClockMutationGuests += $ExpectedComputerName
+                [pscustomobject]@{ outcome = $script:ClockFixtureOutcome; reason = 'simulated uncertainty' }
+            }
+            Mock Get-CtsClockObservation {
+                param($GuestSession, $ExpectedComputerName, $ExpectedMachineGuid, $TimeoutSeconds)
+                $script:ClockObservationCount++
+                $observation = @($script:ClockFixtureContext.Targets |
+                    Where-Object { $_.Approved.guestComputerName -eq $ExpectedComputerName })[0].Observation
+                if ($script:ClockFixtureCase -eq 'unsafe-immediate-after' -and $script:ClockObservationCount -eq 1) {
+                    $unsafe = $observation | Select-Object *
+                    $unsafe.offsetMilliseconds = 1000
+                    return $unsafe
+                }
+                $observation
+            }
+            Mock Start-Sleep { }
+            $planPath = Join-Path $Root "apply-plan-$Case.json"
+            $saved = Save-CtsGuestClockPlan -Plan $plan -Path $planPath
+            if ($Case -eq 'orphaned-claim-update') {
+                $claimsDirectory = Join-Path $D.labRoot 'clock-alignment\claims'
+                $null = New-Item -ItemType Directory -Path $claimsDirectory -Force
+                $orphan = Join-Path $claimsDirectory (
+                    "$($saved.ApprovalSha256.ToLowerInvariant()).json.00000000000000000000000000000000.writing"
+                )
+                [IO.File]::WriteAllText($orphan, '{"status":"Ready"')
+            }
+            $result = Set-CtsGuestClock -Definition $D -PlanPath $planPath -ApprovedPlanSha256 $saved.ApprovalSha256 `
+                -ToleranceMilliseconds 250 -EvidencePath (Join-Path $Root "apply-evidence-$Case.json") -Apply
+            if ($Case -eq 'orphaned-claim-update') {
+                $violations = @()
+                if ($result.status -ne 'Blocked') { $violations += "orphan artifact allowed status $($result.status)" }
+                if ($script:ClockOpenTargetCount -ne 0) { $violations += 'guest targets were opened' }
+                if ($script:ClockMutationGuests.Count -ne 0) { $violations += 'a clock write was attempted' }
+                if (@($result.targets | Where-Object { $null -ne $_.before }).Count -ne 0) {
+                    $violations += 'guest observation evidence was recorded before the claim check'
+                }
+                ($violations -join '; ') | Should -BeNullOrEmpty
+            } elseif ($Case -eq 'unsafe-immediate-after') {
+                $violations = @()
+                if ($result.status -eq 'Ready') { $violations += 'unsafe immediate sample produced Ready' }
+                if ($script:ClockMutationGuests.Count -ne 1) {
+                    $violations += "mutation count was $($script:ClockMutationGuests.Count), expected 1"
+                }
+                if (@($result.targets | Where-Object vmName -CEQ 'ctsRel-A')[0].applyStatus -ne 'Applied') {
+                    $violations += 'first guest correction was not recorded'
+                }
+                if (@($result.targets | Where-Object vmName -CEQ 'ctsRel-B')[0].applyStatus -ne 'Pending') {
+                    $violations += 'second guest was mutated despite unsafe first-guest evidence'
+                }
+                ($violations -join '; ') | Should -BeNullOrEmpty
+            } else {
+                $result.status | Should -Be $ExpectedStatus
+            }
+            if ($Case -ne 'orphaned-claim-update') {
+                foreach ($record in $result.targets) {
+                    $record.before.guestState.computerName | Should -Be $record.guestComputerName
+                }
+            }
+            Should -Invoke Invoke-CtsClockGuestOperation -Times $ExpectedWrites -Exactly
+            if ($Case -eq 'orphaned-claim-update') { return }
+            $check = Test-CtsGuestClock -Definition $D -PlanPath $planPath -ApprovedPlanSha256 $saved.ApprovalSha256 `
+                -ToleranceMilliseconds 250 -EvidencePath (Join-Path $Root "check-evidence-$Case.json")
+            if ($Case -eq 'successful') {
+                $check.status | Should -Be 'Ready'
+                @($check.targets).Count | Should -Be 2
+            } else {
+                $check.status | Should -Be 'Blocked'
+                $check.failure | Should -Match 'unresolved'
+            }
+        }
+    }
+
+    It 'blocks host time-zone or Windows Time policy drift' {
+        InModuleScope CtsReliability {
+            $approved = [pscustomobject]@{
+                name = 'HOST'; machineUuid = 'HOST-UUID'; timeZoneId = 'UTC'
+                windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
+            }
+            $same = [pscustomobject]@{
+                name = 'HOST'; machineUuid = 'HOST-UUID'; timeZoneId = 'UTC'
+                windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
+            }
+            { Assert-CtsClockHostPolicy -Current $same -Approved $approved } | Should -Not -Throw
+            $changed = $same | Select-Object *
+            $changed.timeZoneId = 'Pacific Standard Time'
+            { Assert-CtsClockHostPolicy -Current $changed -Approved $approved } | Should -Throw '*policy changed*'
+        }
+    }
+}
+
+Describe 'Pre-traffic readiness over a sample burst' {
+    BeforeAll {
+        InModuleScope CtsReliability {
+            # Drives the real Open-CtsApprovedClockTargets, sample burst and readiness decision. Only the host,
+            # Hyper-V, credential, session and guest-invoke boundaries are mocked; delays are real sleeps.
+            # Dot-source it inside InModuleScope so the mocks belong to the calling test.
+            $script:ClockBurstFixture = {
+                param(
+                    [Parameter(Mandatory)]$Definition,
+                    [Parameter(Mandatory)][string]$Root,
+                    [Parameter(Mandatory)][string]$Name,
+                    [hashtable]$SessionDelay = @{},
+                    [hashtable]$SetupResponseDelay = @{},
+                    [hashtable]$BurstGuestDelay = @{},
+                    [int]$CleanupDelay = 0,
+                    [hashtable]$BurstFault = @{},
+                    [string]$CleanupFailVm,
+                    [string]$HostChange,
+                    [hashtable]$FixedSample,
+                    [switch]$CaptureWrites,
+                    [int]$WriteDelay = 0,
+                    [ValidateSet('PostBurst', 'Ready')][string]$WriteDelayOn = 'Ready'
+                )
+                $fixtureDefinition = $Definition | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+                $fixtureDefinition.labRoot = Join-Path $Root "burst-$Name"
+                $topology = Get-CtsLabTopology -Definition $fixtureDefinition
+                $hostIdentity = [ordered]@{
+                    name = 'HOST'; computerName = 'HOST'; machineUuid = 'HOST-UUID'; timeZoneId = 'UTC'
+                    windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
+                }
+                $planTargets = @($topology.Vms | ForEach-Object {
+                    [ordered]@{
+                        vmName = $_.Name; vmId = ([guid]::NewGuid()).ToString()
+                        guestComputerName = $_.ComputerName; guestMachineGuid = ([guid]::NewGuid()).ToString()
+                        timeZoneId = 'UTC'; windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
+                        hyperVTimeSyncEnabled = $false
+                    }
+                })
+                $plan = [ordered]@{
+                    schema = 'ctsReliability.clockAlignmentPlan/1'; labId = $fixtureDefinition.labId
+                    toleranceMilliseconds = 250; host = $hostIdentity
+                    hostTimeHealth = [ordered]@{ source = 'time.example' }; targets = $planTargets
+                }
+                $planPath = Join-Path $Root "burst-$Name-plan.json"
+                $saved = Save-CtsGuestClockPlan -Plan $plan -Path $planPath
+                $claim = New-CtsClockApplyClaim -LabRoot $fixtureDefinition.labRoot -PlanHash $saved.ApprovalSha256
+                Update-CtsClockApplyClaim -Claim $claim -Status 'Ready'
+                $approvedByVm = @{}
+                foreach ($target in $planTargets) { $approvedByVm[$target.vmName] = $target }
+
+                $script:ClockBurst = @{
+                    Approved = $approvedByVm; HostIdentity = $hostIdentity
+                    SessionDelay = $SessionDelay; SetupResponseDelay = $SetupResponseDelay
+                    BurstGuestDelay = $BurstGuestDelay; CleanupDelay = $CleanupDelay; BurstFault = $BurstFault
+                    CleanupFailVm = $CleanupFailVm; HostChange = $HostChange; FixedSample = $FixedSample
+                    WriteDelay = $WriteDelay; WriteDelayOn = $WriteDelayOn
+                    GuestCalls = @{}; CallLog = [System.Collections.Generic.List[string]]::new()
+                    OpenedSessions = [System.Collections.Generic.List[string]]::new()
+                    RemovedSessions = [System.Collections.Generic.List[string]]::new()
+                    Writes = [System.Collections.Generic.List[object]]::new()
+                    HostIdentityCalls = 0; HostHealthCalls = 0; WriteDelays = 0
+                    EvidencePath = Join-Path $Root "burst-$Name-evidence.json"
+                    Invoke = @{
+                        Definition = $fixtureDefinition; PlanPath = $planPath
+                        ApprovedPlanSha256 = $saved.ApprovalSha256; ToleranceMilliseconds = 250
+                        EvidencePath = Join-Path $Root "burst-$Name-evidence.json"; TimeoutSeconds = 5
+                    }
+                }
+
+                Mock Get-CtsClockHostIdentity {
+                    $f = $script:ClockBurst
+                    $f.HostIdentityCalls++
+                    $current = [pscustomobject]$f.HostIdentity
+                    # Open-CtsApprovedClockTargets reads host identity twice; the third read is the post-burst bracket.
+                    if ($f.HostChange -eq 'identity' -and $f.HostIdentityCalls -ge 3) { $current.machineUuid = 'OTHER-HOST-UUID' }
+                    $current
+                }
+                Mock Get-CtsClockHostHealth {
+                    $f = $script:ClockBurst
+                    $f.HostHealthCalls++
+                    $source = if ($f.HostChange -eq 'source' -and $f.HostHealthCalls -ge 3) { 'other.example' } else { 'time.example' }
+                    [pscustomobject]@{ source = $source; stratum = 3; status = 'healthy'; externalAccuracyProven = $false }
+                }
+                Mock Get-CtsStoredCredential {
+                    [pscredential]::new('ctsadmin', (ConvertTo-SecureString 'not-used' -AsPlainText -Force))
+                }
+                Mock Get-CtsClockHyperVTarget {
+                    param($Vm, $ExpectedVmName)
+                    [pscustomobject]@{
+                        name = $ExpectedVmName; id = $script:ClockBurst.Approved[$ExpectedVmName].vmId; state = 'Running'
+                        timeSyncEnabled = $false; timeSyncStatus = 'OK'; vm = $null
+                    }
+                }
+                Mock New-CtsGuestSession {
+                    param($VMName, $Channel, $Credential, $ComputerName, $LogPath)
+                    $f = $script:ClockBurst
+                    if ($f.SessionDelay[$VMName]) { Start-Sleep -Milliseconds $f.SessionDelay[$VMName] }
+                    $f.OpenedSessions.Add($VMName)
+                    [pscustomobject]@{ VmName = $VMName; Session = [pscustomobject]@{ VmName = $VMName } }
+                }
+                Mock Remove-PSSession {
+                    param($Session)
+                    $f = $script:ClockBurst
+                    $f.RemovedSessions.Add([string]$Session.VmName)
+                    if ($f.CleanupDelay -gt 0) { Start-Sleep -Milliseconds $f.CleanupDelay }
+                    if ($f.CleanupFailVm -and $Session.VmName -ceq $f.CleanupFailVm) { throw 'simulated close failure on a broken session' }
+                } -RemoveParameterType Session
+                Mock Invoke-CtsClockGuestOperation {
+                    param(
+                        $GuestSession, $ExpectedComputerName, $ExpectedMachineGuid, $ExpectedTimeZoneId,
+                        $ExpectedWindowsTimeState, $ExpectedWindowsTimeStartMode, $SetClock,
+                        $TargetUtcTicks, $TimeoutSeconds
+                    )
+                    $f = $script:ClockBurst
+                    $vmName = $GuestSession.VmName
+                    $f.GuestCalls[$vmName]++
+                    # The first guest call per VM is the setup observation; the second is the burst sample.
+                    $phase = if ($f.GuestCalls[$vmName] -eq 1) { 'setup' } else { 'burst' }
+                    $f.CallLog.Add("${vmName}:$phase")
+                    if ($phase -eq 'setup' -and $f.SetupResponseDelay[$vmName]) {
+                        Start-Sleep -Milliseconds $f.SetupResponseDelay[$vmName]
+                    }
+                    $fault = if ($phase -eq 'burst') { $f.BurstFault[$vmName] } else { $null }
+                    if ($fault -eq 'broken') { throw "simulated broken PowerShell Direct session for '$vmName'" }
+                    $approved = $f.Approved[$vmName]
+                    $beforeTick = [Diagnostics.Stopwatch]::GetTimestamp()
+                    $beforeUtc = [DateTimeOffset]::UtcNow
+                    if ($phase -eq 'burst' -and $f.BurstGuestDelay[$vmName]) {
+                        Start-Sleep -Milliseconds $f.BurstGuestDelay[$vmName]
+                    }
+                    $afterTick = [Diagnostics.Stopwatch]::GetTimestamp()
+                    $afterUtc = [DateTimeOffset]::UtcNow
+                    $guestMonotonic = ($afterTick - $beforeTick) * 1000.0 / [Diagnostics.Stopwatch]::Frequency
+                    if ($fault -eq 'restarted') { $guestMonotonic += 1000 }
+                    $state = {
+                        param($Utc)
+                        [pscustomobject]@{
+                            computerName = if ($fault -eq 'computerName') { 'OTHER-GUEST' } else { $approved.guestComputerName }
+                            machineGuid = if ($fault -eq 'machineGuid') { ([guid]::NewGuid()).ToString() } else { $approved.guestMachineGuid }
+                            timeZoneId = if ($fault -eq 'timeZone') { 'Pacific Standard Time' } else { 'UTC' }
+                            windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'; utc = $Utc.ToString('o')
+                        }
+                    }
+                    [pscustomobject]@{
+                        outcome = 'Completed'
+                        data = [pscustomobject]@{
+                            before = (& $state $beforeUtc); after = (& $state $afterUtc)
+                            monotonicGuestMilliseconds = $guestMonotonic
+                        }
+                    }
+                }
+                if ($FixedSample) {
+                    # Fixed offset and uncertainty make the drift-budget boundary deterministic; timestamps stay real.
+                    Mock Get-CtsClockObservation {
+                        param($GuestSession, $ExpectedComputerName, $ExpectedMachineGuid, $TimeoutSeconds)
+                        $f = $script:ClockBurst
+                        $vmName = $GuestSession.VmName
+                        $f.GuestCalls[$vmName]++
+                        $f.CallLog.Add("${vmName}:$(if ($f.GuestCalls[$vmName] -eq 1) { 'setup' } else { 'burst' })")
+                        $approved = $f.Approved[$vmName]
+                        $sendTick = [Diagnostics.Stopwatch]::GetTimestamp()
+                        $sendUtc = [DateTimeOffset]::UtcNow
+                        $receiveTick = [Diagnostics.Stopwatch]::GetTimestamp()
+                        $receiveUtc = [DateTimeOffset]::UtcNow
+                        [pscustomobject]@{
+                            hostSendUtc = $sendUtc.ToString('o'); hostReceiveUtc = $receiveUtc.ToString('o')
+                            hostSendMonotonicTimestamp = $sendTick; hostReceiveMonotonicTimestamp = $receiveTick
+                            guestReceiveUtc = $sendUtc.ToString('o'); guestSendUtc = $receiveUtc.ToString('o')
+                            offsetMilliseconds = $f.FixedSample[$vmName].Offset
+                            uncertaintyMilliseconds = $f.FixedSample[$vmName].Uncertainty
+                            networkDelayMilliseconds = 0
+                            monotonicHostMilliseconds = ($receiveTick - $sendTick) * 1000.0 / [Diagnostics.Stopwatch]::Frequency
+                            monotonicGuestMilliseconds = ($receiveUtc - $sendUtc).TotalMilliseconds
+                            guestState = [pscustomobject]@{
+                                computerName = $approved.guestComputerName; machineGuid = $approved.guestMachineGuid
+                                timeZoneId = 'UTC'; windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
+                            }
+                        }
+                    }
+                }
+                if ($CaptureWrites) {
+                    # Records each persisted status in order instead of writing the file.
+                    Mock Write-CtsClockEvidence {
+                        param($Path, $Evidence, $Create)
+                        $f = $script:ClockBurst
+                        $f.Writes.Add([pscustomobject]@{ status = [string]$Evidence.status; failure = [string]$Evidence['failure'] })
+                        $postBurst = -not $Create -and @($Evidence.targets).Count -gt 0
+                        if ($f.WriteDelay -gt 0 -and $postBurst -and
+                            ($f.WriteDelayOn -eq 'PostBurst' -or $Evidence.status -eq 'Ready')) {
+                            $f.WriteDelays++
+                            Start-Sleep -Milliseconds $f.WriteDelay
+                        }
+                    }
+                }
+            }
+
+            $script:ClockBurstTarget = {
+                param($Evidence, [string]$VmName)
+                @($Evidence.targets | Where-Object vmName -CEQ $VmName)[0]
+            }
+        }
+    }
+
+    It 'reaches Ready when guests answer the burst at nearly the same instant' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name 'same-instant'
+            $invoke = $script:ClockBurst.Invoke
+
+            $result = Test-CtsGuestClock @invoke
+
+            $result.status | Should -Be 'Ready' -Because "failure: $($result['failure'])"
+            (Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json).status | Should -Be 'Ready'
+            @($script:ClockBurst.CallLog) | Should -Be @('ctsRel-A:setup', 'ctsRel-B:setup', 'ctsRel-A:burst', 'ctsRel-B:burst')
+            @($script:ClockBurst.RemovedSessions) | Should -Be @('ctsRel-A', 'ctsRel-B')
+        }
+    }
+
+    It 'reaches Ready with realistic session setup and teardown delays outside the burst' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name 'realistic' `
+                -SessionDelay @{ 'ctsRel-A' = 1500; 'ctsRel-B' = 1500 } -CleanupDelay 700
+            $invoke = $script:ClockBurst.Invoke
+
+            $result = Test-CtsGuestClock @invoke
+
+            $result.status | Should -Be 'Ready' -Because "failure: $($result['failure'])"
+            $persisted = Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json
+            $persisted.status | Should -Be 'Ready'
+            @($script:ClockBurst.CallLog) | Should -Be @('ctsRel-A:setup', 'ctsRel-B:setup', 'ctsRel-A:burst', 'ctsRel-B:burst')
+            @($script:ClockBurst.RemovedSessions) | Should -Be @('ctsRel-A', 'ctsRel-B')
+
+            $result.measurementFreshness.passed | Should -BeTrue
+            $result.measurementFreshness.maxSampleAgeMilliseconds | Should -Be $script:CtsClockPreTrafficMaxSampleAgeMilliseconds
+            $result.measurementFreshness.measuredSampleSpanMilliseconds |
+                Should -BeLessThan $script:CtsClockPreTrafficMaxSampleSpanMilliseconds
+            $result.measurementFreshness.measuredMaxSampleAgeMilliseconds |
+                Should -BeLessThan $script:CtsClockPreTrafficMaxSampleAgeMilliseconds
+            $result.freshness.passed | Should -BeTrue
+            $result.freshness.maxSampleAgeMilliseconds | Should -Be $script:CtsClockPreTrafficMaxDecisionAgeMilliseconds
+            # Both teardowns run between the burst and the final decision.
+            $result.freshness.measuredMaxSampleAgeMilliseconds | Should -BeGreaterOrEqual 1400
+            $result.freshness.measuredMaxSampleAgeMilliseconds |
+                Should -BeLessThan $script:CtsClockPreTrafficMaxDecisionAgeMilliseconds
+            $result.freshnessPolicy.maxDriftRatePpm | Should -Be $script:CtsClockMaxDriftRatePpm
+            $result.freshnessPolicy.operationalMaxDecisionAgeMilliseconds |
+                Should -Be $script:CtsClockPreTrafficMaxDecisionAgeMilliseconds
+
+            foreach ($vmName in 'ctsRel-A', 'ctsRel-B') {
+                $target = & $script:ClockBurstTarget $result $vmName
+                $decision = @($result.freshness.targets | Where-Object vmName -CEQ $vmName)[0]
+                $target.passed | Should -BeTrue -Because "$vmName reason: $($target.reason)"
+                $target.setupSample | Should -Not -BeNullOrEmpty
+                [DateTimeOffset]::Parse($target.setupSample.hostSendUtc) |
+                    Should -BeLessThan ([DateTimeOffset]::Parse($target.sample.hostSendUtc))
+                $target.measurementFreshness.passed | Should -BeTrue
+                $target.freshness.passed | Should -BeTrue
+                $budget = $target.driftBudget
+                $budget.passed | Should -BeTrue
+                $budget.maxDriftRatePpm | Should -Be 500
+                $budget.decisionAgeMilliseconds | Should -Be $decision.sampleAgeMilliseconds
+                $budget.offsetMilliseconds | Should -Be $target.sample.offsetMilliseconds
+                $budget.uncertaintyMilliseconds | Should -Be $target.sample.uncertaintyMilliseconds
+                $budget.driftAllowanceMilliseconds |
+                    Should -BeGreaterOrEqual ([Math]::Round(500 / 1000000.0 * $budget.decisionAgeMilliseconds, 3) - 0.001)
+                $budget.driftAllowanceMilliseconds |
+                    Should -BeLessOrEqual ([Math]::Round(500 / 1000000.0 * $budget.decisionAgeMilliseconds, 3) + 0.001)
+                [Math]::Abs($budget.totalMilliseconds - ([Math]::Abs($budget.offsetMilliseconds) +
+                    $budget.uncertaintyMilliseconds + $budget.driftAllowanceMilliseconds)) | Should -BeLessOrEqual 0.002
+                $budget.toleranceMilliseconds | Should -Be 250
+                $persistedTarget = @($persisted.targets | Where-Object vmName -CEQ $vmName)[0]
+                $persistedTarget.driftBudget.passed | Should -BeTrue
+                $persistedTarget.setupSample | Should -Not -BeNullOrEmpty
+            }
+            $persisted.measurementFreshness.passed | Should -BeTrue
+            $persisted.freshness.passed | Should -BeTrue
+        }
+    }
+
+    It 'reaches Ready when the first guest answers its cold setup call slowly' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name 'slow-first-setup' `
+                -SetupResponseDelay @{ 'ctsRel-A' = 1500 }
+            $invoke = $script:ClockBurst.Invoke
+
+            $result = Test-CtsGuestClock @invoke
+
+            $result.status | Should -Be 'Ready' -Because "failure: $($result['failure'])"
+            (Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json).status | Should -Be 'Ready'
+            $target = & $script:ClockBurstTarget $result 'ctsRel-A'
+            # The slow setup call is kept for diagnosis only; the warm burst sample decides.
+            $target.setupSample.networkDelayMilliseconds | Should -BeGreaterOrEqual 1400
+            $target.sample.networkDelayMilliseconds | Should -BeLessThan 500
+            $result.measurementFreshness.passed | Should -BeTrue
+        }
+    }
+
+    It 'reaches Ready when a 700 ms <DelayPhase> delay follows the burst' -ForEach @(
+        @{ DelayPhase = 'evidence-write' }
+        @{ DelayPhase = 'cleanup' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive; DelayPhase = $DelayPhase } {
+            param($D, $Root, $DelayPhase)
+            if ($DelayPhase -eq 'cleanup') {
+                . $script:ClockBurstFixture -Definition $D -Root $Root -Name 'cleanup-700' -CleanupDelay 700
+            } else {
+                . $script:ClockBurstFixture -Definition $D -Root $Root -Name 'write-700' `
+                    -CaptureWrites -WriteDelay 700 -WriteDelayOn PostBurst
+            }
+            $invoke = $script:ClockBurst.Invoke
+
+            $result = Test-CtsGuestClock @invoke
+
+            $result.status | Should -Be 'Ready' -Because "failure: $($result['failure'])"
+            $result.freshness.measuredMaxSampleAgeMilliseconds | Should -BeGreaterOrEqual 700
+            if ($DelayPhase -eq 'cleanup') {
+                @($script:ClockBurst.RemovedSessions) | Should -Be @('ctsRel-A', 'ctsRel-B')
+                (Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json).status | Should -Be 'Ready'
+            } else {
+                # The tolerance write before cleanup and the Ready write before the recheck were both delayed.
+                $script:ClockBurst.WriteDelays | Should -Be 2
+                @($script:ClockBurst.Writes)[-1].status | Should -Be 'Ready'
+            }
+        }
+    }
+
+    It 'blocks on measurement freshness when a slow final guest response ages the earliest sample' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name 'slow-final' `
+                -BurstGuestDelay @{ 'ctsRel-B' = 600 }
+            $invoke = $script:ClockBurst.Invoke
+
+            $result = Test-CtsGuestClock @invoke
+
+            $result.status | Should -Be 'Blocked'
+            (Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json).status | Should -Be 'Blocked'
+            $result.measurementFreshness.passed | Should -BeFalse
+            $result.measurementFreshness.sampleSpanPassed | Should -BeTrue
+            $result.measurementFreshness.measuredSampleSpanMilliseconds |
+                Should -BeLessThan $script:CtsClockPreTrafficMaxSampleSpanMilliseconds
+            $result.measurementFreshness.measuredMaxSampleAgeMilliseconds |
+                Should -BeGreaterThan $script:CtsClockPreTrafficMaxSampleAgeMilliseconds
+            $result.measurementFreshness.hostClockContinuityPassed | Should -BeTrue
+            $earliest = @($result.measurementFreshness.targets | Where-Object vmName -CEQ 'ctsRel-A')[0]
+            $earliest.reason | Should -Match 'Sample age exceeds the 510 ms bound'
+            $result.freshness.passed | Should -BeTrue
+            foreach ($vmName in 'ctsRel-A', 'ctsRel-B') {
+                $target = & $script:ClockBurstTarget $result $vmName
+                $target.driftBudget.passed | Should -BeTrue
+            }
+            (& $script:ClockBurstTarget $result 'ctsRel-A').reason | Should -Match '^Measurement freshness: '
+        }
+    }
+
+    It 'blocks on the send span when the first guest burst response is slow' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name 'slow-span' `
+                -BurstGuestDelay @{ 'ctsRel-A' = 600 }
+            $invoke = $script:ClockBurst.Invoke
+
+            $result = Test-CtsGuestClock @invoke
+
+            $result.status | Should -Be 'Blocked'
+            (Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json).status | Should -Be 'Blocked'
+            $result.measurementFreshness.sampleSpanPassed | Should -BeFalse
+            $result.measurementFreshness.measuredSampleSpanMilliseconds |
+                Should -BeGreaterThan $script:CtsClockPreTrafficMaxSampleSpanMilliseconds
+            $result.measurementFreshness.reason | Should -Match 'Sample span .* exceeds the 510 ms bound'
+            # The decision-age limit is not what blocks.
+            $result.freshness.measuredMaxSampleAgeMilliseconds |
+                Should -BeLessThan $script:CtsClockPreTrafficMaxDecisionAgeMilliseconds
+            foreach ($vmName in 'ctsRel-A', 'ctsRel-B') {
+                (& $script:ClockBurstTarget $result $vmName).driftBudget.passed | Should -BeTrue
+            }
+        }
+    }
+
+    It 'returns and persists Blocked when only the Ready evidence write outlasts the decision-age limit' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            $savedLimit = $script:CtsClockPreTrafficMaxDecisionAgeMilliseconds
+            try {
+                # Lowered so the test needs a 1.2 s stall rather than one longer than 5 s.
+                $script:CtsClockPreTrafficMaxDecisionAgeMilliseconds = 1000
+                . $script:ClockBurstFixture -Definition $D -Root $Root -Name 'ready-write-stall' `
+                    -CaptureWrites -WriteDelay 1200 -WriteDelayOn Ready
+                $invoke = $script:ClockBurst.Invoke
+
+                $result = Test-CtsGuestClock @invoke
+            } finally {
+                $script:CtsClockPreTrafficMaxDecisionAgeMilliseconds = $savedLimit
+            }
+
+            $result.status | Should -Be 'Blocked'
+            $result.failure | Should -Match '^Final readiness check failed after evidence persistence: Decision freshness failed'
+            $script:ClockBurst.WriteDelays | Should -Be 1
+            $statuses = @($script:ClockBurst.Writes | ForEach-Object status)
+            $statuses[-2] | Should -Be 'Ready'
+            $statuses[-1] | Should -Be 'Blocked'
+            @($script:ClockBurst.Writes)[-1].failure | Should -Match 'Decision freshness failed'
+            $result.measurementFreshness.passed | Should -BeTrue
+            $result.freshness.passed | Should -BeFalse
+            $result.freshness.measuredMaxSampleAgeMilliseconds | Should -BeGreaterThan 1000
+            foreach ($vmName in 'ctsRel-A', 'ctsRel-B') {
+                (& $script:ClockBurstTarget $result $vmName).driftBudget.passed | Should -BeTrue
+            }
+        }
+    }
+
+    It 'returns and persists Blocked when only the drift budget expires during the Ready evidence write' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            # 185.5 + 64 = 249.5 ms leaves 0.5 ms, which 500 ppm uses up after 1000 ms of decision age.
+            $nearTolerance = @{
+                'ctsRel-A' = @{ Offset = 185.5; Uncertainty = 64 }
+                'ctsRel-B' = @{ Offset = 185.5; Uncertainty = 64 }
+            }
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name 'ready-write-drift' `
+                -FixedSample $nearTolerance -CaptureWrites -WriteDelay 1200 -WriteDelayOn Ready
+            $invoke = $script:ClockBurst.Invoke
+
+            $result = Test-CtsGuestClock @invoke
+
+            $result.status | Should -Be 'Blocked'
+            $result.failure | Should -Match '^Final readiness check failed after evidence persistence: Drift budget exceeded for: '
+            $statuses = @($script:ClockBurst.Writes | ForEach-Object status)
+            $statuses[-2] | Should -Be 'Ready'
+            $statuses[-1] | Should -Be 'Blocked'
+            @($script:ClockBurst.Writes)[-1].failure | Should -Match 'Drift budget exceeded'
+            $result.measurementFreshness.passed | Should -BeTrue
+            $result.freshness.passed | Should -BeTrue
+            $result.freshness.measuredMaxSampleAgeMilliseconds |
+                Should -BeLessThan $script:CtsClockPreTrafficMaxDecisionAgeMilliseconds
+            $budget = (& $script:ClockBurstTarget $result 'ctsRel-A').driftBudget
+            $budget.passed | Should -BeFalse
+            $budget.decisionAgeMilliseconds | Should -BeGreaterOrEqual 1200
+            $budget.totalMilliseconds | Should -BeGreaterThan 250
+        }
+    }
+
+    It 'blocks a guest near tolerance only when <Case> decision age adds enough drift allowance' -ForEach @(
+        @{ Case = 'a long'; CleanupDelay = 700; ExpectedStatus = 'Blocked' }
+        @{ Case = 'a short'; CleanupDelay = 0; ExpectedStatus = 'Ready' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            D = $script:Definition; Root = $TestDrive; CleanupDelay = $CleanupDelay; ExpectedStatus = $ExpectedStatus
+        } {
+            param($D, $Root, $CleanupDelay, $ExpectedStatus)
+            $nearTolerance = @{
+                'ctsRel-A' = @{ Offset = -185.5; Uncertainty = 64 }
+                'ctsRel-B' = @{ Offset = 185.5; Uncertainty = 64 }
+            }
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name "drift-$CleanupDelay" `
+                -FixedSample $nearTolerance -CleanupDelay $CleanupDelay
+            $invoke = $script:ClockBurst.Invoke
+
+            $result = Test-CtsGuestClock @invoke
+
+            $result.status | Should -Be $ExpectedStatus -Because "failure: $($result['failure'])"
+            $persisted = Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json
+            $persisted.status | Should -Be $ExpectedStatus
+            $result.measurementFreshness.passed | Should -BeTrue
+            $result.freshness.passed | Should -BeTrue
+            foreach ($vmName in 'ctsRel-A', 'ctsRel-B') {
+                $target = & $script:ClockBurstTarget $result $vmName
+                $decision = @($result.freshness.targets | Where-Object vmName -CEQ $vmName)[0]
+                $budget = $target.driftBudget
+                # Without the drift term the guest is inside tolerance.
+                (Test-CtsClockWithinTolerance -OffsetMilliseconds $target.sample.offsetMilliseconds `
+                    -UncertaintyMilliseconds $target.sample.uncertaintyMilliseconds -ToleranceMilliseconds 250) |
+                    Should -BeTrue
+                $budget.maxDriftRatePpm | Should -Be 500
+                $budget.decisionAgeMilliseconds | Should -Be $decision.sampleAgeMilliseconds
+                $budget.offsetMilliseconds | Should -Be $target.sample.offsetMilliseconds
+                $budget.uncertaintyMilliseconds | Should -Be 64
+                [Math]::Abs($budget.driftAllowanceMilliseconds - 0.0005 * $budget.decisionAgeMilliseconds) |
+                    Should -BeLessOrEqual 0.001
+                [Math]::Abs($budget.totalMilliseconds - (249.5 + $budget.driftAllowanceMilliseconds)) |
+                    Should -BeLessOrEqual 0.001
+                $budget.toleranceMilliseconds | Should -Be 250
+                if ($ExpectedStatus -eq 'Blocked') {
+                    $budget.decisionAgeMilliseconds | Should -BeGreaterOrEqual 1400
+                    $budget.passed | Should -BeFalse
+                    $target.reason | Should -Match 'drift allowance over the decision age exceeds approved tolerance'
+                    @($persisted.targets | Where-Object vmName -CEQ $vmName)[0].driftBudget.passed | Should -BeFalse
+                } else {
+                    $budget.decisionAgeMilliseconds | Should -BeLessThan 1000
+                    $budget.passed | Should -BeTrue
+                }
+            }
+        }
+    }
+
+    It 'blocks when the decision age exceeds the operational limit' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            $savedLimit = $script:CtsClockPreTrafficMaxDecisionAgeMilliseconds
+            try {
+                # Lowered so the test needs a 1.2 s stall rather than one longer than 5 s.
+                $script:CtsClockPreTrafficMaxDecisionAgeMilliseconds = 1000
+                . $script:ClockBurstFixture -Definition $D -Root $Root -Name 'decision-age' -CleanupDelay 600
+                $invoke = $script:ClockBurst.Invoke
+
+                $result = Test-CtsGuestClock @invoke
+            } finally {
+                $script:CtsClockPreTrafficMaxDecisionAgeMilliseconds = $savedLimit
+            }
+
+            $result.status | Should -Be 'Blocked'
+            (Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json).status | Should -Be 'Blocked'
+            $result.measurementFreshness.passed | Should -BeTrue
+            $result.freshness.passed | Should -BeFalse
+            $result.freshness.maxSampleAgeMilliseconds | Should -Be 1000
+            $result.freshness.sampleSpanPassed | Should -BeTrue
+            $result.freshness.hostClockContinuityPassed | Should -BeTrue
+            @($result.freshness.targets | Where-Object vmName -CEQ 'ctsRel-A')[0].reason |
+                Should -Match 'Sample age exceeds the 1000 ms bound'
+            foreach ($vmName in 'ctsRel-A', 'ctsRel-B') {
+                (& $script:ClockBurstTarget $result $vmName).driftBudget.passed | Should -BeTrue
+            }
+            (& $script:ClockBurstTarget $result 'ctsRel-A').reason | Should -Match '^Decision freshness: '
+        }
+    }
+
+    It 'blocks a burst <Case> change and closes every opened session' -ForEach @(
+        @{ Case = 'computer name'; Fault = 'computerName'; ExpectedFailure = "Guest identity mismatch for 'CTSREL-B'." }
+        @{ Case = 'MachineGuid'; Fault = 'machineGuid'; ExpectedFailure = "Guest machine identity mismatch for 'CTSREL-B'." }
+        @{ Case = 'time zone'; Fault = 'timeZone'; ExpectedFailure = "Guest identity, time zone, or Windows Time policy changed for 'ctsRel-B'." }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            D = $script:Definition; Root = $TestDrive; Fault = $Fault; ExpectedFailure = $ExpectedFailure
+        } {
+            param($D, $Root, $Fault, $ExpectedFailure)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name "identity-$Fault" `
+                -BurstFault @{ 'ctsRel-B' = $Fault }
+            $invoke = $script:ClockBurst.Invoke
+
+            $result = Test-CtsGuestClock @invoke
+
+            $result.status | Should -Be 'Blocked'
+            $result.failure | Should -BeExactly $ExpectedFailure
+            (Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json).failure |
+                Should -BeExactly $ExpectedFailure
+            @($script:ClockBurst.CallLog) | Should -Be @('ctsRel-A:setup', 'ctsRel-B:setup', 'ctsRel-A:burst', 'ctsRel-B:burst')
+            $result.measurementFreshness | Should -BeNullOrEmpty
+            @($script:ClockBurst.RemovedSessions) | Should -Be @($script:ClockBurst.OpenedSessions)
+            @($script:ClockBurst.RemovedSessions).Count | Should -Be 2
+        }
+    }
+
+    It 'blocks a <Case> during the burst without retrying and attempts every cleanup' -ForEach @(
+        @{ Case = 'broken session'; Fault = 'broken'; CleanupFailVm = $null; ExpectedFailure = "^simulated broken PowerShell Direct session for 'ctsRel-B'$" }
+        @{
+            Case = 'broken session whose close fails'; Fault = 'broken'; CleanupFailVm = 'ctsRel-B'
+            ExpectedFailure = "^simulated broken PowerShell Direct session for 'ctsRel-B' Could not close the guest session for 'ctsRel-B': simulated close failure on a broken session$"
+        }
+        @{ Case = 'restarted guest'; Fault = 'restarted'; CleanupFailVm = $null; ExpectedFailure = '^Clock sample timestamps are inconsistent; offset is unknown\.$' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            D = $script:Definition; Root = $TestDrive; Fault = $Fault; CleanupFailVm = $CleanupFailVm
+            ExpectedFailure = $ExpectedFailure
+        } {
+            param($D, $Root, $Fault, $CleanupFailVm, $ExpectedFailure)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name "session-$Fault-$([bool]$CleanupFailVm)" `
+                -BurstFault @{ 'ctsRel-B' = $Fault } -CleanupFailVm $CleanupFailVm
+            $invoke = $script:ClockBurst.Invoke
+
+            $result = Test-CtsGuestClock @invoke
+
+            $result.status | Should -Be 'Blocked'
+            $result.failure | Should -Match $ExpectedFailure
+            (Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json).status | Should -Be 'Blocked'
+            $script:ClockBurst.GuestCalls['ctsRel-B'] | Should -Be 2 -Because 'the burst must not retry a failed guest'
+            @($script:ClockBurst.RemovedSessions) | Should -Be @('ctsRel-A', 'ctsRel-B')
+        }
+    }
+
+    It 'blocks when the host <Case> changes after the burst' -ForEach @(
+        @{ Case = 'time source'; HostChange = 'source'; ExpectedFailure = 'Host time source changed during the pre-traffic sample burst.' }
+        @{ Case = 'identity'; HostChange = 'identity'; ExpectedFailure = 'Host identity, time zone, or Windows Time policy changed (machineUuid).' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            D = $script:Definition; Root = $TestDrive; HostChange = $HostChange; ExpectedFailure = $ExpectedFailure
+        } {
+            param($D, $Root, $HostChange, $ExpectedFailure)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name "host-$HostChange" -HostChange $HostChange
+            $invoke = $script:ClockBurst.Invoke
+
+            $result = Test-CtsGuestClock @invoke
+
+            $result.status | Should -Be 'Blocked'
+            $result.failure | Should -BeExactly $ExpectedFailure
+            (Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json).status | Should -Be 'Blocked'
+            @($script:ClockBurst.CallLog) | Should -Be @('ctsRel-A:setup', 'ctsRel-B:setup', 'ctsRel-A:burst', 'ctsRel-B:burst')
+            # The burst itself was fresh; only the post-burst bracket blocks.
+            $result.measurementFreshness.passed | Should -BeTrue
+            if ($HostChange -eq 'source') { $script:ClockBurst.HostHealthCalls | Should -Be 3 }
+            else { $script:ClockBurst.HostIdentityCalls | Should -Be 3 }
+            @($script:ClockBurst.RemovedSessions) | Should -Be @('ctsRel-A', 'ctsRel-B')
+        }
+    }
+}

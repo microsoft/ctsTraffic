@@ -150,6 +150,100 @@ Describe 'Invoke-CtsLabProvision.ps1' {
     }
 }
 
+Describe 'Set-CtsGuestClock.ps1' {
+    It 'plans by default and saves the plan when requested' {
+        Mock Get-CtsGuestClockPlan { [pscustomobject]@{ schema = 'ctsReliability.clockAlignmentPlan/1' } }
+        Mock Save-CtsGuestClockPlan { [pscustomobject]@{ ApprovalSha256 = 'a' * 64 } }
+        Invoke-Entry 'Set-CtsGuestClock.ps1' @{ ToleranceMilliseconds = 250; PlanPath = 'C:\clock-plan.json' } | Out-Null
+        Should -Invoke Get-CtsGuestClockPlan -Times 1 -Exactly -ParameterFilter {
+            $ToleranceMilliseconds -eq 250 -and $Definition.labId -eq 'ctsrel-v1'
+        }
+        Should -Invoke Save-CtsGuestClockPlan -Times 1 -Exactly -ParameterFilter {
+            $Path -eq 'C:\clock-plan.json' -and $Plan.schema -eq 'ctsReliability.clockAlignmentPlan/1'
+        }
+    }
+
+    It 'requires the approved hash and evidence path before apply' {
+        Mock Set-CtsGuestClock { [pscustomobject]@{ status = 'Ready' } }
+        { Invoke-Entry 'Set-CtsGuestClock.ps1' @{
+                ToleranceMilliseconds = 250; PlanPath = 'C:\clock-plan.json'; Apply = $true
+            } } | Should -Throw '*require -PlanPath, -ApprovedPlanSha256, and -EvidencePath*'
+        Should -Invoke Set-CtsGuestClock -Times 0
+    }
+
+    It 'passes an explicit approved plan and tolerance to apply' {
+        Mock Set-CtsGuestClock { [pscustomobject]@{ status = 'Ready' } }
+        Invoke-Entry 'Set-CtsGuestClock.ps1' @{
+            ToleranceMilliseconds = 250; PlanPath = 'C:\clock-plan.json'
+            ApprovedPlanSha256 = 'a' * 64; EvidencePath = 'C:\clock-evidence.json'; Apply = $true
+        } | Out-Null
+        Should -Invoke Set-CtsGuestClock -Times 1 -Exactly -ParameterFilter {
+            $Apply -and $ToleranceMilliseconds -eq 250 -and $ApprovedPlanSha256 -eq ('a' * 64) -and
+            $PlanPath -eq 'C:\clock-plan.json' -and $EvidencePath -eq 'C:\clock-evidence.json'
+        }
+    }
+
+    It 'routes the pre-traffic check to the read-only check with the approved inputs' {
+        Mock Set-CtsGuestClock { [pscustomobject]@{ status = 'Ready' } }
+        Mock Test-CtsGuestClock { [pscustomobject]@{ status = 'Ready'; operation = 'preTrafficCheck' } }
+        $out = Invoke-Entry 'Set-CtsGuestClock.ps1' @{
+            ToleranceMilliseconds = 250; PlanPath = 'C:\clock-plan.json'; ApprovedPlanSha256 = 'a' * 64
+            EvidencePath = 'C:\clock-evidence.json'; TimeoutSeconds = 45; PreTrafficCheck = $true
+        }
+        $out.operation | Should -BeExactly 'preTrafficCheck'
+        Should -Invoke Test-CtsGuestClock -Times 1 -Exactly -ParameterFilter {
+            $Definition.labId -eq 'ctsrel-v1' -and $PlanPath -eq 'C:\clock-plan.json' -and
+            $ApprovedPlanSha256 -eq ('a' * 64) -and $ToleranceMilliseconds -eq 250 -and
+            $EvidencePath -eq 'C:\clock-evidence.json' -and $TimeoutSeconds -eq 45
+        }
+        Should -Invoke Set-CtsGuestClock -Times 0
+    }
+
+    It 'blocks traffic when <Mode> returns <Status>' -ForEach @(
+        @{ Mode = 'Apply'; Status = 'Blocked' }
+        @{ Mode = 'Apply'; Status = 'Unknown' }
+        @{ Mode = 'PreTrafficCheck'; Status = 'Blocked' }
+        @{ Mode = 'PreTrafficCheck'; Status = 'Unknown' }
+    ) {
+        $mockBody = [scriptblock]::Create("[pscustomobject]@{ status = '$Status' }")
+        Mock Set-CtsGuestClock $mockBody
+        Mock Test-CtsGuestClock $mockBody
+        $arguments = @{
+            ToleranceMilliseconds = 250; PlanPath = 'C:\clock-plan.json'; ApprovedPlanSha256 = 'a' * 64
+            EvidencePath = 'C:\clock-evidence.json'; $Mode = $true
+        }
+        { Invoke-Entry 'Set-CtsGuestClock.ps1' $arguments | Out-Null } |
+            Should -Throw -ExpectedMessage "Clock operation is $Status; block traffic and inspect 'C:\clock-evidence.json'."
+        Should -Invoke Set-CtsGuestClock -Times ([int]($Mode -eq 'Apply')) -Exactly
+        Should -Invoke Test-CtsGuestClock -Times ([int]($Mode -eq 'PreTrafficCheck')) -Exactly
+    }
+
+    It 'rejects -Apply together with -PreTrafficCheck before any clock operation' {
+        Mock Set-CtsGuestClock { [pscustomobject]@{ status = 'Ready' } }
+        Mock Test-CtsGuestClock { [pscustomobject]@{ status = 'Ready' } }
+        Mock Get-CtsGuestClockPlan { }
+        { Invoke-Entry 'Set-CtsGuestClock.ps1' @{
+                ToleranceMilliseconds = 250; PlanPath = 'C:\clock-plan.json'; ApprovedPlanSha256 = 'a' * 64
+                EvidencePath = 'C:\clock-evidence.json'; Apply = $true; PreTrafficCheck = $true
+            } } | Should -Throw -ExpectedMessage 'Choose either -Apply or -PreTrafficCheck, not both.'
+        Should -Invoke Set-CtsGuestClock -Times 0
+        Should -Invoke Test-CtsGuestClock -Times 0
+        Should -Invoke Get-CtsGuestClockPlan -Times 0
+    }
+
+    It 'rejects <Name> in plan mode before planning' -ForEach @(
+        @{ Name = 'ApprovedPlanSha256'; Value = 'a' * 64 }
+        @{ Name = 'EvidencePath'; Value = 'C:\clock-evidence.json' }
+    ) {
+        Mock Get-CtsGuestClockPlan { }
+        Mock Save-CtsGuestClockPlan { }
+        { Invoke-Entry 'Set-CtsGuestClock.ps1' @{ ToleranceMilliseconds = 250; PlanPath = 'C:\clock-plan.json'; $Name = $Value } } |
+            Should -Throw -ExpectedMessage 'Approval and evidence parameters are only valid with -Apply or -PreTrafficCheck.'
+        Should -Invoke Get-CtsGuestClockPlan -Times 0
+        Should -Invoke Save-CtsGuestClockPlan -Times 0
+    }
+}
+
 Describe 'New-CtsSystemSnapshot.ps1' {
     BeforeEach {
         Mock New-CtsSnapshot { }
