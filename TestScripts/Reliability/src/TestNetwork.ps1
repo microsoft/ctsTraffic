@@ -5,8 +5,16 @@
 # disabling and stopping RemoteAccess in a guest); the host is only read.
 
 # Exact Find-NetRoute "no match" outcomes captured on the lab (L0). Each entry needs provenance, tests
-# and review. Until entries exist, a failed route lookup is QueryFailed (InsufficientEvidence).
-$script:CtsNoRoutePatterns = @()
+# and review. A failed route lookup matching no entry exactly is QueryFailed (InsufficientEvidence).
+$script:CtsNoRoutePatterns = @(
+    # L0/R2 2026-12-06, guests 10.0.26300.9457 (WinPS 5.1), 192.0.2.1 and 2001:db8::1: Win32 1231 (network location
+    # cannot be reached). MessageId distinguishes it from other CIM failures with the generic HResult.
+    # Captures: timesync-20261206T215736Z\R2-pre-*.json, R2-supplement-*.json.
+    [pscustomobject]@{
+        Completed = $false; ErrorType = 'Microsoft.Management.Infrastructure.CimException'; HResult = -2146233088
+        NativeErrorCode = 'Failed'; CategoryReason = 'CimException'; MessageId = 'Windows System Error 1231'
+    }
+)
 
 $script:CtsHostRuleSeverity = @{
     H1 = 'Block'; H2 = 'Block'; H3 = 'Info'; H4 = 'Info'; H5 = 'Block'
@@ -159,7 +167,7 @@ function Get-CtsRouteLookupResult {
     $failed = { param($reason) [pscustomobject]@{ Outcome = 'QueryFailed'; Reason = $reason } }
     if ($null -eq $Result) { return & $failed 'No route lookup result.' }
     $routes = @(Get-CtsProp $Result 'Routes' | Where-Object { $null -ne $_ })
-    $errorFields = foreach ($name in 'ErrorType', 'HResult', 'NativeErrorCode', 'CategoryReason') { Get-CtsProp $Result $name }
+    $errorFields = foreach ($name in 'ErrorType', 'HResult', 'NativeErrorCode', 'CategoryReason', 'MessageId') { Get-CtsProp $Result $name }
     $hasError = @($errorFields | Where-Object { $null -ne $_ -and [string]$_ -ne '' }).Count -gt 0
     if ((Get-CtsProp $Result 'Completed') -eq $true -and -not $hasError -and $routes.Count -gt 0) {
         foreach ($route in $routes) {
@@ -177,7 +185,7 @@ function Get-CtsRouteLookupResult {
     if ($routes.Count -ne 0) { return & $failed 'Route lookup returned routes with an error or incomplete result.' }
     foreach ($pattern in $script:CtsNoRoutePatterns) {
         $match = $true
-        foreach ($name in 'Completed', 'ErrorType', 'HResult', 'NativeErrorCode', 'CategoryReason') {
+        foreach ($name in 'Completed', 'ErrorType', 'HResult', 'NativeErrorCode', 'CategoryReason', 'MessageId') {
             if ([string](Get-CtsProp $Result $name) -cne [string](Get-CtsProp $pattern $name)) { $match = $false; break }
         }
         if ($match) { return [pscustomobject]@{ Outcome = 'NoRoute'; Reason = $null } }
@@ -213,7 +221,7 @@ $script:CtsTestNetworkGuestScript = {
         }
     }
     function Get-RouteRecord([string]$Destination) {
-        $record = [ordered]@{ Destination = $Destination; Completed = $false; Routes = @(); ErrorType = $null; HResult = $null; NativeErrorCode = $null; CategoryReason = $null }
+        $record = [ordered]@{ Destination = $Destination; Completed = $false; Routes = @(); ErrorType = $null; HResult = $null; NativeErrorCode = $null; CategoryReason = $null; MessageId = $null }
         try {
             $out = @(Find-NetRoute -RemoteIPAddress $Destination -ErrorAction Stop)
             $sources = @($out | Where-Object { $_.PSObject.Properties['IPAddress'] -and -not $_.PSObject.Properties['DestinationPrefix'] })
@@ -233,6 +241,7 @@ $script:CtsTestNetworkGuestScript = {
             $record.ErrorType = $ex.GetType().FullName; $record.HResult = $ex.HResult
             if ($ex.PSObject.Properties['NativeErrorCode']) { $record.NativeErrorCode = [string]$ex.NativeErrorCode }
             $record.CategoryReason = [string]$_.CategoryInfo.Reason
+            if ($ex.PSObject.Properties['MessageId']) { $record.MessageId = [string]$ex.MessageId }
         }
         [pscustomobject]$record
     }

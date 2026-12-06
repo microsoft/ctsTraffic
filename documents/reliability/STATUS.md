@@ -73,8 +73,31 @@ Deferred, non-blocking follow-ups from review:
   the test-network code does (security review SEC2-F1, Low; guest identity
   checks already reject a substituted guest).
 
-## In progress (uncommitted)
+## Recent work (2026-12-06, pushed as e58ae76)
 
+- **Lab R1 read-only record (2026-12-06)**: stopped as designed. Besides the
+  expected `TimeSync` WouldChange, both guests report interface learning
+  WouldChange (guests predate the isolation settings), `WindowsUpdate`
+  WouldChange (`wuauserv` drifted to Manual again) and Defender Blocked. W32Time
+  baseline: Stopped/Manual, `Type=NTP`, `UtilizeSslTimeData=1`, NtpClient and
+  VMICTimeProvider enabled, no policy key or marker. Evidence:
+  `C:\ctsReliability\lab\timesync-20261206T215736Z\`. Operator chose a full
+  configuration apply (with L1b and the Windows Update fix) before the reboot.
+- **R2 / L0 no-route capture (2026-12-06)**: `Find-NetRoute` with no route
+  raises `CimException`, MessageId `Windows System Error 1231`, HResult
+  -2146233088, NativeErrorCode `Failed` (both guests, families and editions).
+  Only on-link routes; no persistent routes; test-NIC IPv6 Dhcp and router
+  discovery were still Enabled.
+- **M1 stopped on ctsRel-A (2026-12-06)**: Learning and WindowsUpdate applied;
+  TimeSync registry values applied (marker PendingSameBoot, source VMIC) but
+  reported Failed because `w32tm` on build 26300 prints no
+  `UtilizeSslTimeData` line. ctsRel-B untouched. Not reverted.
+- **Uncommitted fixes, untested and unreviewed**: no-route pattern with
+  `MessageId` (TestNetwork.ps1); `UtilizeSslTimeData` registry fallback
+  (exactly DWORD 0) and a failed-job message that no longer says "timeout"
+  (Clock.ps1, GuestConfig.ps1). Next: full suite in both editions, tester,
+  review, then re-run M1 (the lab script must pass the upper-case computer
+  name).
 - **Read-only clock plan, first lab run (2026-12-05)**: plan file
   `C:\ctsReliability\clock-alignment\clock-plan-20261205.json` is unusable
   (round trips about 1.05-1.09 s, so uncertainty 590-610 ms against 100 ms).
@@ -82,13 +105,13 @@ Deferred, non-blocking follow-ups from review:
   first call. Both guests were `Type=NTP`, `NtpServer=time.windows.com`, with
   NtpClient and VMICTimeProvider enabled and W32Time Stopped/Manual.
 - **Clock measurement fix and Hyper-V-only time source** (implemented, mocked
-  tests pass, in review, not lab-run): guest-edge timestamps, best of 3 samples,
+  tests pass, reviewed, not lab-run): guest-edge timestamps, best of 3 samples,
   guest time source verified on every sample; provisioning `TimeSync` item
   (NtpClient off, VMICTimeProvider on, `UtilizeSslTimeData=0`, W32Time Automatic
   and Running) behind a pending-activation marker; one unconditional reboot
   after setup. Spec: [clock alignment](deliverables/clock-alignment.md).
 - **IPv4/IPv6 test network and isolation check** (implemented, mocked tests
-  pass, in review, not lab-run): `Set-CtsTestNetwork.ps1`, `src/TestNetwork.ps1`,
+  pass, reviewed, not lab-run): `Set-CtsTestNetwork.ps1`, `src/TestNetwork.ps1`,
   pilot `-Bind` and per-family endpoints (existing pilot approvals must be
   re-created). Spec: [test network](deliverables/test-network.md). Route and
   reachability checks return `InsufficientEvidence` until the L0 lab capture
@@ -131,8 +154,10 @@ Deferred, non-blocking follow-ups from review:
 
 ## Open blockers
 
-- Clock utility unvalidated in the lab (first read-only run unusable, fix in
-  review); the 5000 ms decision-age limit is provisional until set from lab
+- Windows Update service drifts from Disabled to Manual on both guests (seen
+  again 2026-12-06; cause unknown).
+- Clock utility unvalidated in the lab (first read-only run unusable, fix
+  reviewed); the 5000 ms decision-age limit is provisional until set from lab
   measurements.
 - IPv4/IPv6 isolation cannot reach `Ready` until the L0 no-route capture.
 - G1B scenario validator reports 10 blockers (execution unsupported, five
@@ -144,15 +169,30 @@ Deferred, non-blocking follow-ups from review:
 
 ## Next steps
 
-1. Finish review fixes for the clock fix and the IPv4/IPv6 work.
-2. Lab steps, each approved separately: read-only burst benchmark (L0b); guest
-   time settings plus reboot (confirm `w32tm` reports `UtilizeSslTimeData`);
-   replace the clean checkpoints; retire the old clock plan; L0 no-route capture
-   (also record IPv6 test-NIC `Dhcp` after provisioning and after reboot, and
-   confirm removed addresses do not return after reboot).
-3. Re-run the read-only clock plan (decides the tolerance), then apply clock
-   alignment and the pre-traffic check; set the decision-age limit from the
-   recorded timing.
+1. Finish the uncommitted fixes (see Recent work): run
+   `Tests\Invoke-CtsReliabilityTests.ps1 -ExcludeLive` in pwsh and in
+   `powershell.exe -Command "& '<path>'"` (baseline 991/0/1/25); tester adds
+   tests (no-route match and `MessageId` missing/different/case; registry
+   fallback accepts only DWORD 0; failed-job message); full review
+   (security-sdl, bug-hunter, Vault, networking). Fix authors' notes are in the
+   session's `workers\forge-8` and `workers\forge-9` folders when available.
+2. Resume the approved lab steps (operator approved R1-R4, M1-M4 and the
+   full-configuration apply, 2026-12-06), using the reviewed working-tree
+   module and the upper-case guest computer name. Same evidence folder.
+   1. Read-only check of ctsRel-A after the host reboot (VM state, marker,
+      W32Time values) against the M1 evidence; stop if unexpected.
+   2. M1: full-configuration apply on ctsRel-A (repeat), then ctsRel-B;
+      post-apply dry run: Learning, WindowsUpdate Compliant, TimeSync
+      pending, Defender Blocked.
+   3. M2: guest reboot one at a time; everything Compliant except Defender;
+      marker cleared; source VMIC; re-capture routes, IPv6 Dhcp/router
+      discovery (expect Disabled), addresses and `wuauserv` Disabled.
+   4. M3: replace the clean checkpoints. M4: retire
+      `clock-plan-20261205.json`.
+   5. R3 (L0b burst benchmark) and R4 (read-only clock plan twice).
+3. Decide the tolerance (C1) from R4, then clock L2 (separate approval): apply
+   clock alignment and the pre-traffic check; set the decision-age limit from
+   the recorded timing.
 4. IPv4/IPv6 lab operations L1-L6, each approved separately.
 5. Build the general G1B runner, close the scenario contract, then readiness
    plan Phases 6–7 and the second-operator walkthrough.

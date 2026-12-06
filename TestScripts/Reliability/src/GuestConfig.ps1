@@ -418,7 +418,8 @@ if ($Config.timeSync) {
         $running = [string]$svc.Status -eq 'Running'
         $registryCompliant = @(Get-CtsTimeSourceProblems -TimeSource $source -IgnoreActivation).Count -eq 0
         # Wait for the first VMIC sample only when the registry is already right (for example just after Set started the service).
-        $runtime = if ($running) { Get-CtsTimeSourceRuntime -SourceWaitSeconds $(if ($registryCompliant) { 30 } else { 0 }) } else { $null }
+        $runtime = if ($running) { Get-CtsTimeSourceRuntime -SourceWaitSeconds $(if ($registryCompliant) { 30 } else { 0 }) `
+            -W32TimeRegistryPath $timeSync.w32TimeRegistryPath } else { $null }
         $triggers = & { $ErrorActionPreference = 'Continue'; (@(& sc.exe qtriggerinfo W32Time 2>&1 | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ }) -join ' | ') }
         $vmicService = Get-Service -Name vmictimesync -ErrorAction SilentlyContinue
         [pscustomobject]@{

@@ -1,8 +1,8 @@
 # Test Network Setup and External Isolation
 
 Status: **Implementation and mocked unit tests present; lab validation
-pending** (no-route patterns not yet captured in L0, so route and reachability
-checks report `InsufficientEvidence`).
+pending** (one no-route pattern captured in L0 on 2026-12-06; other route lookup
+failures report `InsufficientEvidence`).
 This covers `TestScripts\Reliability\Set-CtsTestNetwork.ps1`, which
 implements item 1 of
 [IPv4 and IPv6 scripting and execution](../end-to-end-readiness-plan.md#ipv4-and-ipv6-scripting-and-execution)
@@ -130,8 +130,9 @@ not change the status.
   - an echo to the peer succeeds
   - the peer's neighbor entry is on the test NIC
 
-Until the route-lookup no-match patterns are captured in the lab (L0),
-G3 and RCH report `InsufficientEvidence`.
+A route lookup failure is `NoRoute` only when it exactly matches a no-match
+pattern captured in the lab (L0), including the CIM `MessageId`; any other
+failure makes G3 and RCH report `InsufficientEvidence`.
 
 ## Guest RRAS remediation (GR1)
 

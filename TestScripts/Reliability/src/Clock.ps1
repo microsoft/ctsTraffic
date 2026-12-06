@@ -143,7 +143,9 @@ function Get-CtsTimeSourceState([string]$W32TimePath, [string]$PolicyPath, [stri
 }
 
 # Confirms the running service loaded the registry state (en-US w32tm output; anything unparsable fails closed).
-function Get-CtsTimeSourceRuntime([int]$SourceWaitSeconds = 0) {
+# Some builds (seen on 10.0.26300) print no UtilizeSslTimeData line; then, only when $W32TimeRegistryPath is
+# given, a readable Config\UtilizeSslTimeData DWORD 0 read here is accepted instead and recorded as the source.
+function Get-CtsTimeSourceRuntime([int]$SourceWaitSeconds = 0, [string]$W32TimeRegistryPath) {
     $ErrorActionPreference = 'Continue'
     $problems = [System.Collections.Generic.List[string]]::new()
     $configuration = @(& w32tm.exe /query /configuration 2>&1 | ForEach-Object { [string]$_ })
@@ -167,8 +169,17 @@ function Get-CtsTimeSourceRuntime([int]$SourceWaitSeconds = 0) {
             elseif ($section -eq 'TimeProviders' -and $provider -and $name -eq 'InputProvider') { $providers[$provider].inputProvider = $value }
         }
     }
+    $sslTimeDataSource = if ($null -ne $sslTimeData) { 'w32tm' } else { $null }
+    if ($configurationExit -eq 0 -and $providers.Count -gt 0 -and $null -eq $sslTimeData -and $W32TimeRegistryPath) {
+        $sslKey = Read-CtsTimeRegistryKey "$W32TimeRegistryPath\Config"
+        $sslFlag = if ($sslKey.error) { $null } else { ConvertTo-CtsTimeFlag $sslKey 'UtilizeSslTimeData' }
+        if ($sslFlag -is [int] -and $sslFlag -eq 0) { $sslTimeData = '0'; $sslTimeDataSource = 'registry' }
+    }
     if ($configurationExit -ne 0) { $problems.Add("w32tm /query /configuration exited with $configurationExit") }
-    elseif ($providers.Count -eq 0 -or $null -eq $sslTimeData) { $problems.Add('w32tm /query /configuration output could not be parsed') }
+    elseif ($providers.Count -eq 0) { $problems.Add('w32tm /query /configuration output could not be parsed') }
+    elseif ($null -eq $sslTimeData) {
+        $problems.Add('w32tm /query /configuration output could not be parsed (no UtilizeSslTimeData line, and no readable registry UtilizeSslTimeData DWORD 0 to fall back on)')
+    }
     else {
         $ntp = Get-CtsTsProp $providers 'NtpClient'
         if (-not $ntp -or $ntp.enabled -ne '0') { $problems.Add("the running service reports NtpClient Enabled '$(if ($ntp) { $ntp.enabled })', not 0") }
@@ -199,6 +210,7 @@ function Get-CtsTimeSourceRuntime([int]$SourceWaitSeconds = 0) {
         sourceExitCode = $sourceExit
         source = $source
         utilizeSslTimeData = $sslTimeData
+        utilizeSslTimeDataSource = $sslTimeDataSource
         providers = @($providers.Values)
         configurationOutput = if ($problems.Count -gt 0) { $configuration -join "`n" } else { $null }
         problems = $problems.ToArray()
@@ -319,7 +331,7 @@ if ($ExpectedComputerName -and $state.computerName -cne $ExpectedComputerName) {
 if ($ExpectedMachineGuid -and $state.machineGuid -cne $ExpectedMachineGuid) {
     throw "Guest machine identity mismatch for '$ExpectedComputerName'."
 }
-$runtime = if ($VerifyTimeSourceRuntime) { Get-CtsTimeSourceRuntime } else { $null }
+$runtime = if ($VerifyTimeSourceRuntime) { Get-CtsTimeSourceRuntime -W32TimeRegistryPath $W32TimeRegistryPath } else { $null }
 if ($SetClock) {
     if ($state.timeZoneId -cne $ExpectedTimeZoneId -or
         $state.windowsTimeState -cne $ExpectedWindowsTimeState -or
@@ -681,12 +693,22 @@ function Invoke-CtsClockGuestOperation {
     }
     try {
         $completed = Wait-Job -Job $job -Timeout $TimeoutSeconds
-        if (-not $completed -or $job.State -ne 'Completed') {
+        if (-not $completed) {
             $null = Stop-Job -Job $job -ErrorAction SilentlyContinue
             if ($SetClock) {
                 return [pscustomobject]@{ outcome = 'Unknown'; reason = "Clock command did not complete within $TimeoutSeconds seconds; guest clock outcome is unknown." }
             }
             throw "Guest clock observation did not complete within $TimeoutSeconds seconds."
+        }
+        if ($job.State -ne 'Completed') {
+            # A job that ended early (for example a guest-side throw) is a failure, not a timeout; keep its reason.
+            $failure = @($job.ChildJobs | ForEach-Object { $_.JobStateInfo.Reason } | Where-Object { $_ }) | Select-Object -First 1
+            $detail = if ($failure) { $failure.Message } else { "the job ended in state '$($job.State)'" }
+            $null = Stop-Job -Job $job -ErrorAction SilentlyContinue
+            if ($SetClock) {
+                return [pscustomobject]@{ outcome = 'Unknown'; reason = "Clock command failed: $detail; guest clock outcome is unknown." }
+            }
+            throw "Guest clock observation failed: $detail"
         }
         $data = @(Receive-Job -Job $job -ErrorAction Stop)
         if ($data.Count -ne 1 -or -not $data[0].before -or -not $data[0].after) {

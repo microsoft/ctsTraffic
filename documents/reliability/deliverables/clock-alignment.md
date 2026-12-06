@@ -194,7 +194,15 @@ source, such as a domain or NTP source. Accepted by the operator (Keith Horton,
   pre-traffic block on any deviation or on any marker still present. The
   plan, apply setup and pre-traffic setup also confirm with `w32tm` that the
   running service loaded this configuration and reports
-  `VM IC Time Synchronization Provider` as its source. The plan records this
+  `VM IC Time Synchronization Provider` as its source. Some builds (seen on
+  10.0.26300) print no `UtilizeSslTimeData` line in
+  `w32tm /query /configuration`; only then, the same guest operation reads
+  `W32Time\Config\UtilizeSslTimeData` from the registry and accepts it only
+  if it is a readable DWORD 0, otherwise it blocks. That value is registry
+  state, not proof the running service loaded it; the required reboot after
+  a change covers activation. The runtime evidence
+  records which was used (`utilizeSslTimeDataSource`: `w32tm` or
+  `registry`). The plan records this
   evidence as `guestTimeSource` and requires W32Time Automatic and Running.
 - A guest changed outside a completed provisioning run, or restored from a
   checkpoint taken before the change, is blocked until it is rebooted,

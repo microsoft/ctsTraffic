@@ -38,8 +38,9 @@ resolved endpoint.
 modes, and an apply script that runs one step (GR1 or one NIC's address
 change) per call so each step gets journal intent and result records. Host
 rule severities are in `$script:CtsHostRuleSeverity`. Route-lookup no-match
-patterns (`$script:CtsNoRoutePatterns`) are empty until captured in the lab;
-until then G3 and reachability report `InsufficientEvidence`.
+patterns (`$script:CtsNoRoutePatterns`) hold exact outcomes captured in the lab,
+including the CIM `MessageId`; a failed lookup matching none is `QueryFailed`,
+so G3 and reachability report `InsufficientEvidence`.
 
 Its `-FinitePilot` parameter set reviews the separate finite characterization
 pilot without requiring the unfinished acceptance-scenario thresholds. It
