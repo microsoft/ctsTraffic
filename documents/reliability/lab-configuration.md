@@ -77,6 +77,10 @@ host saturation as host-side noise per the [README](README.md#planning-guardrail
   and so on. No gateway or DNS on guest management adapters.
 - Used for WinRM evaluation only; never for test traffic. Test addressing is
   in [topologies](topologies.md#address-and-adapter-inventory).
+- The Internal switch provides host-to-guest management only, not external
+  connectivity. Verify the isolation boundary across all guest adapters and
+  host forwarding, bridging and NAT as specified in
+  [topologies](topologies.md#external-connectivity-boundary).
 
 ## Remote control
 

@@ -47,6 +47,24 @@ modify nor depend on the management interfaces, addresses, routes, neighbors,
 or connectivity; the management path remains available independently of the
 test links.
 
+## External connectivity boundary
+
+Test VMs must not have external network connectivity. Their test interfaces
+communicate only with the intended peer VMs on Private switches; the Internal
+management switch is for host-to-guest control, not an external network path.
+Private IPv4 and IPv6 unique-local addresses must be reachable between the
+intended peers, not from the public Internet.
+
+Before a workload, inventory every guest vNIC and its switch attachment,
+addresses and routes, and the relevant host forwarding, bridging and NAT
+configuration. Block if an unexpected adapter or route, an External switch,
+host forwarding, bridging, NAT, or another path provides external connectivity
+to a test VM, or if the evidence is insufficient to establish isolation.
+Do not assume an Internal switch alone prevents the host from forwarding
+traffic. Verify that management remains reachable from the host without
+providing an external path; do not modify host networking or probe external
+systems without separate approval.
+
 ## Address and adapter inventory
 
 Maintain a generated or reviewed table for every test NIC. The two-VM slice

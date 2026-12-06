@@ -37,22 +37,28 @@ Each topic has one authoritative document. Other documents summarize and link
 to it; if they disagree, the authoritative document wins and the summary must
 be corrected.
 
-| Topic | Authoritative document |
-| --- | --- |
-| Goals, promises, scenario families, IO models, address families, verification mode, CSV policy, fault types, acceptance matrix | [Goals and scenario catalog](goals-and-scenarios.md) |
-| Run inputs, phase steps, and result bundle for any run | [Run lifecycle](run-lifecycle.md) |
-| Build order, gates, phase measurement IDs (SET/EXE/CLN) | [End-to-end readiness plan](end-to-end-readiness-plan.md) |
-| Network layout, addressing, churn scope | [Initial topology](topologies.md) |
-| Leak detection method | [Leak detection workflow](leak-detection.md) |
-| Crash dumps, hang detection, debugger, failure buckets | [Crash capture and triage](crash-capture-and-triage.md) |
-| Application Verifier and Driver Verifier settings | [Verifier profiles](verifier-profiles.md) |
-| Debugger and Application Verifier package: host cache and guest install | [Debugging tools](debugging-tools.md) |
-| Host-to-guest control channels, unattended run rules, guest firewall | [Remote control and firewall](remote-control-and-firewall.md) |
-| Values chosen for the lab: host paths, guest image, VM shape, management path, credential source | [Lab configuration](lab-configuration.md) |
-| Lab tooling tests: why they exist, how to run them, recorded results | [Reliability tooling tests](tooling-tests.md) |
-| Scenario and device record formats | [Scenario template](scenario-template.md), [device profile template](device-profile-template.md) |
-| First concrete scenario | [G1B-CLEAN-BASELINE](scenarios/goal1b-clean-baseline.md) |
-| Cross-cutting open decisions | This README ([open decisions](#open-decisions)); topic-specific open items stay in their own documents |
+**Start with [STATUS](STATUS.md)** for the current state and next steps. AI
+agents: see [AGENTS](AGENTS.md). Read only the documents the task needs.
+
+| Topic | Authoritative document | Read for | Size |
+| --- | --- | --- | --- |
+| Current state, lab, approvals, blockers, next steps | [STATUS](STATUS.md) | Every session | 5 KB |
+| Goals, promises, scenario families, IO models, address families, verification mode, CSV policy, fault types, acceptance matrix | [Goals and scenario catalog](goals-and-scenarios.md) | Designing or judging any scenario | 18 KB |
+| Run inputs, phase steps, and result bundle for any run | [Run lifecycle](run-lifecycle.md) | Runner design, result bundles | 15 KB |
+| Build order, gates, phase measurement IDs (SET/EXE/CLN) | [End-to-end readiness plan](end-to-end-readiness-plan.md) | Choosing the next phase, gate checks | 45 KB |
+| Guest clock alignment requirements and operator procedure | [Clock alignment](deliverables/clock-alignment.md) | Clock script work or lab use | 8 KB |
+| Network layout, addressing, external isolation, churn scope | [Initial topology](topologies.md) | Addressing, IPv4/IPv6, Goal 3 | 9 KB |
+| Leak detection method | [Leak detection workflow](leak-detection.md) | G1B measurement and analysis | 6 KB |
+| Crash dumps, hang detection, debugger, failure buckets | [Crash capture and triage](crash-capture-and-triage.md) | Crash handling, triage | 5 KB |
+| Application Verifier and Driver Verifier settings | [Verifier profiles](verifier-profiles.md) | Goals 1A, 2, 3 | 6 KB |
+| Debugger and Application Verifier package: host cache and guest install | [Debugging tools](debugging-tools.md) | Debugger setup | 5 KB |
+| Host-to-guest control channels, unattended run rules, guest firewall | [Remote control and firewall](remote-control-and-firewall.md) | Transport or firewall changes | 15 KB |
+| Values chosen for the lab: host paths, guest image, VM shape, management path, credential source | [Lab configuration](lab-configuration.md) | Lab setup or provisioning | 6 KB |
+| Lab tooling tests: why they exist, how to run them, what each file proves | [Reliability tooling tests](tooling-tests.md) | Writing or running tests | 17 KB |
+| Scenario and device record formats | [Scenario template](scenario-template.md), [device profile template](device-profile-template.md) | Writing a new scenario | 5 KB |
+| First concrete scenario and finite-pilot commands | [G1B-CLEAN-BASELINE](scenarios/goal1b-clean-baseline.md) | G1B runner, pilot approval | 23 KB |
+| Cross-cutting open decisions | This README ([open decisions](#open-decisions)); topic-specific open items stay in their own documents | Planning | — |
+| Dated implementation and pilot records (historical) | [Readiness log](history/readiness-log-2026-11.md), [tooling results](history/tooling-results.md) | Provenance of a specific run or result only | 76 KB |
 
 ## Planning guardrails
 

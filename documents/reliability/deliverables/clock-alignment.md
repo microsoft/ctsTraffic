@@ -1,0 +1,173 @@
+# Guest Clock Alignment
+
+Status: **Implementation present; lab validation pending**. Requirements
+for `TestScripts\Reliability\Set-CtsGuestClock.ps1`, moved from Phase 5 of
+the [end-to-end readiness plan](../end-to-end-readiness-plan.md).
+
+## Requirements and design
+
+`TestScripts\Reliability\Set-CtsGuestClock.ps1` plans by default. Planning
+enumerates every VM in the lab definition and pins the local Hyper-V host name
+and hardware UUID, each exact VM name and Hyper-V VM ID, and each expected
+guest computer name and MachineGuid. It also captures the host's Windows Time
+source/status, each guest's UTC sample and uncertainty, guest time zone and
+Windows Time state, and the Hyper-V Time Synchronization setting. It refuses
+missing/ambiguous targets or unavailable identity/time-health evidence. The
+captured host source/status is evidence only; it does not prove that the host
+clock is externally accurate. A reported unsynchronized state (including
+Stratum 0 or a local/free-running source) is recorded and does not by itself
+block relative guest-to-host alignment. Failed W32Time queries or unusable
+status output still block because the required health evidence is unavailable;
+the host/guest monotonic consistency checks remain mandatory.
+
+For the currently checked-in `lab.v1.json`, `vm.count` is 2 and
+`namePrefix` is `ctsRel`; the planned guest names are `ctsRel-A` / `CTSREL-A`
+and `ctsRel-B` / `CTSREL-B`, addressed only over PowerShell Direct. These are
+configured names, not live identity evidence: the host UUID, Hyper-V VM IDs,
+guest MachineGuids, and live policy were not queried. A plan-only run must
+collect and pin those values before independent review; until then the exact
+live targets remain unverified.
+
+The operator must review and retain the generated plan, explicitly approve its
+SHA-256 and tolerance, then use `-Apply` with the same plan, hash, and
+`-ToleranceMilliseconds`. No target subset is supported. Before the first
+clock write, all declared guests and host/guest identities and policies are
+revalidated. Each guest receives a fresh host UTC reading immediately before
+its one-shot correction. The script converts UTC to local time inside the
+guest, using that guest's existing time zone and DST rules; it does not set the
+host clock or alter guest time zones, Windows Time service configuration, or
+Hyper-V synchronization settings. A changed or unavailable policy blocks
+readiness. At a daylight-saving fall-back, a local time can be ambiguous;
+the post-set and later UTC observations must detect an incorrect conversion
+and block readiness. This has not been validated on a guest at a DST boundary.
+
+Each measurement brackets guest UTC reads with host UTC reads and calculates
+offset using both endpoints; the uncertainty includes half the measured
+round-trip network delay plus a conservative 64 ms allowance for the independently
+tolerated host and guest wall/monotonic discrepancies. This is not a hardware
+accuracy guarantee. Readiness requires
+`abs(offset) + uncertainty <= approved tolerance`, not merely a point estimate
+inside tolerance. A host wall-clock interval or guest wall-clock interval that
+differs from its corresponding monotonic interval by more than 32 ms blocks the
+sample. The guest monotonic interval is captured alongside the two guest UTC
+observations; it is not compared across the intentional `Set-Date` operation.
+Immediately after each correction, the utility checks offset plus uncertainty
+before proceeding to the next guest. A failing check records `Unknown` (the
+guest clock was changed but not verified), which leaves an unresolved claim, and
+leaves later guests unchanged. The later stability check still blocks if
+Windows Time or Hyper-V synchronization has reverted a correction.
+
+`-PreTrafficCheck` is a separate read-only all-guest check and must be run
+immediately before traffic. It runs in four stages:
+
+1. **Setup:** open and identity-check a PowerShell Direct session to every
+   guest. The Hyper-V VM ID and Time Synchronization setting are checked here.
+   The setup sample is recorded as `setupSample` and is not used for the
+   decision.
+2. **Burst:** sample every guest back to back over the open sessions. The
+   burst rechecks only the guest computer name, MachineGuid and guest time
+   policy. Immediately after the burst, each sample must be no older than
+   510 ms from host send, and the all-guest host-send span must be no greater
+   than 510 ms. The result is recorded as `measurementFreshness`.
+3. **Host recheck:** recheck host identity and host time source; a change
+   blocks.
+4. **Decision:** after evidence persistence and session/lock cleanup, then
+   again after the final evidence write. Each guest must satisfy the drift
+   budget `|offset| + uncertainty + 500 ppm x decision age <= tolerance`. This
+   is the safety bound between sample and decision; its terms are recorded per
+   guest as `driftBudget`. A failure after the Ready write replaces the saved
+   evidence with `Blocked`. Separately, a decision age over 5000 ms blocks.
+   This limit catches a stalled check, it is not the accuracy bound, and its
+   value is provisional until set from lab measurements.
+
+Throughout, host UTC progression is checked against monotonic time through the
+final decision; observed deviations over 32 ms block. Setup and cleanup time
+outside the burst no longer prevents `Ready`. The 510 ms bounds are 10 times
+the largest RTT (51 ms) among 12 read-only observations. About 60 ms per guest
+in a back-to-back burst is an estimate, not a measurement; at that rate the
+span bound holds up to about nine guests. The bounds gate evidence freshness
+only. They do not establish external UTC accuracy
+or prevent clock steps after the check. Current observations report
+the host's external time as unsynchronized; relative offsets do not establish
+absolute time accuracy. A later step remains possible, so the check must be
+immediately before traffic. The clock utility is not integrated into a general
+G1B runner.
+
+An apply claim is created before the first correction and is unique to the
+approved plan hash. Apply and pre-traffic checks hold an exclusive per-lab
+operation lock. A timeout, interrupted command, incomplete result, or
+process interruption is unknown; an unresolved claim blocks subsequent applies
+and pre-traffic checks, including under a different plan. A successful
+stability-checked claim for the approved plan is required for pre-traffic.
+Claim updates use atomic file replacement and retain `.writing` markers on
+failure. Any orphan `.writing` claim replacement is treated as unresolved, even
+if the prior JSON claim is absent or appears complete. Cleanup or evidence-write
+failures block readiness.
+The lock and claim protection is local to the configured lab root; operators
+must not use a different lab root to bypass an unresolved claim.
+Do not blindly retry or make a new plan after an unknown result: independently
+inspect state and obtain fresh operator approval first. Session establishment
+itself is not hard-time-bounded. Local focused tests use mocked guests. The
+operator chose a 100 ms tolerance on 2026-12-05; it has not yet been used
+against the VMs. No guest correction,
+live identity query, or lab validation has been performed. The exact action
+sequence for independent review is: plan-only identity/policy/time-health
+capture for both named guests, which must also confirm each guest's Windows
+Time source and Hyper-V Time Synchronization setting; review the resulting
+host/VM/guest pins and tolerance; only then align `ctsRel-A` followed by
+`ctsRel-B`; wait 30 seconds
+for the stability check; then run the all-guest read-only pre-traffic check
+immediately before a separately approved workload, and set the 5000 ms
+decision-age limit from its recorded burst span, sample age and decision age.
+No host clock/configuration
+change, guest reboot, or traffic launch is part of clock alignment. Before
+integration into setup, validate plan-only operation,
+all-target selection, successful correction, latency/offset uncertainty,
+policy preservation, later/pre-traffic checks, and failed/uncertain outcomes
+in the dedicated lab under separate authorization.
+
+### Trust assumption
+
+Every guest time value (UTC reads, monotonic intervals, time zone, Windows
+Time and identity fields) is reported by the guest itself over PowerShell
+Direct. The host brackets each read with its own UTC and monotonic readings
+and checks consistency, but it has no independent way to read a guest's
+clock. A guest that controls its PowerShell Direct endpoint could report
+consistent false values and produce `Ready`. Clock evidence is therefore the
+guest's own report, not an attestation. This is acceptable because the guests
+are dedicated lab endpoints built from the golden image and controlled by the
+operator; do not use this utility, or treat its evidence as proof, for a guest
+that is not trusted. Accepted by the operator (Keith Horton, 2026-12-05) after
+independent security review.
+
+Between each guest sample and the readiness decision, the check allows only for
+clock drift: 500 ppm of the elapsed time, charged against the tolerance. It
+does not detect a guest clock step in that interval, or after the decision.
+This is acceptable only if the guests' Windows Time service uses no external
+source and Hyper-V Time Synchronization does not step them. The read-only lab
+plan run must confirm both from live evidence before a lab `Ready` is relied
+on. Re-evaluate the assumption if a guest gains another time source, such as a
+domain or NTP source. Accepted by the operator (Keith Horton, 2026-12-05).
+
+## Operator procedure
+
+Run clock alignment as a separate, operator-approved step after guest setup
+and reboots. Choose an evidence directory and a tolerance appropriate to the
+scenario; no tolerance is selected by this example. Generate and inspect the
+all-VM plan and retain its printed SHA-256. Apply requires the exact plan, hash
+and tolerance and a new evidence path; the pre-traffic check uses its own
+separate evidence path. Any status other than `Ready`, including an unknown
+result, blocks traffic.
+
+```powershell
+$plan = 'C:\ctsReliability\clock-alignment\clock-plan.json'
+$evidence = 'C:\ctsReliability\clock-alignment\clock-apply.json'
+$toleranceMs = [int](Read-Host 'Enter the operator-approved tolerance in milliseconds (no default)')
+.\TestScripts\Reliability\Set-CtsGuestClock.ps1 -ToleranceMilliseconds $toleranceMs -PlanPath $plan
+# Review the plan and explicitly approve its printed ApprovalSha256 and tolerance.
+.\TestScripts\Reliability\Set-CtsGuestClock.ps1 -ToleranceMilliseconds $toleranceMs -PlanPath $plan `
+    -ApprovedPlanSha256 '<approved-sha256>' -Apply -EvidencePath $evidence
+.\TestScripts\Reliability\Set-CtsGuestClock.ps1 -ToleranceMilliseconds $toleranceMs -PlanPath $plan `
+    -ApprovedPlanSha256 '<approved-sha256>' -PreTrafficCheck `
+    -EvidencePath 'C:\ctsReliability\clock-alignment\clock-pretraffic.json'
+```
