@@ -5,7 +5,8 @@ $script:CtsPilotNetworkScript = {
     $ErrorActionPreference = 'Stop'
     $route = $null
     if ($Role -eq 'Server') {
-        $addresses = @(Get-NetIPAddress -AddressFamily IPv4 -IPAddress $ServerAddress -ErrorAction Stop)
+        $family = if ([Net.IPAddress]::Parse($ServerAddress).AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6) { 'IPv6' } else { 'IPv4' }
+        $addresses = @(Get-NetIPAddress -AddressFamily $family -IPAddress $ServerAddress -ErrorAction Stop)
         if ($addresses.Count -ne 1) { throw 'Server address did not resolve to exactly one interface.' }
         $address = $addresses[0]
     }
@@ -76,7 +77,9 @@ function Test-CtsPilotNetworkSample {
         [Parameter(Mandatory)]$Sample,
         [Parameter(Mandatory)][ValidateSet('Server', 'Client')][string]$Role,
         [Parameter(Mandatory)][string]$ServerAddress,
-        [Parameter(Mandatory)][string]$ExpectedAddress
+        [Parameter(Mandatory)][string]$ExpectedAddress,
+        [string]$ExpectedPrefix,
+        [string]$ExpectedInterfaceAlias
     )
     Assert-CtsPilotListenerAddress -Address $ServerAddress
     Assert-CtsPilotListenerAddress -Address $ExpectedAddress
@@ -92,38 +95,32 @@ function Test-CtsPilotNetworkSample {
         'Network sample endpoint does not match'
     }
     if ([string]::IsNullOrWhiteSpace((Get-CtsProp $Sample 'Guest'))) { 'Guest identity is missing' }
-    if ((Get-CtsProp $Sample 'SelectedAddress') -cne $ExpectedAddress) { 'Selected network address does not match' }
+    $selected = Get-CtsProp $Sample 'SelectedAddress'
+    if ($selected -isnot [string] -or -not (Test-CtsSameAddress $selected $ExpectedAddress)) { 'Selected network address does not match' }
     if ((Get-CtsProp $Sample 'AddressState') -ine 'Preferred') { 'Selected network address is not preferred' }
     $index = Get-CtsProp $Sample 'InterfaceIndex'
     if ($index -isnot [int] -or $index -le 0 -or [string]::IsNullOrWhiteSpace((Get-CtsProp $Sample 'InterfaceAlias'))) {
         'Network interface is missing or invalid'
     }
     if ((Get-CtsProp $Sample 'AdapterStatus') -ine 'Up') { 'Network adapter is not up' }
+    if ($ExpectedInterfaceAlias -and (Get-CtsProp $Sample 'InterfaceAlias') -cne $ExpectedInterfaceAlias) { 'Network interface is not the expected test NIC' }
     if ($Role -eq 'Client') {
         $route = Get-CtsProp $Sample 'RoutePrefix'
         $hop = Get-CtsProp $Sample 'NextHop'
         $metric = Get-CtsProp $Sample 'RouteMetric'
         $validRoute = $false
-        $network = $null
-        $nextHop = $null
-        $match = if ($route -is [string]) { [regex]::Match($route, '^(\d{1,3}(?:\.\d{1,3}){3})/([0-9]|[12][0-9]|3[0-2])$') } else { $null }
-        if ($null -ne $match -and $match.Success -and
-            [Net.IPAddress]::TryParse($match.Groups[1].Value, [ref]$network) -and
-            $network.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork -and
-            $network.ToString() -ceq $match.Groups[1].Value -and
-            $hop -is [string] -and [Net.IPAddress]::TryParse($hop, [ref]$nextHop) -and
-            $nextHop.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork -and $nextHop.ToString() -ceq $hop -and
-            $metric -is [int] -and $metric -ge 0) {
-            $validRoute = $true
-            $prefix = [int]$match.Groups[2].Value
-            $networkBytes = $network.GetAddressBytes()
-            $targetBytes = ([Net.IPAddress]::Parse($ServerAddress)).GetAddressBytes()
-            for ($i = 0; $i -lt 4; $i++) {
-                $bits = [Math]::Min(8, [Math]::Max(0, $prefix - ($i * 8)))
-                $mask = (255 -shl (8 - $bits)) -band 255
-                if (($networkBytes[$i] -band $mask) -ne $networkBytes[$i] -or
-                    ($targetBytes[$i] -band $mask) -ne $networkBytes[$i]) { $validRoute = $false }
+        $parts = @(if ($route -is [string]) { $route.Split('/') })
+        $length = -1
+        if ($parts.Count -eq 2 -and $parts[1] -match '^\d{1,3}$' -and [int]::TryParse($parts[1], [ref]$length) -and
+            $hop -is [string] -and ($hop -ceq '0.0.0.0' -or $hop -ceq '::') -and $metric -is [int] -and $metric -ge 0) {
+            try {
+                $canonical = Get-CtsNetworkPrefix -Address $parts[0] -PrefixLength $length
+                $target = [Net.IPAddress]::Parse($ServerAddress)
+                $validRoute = $canonical -ceq $route -and [Net.IPAddress]::Parse($parts[0]).AddressFamily -eq $target.AddressFamily -and
+                    (Test-CtsAddressInPrefix -Address $ServerAddress -Prefix $route) -and
+                    (-not $ExpectedPrefix -or $route -ceq $ExpectedPrefix)
             }
+            catch { $validRoute = $false }
         }
         if (-not $validRoute) {
             'Client route is missing or invalid'

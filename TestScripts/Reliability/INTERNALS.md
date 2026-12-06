@@ -22,6 +22,25 @@ returns `Blocked`, and does not approve the binary or commands. Snapshot drift,
 stale observations, end-to-end execution validation, and operator approval
 remain separate gates.
 
+With `-Definition`, the review also resolves the pilot's test link for the
+address family of the supplied addresses, observes the host and every
+declared VM (using its two sessions and owning any others), and requires
+`Isolated`, `Ready` readiness and live reachability in both directions for
+that link. Without `-Definition` it blocks. The network sample must use the
+test NIC and the link prefix with an unspecified next hop. The output adds
+`AddressFamily`, `Link`, `Endpoint`, `Isolation` (with `HostInformation`),
+`Readiness` and `Reachability`. The finite-pilot runner passes the lab
+definition and credential, binds the client to its planned source with
+`-Bind`, and requires the approval's `AddressFamily` and `Link` to match the
+resolved endpoint.
+
+`src\TestNetwork.ps1` keeps one guest script with `Observe` and `Reach`
+modes, and an apply script that runs one step (GR1 or one NIC's address
+change) per call so each step gets journal intent and result records. Host
+rule severities are in `$script:CtsHostRuleSeverity`. Route-lookup no-match
+patterns (`$script:CtsNoRoutePatterns`) are empty until captured in the lab;
+until then G3 and reachability report `InsufficientEvidence`.
+
 Its `-FinitePilot` parameter set reviews the separate finite characterization
 pilot without requiring the unfinished acceptance-scenario thresholds. It
 still checks the shared snapshot, live binary, update, crash-capture, network

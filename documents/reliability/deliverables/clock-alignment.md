@@ -51,6 +51,24 @@ inside tolerance. A host wall-clock interval or guest wall-clock interval that
 differs from its corresponding monotonic interval by more than 32 ms blocks the
 sample. The guest monotonic interval is captured alongside the two guest UTC
 observations; it is not compared across the intentional `Set-Date` operation.
+The guest receive and send timestamps are the first and last statements of
+the guest command, so every guest-side read (identity, Windows Time state and
+time source) falls inside the guest interval and is subtracted. Each
+observation takes 3 back-to-back samples and keeps the one with the smallest
+uncertainty (latest host send on a tie). Every sample must pass the
+consistency, identity and policy checks, and all must report the same policy
+and time source; any failing or differing sample blocks, so selection cannot
+hide a step. A correction adds the guest's own elapsed time from receiving the
+command to just before `Set-Date`; the remaining send-leg error is caught by
+the immediate check.
+
+At 100 ms the fixed 64 ms allowance leaves about 36 ms, so a sample is usable
+only while `|offset| + round trip / 2` stays at or below about 33 ms (Windows
+PowerShell 5.1 timestamp granularity included). Measurement feasibility (the
+uncertainty is small enough) and alignment (the corrected offset fits) are
+separate criteria: a precisely measured large initial offset is what apply
+corrects, not a measurement failure. The tolerance stays 100 ms.
+
 Immediately after each correction, the utility checks offset plus uncertainty
 before proceeding to the next guest. A failing check records `Unknown` (the
 guest clock was changed but not verified), which leaves an unresolved claim, and
@@ -83,12 +101,17 @@ immediately before traffic. It runs in four stages:
 Throughout, host UTC progression is checked against monotonic time through the
 final decision; observed deviations over 32 ms block. Setup and cleanup time
 outside the burst no longer prevents `Ready`. The 510 ms bounds are 10 times
-the largest RTT (51 ms) among 12 read-only observations. About 60 ms per guest
-in a back-to-back burst is an estimate, not a measurement; at that rate the
-span bound holds up to about nine guests. The bounds gate evidence freshness
+the largest RTT (51 ms) among 12 read-only observations; this basis is to be
+replaced by the L0b/L1 lab measurements once recorded. Each guest costs 3
+invocations in the burst (one per sample). At an estimated, unmeasured 40 ms
+per invocation the span bound holds up to about 4 guests; the lab definition
+allows up to 5. A guest count whose burst exceeds the 510 ms age or span bound
+is unsupported: it blocks and cannot produce a false `Ready`. The supported
+counts are to be stated from the L0b measurement. The bounds gate evidence freshness
 only. They do not establish external UTC accuracy
-or prevent clock steps after the check. Current observations report
-the host's external time as unsynchronized; relative offsets do not establish
+or prevent clock steps after the check. As of 2026-12-05 the host syncs to
+`time.windows.com` (stratum 5, root dispersion about 8 s); earlier observations
+reported it unsynchronized. Either way, relative offsets do not establish
 absolute time accuracy. A later step remains possible, so the check must be
 immediately before traffic. The clock utility is not integrated into a general
 G1B runner.
@@ -144,10 +167,38 @@ Between each guest sample and the readiness decision, the check allows only for
 clock drift: 500 ppm of the elapsed time, charged against the tolerance. It
 does not detect a guest clock step in that interval, or after the decision.
 This is acceptable only if the guests' Windows Time service uses no external
-source and Hyper-V Time Synchronization does not step them. The read-only lab
-plan run must confirm both from live evidence before a lab `Ready` is relied
-on. Re-evaluate the assumption if a guest gains another time source, such as a
-domain or NTP source. Accepted by the operator (Keith Horton, 2026-12-05).
+source. Hyper-V Time Synchronization stays enabled on both VMs (operator
+decision, 2026-12-05): it steps or slews a guest toward the host clock, the same
+reference the check measures against, so an undetected step moves the guest
+toward alignment rather than away from it. The read-only lab plan run must
+confirm from live evidence that no guest uses an external source before a lab
+`Ready` is relied on. Re-evaluate the assumption if a guest gains another time
+source, such as a domain or NTP source. Accepted by the operator (Keith Horton,
+2026-12-05).
+
+"No external source" means Hyper-V only (operator decision, 2026-12-05):
+
+- `VMICTimeProvider` is the only enabled input provider; `NtpClient` and any
+  other provider are not, and Secure Time Seeding (`UtilizeSslTimeData`) is 0.
+  Local and policy values are both read; each present value must comply, and a
+  missing, malformed or unreadable value blocks.
+- W32Time is Automatic and Running. Continuous discipline comes from
+  `VMICTimeProvider`, which runs inside W32Time; the `vmictimesync`
+  integration service may also set the clock directly.
+- Guest provisioning (`TimeSync` item) enforces this. It refuses, before any
+  write, a policy or provider it cannot repair. It records a guest-side
+  pending-activation marker before changing anything; the marker has a
+  volatile per-boot subkey. Provisioning always reboots each guest after
+  setup, verifies, then clears the marker before the clean checkpoint.
+- Every clock sample reads the registry state and the marker; plan, apply and
+  pre-traffic block on any deviation or on any marker still present. The
+  plan, apply setup and pre-traffic setup also confirm with `w32tm` that the
+  running service loaded this configuration and reports
+  `VM IC Time Synchronization Provider` as its source. The plan records this
+  evidence as `guestTimeSource` and requires W32Time Automatic and Running.
+- A guest changed outside a completed provisioning run, or restored from a
+  checkpoint taken before the change, is blocked until it is rebooted,
+  verified and its marker cleared.
 
 ## Operator procedure
 

@@ -19,8 +19,9 @@ service, or interface filters; the guest configurator detects legacy filters.
 | `Update-CtsDebuggerCache.ps1` | Refresh the host's cached debugger MSI when the share has a newer version | No |
 | `Get-CtsWindowsIso.ps1 [-Source <url-or-path>] [-ExpectedSha256 <hash>] [-Apply]` | Plan or cache the Windows ISO under `C:\ctsReliability\iso`, verifying its SHA-256. A cached ISO is reused and only replaced with `-Refresh` | No |
 | `New-CtsGoldenImage.ps1 [-IsoPath <iso>] [-Apply]` | Plan or build the read-only golden VHDX, from the cached ISO by default | For `-Apply` |
-| `Invoke-CtsLabProvision.ps1 [-Apply]` | Plan or create switches, VMs and disks, configure guests, install the debugger, and take the clean checkpoint | For `-Apply` |
+| `Invoke-CtsLabProvision.ps1 [-Apply]` | Plan or create switches, VMs and disks, configure guests, install the debugger, reboot each guest once, verify, and take the clean checkpoint | For `-Apply` |
 | `Set-CtsGuestClock.ps1 -ToleranceMilliseconds <ms> [-PlanPath <json>] [-Apply -ApprovedPlanSha256 <hash> -EvidencePath <json>] [-PreTrafficCheck]` | Plan all declared guest UTC alignment; apply only against a reviewed, hash-pinned plan, or perform a read-only pre-traffic check | Hyper-V Administrators (all modes) |
+| `Set-CtsTestNetwork.ps1 -AddressFamily IPv4\|IPv6 [-PlanPath <json>] [-Apply -ApprovedPlanSha256 <hash> -EvidencePath <jsonl>] [-Verify -EvidencePath <json>]` | Plan one family's test-NIC addresses and the external-isolation check; apply only a reviewed, hash-pinned plan (guests only, never the host), or verify read-only before and after each run | Hyper-V Administrators (all modes) |
 | `New-CtsSystemSnapshot.ps1 [-HostOnly]` | Capture a read-only host and guest snapshot | Hyper-V Administrators |
 | `Compare-CtsSystemSnapshot.ps1 -Reference <dir> -Difference <dir>` | Report drift between two snapshots | No |
 | `Get-CtsPoolTagSnapshot.ps1 [-Path <csv>]` | Capture kernel pool usage per tag | Yes |
@@ -47,9 +48,20 @@ Clock alignment is a separate, operator-approved step after guest setup and
 reboots: plan, review and approve the plan's SHA-256 and tolerance, apply,
 then run the read-only `-PreTrafficCheck` immediately before traffic. It never
 changes host time, guest time zones, Windows Time configuration or Hyper-V
-time synchronization. The code has not been exercised against lab VMs. See
+time synchronization; provisioning sets the guests to use only the Hyper-V
+time provider, and the clock steps block on any other guest time source. The code has not been exercised against lab VMs. See
 [guest clock alignment](../../documents/reliability/deliverables/clock-alignment.md)
 for the requirements and the exact commands.
+
+Test-network setup is another operator-approved step: plan one family,
+approve the plan's SHA-256, apply, then `-Verify` before and after each run.
+Provisioning disables interface learning (IPv4 DHCP and router discovery on
+every guest NIC; IPv6 router discovery, DHCP and managed or other stateful
+configuration on test NICs) so the isolation check can rely on it. The tool
+changes guest addresses and, if planned, stops and disables RemoteAccess in a
+guest; it never changes the host. The code has not been exercised against lab
+VMs. See [test network](../../documents/reliability/deliverables/test-network.md)
+for the rules, the accepted host-trust risk and the commands.
 
 Microsoft does not offer a stable download URL for the Windows ISO, so
 `Get-CtsWindowsIso.ps1` does not scrape microsoft.com. Get a link from the

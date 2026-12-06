@@ -4,6 +4,8 @@
 # objects that are not recorded as owned are collisions: provisioning stops and never adopts or deletes them.
 
 $script:CtsCleanCheckpointName = 'ctsReliability-clean'
+# Items whose Blocked verify status fails provisioning (other Blocked items are reported as findings only).
+$script:CtsGuestConfigFatalWhenBlocked = @('TimeSync')
 
 function Get-CtsLabPaths {
     param([Parameter(Mandatory)]$Definition)
@@ -324,20 +326,24 @@ function Invoke-CtsLabProvision {
             Write-CtsJsonFile -Path (Join-Path $evidence "guestconfig-apply-$($vm.Name).json") -InputObject $applied
             $debugger = & $step "InstallDebugger:$($vm.Name)" { Install-CtsDebuggerPackage -Definition $Definition -Architecture $arch -GuestSession $session -EvidenceDirectory $evidence }
             foreach ($t in @($debugger.missingTools)) { $findings.Add("$($vm.Name) debugger tool not found after install: $t") }
-            if ($applied.rebootRequired -or ($debugger -and $debugger.PSObject.Properties['rebootRequired'] -and $debugger.rebootRequired)) {
-                Remove-PSSession -Session $session.Session -ErrorAction SilentlyContinue
-                & $step "Reboot:$($vm.Name)" {
-                    Restart-VM -Name $vm.Name -Force -Wait -For Heartbeat -Timeout $GuestReadyTimeoutSeconds -ErrorAction Stop
-                    Wait-CtsGuestReady -VMName $vm.Name -Credential $credential -TimeoutSeconds $GuestReadyTimeoutSeconds -LogPath $logPath
-                }
-                $session = New-CtsGuestSession -VMName $vm.Name -Channel Direct -Credential $credential -LogPath $logPath
+            # Always reboot once after the setup phase, so verify and the clean checkpoint never depend on
+            # a reboot requirement reported by an earlier, possibly interrupted, run. rebootRequired stays evidence only.
+            Remove-PSSession -Session $session.Session -ErrorAction SilentlyContinue
+            & $step "Reboot:$($vm.Name)" {
+                Restart-VM -Name $vm.Name -Force -Wait -For Heartbeat -Timeout $GuestReadyTimeoutSeconds -ErrorAction Stop
+                Wait-CtsGuestReady -VMName $vm.Name -Credential $credential -TimeoutSeconds $GuestReadyTimeoutSeconds -LogPath $logPath
             }
+            $session = New-CtsGuestSession -VMName $vm.Name -Channel Direct -Credential $credential -LogPath $logPath
             $verify = & $step "GuestConfigVerify:$($vm.Name)" { Invoke-CtsGuestConfiguration -Configuration $config -GuestSession $session }
             Write-CtsJsonFile -Path (Join-Path $evidence "guestconfig-verify-$($vm.Name).json") -InputObject $verify
             $bad = @($verify.items | Where-Object { $_.status -notin 'Compliant' })
             foreach ($b in $bad) { $findings.Add("$($vm.Name) $($b.item): $($b.status) $($b.error)") }
-            if (@($bad | Where-Object { $_.status -ne 'Blocked' -and $_.item -ne 'DefenderRealTimeProtection' }).Count -gt 0) {
+            if (@($bad | Where-Object { ($_.status -ne 'Blocked' -or $_.item -in $script:CtsGuestConfigFatalWhenBlocked) -and $_.item -ne 'DefenderRealTimeProtection' }).Count -gt 0) {
                 & $step "GuestConfigVerified:$($vm.Name)" { throw "Guest configuration is not compliant: $(@($bad | ForEach-Object item) -join ', ')" }
+            }
+            if ($config.PSObject.Properties['timeSync'] -and $config.timeSync) {
+                $activation = & $step "ClearTimeSyncActivation:$($vm.Name)" { Clear-CtsGuestTimeSyncActivation -GuestSession $session -VerifyResult $verify -ActivationRegistryPath $config.timeSync.activationRegistryPath }
+                Write-CtsJsonFile -Path (Join-Path $evidence "timesync-activation-$($vm.Name).json") -InputObject $activation
             }
         }
         finally { Remove-PSSession -Session $session.Session -ErrorAction SilentlyContinue }

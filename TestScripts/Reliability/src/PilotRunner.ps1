@@ -65,6 +65,7 @@ function Invoke-CtsFinitePilotRun {
         [Parameter(Mandatory)][string]$CurrentSnapshotPath,
         [Parameter(Mandatory)][pscredential]$Credential,
         [string]$Executable = 'C:\ctsReliability\tools\ctsTraffic.exe',
+        $Definition,
         [switch]$Apply
     )
 
@@ -76,11 +77,15 @@ function Invoke-CtsFinitePilotRun {
     $hash = [string](Get-CtsProp $Approval 'Sha256')
     $exe = $Executable
     $root = 'C:\ctsReliability\runs'
+    if ($null -eq $Definition) { $Definition = Get-CtsLabDefinition }
+    $endpoint = Resolve-CtsTestEndpoint -Topology (Get-CtsLabTopology -Definition $Definition) -ServerVmName $serverName `
+        -ClientVmName $clientName -AddressFamily (ConvertTo-CtsTestAddress -Address $serverAddress).AddressFamily
     $serverSpec = New-CtsPilotProcessSpec -Role Server -Executable $exe -RunDirectory $directory -ServerAddress $serverAddress
-    $clientSpec = New-CtsPilotProcessSpec -Role Client -Executable $exe -RunDirectory $directory -ServerAddress $serverAddress
+    $clientSpec = New-CtsPilotProcessSpec -Role Client -Executable $exe -RunDirectory $directory -ServerAddress $serverAddress `
+        -ClientAddress $clientAddress
     $findings = @(Test-CtsPilotApprovedPlan -Approval $Approval -Server $serverSpec -Client $clientSpec `
         -Executable $exe -ExpectedSha256 $hash -ServerVMName $serverName -ClientVMName $clientName `
-        -ServerAddress $serverAddress -ClientAddress $clientAddress -RunDirectory $directory)
+        -ServerAddress $serverAddress -ClientAddress $clientAddress -RunDirectory $directory -Endpoint $endpoint)
     if ($findings.Count -gt 0) { throw "Pilot approval mismatch: $($findings -join '; ')" }
     if (-not $Apply) {
         return [pscustomobject]@{ Outcome = 'Planned'; WorkloadStarted = $false; ServerSpec = $serverSpec; ClientSpec = $clientSpec }
@@ -114,7 +119,7 @@ function Invoke-CtsFinitePilotRun {
             -ServerSpec $serverSpec -ClientSpec $clientSpec -Executable $exe -ExpectedSha256 $hash `
             -ServerAddress $serverAddress -ClientAddress $clientAddress -ServerRunDirectory $directory `
             -ClientRunDirectory $directory -WerDirectory 'C:\ctsReliability\dumps' `
-            -SystemDumpPaths @('C:\Windows\MEMORY.DMP') -ProbeTimeoutSeconds 10
+            -SystemDumpPaths @('C:\Windows\MEMORY.DMP') -Definition $Definition -Credential $Credential -ProbeTimeoutSeconds 10
         if ($review.Outcome -cne 'ReviewInputsValid' -or $review.WorkloadAuthorized -ne $false -or
             $review.CaptureBaselines.Outcome -cne 'Ready') { throw 'Finite-pilot input review did not pass.' }
         $baselineMap = @{}
@@ -150,7 +155,7 @@ function Invoke-CtsFinitePilotRun {
         }
         $findings = @(Test-CtsPilotApprovedPlan -Approval $Approval -Server $serverSpec -Client $clientSpec `
             -Executable $exe -ExpectedSha256 $hash -ServerVMName $serverName -ClientVMName $clientName `
-            -ServerAddress $serverAddress -ClientAddress $clientAddress -RunDirectory $directory)
+            -ServerAddress $serverAddress -ClientAddress $clientAddress -RunDirectory $directory -Endpoint $endpoint)
         if ($findings.Count -gt 0) { throw "Pilot approval changed before launch: $($findings -join '; ')" }
         $workers = @()
         foreach ($entry in @(

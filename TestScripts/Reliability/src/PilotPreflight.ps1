@@ -532,6 +532,8 @@ function Test-CtsPilotRunReview {
         [Parameter(Mandatory)][string]$ClientRunDirectory,
         [Parameter(Mandatory)][string]$WerDirectory,
         [Parameter(Mandatory)][string[]]$SystemDumpPaths,
+        $Definition,
+        [pscredential]$Credential,
         [ValidateRange(1, 600)][int]$ProbeTimeoutSeconds = 30
     )
 
@@ -550,6 +552,15 @@ function Test-CtsPilotRunReview {
     Assert-CtsPilotListenerAddress -Address $ServerAddress
     Assert-CtsPilotListenerAddress -Address $ClientAddress
     if ($ServerAddress -ceq $ClientAddress) { throw 'Pilot network addresses must be distinct.' }
+    $addressFamily = (ConvertTo-CtsTestAddress -Address $ServerAddress).AddressFamily
+    if ((ConvertTo-CtsTestAddress -Address $ClientAddress).AddressFamily -ne $addressFamily) {
+        throw 'Pilot network addresses must be the same address family.'
+    }
+    $endpoint = $null
+    $link = $null
+    $isolation = $null
+    $readiness = $null
+    $reachability = $null
     if (@($SystemDumpPaths | Where-Object { $_ -ieq 'C:\Windows\MEMORY.DMP' }).Count -ne 1) {
         $blockers.Add('System-dump baseline must include C:\Windows\MEMORY.DMP exactly once')
     }
@@ -558,6 +569,7 @@ function Test-CtsPilotRunReview {
         $commandArguments = @{
             Server = $ServerSpec; Client = $ClientSpec; Executable = $Executable; ExpectedSha256 = $ExpectedSha256
             ServerAddress = $ServerAddress; ServerRunDirectory = $ServerRunDirectory; ClientRunDirectory = $ClientRunDirectory
+            ClientAddress = $ClientAddress
         }
         $commandFindings = @(if ($FinitePilot) {
             Test-CtsPilotCommandTemplate @commandArguments
@@ -587,10 +599,35 @@ function Test-CtsPilotRunReview {
     }
     catch { $blockers.Add("Preflight failed: $($_.Exception.Message)") }
 
+    # Test-network isolation, readiness and live reachability in both directions (RCH) before anything starts.
+    if ($null -eq $Definition) { $blockers.Add('Test network: a lab definition is required for the isolation and reachability checks') }
+    else {
+        try {
+            $topology = Get-CtsLabTopology -Definition $Definition
+            $endpoint = Resolve-CtsTestEndpoint -Topology $topology -ServerVmName $serverTarget -ClientVmName $clientTarget -AddressFamily $addressFamily
+            $link = $endpoint.Link
+            if ($endpoint.ServerAddress -cne $ServerAddress -or $endpoint.ClientAddress -cne $ClientAddress) {
+                $blockers.Add("Test network: pilot addresses are not the declared $addressFamily ends of link '$link'")
+            }
+            else {
+                $observation = Get-CtsTestNetworkObservation -Definition $Definition -Topology $topology -Credential $Credential `
+                    -GuestSessions @($ServerSession, $ClientSession) -TimeoutSeconds $ProbeTimeoutSeconds
+                $isolation = Test-CtsExternalIsolation -Topology $topology -HostObservation $observation.Host -GuestObservations $observation.Guests
+                if ($isolation.Status -cne 'Isolated') { $blockers.Add("Test network: isolation is $($isolation.Status)") }
+                $readiness = Test-CtsTestNetworkReadiness -Topology $topology -Observation $observation -AddressFamily $addressFamily
+                if ($readiness.Status -cne 'Ready') { $blockers.Add("Test network: readiness is $($readiness.Status)") }
+                $reachability = Test-CtsTestNetworkReachability -Topology $topology -AddressFamily $addressFamily `
+                    -Sessions @{ $serverTarget = $ServerSession; $clientTarget = $ClientSession } -Endpoints @($endpoint) -TimeoutSeconds $ProbeTimeoutSeconds
+                if ($reachability.Status -cne 'Reachable') { $blockers.Add("Test network: reachability is $($reachability.Status)") }
+            }
+        }
+        catch { $blockers.Add("Test network: $($_.Exception.Message)") }
+    }
+
     $baselineInputs = [Collections.Generic.List[object]]::new()
     foreach ($entry in @(
-        @{ Role = 'Server'; Session = $ServerSession; Target = $serverTarget; Address = $ServerAddress },
-        @{ Role = 'Client'; Session = $ClientSession; Target = $clientTarget; Address = $ClientAddress }
+        @{ Role = 'Server'; Session = $ServerSession; Target = $serverTarget; Address = $ServerAddress; Nic = (Get-CtsProp $endpoint 'ServerNic') },
+        @{ Role = 'Client'; Session = $ClientSession; Target = $clientTarget; Address = $ClientAddress; Nic = (Get-CtsProp $endpoint 'ClientNic') }
     )) {
         $observations = @(if ($null -ne $preflight) {
             $preflight.LiveGuestObservations | Where-Object { $_.VMName -ieq $entry.Target -and $_.Valid -eq $true }
@@ -604,7 +641,8 @@ function Test-CtsPilotRunReview {
             $networkSample = Get-CtsPilotNetworkSample -GuestSession $entry.Session -Role $entry.Role `
                 -ServerAddress $ServerAddress -TimeoutSeconds $ProbeTimeoutSeconds
             $findings = @(Test-CtsPilotNetworkSample -Sample $networkSample -Role $entry.Role `
-                -ServerAddress $ServerAddress -ExpectedAddress $entry.Address)
+                -ServerAddress $ServerAddress -ExpectedAddress $entry.Address `
+                -ExpectedPrefix (Get-CtsProp $endpoint 'LinkPrefix') -ExpectedInterfaceAlias $entry.Nic)
             if ((Get-CtsProp $networkSample 'Guest') -ine (Get-CtsProp $sample 'Guest')) {
                 $findings += 'Network sample guest does not match the live guest observation'
             }
@@ -638,6 +676,8 @@ function Test-CtsPilotRunReview {
         ServerTarget = $serverTarget; ClientTarget = $clientTarget
         Executable = $Executable; ExpectedSha256 = $ExpectedSha256
         ServerAddress = $ServerAddress; ClientAddress = $ClientAddress
+        AddressFamily = $addressFamily; Link = $link; Endpoint = $endpoint
+        Isolation = $isolation; Readiness = $readiness; Reachability = $reachability
         ServerSpec = $ServerSpec; ClientSpec = $ClientSpec
         Preflight = $preflight; NetworkObservations = @($network); CaptureBaselines = $baselines
         Blockers = @($blockers)

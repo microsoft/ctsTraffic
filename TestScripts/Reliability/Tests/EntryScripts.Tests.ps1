@@ -338,3 +338,57 @@ Describe 'Update-CtsDebuggerCache.ps1' {
         Should -Invoke Update-CtsDebuggerCache -Times 1 -Exactly -ParameterFilter { $Architecture -eq 'amd64' }
     }
 }
+
+Describe 'Set-CtsTestNetwork.ps1' {
+    BeforeEach {
+        Mock Get-CtsTestNetworkPlan { [pscustomobject]@{ status = 'ApplyRequired' } }
+        Mock Save-CtsTestNetworkPlan { [pscustomobject]@{ ApprovalSha256 = 'A' * 64 } }
+        Mock Set-CtsTestNetwork { [pscustomobject]@{ Status = 'Ready' } }
+        Mock Test-CtsTestNetwork { [pscustomobject]@{ status = 'Ready' } }
+    }
+
+    It 'plans read-only by default and saves to the given plan path' {
+        Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv6'; PlanPath = 'C:\p.json' } | Out-Null
+        Should -Invoke Get-CtsTestNetworkPlan -Times 1 -Exactly -ParameterFilter { $AddressFamily -eq 'IPv6' -and $Definition.labId -eq 'ctsrel-v1' }
+        Should -Invoke Save-CtsTestNetworkPlan -Times 1 -Exactly -ParameterFilter { $Path -eq 'C:\p.json' }
+        Should -Invoke Set-CtsTestNetwork -Times 0
+        Should -Invoke Test-CtsTestNetwork -Times 0
+    }
+    It 'applies only with the plan, its hash and an evidence path' {
+        Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv4'; Apply = $true; PlanPath = 'C:\p.json'; ApprovedPlanSha256 = 'A' * 64; EvidencePath = 'C:\j.jsonl' } | Out-Null
+        Should -Invoke Set-CtsTestNetwork -Times 1 -Exactly -ParameterFilter {
+            $Apply -and $AddressFamily -eq 'IPv4' -and $PlanPath -eq 'C:\p.json' -and $ApprovedPlanSha256 -eq ('A' * 64) -and $EvidencePath -eq 'C:\j.jsonl'
+        }
+        foreach ($missing in 'PlanPath', 'ApprovedPlanSha256', 'EvidencePath') {
+            $arguments = @{ AddressFamily = 'IPv4'; Apply = $true; PlanPath = 'C:\p.json'; ApprovedPlanSha256 = 'A' * 64; EvidencePath = 'C:\j.jsonl' }
+            $arguments.Remove($missing)
+            { Invoke-Entry 'Set-CtsTestNetwork.ps1' $arguments } | Should -Throw '*-Apply requires*'
+        }
+        Should -Invoke Set-CtsTestNetwork -Times 1 -Exactly
+        Should -Invoke Get-CtsTestNetworkPlan -Times 0
+    }
+    It 'throws after an apply that is not Ready' {
+        Mock Set-CtsTestNetwork { [pscustomobject]@{ Status = 'Unknown' } }
+        { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv4'; Apply = $true; PlanPath = 'C:\p.json'; ApprovedPlanSha256 = 'A' * 64; EvidencePath = 'C:\j.jsonl' } } |
+            Should -Throw '*apply is Unknown*'
+    }
+    It 'verifies with an evidence path and rejects plan or approval parameters' {
+        Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv6'; Verify = $true; EvidencePath = 'C:\v.json' } | Out-Null
+        Should -Invoke Test-CtsTestNetwork -Times 1 -Exactly -ParameterFilter { $AddressFamily -eq 'IPv6' -and $EvidencePath -eq 'C:\v.json' }
+        { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv6'; Verify = $true } } | Should -Throw '*-Verify requires*'
+        { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv6'; Verify = $true; EvidencePath = 'C:\v.json'; PlanPath = 'C:\p.json' } } | Should -Throw '*not valid with -Verify*'
+        { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv6'; Verify = $true; EvidencePath = 'C:\v.json'; ApprovedPlanSha256 = 'A' * 64 } } | Should -Throw '*not valid with -Verify*'
+        Mock Test-CtsTestNetwork { [pscustomobject]@{ status = 'InsufficientEvidence' } }
+        { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv6'; Verify = $true; EvidencePath = 'C:\v.json' } } | Should -Throw '*InsufficientEvidence*'
+        Should -Invoke Test-CtsTestNetwork -Times 2 -Exactly -Scope It
+    }
+    It 'rejects -Apply with -Verify, and approval or evidence parameters when planning' {
+        { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv4'; Apply = $true; Verify = $true; PlanPath = 'C:\p.json'; ApprovedPlanSha256 = 'A' * 64; EvidencePath = 'C:\j.jsonl' } } |
+            Should -Throw '*either -Apply or -Verify*'
+        { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv4'; ApprovedPlanSha256 = 'A' * 64 } } | Should -Throw '*only valid with -Apply or -Verify*'
+        { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv4'; EvidencePath = 'C:\j.jsonl' } } | Should -Throw '*only valid with -Apply or -Verify*'
+        Should -Invoke Get-CtsTestNetworkPlan -Times 0
+        Should -Invoke Set-CtsTestNetwork -Times 0
+        Should -Invoke Test-CtsTestNetwork -Times 0
+    }
+}

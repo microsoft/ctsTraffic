@@ -47,6 +47,7 @@ agents: see [AGENTS](AGENTS.md). Read only the documents the task needs.
 | Run inputs, phase steps, and result bundle for any run | [Run lifecycle](run-lifecycle.md) | Runner design, result bundles | 15 KB |
 | Build order, gates, phase measurement IDs (SET/EXE/CLN) | [End-to-end readiness plan](end-to-end-readiness-plan.md) | Choosing the next phase, gate checks | 45 KB |
 | Guest clock alignment requirements and operator procedure | [Clock alignment](deliverables/clock-alignment.md) | Clock script work or lab use | 8 KB |
+| Test-NIC IPv4/IPv6 setup, external isolation rules and operator procedure | [Test network](deliverables/test-network.md) | Address setup, isolation evidence, pilot per family | 9 KB |
 | Network layout, addressing, external isolation, churn scope | [Initial topology](topologies.md) | Addressing, IPv4/IPv6, Goal 3 | 9 KB |
 | Leak detection method | [Leak detection workflow](leak-detection.md) | G1B measurement and analysis | 6 KB |
 | Crash dumps, hang detection, debugger, failure buckets | [Crash capture and triage](crash-capture-and-triage.md) | Crash handling, triage | 5 KB |

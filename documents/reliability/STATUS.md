@@ -38,7 +38,7 @@ do not exist yet, so no acceptance (pass/fail) run is possible.
   Evidence: `C:\ctsReliability\runs\pilot-c4fb0ba9188e4e6989879636f3c34523`.
   Details: [readiness log](history/readiness-log-2026-11.md#second-finite-pilot-approval--2026-11-30).
 
-## Recent work (2026-12-05, committed locally, not pushed)
+## Recent work (2026-12-05, pushed as c07fa98 and 707f581)
 
 On branch `docs/windows-networking-reliability-plan`:
 
@@ -60,7 +60,7 @@ On branch `docs/windows-networking-reliability-plan`:
 - **Documentation reorganization** (this file, `AGENTS.md`, `history/`,
   `deliverables/`).
 
-Deferred, non-blocking clock follow-ups from review:
+Deferred, non-blocking follow-ups from review:
 
 - When the first readiness check fails, set top-level `evidence.failure` from
   the returned reason. Today a span-only failure is explained only in
@@ -69,6 +69,31 @@ Deferred, non-blocking clock follow-ups from review:
   (`Clock.ps1` tolerance check, about line 594).
 - The short drift-budget test needs the decision in under 1000 ms; watch for
   flakiness on a slow host.
+- Clock sessions open by VM name; open by VM ID and assert the planned ID, as
+  the test-network code does (security review SEC2-F1, Low; guest identity
+  checks already reject a substituted guest).
+
+## In progress (uncommitted)
+
+- **Read-only clock plan, first lab run (2026-12-05)**: plan file
+  `C:\ctsReliability\clock-alignment\clock-plan-20261205.json` is unusable
+  (round trips about 1.05-1.09 s, so uncertainty 590-610 ms against 100 ms).
+  Cause: guest `Win32_Service` query timed inside the round trip, plus a cold
+  first call. Both guests were `Type=NTP`, `NtpServer=time.windows.com`, with
+  NtpClient and VMICTimeProvider enabled and W32Time Stopped/Manual.
+- **Clock measurement fix and Hyper-V-only time source** (implemented, mocked
+  tests pass, in review, not lab-run): guest-edge timestamps, best of 3 samples,
+  guest time source verified on every sample; provisioning `TimeSync` item
+  (NtpClient off, VMICTimeProvider on, `UtilizeSslTimeData=0`, W32Time Automatic
+  and Running) behind a pending-activation marker; one unconditional reboot
+  after setup. Spec: [clock alignment](deliverables/clock-alignment.md).
+- **IPv4/IPv6 test network and isolation check** (implemented, mocked tests
+  pass, in review, not lab-run): `Set-CtsTestNetwork.ps1`, `src/TestNetwork.ps1`,
+  pilot `-Bind` and per-family endpoints (existing pilot approvals must be
+  re-created). Spec: [test network](deliverables/test-network.md). Route and
+  reachability checks return `InsufficientEvidence` until the L0 lab capture
+  records real no-route output.
+- Suite `-ExcludeLive`: 991 passed, 0 failed in both editions (2026-12-06).
 
 ## Active operator decisions
 
@@ -81,7 +106,24 @@ Deferred, non-blocking clock follow-ups from review:
 - Clock tolerance: 100 ms (chosen 2026-12-05; not yet used in the lab).
 - Pre-traffic clock check: 500 ppm drift budget charged against tolerance;
   guest clock steps between sample and decision are accepted only if the guests
-  use no external time source (to confirm in the read-only lab plan run).
+  use no external time source.
+- Guest time (2026-12-05): keep Hyper-V Time Synchronization enabled; guests use
+  only the Hyper-V time provider (NTP client off), set by provisioning and
+  applied to the existing guests as a separately approved lab step. W32Time is
+  Automatic and Running. The clean checkpoints from 2026-11-25 are replaced
+  after that step, and `clock-plan-20261205.json` is retired. Whether to keep
+  the 100 ms tolerance is decided after the first post-fix measurement.
+- Provisioning reboots each guest once, unconditionally, after the full setup
+  phase (covers CrashControl, page file and time settings).
+- Host: the tooling never changes host configuration other than VMs and Hyper-V
+  (for example the virtual switch). Host forwarding, NAT, RRAS and PortProxy
+  are informational; a host bridge on the management adapter blocks.
+- Isolation is network-layer only: the claim is "no guest-configured route to
+  off-lab destinations". Host-mediated relay, proxy ARP and NAT are an accepted
+  risk. Non-running VMs block. See
+  [external connectivity boundary](topologies.md#external-connectivity-boundary).
+- Guest RRAS must be Stopped and Disabled; remediation may stop its dependents
+  recursively. No RRAS restore: restore a saved VM checkpoint instead.
 - Guardians may stop ctsTraffic only for loss of required monitoring.
   Free-memory (100 MiB) and free-disk (10 GiB) thresholds are warnings.
 - Host VPN (`MSFT-AzVPN-Auto`) address changes are nonblocking drift.
@@ -89,8 +131,10 @@ Deferred, non-blocking clock follow-ups from review:
 
 ## Open blockers
 
-- Clock utility unvalidated in the lab; the 5000 ms
-  decision-age limit is provisional until set from lab measurements.
+- Clock utility unvalidated in the lab (first read-only run unusable, fix in
+  review); the 5000 ms decision-age limit is provisional until set from lab
+  measurements.
+- IPv4/IPv6 isolation cannot reach `Ready` until the L0 no-route capture.
 - G1B scenario validator reports 10 blockers (execution unsupported, five
   calibration thresholds missing, four unresolved requirements).
 - Work-rate tolerance and leak thresholds not set (need 3 pilot leak series).
@@ -100,15 +144,22 @@ Deferred, non-blocking clock follow-ups from review:
 
 ## Next steps
 
-1. Run the read-only clock plan against the two VMs with the 100 ms tolerance
-   (approved 2026-12-05), confirming each guest's Windows Time source and
-   Hyper-V Time Synchronization.
-2. Apply clock alignment and the pre-traffic check in the lab (approval needed);
-   set the decision-age limit from the recorded timing.
-3. Implement IPv4/IPv6 setup and the external-connectivity isolation check
-   (plan in progress; plan review before code).
-4. Build the general G1B runner, close the scenario contract, then readiness
+1. Finish review fixes for the clock fix and the IPv4/IPv6 work.
+2. Lab steps, each approved separately: read-only burst benchmark (L0b); guest
+   time settings plus reboot (confirm `w32tm` reports `UtilizeSslTimeData`);
+   replace the clean checkpoints; retire the old clock plan; L0 no-route capture
+   (also record IPv6 test-NIC `Dhcp` after provisioning and after reboot, and
+   confirm removed addresses do not return after reboot).
+3. Re-run the read-only clock plan (decides the tolerance), then apply clock
+   alignment and the pre-traffic check; set the decision-age limit from the
+   recorded timing.
+4. IPv4/IPv6 lab operations L1-L6, each approved separately.
+5. Build the general G1B runner, close the scenario contract, then readiness
    plan Phases 6–7 and the second-operator walkthrough.
+6. Later: make today's lab constraints (RRAS stopped, on-link routes only, no
+   VPN interface, and so on) scenario-declared defaults so future scenarios can
+   relax them. See the
+   [work item](end-to-end-readiness-plan.md#later-work-item--declared-lab-constraints-become-scenario-parameters).
 
 Before any workload: refresh the environment, then get approval for the exact
 commands, binary hash and new run directory. Never retry an uncertain start.

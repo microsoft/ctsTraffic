@@ -5,8 +5,10 @@ $script:CtsPilotListenerScript = {
     $ErrorActionPreference = 'Stop'
     $connections = @(Get-CimInstance -Namespace 'root\StandardCimv2' -ClassName 'MSFT_NetTCPConnection' `
         -Filter "State = 2 AND LocalPort = $Port" -ErrorAction Stop)
+    $expected = [Net.IPAddress]::Parse($Address)
     $matches = @($connections | Where-Object {
-        $_.LocalAddress -ceq $Address -and $_.OwningProcess -eq $ChildProcessId
+        $local = $null
+        [Net.IPAddress]::TryParse([string]$_.LocalAddress, [ref]$local) -and $local.Equals($expected) -and $_.OwningProcess -eq $ChildProcessId
     })
     [pscustomobject]@{
         Address = $Address; Port = $Port; ChildProcessId = $ChildProcessId
@@ -16,13 +18,8 @@ $script:CtsPilotListenerScript = {
 
 function Assert-CtsPilotListenerAddress {
     param([Parameter(Mandatory)][string]$Address)
-    $ip = $null
-    if (-not [Net.IPAddress]::TryParse($Address, [ref]$ip) -or
-        $ip.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or
-        $Address -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or
-        $Address -cne $ip.ToString() -or $Address -eq '0.0.0.0') {
-        throw 'Listener address must be a canonical non-wildcard IPv4 address.'
-    }
+    try { $null = ConvertTo-CtsTestAddress -Address $Address }
+    catch { throw 'Listener address must be a canonical non-wildcard IPv4 or IPv6 address.' }
 }
 
 function Get-CtsPilotListenerObservation {

@@ -114,4 +114,48 @@ Describe 'pilot network sample checks' {
             }
         }
     }
+
+    It 'requires an on-link client route to the declared prefix on the expected test NIC' {
+        InModuleScope CtsReliability -Parameters @{ Original = $script:Sample } {
+            param($Original)
+            $check = @{ Role = 'Client'; ServerAddress = '192.168.1.1'; ExpectedAddress = '192.168.1.2'; ExpectedPrefix = '192.168.1.0/24'; ExpectedInterfaceAlias = 'test' }
+            @(Test-CtsPilotNetworkSample -Sample $Original @check).Count | Should -Be 0
+            $sample = $Original.PSObject.Copy()
+            $sample.NextHop = '192.168.1.254'
+            @(Test-CtsPilotNetworkSample -Sample $sample @check) | Should -Contain 'Client route is missing or invalid'
+            $sample = $Original.PSObject.Copy()
+            $sample.RoutePrefix = '192.168.0.0/16'
+            @(Test-CtsPilotNetworkSample -Sample $sample @check) | Should -Contain 'Client route is missing or invalid'
+            $sample = $Original.PSObject.Copy()
+            $sample.InterfaceAlias = 'Ethernet'
+            @(Test-CtsPilotNetworkSample -Sample $sample @check) | Should -Be @('Network interface is not the expected test NIC')
+        }
+    }
+
+    It 'accepts an IPv6 client sample with an equivalent address form and rejects a routed or wrong-prefix one' {
+        InModuleScope CtsReliability -Parameters @{ Original = $script:Sample } {
+            param($Original)
+            $sample = $Original.PSObject.Copy()
+            $sample.ServerAddress = 'fd00:1::1'; $sample.SelectedAddress = 'fd00:1:0:0::2'; $sample.RoutePrefix = 'fd00:1::/64'; $sample.NextHop = '::'
+            $check = @{ Role = 'Client'; ServerAddress = 'fd00:1::1'; ExpectedAddress = 'fd00:1::2'; ExpectedPrefix = 'fd00:1::/64' }
+            @(Test-CtsPilotNetworkSample -Sample $sample @check).Count | Should -Be 0
+            $sample.NextHop = 'fe80::1'
+            @(Test-CtsPilotNetworkSample -Sample $sample @check) | Should -Contain 'Client route is missing or invalid'
+            $sample.NextHop = '::'
+            $sample.RoutePrefix = 'fd00:2::/64'
+            @(Test-CtsPilotNetworkSample -Sample $sample @check) | Should -Contain 'Client route is missing or invalid'
+        }
+    }
+
+    It 'samples the server address in the IPv6 family' {
+        Mock -ModuleName CtsReliability Get-NetIPAddress {
+            [pscustomobject]@{ IPAddress = 'fd00:1::1'; AddressState = 'Preferred'; InterfaceIndex = 4; InterfaceAlias = 'test' }
+        }
+        Mock -ModuleName CtsReliability Get-NetAdapter { [pscustomobject]@{ ifIndex = 4; Status = 'Up' } }
+        InModuleScope CtsReliability {
+            $sample = & $script:CtsPilotNetworkScript 'Server' 'fd00:1::1'
+            $sample.SelectedAddress | Should -Be 'fd00:1::1'
+        }
+        Should -Invoke -ModuleName CtsReliability Get-NetIPAddress -Times 1 -Exactly -ParameterFilter { $AddressFamily -eq 'IPv6' -and $IPAddress -eq 'fd00:1::1' }
+    }
 }

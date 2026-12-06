@@ -3,17 +3,18 @@
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
 
-    function New-RunnerApproval {
+    function New-RunnerApproval([string]$ServerAddress = '192.168.1.1', [string]$ClientAddress = '192.168.1.2', [string]$AddressFamily = 'IPv4') {
         $directory = 'C:\ctsReliability\runs\pilot-' + ('a' * 32)
         $exe = 'C:\ctsReliability\tools\ctsTraffic.exe'
         $specs = & (Get-Module CtsReliability) {
-            param($Directory, $Executable)
-            @(New-CtsPilotProcessSpec -Role Server -Executable $Executable -RunDirectory $Directory -ServerAddress '192.168.1.1')
-            @(New-CtsPilotProcessSpec -Role Client -Executable $Executable -RunDirectory $Directory -ServerAddress '192.168.1.1')
-        } $directory $exe
+            param($Directory, $Executable, $Server, $Client)
+            @(New-CtsPilotProcessSpec -Role Server -Executable $Executable -RunDirectory $Directory -ServerAddress $Server)
+            @(New-CtsPilotProcessSpec -Role Client -Executable $Executable -RunDirectory $Directory -ServerAddress $Server -ClientAddress $Client)
+        } $directory $exe $ServerAddress $ClientAddress
         [pscustomobject]@{
             ServerVMName = 'ctsRel-A'; ClientVMName = 'ctsRel-B'
-            ServerAddress = '192.168.1.1'; ClientAddress = '192.168.1.2'
+            ServerAddress = $ServerAddress; ClientAddress = $ClientAddress
+            AddressFamily = $AddressFamily; Link = 'AB'
             RunDirectory = $directory; Sha256 = 'A' * 64
             ServerCommand = "$exe $($specs[0].Arguments -join ' ')"
             ClientCommand = "$exe $($specs[1].Arguments -join ' ')"
@@ -316,6 +317,62 @@ Describe 'finite pilot runner' {
             $EnableCrashPeerStop -and $EnableRebootPeerStop -and
                 $RebootBaselines.Server.VMId -eq $script:Ids['ctsRel-A'] -and
                 $RebootBaselines.Client.VMId -eq $script:Ids['ctsRel-B']
+        }
+    }
+
+    It 'plans an IPv6 pilot with unbracketed literals and the client bound to its test address' {
+        $approval = New-RunnerApproval -ServerAddress 'fd00:1::1' -ClientAddress 'fd00:1::2' -AddressFamily 'IPv6'
+        InModuleScope CtsReliability -Parameters @{ Approval = $approval; Credential = $script:Credential } {
+            param($Approval, $Credential)
+            $result = Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential `
+                -ReferenceSnapshotPath C:\reference -ReferenceSnapshotId reference -CurrentSnapshotPath C:\current
+            $result.Outcome | Should -Be 'Planned'
+            $result.ServerSpec.Arguments[0] | Should -BeExactly '-Listen:fd00:1::1'
+            $result.ClientSpec.Arguments[0..1] | Should -Be @('-Target:fd00:1::1', '-Bind:fd00:1::2')
+        }
+    }
+
+    It 'rejects an approval whose <Field> differs from the resolved link before connecting' -ForEach @(
+        @{ Field = 'AddressFamily'; Value = 'IPv6' }, @{ Field = 'Link'; Value = 'AC' }
+    ) {
+        $script:Approval.$Field = $Value
+        InModuleScope CtsReliability -Parameters @{ Approval = $script:Approval; Credential = $script:Credential; Field = $Field } {
+            param($Approval, $Credential, $Field)
+            { Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential `
+                -ReferenceSnapshotPath C:\reference -ReferenceSnapshotId reference -CurrentSnapshotPath C:\current -Apply } |
+                Should -Throw "*Approval $Field does not match*"
+        }
+        Should -Invoke -ModuleName CtsReliability Get-VM -Times 0
+    }
+
+    It 'rejects a client command approved without -Bind' {
+        $script:Approval.ClientCommand = $script:Approval.ClientCommand.Replace(' -Bind:192.168.1.2', '')
+        InModuleScope CtsReliability -Parameters @{ Approval = $script:Approval; Credential = $script:Credential } {
+            param($Approval, $Credential)
+            { Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential `
+                -ReferenceSnapshotPath C:\reference -ReferenceSnapshotId reference -CurrentSnapshotPath C:\current } |
+                Should -Throw '*Approval ClientCommand*'
+        }
+    }
+
+    It 'rejects approved addresses that are not the declared ends of the link' {
+        $approval = New-RunnerApproval -ClientAddress '192.168.1.3'
+        InModuleScope CtsReliability -Parameters @{ Approval = $approval; Credential = $script:Credential } {
+            param($Approval, $Credential)
+            { Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential `
+                -ReferenceSnapshotPath C:\reference -ReferenceSnapshotId reference -CurrentSnapshotPath C:\current } |
+                Should -Throw '*two ends of one declared test link*'
+        }
+    }
+
+    It 'passes the lab definition and credential to the run review' {
+        InModuleScope CtsReliability -Parameters @{ Approval = $script:Approval; Credential = $script:Credential } {
+            param($Approval, $Credential)
+            $null = Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential `
+                -ReferenceSnapshotPath C:\reference -ReferenceSnapshotId reference -CurrentSnapshotPath C:\current -Apply
+        }
+        Should -Invoke -ModuleName CtsReliability Test-CtsPilotRunReview -Times 1 -Exactly -ParameterFilter {
+            $Definition.labId -eq 'ctsrel-v1' -and [object]::ReferenceEquals($Credential, $script:Credential)
         }
     }
 }

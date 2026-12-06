@@ -287,4 +287,163 @@ Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
         @($results)[-1].step | Should -Be 'CreateVM:ctsRel-B'
         @($results)[-1].success | Should -BeFalse
     }
+
+    Context 'guest phase: reboot, verify, time-source activation and clean checkpoint' {
+        BeforeEach {
+            # Records the guest-phase steps in order; each mock below adds "<step>:<vm>".
+            $script:ProvLog = [System.Collections.Generic.List[string]]::new()
+            $script:ProvCheckpoints = [System.Collections.Generic.List[string]]::new()
+            $script:ProvCheckpointName = InModuleScope CtsReliability { $script:CtsCleanCheckpointName }
+            $script:ProvVerifyStatus = @{}
+            $script:ProvRebootRequired = $false
+            # Stateful fake guest marker: apply writes it for the current boot, a reboot ages it, the clear removes it.
+            $script:ProvMarker = 'None'
+            $script:ProvApplyCompliant = $false
+            $script:ProvCheckpointMarker = @{}
+            Mock -ModuleName CtsReliability Update-CtsDebuggerCache { }
+            Mock -ModuleName CtsReliability Get-VM { [pscustomobject]@{ Name = $Name; State = 'Running' } }
+            Mock -ModuleName CtsReliability Start-VM { }
+            Mock -ModuleName CtsReliability Wait-CtsGuestReady { }
+            Mock -ModuleName CtsReliability New-CtsGuestSession { [pscustomobject]@{ VmName = $VMName; Session = [pscustomobject]@{ VmName = $VMName } } }
+            Mock -ModuleName CtsReliability Remove-PSSession { } -RemoveParameterType Session
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                $vm = $Configuration.vmName
+                if ($Apply) {
+                    $script:ProvLog.Add("Apply:$vm")
+                    if ($script:ProvMarker -eq 'None' -and -not $script:ProvApplyCompliant) { $script:ProvMarker = 'PendingSameBoot' }
+                    return [pscustomobject]@{ rebootRequired = $script:ProvRebootRequired; items = @() }
+                }
+                $script:ProvLog.Add("Verify:$vm")
+                $items = foreach ($name in 'TimeSync', 'DefenderRealTimeProtection') {
+                    $status = if ($script:ProvVerifyStatus.ContainsKey($name)) { $script:ProvVerifyStatus[$name] } else { 'Compliant' }
+                    [pscustomobject]@{ item = $name; status = $status; error = $null }
+                }
+                [pscustomobject]@{ rebootRequired = $false; items = @($items) }
+            }
+            Mock -ModuleName CtsReliability Install-CtsDebuggerPackage { $script:ProvLog.Add("Debugger:$($GuestSession.VmName)"); [pscustomobject]@{ missingTools = @() } }
+            Mock -ModuleName CtsReliability Restart-VM {
+                $script:ProvLog.Add("Reboot:$Name")
+                if ($script:ProvMarker -eq 'PendingSameBoot') { $script:ProvMarker = 'PendingRebooted' }
+            }
+            Mock -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation {
+                $script:ProvLog.Add("Clear:$($GuestSession.VmName)")
+                if ($script:ProvMarker -eq 'PendingSameBoot') { throw 'marker is from the current boot' }
+                $before = $script:ProvMarker
+                $script:ProvMarker = 'None'
+                [pscustomobject]@{ before = $before; cleared = $before -ne 'None'; after = 'None' }
+            }
+            Mock -ModuleName CtsReliability Get-VMSnapshot {
+                if ($script:ProvCheckpoints -contains $VMName) { [pscustomobject]@{ Name = $script:ProvCheckpointName; Id = [guid]::NewGuid() } }
+            }
+            Mock -ModuleName CtsReliability Checkpoint-VM {
+                $script:ProvLog.Add("Checkpoint:$Name"); $script:ProvCheckpoints.Add($Name)
+                $script:ProvCheckpointMarker[[string]$Name] = $script:ProvMarker
+            }
+            $script:ProvVmSteps = {
+                param([string]$Vm)
+                @("Apply:$Vm", "Debugger:$Vm", "Reboot:$Vm", "Verify:$Vm", "Clear:$Vm", "Checkpoint:$Vm")
+            }
+        }
+
+        It 'reboots exactly once per guest, then verifies, clears the activation and checkpoints (rebootRequired <RebootRequired>)' -ForEach @(
+            @{ RebootRequired = $false }
+            @{ RebootRequired = $true }
+        ) {
+            $script:ProvRebootRequired = $RebootRequired
+            $r = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
+            @($script:ProvLog) | Should -Be (@(& $script:ProvVmSteps 'ctsRel-A') + @(& $script:ProvVmSteps 'ctsRel-B'))
+            Should -Invoke -ModuleName CtsReliability Restart-VM -Times 2 -Exactly -ParameterFilter { $Force -and $Wait -and $For -eq 'Heartbeat' }
+            Should -Invoke -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation -Times 2 -Exactly -ParameterFilter { $ActivationRegistryPath -and $VerifyResult }
+            @($r.Results | Where-Object { -not $_.success }).Count | Should -Be 0
+            $script:ProvCheckpointMarker['ctsRel-A'] | Should -Be 'None'
+            $script:ProvCheckpointMarker['ctsRel-B'] | Should -Be 'None'
+            (Get-Content -LiteralPath (Join-Path $r.Evidence 'guestconfig-apply-ctsRel-A.json') -Raw | ConvertFrom-Json).rebootRequired |
+                Should -Be $RebootRequired
+        }
+
+        It 'does not verify, clear or checkpoint when the reboot fails' {
+            Mock -ModuleName CtsReliability Restart-VM { $script:ProvLog.Add("Reboot:$Name"); throw 'simulated reboot timeout' }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                Should -Throw "*Reboot:ctsRel-A*simulated reboot timeout*"
+            @($script:ProvLog) | Should -Be @('Apply:ctsRel-A', 'Debugger:ctsRel-A', 'Reboot:ctsRel-A')
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0
+        }
+
+        It 'does not clear or checkpoint when <Case> fails after the reboot' -ForEach @(
+            @{ Case = 'the guest-ready wait'; Step = 'Reboot'; Log = @('Apply:ctsRel-A', 'Debugger:ctsRel-A', 'Reboot:ctsRel-A') }
+            @{ Case = 'the verify run'; Step = 'GuestConfigVerify'; Log = @('Apply:ctsRel-A', 'Debugger:ctsRel-A', 'Reboot:ctsRel-A', 'Verify:ctsRel-A') }
+        ) {
+            if ($Step -eq 'Reboot') {
+                Mock -ModuleName CtsReliability Wait-CtsGuestReady { if ($script:ProvLog -contains "Reboot:$VMName") { throw 'simulated post-reboot failure' } }
+            }
+            else {
+                Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                    if ($Apply) { $script:ProvLog.Add("Apply:$($Configuration.vmName)"); $script:ProvMarker = 'PendingSameBoot'; return [pscustomobject]@{ rebootRequired = $true; items = @() } }
+                    $script:ProvLog.Add("Verify:$($Configuration.vmName)"); throw 'simulated post-reboot failure'
+                }
+            }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                Should -Throw "*$($Step):ctsRel-A*simulated post-reboot failure*"
+            @($script:ProvLog) | Should -Be $Log
+            Should -Invoke -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation -Times 0
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0
+            $script:ProvMarker | Should -Be 'PendingRebooted' -Because 'the marker stays until a verified clear'
+        }
+
+        It 'reboots on the retry of a run interrupted before its reboot, even when apply then reports nothing to change' {
+            Mock -ModuleName CtsReliability Install-CtsDebuggerPackage { $script:ProvLog.Add("Debugger:$($GuestSession.VmName)"); throw 'simulated debugger failure' }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                Should -Throw "*InstallDebugger:ctsRel-A*simulated debugger failure*"
+            @($script:ProvLog) | Should -Be @('Apply:ctsRel-A', 'Debugger:ctsRel-A')
+            Should -Invoke -ModuleName CtsReliability Restart-VM -Times 0
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0
+            $script:ProvMarker | Should -Be 'PendingSameBoot'
+
+            # Retry in the same boot: TimeSync is already Compliant, so apply reports no reboot requirement.
+            Mock -ModuleName CtsReliability Install-CtsDebuggerPackage { $script:ProvLog.Add("Debugger:$($GuestSession.VmName)"); [pscustomobject]@{ missingTools = @() } }
+            $script:ProvApplyCompliant = $true
+            $script:ProvLog.Clear()
+            $null = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
+            @($script:ProvLog) | Should -Be (@(& $script:ProvVmSteps 'ctsRel-A') + @(& $script:ProvVmSteps 'ctsRel-B'))
+            $script:ProvCheckpointMarker['ctsRel-A'] | Should -Be 'None'
+        }
+
+        It 'treats TimeSync <Status> at verify as fatal: no activation clear and no checkpoint' -ForEach @(
+            @{ Status = 'Blocked' }
+            @{ Status = 'Failed' }
+            @{ Status = 'WouldChange' }
+        ) {
+            $script:ProvVerifyStatus = @{ TimeSync = $Status }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                Should -Throw "*GuestConfigVerified:ctsRel-A*not compliant: TimeSync*"
+            @($script:ProvLog) | Should -Be @('Apply:ctsRel-A', 'Debugger:ctsRel-A', 'Reboot:ctsRel-A', 'Verify:ctsRel-A')
+            Should -Invoke -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation -Times 0
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0
+            @((Get-CtsOwnershipJournal -Definition $script:PDef).resources | Where-Object kind -eq 'Checkpoint').Count | Should -Be 0
+        }
+
+        It 'still clears and checkpoints when only Defender real-time protection is Blocked' {
+            $script:ProvVerifyStatus = @{ DefenderRealTimeProtection = 'Blocked' }
+            $r = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
+            @($script:ProvLog) | Should -Be (@(& $script:ProvVmSteps 'ctsRel-A') + @(& $script:ProvVmSteps 'ctsRel-B'))
+            @($r.Findings) | Should -Contain 'ctsRel-A DefenderRealTimeProtection: Blocked '
+        }
+
+        It 'does not checkpoint when clearing the activation fails, and a rerun reboots again before checkpointing' {
+            Mock -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation {
+                $script:ProvLog.Add("Clear:$($GuestSession.VmName)"); throw 'simulated activation still PendingSameBoot'
+            }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                Should -Throw "*ClearTimeSyncActivation:ctsRel-A*PendingSameBoot*"
+            @($script:ProvLog) | Should -Be @('Apply:ctsRel-A', 'Debugger:ctsRel-A', 'Reboot:ctsRel-A', 'Verify:ctsRel-A', 'Clear:ctsRel-A')
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0
+
+            Mock -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation {
+                $script:ProvLog.Add("Clear:$($GuestSession.VmName)"); [pscustomobject]@{ before = 'PendingRebooted'; cleared = $true; after = 'None' }
+            }
+            $script:ProvLog.Clear()
+            $null = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
+            @($script:ProvLog) | Should -Be (@(& $script:ProvVmSteps 'ctsRel-A') + @(& $script:ProvVmSteps 'ctsRel-B'))
+        }
+    }
 }

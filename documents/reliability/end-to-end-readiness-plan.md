@@ -88,6 +88,12 @@ including through the host or management network. A different topology or
 public-address plan requires separate review and approval; it must not
 silently relax this isolation requirement.
 
+Item 1 and the isolation check are implemented by
+[test network](deliverables/test-network.md). That tool never changes the
+host. Host forwarding, bridging and NAT are verified and recorded: a host
+bridge on the management vNIC blocks, and the rest is recorded as accepted
+host-trust risk.
+
 1. Implement plan-by-default setup for the selected family that resolves
    each declared test VM and NIC, applies the planned static address and
    prefix only after approval, and verifies the effective addresses, on-link
@@ -559,6 +565,39 @@ After every earlier gate passes:
    its own leak series) enough times to assess run-to-run work-rate
    repeatability. Preserve each run independently and summarize comparisons
    without overwriting raw data.
+
+### Later work item — Declared lab constraints become scenario parameters
+
+Requested by Keith Horton, 2026-12-06. Not started; do after Phase 7.
+
+The current isolation and configuration rules are first-run baseline
+choices, not permanent limits. Any of them may become a future test scenario.
+Examples:
+
+- guest RRAS running (today it must be Stopped and Disabled);
+- a test VPN interface in a guest;
+- routes through next-hops and real routers instead of on-link-only routes;
+- guest forwarding, multiple test links per guest, or learned configuration
+  (DHCP, router advertisements).
+
+Update the documents so that:
+
+1. Each rule that is enforced today (in
+   [topologies](topologies.md#external-connectivity-boundary),
+   [test network](deliverables/test-network.md),
+   [lab configuration](lab-configuration.md) and the scenario template) is
+   recorded as the **baseline default**. Each rule also says which scenario
+   declaration could relax it.
+2. A scenario declares the network and service configuration it needs, such
+   as RRAS state, extra interfaces, permitted routes and next-hops, and any
+   off-lab reachability. Preflight then checks the lab against that
+   declaration instead of a single fixed rule set.
+3. Each relaxation states what isolation claim still holds, what evidence is
+   recorded, and what operator approval it needs. Host-configuration limits
+   (only VMs and Hyper-V) stay unless an operator decision changes them.
+
+Tooling changes (for example scenario-specific isolation rule sets) follow
+from this document update and need their own plan and review.
 
 ## Real-user acceptance
 

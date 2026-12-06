@@ -189,6 +189,72 @@ Describe 'Guest script: adapters (mocked)' {
     }
 }
 
+Describe 'Guest script: interface learning settings, G5-Cfg (mocked)' {
+    BeforeAll {
+        $script:LearnAll = @('RouterDiscovery', 'Dhcp', 'ManagedAddressConfiguration', 'OtherStatefulConfiguration')
+    }
+    BeforeEach {
+        $script:Nic = [pscustomobject]@{ Name = 'NIC-AB'; ifIndex = 7; MacAddress = '00-15-5D-CE-01-01' }
+        $script:If = @{
+            IPv4 = @{ RouterDiscovery = 'Enabled' }
+            IPv6 = @{ RouterDiscovery = 'Enabled'; Dhcp = 'Enabled'; ManagedAddressConfiguration = 'Enabled'; OtherStatefulConfiguration = 'Enabled' }
+        }
+        Mock Get-NetAdapter { $script:Nic }
+        Mock Get-NetIPInterface { [pscustomobject]$script:If[[string]$AddressFamily] }
+        Mock Set-NetIPInterface {
+            $state = $script:If[[string]$AddressFamily]
+            $given = @{ RouterDiscovery = $RouterDiscovery; Dhcp = $Dhcp; ManagedAddressConfiguration = $ManagedAddressConfiguration; OtherStatefulConfiguration = $OtherStatefulConfiguration }
+            foreach ($p in $script:LearnAll) { if ($null -ne $given[$p]) { $state[$p] = [string]$given[$p] } }
+        }
+    }
+
+    It 'plans learning settings for every adapter, IPv6 only where IPv6 is bound' {
+        $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top3 -VmName 'ctsRel-A'
+        @($c.interfaceLearning | ForEach-Object { "$($_.name)/$($_.mac)/$($_.ipv6)" }) |
+            Should -Be @($c.adapters | ForEach-Object { "$($_.name)/$($_.mac)/$([bool]$_.ipv6Enabled)" })
+        @($c.interfaceLearning | Where-Object { -not $_.ipv6 } | ForEach-Object name) | Should -Be @('NIC-Mgmt')
+    }
+
+    It 'disables IPv4 router discovery and every IPv6 learning setting on a test NIC, then is Compliant' {
+        $cfg = @{ interfaceLearning = @(@{ name = 'NIC-AB'; mac = '00-15-5D-CE-01-01'; ipv6 = $true }) }
+        $r = Get-Item1 (Invoke-Script $cfg $false) 'Adapter:NIC-AB:Learning'
+        $r.status | Should -Be 'Changed'
+        Should -Invoke Set-NetIPInterface -Times 1 -Exactly -ParameterFilter { $InterfaceIndex -eq 7 -and $AddressFamily -eq 'IPv4' -and $RouterDiscovery -eq 'Disabled' }
+        Should -Invoke Set-NetIPInterface -Times 1 -Exactly -ParameterFilter {
+            $InterfaceIndex -eq 7 -and $AddressFamily -eq 'IPv6' -and $RouterDiscovery -eq 'Disabled' -and $Dhcp -eq 'Disabled' -and
+            $ManagedAddressConfiguration -eq 'Disabled' -and $OtherStatefulConfiguration -eq 'Disabled'
+        }
+        (Get-Item1 (Invoke-Script $cfg $false) 'Adapter:NIC-AB:Learning').status | Should -Be 'Compliant'
+    }
+
+    It 'touches only IPv4 on the management NIC, where IPv6 is unbound' {
+        $cfg = @{ interfaceLearning = @(@{ name = 'NIC-Mgmt'; mac = '00-15-5D-CE-01-01'; ipv6 = $false }) }
+        (Get-Item1 (Invoke-Script $cfg $false) 'Adapter:NIC-Mgmt:Learning').status | Should -Be 'Changed'
+        Should -Invoke Get-NetIPInterface -Times 0 -ParameterFilter { $AddressFamily -eq 'IPv6' }
+        Should -Invoke Set-NetIPInterface -Times 0 -ParameterFilter { $AddressFamily -eq 'IPv6' }
+        $script:If.IPv4.RouterDiscovery | Should -Be 'Disabled'
+    }
+
+    It 'reports each single enabled IPv6 learning setting as drift and changes nothing in a dry run' -ForEach @(
+        @{ Setting = 'RouterDiscovery' }, @{ Setting = 'Dhcp' }, @{ Setting = 'ManagedAddressConfiguration' }, @{ Setting = 'OtherStatefulConfiguration' }
+    ) {
+        $script:If.IPv4.RouterDiscovery = 'Disabled'
+        foreach ($p in $script:LearnAll) { $script:If.IPv6[$p] = 'Disabled' }
+        $cfg = @{ interfaceLearning = @(@{ name = 'NIC-AB'; mac = '00-15-5D-CE-01-01'; ipv6 = $true }) }
+        (Get-Item1 (Invoke-Script $cfg $true) 'Adapter:NIC-AB:Learning').status | Should -Be 'Compliant'
+        $script:If.IPv6[$Setting] = 'Enabled'
+        (Get-Item1 (Invoke-Script $cfg $true) 'Adapter:NIC-AB:Learning').status | Should -Be 'WouldChange'
+        Should -Invoke Set-NetIPInterface -Times 0
+    }
+
+    It 'fails the item when the MAC does not match exactly one adapter' {
+        Mock Get-NetAdapter { @() }
+        $r = Get-Item1 (Invoke-Script @{ interfaceLearning = @(@{ name = 'NIC-AB'; mac = '00-15-5D-CE-01-01'; ipv6 = $true }) } $false) 'Adapter:NIC-AB:Learning'
+        $r.status | Should -Be 'Failed'
+        Should -Invoke Set-NetIPInterface -Times 0
+    }
+}
+
 Describe 'Guest script: firewall rules (mocked)' {
     BeforeAll {
         $script:Rule = [pscustomobject]@{ name = 'ctsRel-ctsTraffic-TCP'; displayName = 'ctsTraffic TCP'; group = 'ctsTraffic Reliability'; direction = 'Inbound'; action = 'Allow'; profile = 'Any'
@@ -362,6 +428,422 @@ Describe 'Guest script: Defender (mocked)' {
         Mock Get-MpComputerStatus { [pscustomobject]@{ RealTimeProtectionEnabled = $script:Rtp; IsTamperProtected = $false } }
         Mock Set-MpPreference { $script:Rtp = $false }
         (Get-Item1 (Invoke-Script @{ defender = @{ realTimeProtection = $false } } $false) 'DefenderRealTimeProtection').status | Should -Be 'Changed'
+    }
+}
+
+Describe 'Guest script: TimeSync, Hyper-V time provider only (HKCU test key, mocked services and w32tm)' {
+    BeforeAll {
+        $script:TsHive = [Microsoft.Win32.Registry]::CurrentUser
+        # A function, not a Mock: Windows PowerShell 5.1 Pester cannot mock sc.exe because of the constant 'sc' alias.
+        function sc.exe { $global:LASTEXITCODE = 0; '[SC] QueryServiceConfig2 SUCCESS' }
+        # DWORD by default; [string] values are written as REG_SZ.
+        function Set-TsValues([string]$Sub, [hashtable]$Values) {
+            $k = $script:TsHive.CreateSubKey("$script:TsRel\$Sub")
+            foreach ($n in $Values.Keys) {
+                if ($null -eq $Values[$n]) { $k.DeleteValue($n, $false); continue }
+                $kind = if ($Values[$n] -is [string]) { 'String' } else { 'DWord' }
+                $k.SetValue($n, $Values[$n], [Microsoft.Win32.RegistryValueKind]$kind)
+            }
+            $k.Close()
+        }
+        function Get-TsValue([string]$Sub, [string]$Name) {
+            $k = $script:TsHive.OpenSubKey("$script:TsRel\$Sub")
+            if (-not $k) { return $null }
+            try { $k.GetValue($Name) } finally { $k.Close() }
+        }
+        function Get-TsMarker([string]$Sub = 'Activation') {
+            InModuleScope CtsReliability -Parameters @{ P = "HKCU:\$script:TsRel\$Sub" } { param($P) (Get-CtsTimeSyncActivationState $P).state }
+        }
+        # Every key and value under the test root, so "no writes" covers anything the item could touch.
+        function Get-TsSnapshot {
+            $lines = [System.Collections.Generic.List[string]]::new()
+            $walk = {
+                param($Path)
+                $k = $script:TsHive.OpenSubKey($Path)
+                if (-not $k) { return }
+                try {
+                    $lines.Add("[$Path]")
+                    foreach ($n in ($k.GetValueNames() | Sort-Object)) { $lines.Add("$n=$($k.GetValueKind($n)):$($k.GetValue($n))") }
+                    foreach ($s in ($k.GetSubKeyNames() | Sort-Object)) { & $walk "$Path\$s" }
+                } finally { $k.Close() }
+            }
+            & $walk $script:TsRel
+            $lines -join "`n"
+        }
+        function Get-TsConfig([string]$Activation = 'Activation') {
+            @{ timeSync = @{
+                w32TimeRegistryPath = "HKCU:\$script:TsRel\W32Time"; policyRegistryPath = "HKCU:\$script:TsRel\Policy"
+                activationRegistryPath = "HKCU:\$script:TsRel\$Activation"; allowedInputProvider = 'VMICTimeProvider'
+                utilizeSslTimeData = 0; windowsTimeStartMode = 'Automatic'; windowsTimeState = 'Running'
+            } }
+        }
+        function Invoke-TimeSync([bool]$DryRun, [string]$Activation = 'Activation') {
+            Get-Item1 (Invoke-Script (Get-TsConfig $Activation) $DryRun) 'TimeSync'
+        }
+        function Set-TsCompliant {
+            Set-TsValues 'W32Time' @{ Start = 2 }
+            Set-TsValues 'W32Time\TimeProviders\NtpClient' @{ Enabled = 0 }
+            Set-TsValues 'W32Time\Config' @{ UtilizeSslTimeData = 0 }
+            $script:Ts.Status = 'Running'
+        }
+        function Assert-TsNoChange([string]$Snapshot) {
+            Get-TsSnapshot | Should -Be $Snapshot
+            Should -Invoke New-ItemProperty -Times 0
+            Should -Invoke Set-Service -Times 0
+            Should -Invoke Start-Service -Times 0
+            Should -Invoke Restart-Service -Times 0
+            @($script:Ts.Log | Where-Object { $_ -like 'w32tm*' -and $_ -notlike 'w32tm /query*' }).Count | Should -Be 0
+        }
+    }
+    BeforeEach {
+        $script:TsRel = "Software\ctsReliabilityPester-$([guid]::NewGuid().ToString('n'))"
+        # Drifted guest: NtpClient on, Secure Time Seeding on, W32Time manual (trigger start) and stopped.
+        Set-TsValues 'W32Time' @{ Start = 3 }
+        Set-TsValues 'W32Time\TimeProviders\NtpClient' @{ Enabled = 1; InputProvider = 1 }
+        Set-TsValues 'W32Time\TimeProviders\VMICTimeProvider' @{ Enabled = 1; InputProvider = 1 }
+        Set-TsValues 'W32Time\Config' @{ UtilizeSslTimeData = 1 }
+        Set-TsValues 'W32Time\Parameters' @{ Type = 'NTP'; NtpServer = 'time.windows.com,0x9' }
+        $script:Ts = @{ Status = 'Stopped'; RuntimeFault = $null; Log = [System.Collections.Generic.List[string]]::new(); MarkerAtFirstChange = $null }
+        # Records whether the marker existed (with its volatile subkey and Pending value) at the first change of any kind.
+        $script:TsNoteChange = {
+            param([string]$Entry)
+            if ($null -eq $script:Ts.MarkerAtFirstChange) {
+                $script:Ts.MarkerAtFirstChange = [bool]($script:TsHive.OpenSubKey("$script:TsRel\Activation\CurrentBoot")) -and
+                    (Get-TsValue 'Activation' 'Pending') -eq 1
+            }
+            $script:Ts.Log.Add($Entry)
+        }
+        Mock Get-Service {
+            if ($Name -eq 'W32Time') { [pscustomobject]@{ Status = $script:Ts.Status; StartType = 'Automatic' } }
+            else { [pscustomobject]@{ Status = 'Running'; StartType = 'Manual' } }
+        }
+        Mock Set-Service { & $script:TsNoteChange "Set-Service:$StartupType"; if ([string]$StartupType -eq 'Automatic') { Set-TsValues 'W32Time' @{ Start = 2 } } }
+        Mock Start-Service { & $script:TsNoteChange 'Start-Service'; $script:Ts.Status = 'Running' }
+        Mock Restart-Service { & $script:TsNoteChange 'Restart-Service'; $script:Ts.Status = 'Running' }
+        # Performs the write itself (outside the provider) so the log keeps the order of every registry write.
+        Mock New-ItemProperty {
+            & $script:TsNoteChange "Write:$(Split-Path $LiteralPath -Leaf)\$Name"
+            $sub = $LiteralPath -replace '^HKCU:\\', ''
+            $k = $script:TsHive.CreateSubKey($sub)
+            $k.SetValue($Name, $Value, [Microsoft.Win32.RegistryValueKind]([string]$PropertyType)); $k.Close()
+        }
+        Mock Get-CimInstance { [pscustomobject]@{ LastBootUpTime = [datetime]::new(2026, 12, 6, 0, 0, 0, [DateTimeKind]::Utc) } }
+        # Reports what the running service would load from the test registry, unless a fault is injected.
+        Mock w32tm.exe {
+            $script:Ts.Log.Add("w32tm $($args -join ' ')")
+            if ($args -contains '/source') { $global:LASTEXITCODE = 0; return 'VM IC Time Synchronization Provider' }
+            $fault = $script:Ts.RuntimeFault
+            if ($fault -eq 'exit') { $global:LASTEXITCODE = 5; return 'The following error occurred: Access is denied. (0x80070005)' }
+            $global:LASTEXITCODE = 0
+            if ($fault -eq 'garbage') { return @('Konfiguration', 'unerwartete Ausgabe') }
+            $ntp = if ($fault -eq 'ntpOn') { 1 } else { Get-TsValue 'W32Time\TimeProviders\NtpClient' 'Enabled' }
+            @('[Configuration]', '', "UtilizeSslTimeData: $(Get-TsValue 'W32Time\Config' 'UtilizeSslTimeData') (Local)", '',
+                '[TimeProviders]', '', 'NtpClient (Local)', "Enabled: $ntp (Local)", 'InputProvider: 1 (Local)', '',
+                'VMICTimeProvider (Local)', "Enabled: $(Get-TsValue 'W32Time\TimeProviders\VMICTimeProvider' 'Enabled') (Local)", 'InputProvider: 1 (Local)')
+        }
+    }
+    AfterEach {
+        $script:TsHive.DeleteSubKeyTree($script:TsRel, $false)
+    }
+
+    It 'plans the Hyper-V-only time source with an HKLM marker path, and the plan round-trips through JSON' {
+        $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A'
+        $j = $c | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+        $j.timeSync.allowedInputProvider | Should -Be 'VMICTimeProvider'
+        $j.timeSync.utilizeSslTimeData | Should -Be 0
+        $j.timeSync.windowsTimeStartMode | Should -Be 'Automatic'
+        $j.timeSync.windowsTimeState | Should -Be 'Running'
+        $j.timeSync.w32TimeRegistryPath | Should -Be 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time'
+        $j.timeSync.policyRegistryPath | Should -Be 'HKLM:\SOFTWARE\Policies\Microsoft\W32Time'
+        $j.timeSync.activationRegistryPath | Should -Be 'HKLM:\SOFTWARE\ctsReliability\TimeSyncActivation'
+    }
+
+    It 'writes the marker, then the settings, then sets W32Time Automatic and starts it; a rerun is Compliant with the marker present' {
+        $dry = Invoke-TimeSync $true
+        $dry.status | Should -Be 'WouldChange'
+        Get-TsMarker | Should -Be 'None' -Because 'a dry run never creates the marker'
+
+        $r = Invoke-TimeSync $false
+        $r.status | Should -Be 'Changed' -Because "error: $($r.error)"
+        $r.rebootRequired | Should -BeTrue
+        $script:Ts.MarkerAtFirstChange | Should -BeTrue
+        $changes = @($script:Ts.Log | Where-Object { $_ -notlike 'w32tm*' })
+        $changes | Should -Be @('Write:NtpClient\Enabled', 'Write:VMICTimeProvider\Enabled', 'Write:VMICTimeProvider\InputProvider',
+            'Write:Config\UtilizeSslTimeData', 'Set-Service:Automatic', 'Start-Service')
+        Get-TsValue 'W32Time\TimeProviders\NtpClient' 'Enabled' | Should -Be 0
+        Get-TsValue 'W32Time\Config' 'UtilizeSslTimeData' | Should -Be 0
+        Get-TsValue 'W32Time\TimeProviders\VMICTimeProvider' 'Enabled' | Should -Be 1
+        Get-TsValue 'W32Time\Parameters' 'Type' | Should -Be 'NTP'
+        Get-TsValue 'W32Time\Parameters' 'NtpServer' | Should -Be 'time.windows.com,0x9'
+        $r.after.startMode | Should -Be 'Auto'
+        $r.after.status | Should -Be 'Running'
+        $r.after.runtime.passed | Should -BeTrue
+        $r.after.triggers | Should -Be '[SC] QueryServiceConfig2 SUCCESS' -Because 'sc.exe is stubbed, never run on this host'
+        foreach ($n in 'Pending', 'WrittenUtc', 'Reason', 'LastBootUpTime') { Get-TsValue 'Activation' $n | Should -Not -BeNullOrEmpty }
+        # Volatile: Windows refuses a stable subkey under a volatile key, which is observable without a logoff.
+        $boot = $script:TsHive.OpenSubKey("$script:TsRel\Activation\CurrentBoot", $true)
+        try { { $boot.CreateSubKey('stable-probe') } | Should -Throw } finally { $boot.Close() }
+        Get-TsMarker | Should -Be 'PendingSameBoot'
+
+        $snapshot = Get-TsSnapshot
+        $script:Ts.Log.Clear()
+        $again = Invoke-TimeSync $false
+        $again.status | Should -Be 'Compliant'
+        $again.before.timeSource.activation | Should -Be 'PendingSameBoot'
+        Get-TsSnapshot | Should -Be $snapshot
+        Should -Invoke New-ItemProperty -Times 4 -Exactly -Because 'only the first apply writes'
+
+        # A reboot (or a restore of a pending checkpoint) drops only the volatile subkey: the marker survives and still gates the clock.
+        $script:TsHive.DeleteSubKeyTree("$script:TsRel\Activation\CurrentBoot")
+        $rebooted = Invoke-TimeSync $false
+        $rebooted.status | Should -Be 'Compliant'
+        $rebooted.before.timeSource.activation | Should -Be 'PendingRebooted'
+        InModuleScope CtsReliability -Parameters @{ S = $rebooted.before } {
+            param($S)
+            { Assert-CtsClockGuestTimeSource -State $S -VmName 'ctsRel-A' -RequireRuntime -Runtime $S.runtime } |
+                Should -Throw "*activation is pending or unreadable ('PendingRebooted')*"
+        }
+    }
+
+    It 'restarts a running W32Time after the writes so the new providers load' {
+        $script:Ts.Status = 'Running'
+        (Invoke-TimeSync $false).status | Should -Be 'Changed'
+        @($script:Ts.Log | Where-Object { $_ -notlike 'w32tm*' })[-1] | Should -Be 'Restart-Service'
+        Should -Invoke Start-Service -Times 0
+    }
+
+    It 'treats Start=2 with DelayedAutostart=1 as Automatic and Compliant' {
+        Set-TsCompliant
+        Set-TsValues 'W32Time' @{ DelayedAutostart = 1 }
+        $r = Invoke-TimeSync $false
+        $r.status | Should -Be 'Compliant'
+        $r.before.startMode | Should -Be 'Auto'
+        $r.before.delayedAutostart | Should -Be '1'
+    }
+
+    It 'reports trigger-start Start=3 as WouldChange in a dry run' {
+        Set-TsCompliant
+        Set-TsValues 'W32Time' @{ Start = 3 }
+        $snapshot = Get-TsSnapshot
+        $r = Invoke-TimeSync $true
+        $r.status | Should -Be 'WouldChange'
+        $r.before.startMode | Should -Be 'Manual'
+        Assert-TsNoChange $snapshot
+    }
+
+    It 'blocks <Case> in dry run and apply before any write, marker or service change' -ForEach @(
+        @{ Case = 'a policy enabling NtpClient'; Expected = "*'NtpClient' is enabled as an input provider (NtpServer time.windows.com,0x9, policyparams.example, policyclient.example)*"
+            Policy = @{ 'Policy\TimeProviders\NtpClient' = @{ Enabled = 1; InputProvider = 1; NtpServer = 'policyclient.example' }; 'Policy\Parameters' = @{ Type = 'NTP'; NtpServer = 'policyparams.example' } } }
+        @{ Case = 'policy Secure Time Seeding'; Expected = "*Secure Time Seeding is not disabled (policy UtilizeSslTimeData '1')*"
+            Policy = @{ 'Policy\Config' = @{ UtilizeSslTimeData = 1 } } }
+        @{ Case = 'a policy disabling VMICTimeProvider'; Expected = '*VMICTimeProvider is not an enabled input provider*'
+            Policy = @{ 'Policy\TimeProviders\VMICTimeProvider' = @{ Enabled = 0 } } }
+        @{ Case = 'an enabled third-party provider'; Expected = "*'VendorProvider' is enabled as an input provider*"
+            Policy = @{ 'W32Time\TimeProviders\VendorProvider' = @{ Enabled = 1; InputProvider = 1 } } }
+        @{ Case = 'a third-party provider only under policy'; Expected = "*'VendorProvider' is enabled as an input provider*"
+            Policy = @{ 'Policy\TimeProviders\VendorProvider' = @{ Enabled = 1; InputProvider = 1 } } }
+        @{ Case = 'a string policy Enabled'; Expected = "*time provider 'NtpClient' has a missing or malformed*"
+            Policy = @{ 'Policy\TimeProviders\NtpClient' = @{ Enabled = '0'; InputProvider = 1 } } }
+        @{ Case = 'a third-party Enabled=2'; Expected = "*time provider 'VendorProvider' has a missing or malformed*"
+            Policy = @{ 'W32Time\TimeProviders\VendorProvider' = @{ Enabled = 2; InputProvider = 1 } } }
+        @{ Case = 'a third-party provider without InputProvider'; Expected = "*time provider 'VendorProvider' has a missing or malformed*"
+            Policy = @{ 'W32Time\TimeProviders\VendorProvider' = @{ Enabled = 1 } } }
+        @{ Case = 'a malformed policy Secure Time Seeding'; Expected = "*Secure Time Seeding is not disabled (policy UtilizeSslTimeData 'Malformed:String')*"
+            Policy = @{ 'Policy\Config' = @{ UtilizeSslTimeData = '0' } } }
+    ) {
+        foreach ($sub in $Policy.Keys) { Set-TsValues $sub $Policy[$sub] }
+        $script:Ts.Status = 'Running'
+        $snapshot = Get-TsSnapshot
+        foreach ($dry in $true, $false) {
+            $r = Invoke-TimeSync $dry
+            $r.status | Should -Be 'Blocked' -Because "dry run $dry"
+            $r.error | Should -BeLike "Provisioning cannot make the guest use only the Hyper-V time provider:$Expected"
+        }
+        Assert-TsNoChange $snapshot
+        Get-TsMarker | Should -Be 'None'
+        if ($Case -eq 'a policy enabling NtpClient') {
+            $r.before.timeSource.ntp.policyNtpClientNtpServer | Should -Be 'policyclient.example'
+            $r.before.timeSource.ntp.policyParametersType | Should -Be 'NTP'
+            $r.before.timeSource.ntp.policyParametersNtpServer | Should -Be 'policyparams.example'
+        }
+    }
+
+    It 'fails closed with no writes when reading <Case> throws <Exception>' -ForEach @(
+        @{ Case = 'the policy TimeProviders key'; Leaf = 'Policy\TimeProviders'; Exception = 'UnauthorizedAccessException' }
+        @{ Case = 'the policy Config key'; Leaf = 'Policy\Config'; Exception = 'SecurityException' }
+        @{ Case = 'the local TimeProviders key'; Leaf = 'W32Time\TimeProviders'; Exception = 'UnauthorizedAccessException' }
+        @{ Case = 'the activation marker'; Leaf = 'Activation'; Exception = 'UnauthorizedAccessException' }
+    ) {
+        Set-TsValues 'Policy\Config' @{ UtilizeSslTimeData = 0 }
+        Set-TsValues 'Activation' @{ Pending = 1 }
+        $script:TsDenied = "HKCU:\$script:TsRel\$Leaf"
+        $script:TsException = $Exception
+        Mock Get-Item { & $ExecutionContext.InvokeCommand.GetCmdlet('Microsoft.PowerShell.Management\Get-Item') -LiteralPath $LiteralPath -ErrorAction Stop }
+        Mock Get-Item -ParameterFilter { $LiteralPath -eq $script:TsDenied } {
+            if ($script:TsException -eq 'SecurityException') { throw [System.Security.SecurityException]::new('Requested registry access is not allowed.') }
+            throw [System.UnauthorizedAccessException]::new('Access is denied.')
+        }
+        $script:Ts.Status = 'Running'
+        $snapshot = Get-TsSnapshot
+        foreach ($dry in $true, $false) {
+            $r = Invoke-TimeSync $dry
+            $r.status | Should -Be 'Blocked' -Because "dry run $dry; error: $($r.error)"
+            $r.error | Should -BeLike "The Windows Time configuration could not be read: Cannot read '$script:TsDenied'*"
+            $r.before.timeSource.readError | Should -Not -BeNullOrEmpty
+        }
+        Assert-TsNoChange $snapshot
+    }
+
+    It 'repairs a <Case> local Secure Time Seeding value when no policy sets it' -ForEach @(
+        @{ Case = 'missing'; Value = $null }
+        @{ Case = 'string'; Value = '0' }
+    ) {
+        Set-TsCompliant
+        Set-TsValues 'W32Time\Config' @{ UtilizeSslTimeData = $Value }
+        (Invoke-TimeSync $true).status | Should -Be 'WouldChange'
+        $r = Invoke-TimeSync $false
+        $r.status | Should -Be 'Changed' -Because "error: $($r.error)"
+        Get-TsValue 'W32Time\Config' 'UtilizeSslTimeData' | Should -Be 0
+        $script:TsHive.OpenSubKey("$script:TsRel\W32Time\Config").GetValueKind('UtilizeSslTimeData') | Should -Be 'DWord'
+    }
+
+    It 'repairs a string local NtpClient Enabled to DWORD 0' {
+        Set-TsCompliant
+        Set-TsValues 'W32Time\TimeProviders\NtpClient' @{ Enabled = '1' }
+        (Invoke-TimeSync $true).status | Should -Be 'WouldChange'
+        (Invoke-TimeSync $false).status | Should -Be 'Changed'
+        $script:TsHive.OpenSubKey("$script:TsRel\W32Time\TimeProviders\NtpClient").GetValueKind('Enabled') | Should -Be 'DWord'
+    }
+
+    It 'ends Failed, never Changed, when <Case>' -ForEach @(
+        @{ Case = 'Restart-Service throws'; Fault = 'restart'; Expected = '*simulated restart failure*' }
+        @{ Case = 'Start-Service throws'; Fault = 'start'; Expected = '*simulated start failure*' }
+        @{ Case = 'w32tm exits non-zero'; Fault = 'exit'; Expected = 'State still differs after apply.' }
+        @{ Case = 'the running service still reports NtpClient enabled'; Fault = 'ntpOn'; Expected = 'State still differs after apply.' }
+        @{ Case = 'w32tm output does not parse'; Fault = 'garbage'; Expected = 'State still differs after apply.' }
+    ) {
+        if ($Fault -eq 'restart') { $script:Ts.Status = 'Running'; Mock Restart-Service { throw 'simulated restart failure' } }
+        if ($Fault -eq 'start') { Mock Start-Service { throw 'simulated start failure' } }
+        if ($Fault -in 'exit', 'ntpOn', 'garbage') { $script:Ts.RuntimeFault = $Fault }
+        $r = Invoke-TimeSync $false
+        $r.status | Should -Be 'Failed'
+        $r.error | Should -BeLike $Expected
+        if ($Fault -in 'exit', 'ntpOn', 'garbage') { $r.after.runtime.passed | Should -BeFalse }
+        Get-TsMarker | Should -Be 'PendingSameBoot' -Because 'the marker written before the change stays until a verified clear'
+    }
+
+    It 'reports Failed with no time-source writes when the marker cannot be created' {
+        # Deny CreateSubKey on the marker's parent; reading the absent marker still works.
+        $locked = $script:TsHive.CreateSubKey("$script:TsRel\Locked")
+        $acl = $locked.GetAccessControl()
+        $deny = [System.Security.AccessControl.RegistryAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User,
+            [System.Security.AccessControl.RegistryRights]::CreateSubKey, [System.Security.AccessControl.AccessControlType]::Deny)
+        $acl.AddAccessRule($deny); $locked.SetAccessControl($acl)
+        try {
+            $snapshot = Get-TsSnapshot
+            $r = Invoke-TimeSync $false 'Locked\Activation'
+            $r.status | Should -Be 'Failed'
+            $r.before.timeSource.activation | Should -Be 'None'
+            Assert-TsNoChange $snapshot
+        }
+        finally { $null = $acl.RemoveAccessRule($deny); $locked.SetAccessControl($acl); $locked.Close() }
+    }
+
+    It 'ignores the marker in Test: Compliant whether it is <Marker>' -ForEach @(
+        @{ Marker = 'None' }, @{ Marker = 'PendingSameBoot' }, @{ Marker = 'PendingRebooted' }, @{ Marker = 'Partial' }
+    ) {
+        Set-TsCompliant
+        switch ($Marker) {
+            'PendingSameBoot' { Set-TsValues 'Activation' @{ Pending = 1 }; $script:TsHive.CreateSubKey("$script:TsRel\Activation\CurrentBoot").Close() }
+            'PendingRebooted' { Set-TsValues 'Activation' @{ Pending = 1 } }
+            'Partial' { $script:TsHive.CreateSubKey("$script:TsRel\Activation").Close() }
+        }
+        $snapshot = Get-TsSnapshot
+        foreach ($dry in $true, $false) {
+            $r = Invoke-TimeSync $dry
+            $r.status | Should -Be 'Compliant'
+            # A marker key without values still reads as pending, never None.
+            $r.before.timeSource.activation | Should -Be $(if ($Marker -eq 'Partial') { 'PendingRebooted' } else { $Marker })
+        }
+        Assert-TsNoChange $snapshot
+    }
+}
+
+Describe 'Clear-CtsGuestTimeSyncActivation (HKCU marker)' {
+    BeforeEach {
+        $script:ClrRel = "Software\ctsReliabilityPester-$([guid]::NewGuid().ToString('n'))"
+        $script:ClrPath = "HKCU:\$script:ClrRel\Activation"
+        $script:ClrSet = {
+            param([string]$State)
+            $hive = [Microsoft.Win32.Registry]::CurrentUser
+            if ($State -eq 'None') { return }
+            $k = $hive.CreateSubKey("$script:ClrRel\Activation"); $k.SetValue('Pending', 1, 'DWord'); $k.Close()
+            if ($State -eq 'PendingSameBoot') { $hive.CreateSubKey("$script:ClrRel\Activation\CurrentBoot").Close() }
+        }
+        $script:ClrVerify = {
+            param([string]$TimeSync = 'Compliant', [string]$Defender = 'Compliant')
+            [pscustomobject]@{ items = @(
+                if ($TimeSync) { [pscustomobject]@{ item = 'TimeSync'; status = $TimeSync } }
+                [pscustomobject]@{ item = 'DefenderRealTimeProtection'; status = $Defender }
+            ) }
+        }
+        $script:ClrClear = {
+            param($Verify)
+            InModuleScope CtsReliability -Parameters @{ V = $Verify; P = $script:ClrPath } { param($V, $P) Clear-CtsGuestTimeSyncActivation -VerifyResult $V -ActivationRegistryPath $P }
+        }
+        $script:ClrState = { InModuleScope CtsReliability -Parameters @{ P = $script:ClrPath } { param($P) (Get-CtsTimeSyncActivationState $P).state } }
+    }
+    AfterEach { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($script:ClrRel, $false) }
+
+    It 'deletes a PendingRebooted marker after a Compliant verify (Defender <Defender>) and records before and after' -ForEach @(
+        @{ Defender = 'Compliant' }, @{ Defender = 'Blocked' }
+    ) {
+        & $script:ClrSet 'PendingRebooted'
+        $r = & $script:ClrClear (& $script:ClrVerify -Defender $Defender)
+        $r.cleared | Should -BeTrue
+        $r.before.state | Should -Be 'PendingRebooted'
+        $r.after.state | Should -Be 'None'
+        & $script:ClrState | Should -Be 'None'
+    }
+
+    It 'is a no-op when there is no marker' {
+        $r = & $script:ClrClear (& $script:ClrVerify)
+        $r.cleared | Should -BeFalse
+        $r.before.state | Should -Be 'None'
+        Test-Path -LiteralPath $script:ClrPath | Should -BeFalse
+    }
+
+    It 'throws and keeps a marker from the current boot' {
+        & $script:ClrSet 'PendingSameBoot'
+        { & $script:ClrClear (& $script:ClrVerify) } | Should -Throw '*is from the current boot*'
+        & $script:ClrState | Should -Be 'PendingSameBoot'
+    }
+
+    It 'throws and keeps the marker when verify TimeSync is <Status>' -ForEach @(
+        @{ Status = 'Failed' }, @{ Status = 'Blocked' }, @{ Status = 'WouldChange' }, @{ Status = '' }
+    ) {
+        & $script:ClrSet 'PendingRebooted'
+        { & $script:ClrClear (& $script:ClrVerify -TimeSync $Status -Defender 'Blocked') } | Should -Throw '*TimeSync must be Compliant*'
+        & $script:ClrState | Should -Be 'PendingRebooted'
+    }
+
+    It 'throws when the marker is unreadable or its delete fails' -ForEach @(
+        @{ Fault = 'read'; Expected = '*cannot be read*' }, @{ Fault = 'delete'; Expected = '*simulated delete failure*' }
+    ) {
+        & $script:ClrSet 'PendingRebooted'
+        InModuleScope CtsReliability -Parameters @{ Fault = $Fault; P = $script:ClrPath } {
+            param($Fault, $P)
+            if ($Fault -eq 'read') {
+                Mock Get-Item { & $ExecutionContext.InvokeCommand.GetCmdlet('Microsoft.PowerShell.Management\Get-Item') -LiteralPath $LiteralPath -ErrorAction Stop }
+                Mock Get-Item -ParameterFilter { $LiteralPath -eq $P } { throw [System.UnauthorizedAccessException]::new('Access is denied.') }
+            }
+            else { Mock Remove-Item { throw 'simulated delete failure' } }
+        }
+        { & $script:ClrClear (& $script:ClrVerify) } | Should -Throw $Expected
+        # Checked outside the provider because Get-Item is mocked for the read fault.
+        $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$script:ClrRel\Activation")
+        $k | Should -Not -BeNullOrEmpty
+        $k.Close()
     }
 }
 

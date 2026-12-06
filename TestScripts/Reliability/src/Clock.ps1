@@ -6,62 +6,361 @@ $script:CtsClockPreTrafficMaxSampleSpanMilliseconds = 510
 $script:CtsClockMaxWallMonotonicDiscrepancyMilliseconds = 32
 $script:CtsClockPreTrafficMaxDecisionAgeMilliseconds = 5000
 $script:CtsClockMaxDriftRatePpm = 500
-$script:CtsClockPreTrafficFreshnessBasis = 'Sample age and send-span bounds are 10x the highest 51 ms RTT observed in 12 read-only samples and apply at the end of a back-to-back sample burst over guest sessions opened and warmed beforehand; age and span start at host send. At the readiness decision and again after the Ready evidence write, each guest must satisfy abs(offset) + uncertainty + 500 ppm x decision age <= tolerance; this drift budget is the safety bound between sample and decision. The 5000 ms decision-age limit is a provisional operational stall limit, not a safety bound. Observed host UTC progression is checked against monotonic time through the final decision. A guest clock step between sample and decision is not detected; this is accepted only for lab guests whose Windows Time uses no external source and that Hyper-V time synchronization does not step. This does not establish external time accuracy or prevent later clock steps.'
+$script:CtsClockObservationSampleCount = 3
+$script:CtsTimeSyncActivationRegistryPath = 'HKLM:\SOFTWARE\ctsReliability\TimeSyncActivation'
+$script:CtsClockPreTrafficFreshnessBasis = 'Sample age and send-span bounds are 10x the highest 51 ms RTT observed in 12 read-only samples (to be replaced by the L0b/L1 lab measurements once recorded) and apply at the end of a back-to-back sample burst over guest sessions opened and warmed beforehand; age and span start at host send. Guest timestamps are the first and last statements of the guest command, so guest-side reads are inside the subtracted guest interval. Each guest sample is the minimum-delay candidate of ' + $script:CtsClockObservationSampleCount + ' back-to-back read-only invocations, so a burst costs that many invocations per guest; a guest count whose burst exceeds the span or age bound blocks readiness. At the readiness decision and again after the Ready evidence write, each guest must satisfy abs(offset) + uncertainty + 500 ppm x decision age <= tolerance; this drift budget is the safety bound between sample and decision. The 5000 ms decision-age limit is a provisional operational stall limit, not a safety bound. Observed host UTC progression is checked against monotonic time through the final decision. A guest clock step between sample and decision is not detected; this is accepted only for lab guests whose Windows Time uses only the Hyper-V time provider (no NTP client or other input provider, Secure Time Seeding off; checked on every sample) and that Hyper-V time synchronization does not step. This does not establish external time accuracy or prevent later clock steps.'
 
-$script:CtsClockGuestScript = {
-    param(
-        [string]$ExpectedComputerName,
-        [string]$ExpectedMachineGuid,
-        [string]$ExpectedTimeZoneId,
-        [string]$ExpectedWindowsTimeState,
-        [string]$ExpectedWindowsTimeStartMode,
-        [bool]$SetClock,
-        [long]$TargetUtcTicks
-    )
-    $ErrorActionPreference = 'Stop'
+# Shared guest-side time-source reader. It is embedded in the clock guest command and the guest configuration
+# script, and dot-sourced here so the host evaluates guest evidence with the same rules. A key counts as absent
+# only on ItemNotFoundException; any other read failure is a readError. Local and policy values are recorded
+# separately and each present decisive value must be compliant on its own (no precedence is assumed).
+$script:CtsTimeSourceReaderScript = @'
+function Get-CtsTsProp($Object, [string]$Name) {
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+        return $null
+    }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($property) { return $property.Value }
+    return $null
+}
 
-    function Get-ClockGuestState {
-        $service = Get-CimInstance Win32_Service -Filter "Name='W32Time'"
-        if (-not $service) { throw 'The Windows Time service state is unavailable.' }
-        $utc = [DateTimeOffset]::UtcNow
-        $monotonicTimestamp = [Diagnostics.Stopwatch]::GetTimestamp()
-        [pscustomobject]@{
-            computerName = $env:COMPUTERNAME
-            machineGuid = [string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
-            timeZoneId = (Get-TimeZone).Id
-            windowsTimeState = [string]$service.State
-            windowsTimeStartMode = [string]$service.StartMode
-            utc = $utc.ToString('o')
-            monotonicTimestamp = $monotonicTimestamp
+function Read-CtsTimeRegistryKey([string]$Path) {
+    $result = [ordered]@{ path = $Path; exists = $false; values = [ordered]@{}; subKeys = @(); error = $null }
+    $key = $null
+    try { $key = Get-Item -LiteralPath $Path -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return [pscustomobject]$result }
+    catch { $result.error = "Cannot read '$Path': $($_.Exception.Message)"; return [pscustomobject]$result }
+    try {
+        if ($key -isnot [Microsoft.Win32.RegistryKey]) { throw 'The path is not a registry key.' }
+        $result.exists = $true
+        foreach ($name in $key.GetValueNames()) {
+            $result.values[$name] = [pscustomobject]@{
+                kind = [string]$key.GetValueKind($name)
+                value = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            }
         }
+        $result.subKeys = @($key.GetSubKeyNames())
     }
+    catch { $result.error = "Cannot read '$Path': $($_.Exception.Message)" }
+    finally { if ($key -is [Microsoft.Win32.RegistryKey]) { $key.Close() } }
+    [pscustomobject]$result
+}
 
-    $before = Get-ClockGuestState
-    if ($ExpectedComputerName -and $before.computerName -cne $ExpectedComputerName) {
-        throw "Guest identity mismatch: expected '$ExpectedComputerName', found '$($before.computerName)'."
+# $null: key absent; 'Missing': key present without the value; 0 or 1: valid DWORD; 'Malformed:<x>': anything else.
+function ConvertTo-CtsTimeFlag($Key, [string]$Name) {
+    if ($null -eq $Key -or -not $Key.exists) { return $null }
+    $entry = Get-CtsTsProp $Key.values $Name
+    if ($null -eq $entry) { return 'Missing' }
+    if ([string]$entry.kind -ne 'DWord') { return "Malformed:$($entry.kind)" }
+    $value = [int]$entry.value
+    if ($value -eq 0 -or $value -eq 1) { return $value }
+    return "Malformed:$value"
+}
+
+function Get-CtsTimeRawValue($Key, [string]$Name) {
+    if ($null -eq $Key -or -not $Key.exists) { return $null }
+    $entry = Get-CtsTsProp $Key.values $Name
+    if ($null -eq $entry) { return $null }
+    return [string]$entry.value
+}
+
+function ConvertTo-CtsServiceStartMode($Entry) {
+    if ($null -eq $Entry) { return 'Invalid:missing' }
+    if ([string]$Entry.kind -ne 'DWord') { return "Invalid:$($Entry.kind)" }
+    switch ([int]$Entry.value) {
+        0 { return 'Boot' }
+        1 { return 'System' }
+        2 { return 'Auto' }
+        3 { return 'Manual' }
+        4 { return 'Disabled' }
     }
-    if ($ExpectedMachineGuid -and $before.machineGuid -cne $ExpectedMachineGuid) {
-        throw "Guest machine identity mismatch for '$ExpectedComputerName'."
-    }
-    if ($SetClock) {
-        if ($before.timeZoneId -cne $ExpectedTimeZoneId -or
-            $before.windowsTimeState -cne $ExpectedWindowsTimeState -or
-            $before.windowsTimeStartMode -cne $ExpectedWindowsTimeStartMode) {
-            throw "Guest time zone or Windows Time policy changed for '$ExpectedComputerName'; no correction was applied."
-        }
-        $targetUtc = [DateTime]::new($TargetUtcTicks, [DateTimeKind]::Utc)
-        # Convert on the guest so its own time-zone and DST rules are honored.
-        Set-Date -Date $targetUtc.ToLocalTime() -ErrorAction Stop | Out-Null
-    }
-    $after = Get-ClockGuestState
-    $monotonicGuestMilliseconds = ($after.monotonicTimestamp - $before.monotonicTimestamp) *
-        1000.0 / [Diagnostics.Stopwatch]::Frequency
+    return "Invalid:$($Entry.value)"
+}
+
+# The marker key's presence means an activation is pending; its volatile CurrentBoot subkey is discarded at every boot.
+function Get-CtsTimeSyncActivationState([string]$Path) {
+    $marker = Read-CtsTimeRegistryKey $Path
+    $state = if ($marker.error) { 'Unreadable' }
+        elseif (-not $marker.exists) { 'None' }
+        elseif (@($marker.subKeys) -contains 'CurrentBoot') { 'PendingSameBoot' }
+        else { 'PendingRebooted' }
     [pscustomobject]@{
-        before = $before
-        after = $after
-        monotonicGuestMilliseconds = $monotonicGuestMilliseconds
+        state = $state
+        error = $marker.error
+        writtenUtc = Get-CtsTimeRawValue $marker 'WrittenUtc'
+        reason = Get-CtsTimeRawValue $marker 'Reason'
+        lastBootUpTime = Get-CtsTimeRawValue $marker 'LastBootUpTime'
     }
 }
+
+function Get-CtsTimeSourceState([string]$W32TimePath, [string]$PolicyPath, [string]$ActivationPath) {
+    $errors = [System.Collections.Generic.List[string]]::new()
+    $read = { param($p) $k = Read-CtsTimeRegistryKey $p; if ($k.error) { $errors.Add($k.error) }; $k }
+    $localProviders = & $read "$W32TimePath\TimeProviders"
+    $policyProviders = & $read "$PolicyPath\TimeProviders"
+    $names = @(@($localProviders.subKeys) + @($policyProviders.subKeys) | Where-Object { $_ } | Sort-Object -Unique)
+    $providers = @(foreach ($name in $names) {
+        $localKey = if (@($localProviders.subKeys) -contains $name) { & $read "$W32TimePath\TimeProviders\$name" } else { $null }
+        $policyKey = if (@($policyProviders.subKeys) -contains $name) { & $read "$PolicyPath\TimeProviders\$name" } else { $null }
+        [pscustomobject]@{
+            name = [string]$name
+            localExists = [bool]($localKey -and $localKey.exists)
+            policyExists = [bool]($policyKey -and $policyKey.exists)
+            localEnabled = ConvertTo-CtsTimeFlag $localKey 'Enabled'
+            localInputProvider = ConvertTo-CtsTimeFlag $localKey 'InputProvider'
+            policyEnabled = ConvertTo-CtsTimeFlag $policyKey 'Enabled'
+            policyInputProvider = ConvertTo-CtsTimeFlag $policyKey 'InputProvider'
+        }
+    })
+    $config = & $read "$W32TimePath\Config"
+    $policyConfig = & $read "$PolicyPath\Config"
+    $parameters = & $read "$W32TimePath\Parameters"
+    $policyParameters = & $read "$PolicyPath\Parameters"
+    $policyNtpClient = & $read "$PolicyPath\TimeProviders\NtpClient"
+    $activation = Get-CtsTimeSyncActivationState $ActivationPath
+    if ($activation.error) { $errors.Add($activation.error) }
+    [pscustomobject]@{
+        w32TimeRegistryPath = $W32TimePath
+        policyRegistryPath = $PolicyPath
+        providers = $providers
+        utilizeSslTimeData = [pscustomobject]@{
+            local = ConvertTo-CtsTimeFlag $config 'UtilizeSslTimeData'
+            policy = ConvertTo-CtsTimeFlag $policyConfig 'UtilizeSslTimeData'
+        }
+        ntp = [pscustomobject]@{
+            localType = Get-CtsTimeRawValue $parameters 'Type'
+            localNtpServer = Get-CtsTimeRawValue $parameters 'NtpServer'
+            policyParametersType = Get-CtsTimeRawValue $policyParameters 'Type'
+            policyParametersNtpServer = Get-CtsTimeRawValue $policyParameters 'NtpServer'
+            policyNtpClientType = Get-CtsTimeRawValue $policyNtpClient 'Type'
+            policyNtpClientNtpServer = Get-CtsTimeRawValue $policyNtpClient 'NtpServer'
+        }
+        activation = $activation.state
+        readError = if ($errors.Count -gt 0) { $errors -join ' ' } else { $null }
+    }
+}
+
+# Confirms the running service loaded the registry state (en-US w32tm output; anything unparsable fails closed).
+function Get-CtsTimeSourceRuntime([int]$SourceWaitSeconds = 0) {
+    $ErrorActionPreference = 'Continue'
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $configuration = @(& w32tm.exe /query /configuration 2>&1 | ForEach-Object { [string]$_ })
+    $configurationExit = $LASTEXITCODE
+    $section = ''
+    $provider = $null
+    $providers = [ordered]@{}
+    $sslTimeData = $null
+    foreach ($line in $configuration) {
+        $text = $line.Trim()
+        if ($text -match '^\[(.+)\]$') { $section = $Matches[1]; $provider = $null; continue }
+        if ($section -eq 'TimeProviders' -and $text -match '^(\S+) \((Local|Policy)\)$') {
+            $provider = $Matches[1]
+            $providers[$provider] = [pscustomobject]@{ name = $provider; enabled = $null; inputProvider = $null }
+            continue
+        }
+        if ($text -match '^(\w+):\s*(\S+)') {
+            $name = $Matches[1]; $value = $Matches[2]
+            if ($section -eq 'Configuration' -and $name -eq 'UtilizeSslTimeData') { $sslTimeData = $value }
+            elseif ($section -eq 'TimeProviders' -and $provider -and $name -eq 'Enabled') { $providers[$provider].enabled = $value }
+            elseif ($section -eq 'TimeProviders' -and $provider -and $name -eq 'InputProvider') { $providers[$provider].inputProvider = $value }
+        }
+    }
+    if ($configurationExit -ne 0) { $problems.Add("w32tm /query /configuration exited with $configurationExit") }
+    elseif ($providers.Count -eq 0 -or $null -eq $sslTimeData) { $problems.Add('w32tm /query /configuration output could not be parsed') }
+    else {
+        $ntp = Get-CtsTsProp $providers 'NtpClient'
+        if (-not $ntp -or $ntp.enabled -ne '0') { $problems.Add("the running service reports NtpClient Enabled '$(if ($ntp) { $ntp.enabled })', not 0") }
+        $vmic = Get-CtsTsProp $providers 'VMICTimeProvider'
+        if (-not $vmic -or $vmic.enabled -ne '1' -or $vmic.inputProvider -ne '1') {
+            $problems.Add('the running service does not report VMICTimeProvider as an enabled input provider')
+        }
+        foreach ($p in $providers.Values) {
+            if ($p.name -ne 'VMICTimeProvider' -and $p.enabled -eq '1' -and $p.inputProvider -eq '1') {
+                $problems.Add("the running service reports '$($p.name)' as an enabled input provider")
+            }
+        }
+        if ($sslTimeData -ne '0') { $problems.Add("the running service reports UtilizeSslTimeData '$sslTimeData', not 0") }
+    }
+    $expectedSource = 'VM IC Time Synchronization Provider'
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $source = (@(& w32tm.exe /query /source 2>&1 | ForEach-Object { [string]$_ }) -join ' ').Trim()
+        $sourceExit = $LASTEXITCODE
+        if ($sourceExit -eq 0 -and $source -eq $expectedSource) { break }
+        if ($deadline.Elapsed.TotalSeconds -ge $SourceWaitSeconds) { break }
+        Start-Sleep -Seconds 1
+    } while ($true)
+    if ($sourceExit -ne 0) { $problems.Add("w32tm /query /source exited with $sourceExit") }
+    elseif ($source -ne $expectedSource) { $problems.Add("the running time source is '$source', not '$expectedSource'") }
+    [pscustomobject]@{
+        configurationExitCode = $configurationExit
+        sourceExitCode = $sourceExit
+        source = $source
+        utilizeSslTimeData = $sslTimeData
+        providers = @($providers.Values)
+        configurationOutput = if ($problems.Count -gt 0) { $configuration -join "`n" } else { $null }
+        problems = $problems.ToArray()
+        passed = $problems.Count -eq 0
+    }
+}
+
+# Pure evaluation of reader output. -AssumeLocalRepair evaluates the state the TimeSync setter would leave,
+# so provisioning can refuse anything the setter cannot fix before it writes.
+function Get-CtsTimeSourceProblems {
+    param($TimeSource, [switch]$RequireRuntime, $Runtime, [switch]$AssumeLocalRepair, [switch]$IgnoreActivation)
+    $problems = [System.Collections.Generic.List[string]]::new()
+    if ($null -eq $TimeSource) { $problems.Add('time-source evidence is missing'); return $problems.ToArray() }
+    $readError = Get-CtsTsProp $TimeSource 'readError'
+    if ($readError) { $problems.Add("the Windows Time configuration could not be read ($readError)") }
+    if (-not $IgnoreActivation) {
+        $activation = [string](Get-CtsTsProp $TimeSource 'activation')
+        if ($activation -ne 'None') {
+            $problems.Add("a time-source activation is pending or unreadable ('$activation'); a reboot and verification are required")
+        }
+    }
+    $isPresent = { param($v) $null -ne $v -and -not ($v -is [string] -and $v -eq 'Missing') }
+    $vmicEnabledInput = $false
+    foreach ($provider in @(Get-CtsTsProp $TimeSource 'providers' | Where-Object { $null -ne $_ })) {
+        $name = [string](Get-CtsTsProp $provider 'name')
+        $localEnabled = Get-CtsTsProp $provider 'localEnabled'
+        $localInput = Get-CtsTsProp $provider 'localInputProvider'
+        if ($AssumeLocalRepair) {
+            if ($name -eq 'NtpClient' -and (Get-CtsTsProp $provider 'localExists')) { $localEnabled = 0 }
+            if ($name -eq 'VMICTimeProvider') { $localEnabled = 1; $localInput = 1 }
+        }
+        $enabled = @(@($localEnabled, (Get-CtsTsProp $provider 'policyEnabled')) | Where-Object { & $isPresent $_ })
+        $inputs = @(@($localInput, (Get-CtsTsProp $provider 'policyInputProvider')) | Where-Object { & $isPresent $_ })
+        if ($enabled.Count -eq 0 -or $inputs.Count -eq 0 -or
+            @(@($enabled) + @($inputs) | Where-Object { $_ -isnot [int] }).Count -gt 0) {
+            $problems.Add("time provider '$name' has a missing or malformed Enabled or InputProvider value")
+            continue
+        }
+        $anyEnabledInput = @($enabled | Where-Object { $_ -eq 1 }).Count -gt 0 -and @($inputs | Where-Object { $_ -eq 1 }).Count -gt 0
+        $allEnabledInput = @(@($enabled) + @($inputs) | Where-Object { $_ -ne 1 }).Count -eq 0
+        if ($name -eq 'VMICTimeProvider') { $vmicEnabledInput = $allEnabledInput }
+        elseif ($anyEnabledInput) {
+            $detail = ''
+            if ($name -eq 'NtpClient') {
+                $ntp = Get-CtsTsProp $TimeSource 'ntp'
+                $servers = @(@((Get-CtsTsProp $ntp 'localNtpServer'), (Get-CtsTsProp $ntp 'policyParametersNtpServer'),
+                    (Get-CtsTsProp $ntp 'policyNtpClientNtpServer')) | Where-Object { $_ })
+                if ($servers.Count -gt 0) { $detail = " (NtpServer $($servers -join ', '))" }
+            }
+            $problems.Add("external time source configured: '$name' is enabled as an input provider$detail")
+        }
+    }
+    if (-not $vmicEnabledInput) { $problems.Add('VMICTimeProvider is not an enabled input provider') }
+    $ssl = Get-CtsTsProp $TimeSource 'utilizeSslTimeData'
+    $sslLocal = Get-CtsTsProp $ssl 'local'
+    if ($AssumeLocalRepair) { $sslLocal = 0 }
+    $sslValues = @(@(@('local', $sslLocal), @('policy', (Get-CtsTsProp $ssl 'policy'))) | Where-Object { & $isPresent $_[1] })
+    if ($sslValues.Count -eq 0) { $problems.Add('UtilizeSslTimeData (Secure Time Seeding) is not set; the client default is enabled') }
+    foreach ($entry in $sslValues) {
+        if (-not ($entry[1] -is [int] -and $entry[1] -eq 0)) {
+            $problems.Add("Secure Time Seeding is not disabled ($($entry[0]) UtilizeSslTimeData '$($entry[1])')")
+        }
+    }
+    if ($RequireRuntime) {
+        if ($null -eq $Runtime) { $problems.Add('runtime time-source verification evidence is missing') }
+        elseif ((Get-CtsTsProp $Runtime 'passed') -ne $true) {
+            $runtimeProblems = @(Get-CtsTsProp $Runtime 'problems' | Where-Object { $_ })
+            if ($runtimeProblems.Count -eq 0) { $problems.Add('runtime time-source verification did not pass') }
+            foreach ($p in $runtimeProblems) { $problems.Add("runtime: $p") }
+        }
+    }
+    return $problems.ToArray()
+}
+'@
+. ([scriptblock]::Create($script:CtsTimeSourceReaderScript))
+
+$script:CtsClockGuestScriptText = @'
+param(
+    [string]$ExpectedComputerName,
+    [string]$ExpectedMachineGuid,
+    [string]$ExpectedTimeZoneId,
+    [string]$ExpectedWindowsTimeState,
+    [string]$ExpectedWindowsTimeStartMode,
+    [bool]$SetClock,
+    [long]$TargetUtcTicks,
+    [bool]$VerifyTimeSourceRuntime,
+    [string]$W32TimeRegistryPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time',
+    [string]$PolicyRegistryPath = 'HKLM:\SOFTWARE\Policies\Microsoft\W32Time',
+    [string]$ActivationRegistryPath = 'HKLM:\SOFTWARE\ctsReliability\TimeSyncActivation'
+)
+$ErrorActionPreference = 'Stop'
+# Receive edge: everything below, including all guest reads, is inside the guest interval.
+$receiveUtc = [DateTimeOffset]::UtcNow
+$receiveTimestamp = [Diagnostics.Stopwatch]::GetTimestamp()
+
+#CtsTimeSourceReader
+
+function Get-ClockGuestState {
+    $service = Get-Service -Name W32Time
+    if (-not $service) { throw 'The Windows Time service state is unavailable.' }
+    $serviceKey = Read-CtsTimeRegistryKey $W32TimeRegistryPath
+    if ($serviceKey.error) { throw "The Windows Time service start mode is unavailable: $($serviceKey.error)" }
+    [pscustomobject]@{
+        computerName = $env:COMPUTERNAME
+        machineGuid = [string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+        timeZoneId = (Get-TimeZone).Id
+        windowsTimeState = [string]$service.Status
+        windowsTimeStartMode = ConvertTo-CtsServiceStartMode (Get-CtsTsProp $serviceKey.values 'Start')
+        timeSource = Get-CtsTimeSourceState -W32TimePath $W32TimeRegistryPath -PolicyPath $PolicyRegistryPath `
+            -ActivationPath $ActivationRegistryPath
+    }
+}
+
+$state = Get-ClockGuestState
+if ($ExpectedComputerName -and $state.computerName -cne $ExpectedComputerName) {
+    throw "Guest identity mismatch: expected '$ExpectedComputerName', found '$($state.computerName)'."
+}
+if ($ExpectedMachineGuid -and $state.machineGuid -cne $ExpectedMachineGuid) {
+    throw "Guest machine identity mismatch for '$ExpectedComputerName'."
+}
+$runtime = if ($VerifyTimeSourceRuntime) { Get-CtsTimeSourceRuntime } else { $null }
+if ($SetClock) {
+    if ($state.timeZoneId -cne $ExpectedTimeZoneId -or
+        $state.windowsTimeState -cne $ExpectedWindowsTimeState -or
+        $state.windowsTimeStartMode -cne $ExpectedWindowsTimeStartMode) {
+        throw "Guest time zone or Windows Time policy changed for '$ExpectedComputerName'; no correction was applied."
+    }
+    $timeSourceProblems = @(Get-CtsTimeSourceProblems -TimeSource $state.timeSource)
+    if ($timeSourceProblems.Count -gt 0) {
+        throw "Guest time source is not Hyper-V only for '$ExpectedComputerName'; no correction was applied: $($timeSourceProblems -join '; ')"
+    }
+    # Compensate for the guest's own time between the receive edge and Set-Date.
+    $elapsedTicks = [long](([Diagnostics.Stopwatch]::GetTimestamp() - $receiveTimestamp) *
+        [TimeSpan]::TicksPerSecond / [Diagnostics.Stopwatch]::Frequency)
+    $targetUtc = [DateTime]::new($TargetUtcTicks, [DateTimeKind]::Utc).AddTicks($elapsedTicks)
+    # Convert on the guest so its own time-zone and DST rules are honored.
+    Set-Date -Date $targetUtc.ToLocalTime() -ErrorAction Stop | Out-Null
+}
+$identity = [ordered]@{
+    computerName = $state.computerName
+    machineGuid = $state.machineGuid
+    timeZoneId = $state.timeZoneId
+    windowsTimeState = $state.windowsTimeState
+    windowsTimeStartMode = $state.windowsTimeStartMode
+}
+$before = [ordered]@{}; foreach ($k in $identity.Keys) { $before[$k] = $identity[$k] }
+$before.utc = $receiveUtc.ToString('o')
+$after = [ordered]@{}; foreach ($k in $identity.Keys) { $after[$k] = $identity[$k] }
+$after.timeSource = $state.timeSource
+# Send edge: the last statements before the result.
+$sendTimestamp = [Diagnostics.Stopwatch]::GetTimestamp()
+$sendUtc = [DateTimeOffset]::UtcNow
+$after.utc = $sendUtc.ToString('o')
+[pscustomobject]@{
+    before = [pscustomobject]$before
+    after = [pscustomobject]$after
+    monotonicGuestMilliseconds = ($sendTimestamp - $receiveTimestamp) * 1000.0 / [Diagnostics.Stopwatch]::Frequency
+    timeSourceRuntime = $runtime
+}
+'@
+$script:CtsClockGuestScript = [scriptblock]::Create(
+    $script:CtsClockGuestScriptText.Replace('#CtsTimeSourceReader', $script:CtsTimeSourceReaderScript))
 
 function Get-CtsClockOffsetMeasurement {
     [CmdletBinding()]
@@ -361,6 +660,7 @@ function Invoke-CtsClockGuestOperation {
         [string]$ExpectedWindowsTimeStartMode,
         [switch]$SetClock,
         [long]$TargetUtcTicks,
+        [switch]$VerifyTimeSourceRuntime,
         [ValidateRange(1, 600)][int]$TimeoutSeconds = 60
     )
     $job = $null
@@ -368,7 +668,7 @@ function Invoke-CtsClockGuestOperation {
         $arguments = @(
             $ExpectedComputerName, $ExpectedMachineGuid, $ExpectedTimeZoneId,
             $ExpectedWindowsTimeState, $ExpectedWindowsTimeStartMode,
-            [bool]$SetClock, $TargetUtcTicks
+            [bool]$SetClock, $TargetUtcTicks, [bool]$VerifyTimeSourceRuntime
         )
         $job = Invoke-Command -Session $GuestSession.Session -ScriptBlock $script:CtsClockGuestScript `
             -ArgumentList $arguments -AsJob -ErrorAction Stop
@@ -408,19 +708,23 @@ function Invoke-CtsClockGuestOperation {
     }
 }
 
-function Get-CtsClockObservation {
+function Get-CtsClockObservationCandidate {
     param(
         [Parameter(Mandatory)]$GuestSession,
         [Parameter(Mandatory)][string]$ExpectedComputerName,
         [string]$ExpectedMachineGuid,
-        [ValidateRange(1, 600)][int]$TimeoutSeconds = 60
+        [ValidateRange(1, 600)][int]$TimeoutSeconds = 60,
+        [switch]$VerifyTimeSourceRuntime
     )
     $stopwatch = [Diagnostics.Stopwatch]::StartNew()
     $hostSendMonotonicTimestamp = [Diagnostics.Stopwatch]::GetTimestamp()
     $hostSend = [DateTimeOffset]::UtcNow
-    $result = Invoke-CtsClockGuestOperation -GuestSession $GuestSession `
-        -ExpectedComputerName $ExpectedComputerName -ExpectedMachineGuid $ExpectedMachineGuid `
-        -TimeoutSeconds $TimeoutSeconds
+    $operation = @{
+        GuestSession = $GuestSession; ExpectedComputerName = $ExpectedComputerName
+        ExpectedMachineGuid = $ExpectedMachineGuid; TimeoutSeconds = $TimeoutSeconds
+    }
+    if ($VerifyTimeSourceRuntime) { $operation.VerifyTimeSourceRuntime = $true }
+    $result = Invoke-CtsClockGuestOperation @operation
     $hostReceiveMonotonicTimestamp = [Diagnostics.Stopwatch]::GetTimestamp()
     $hostReceive = [DateTimeOffset]::UtcNow
     $stopwatch.Stop()
@@ -445,18 +749,100 @@ function Get-CtsClockObservation {
         -MonotonicHostMilliseconds $stopwatch.Elapsed.TotalMilliseconds `
         -MonotonicGuestMilliseconds $monotonicGuestMilliseconds
     [pscustomobject]@{
-        hostSendUtc = $hostSend.ToString('o')
-        hostReceiveUtc = $hostReceive.ToString('o')
-        hostSendMonotonicTimestamp = $hostSendMonotonicTimestamp
-        hostReceiveMonotonicTimestamp = $hostReceiveMonotonicTimestamp
-        guestReceiveUtc = $guestReceive.ToString('o')
-        guestSendUtc = $guestSend.ToString('o')
-        offsetMilliseconds = $measurement.OffsetMilliseconds
-        uncertaintyMilliseconds = $measurement.UncertaintyMilliseconds
-        networkDelayMilliseconds = $measurement.NetworkDelayMilliseconds
-        monotonicHostMilliseconds = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 3)
-        monotonicGuestMilliseconds = [Math]::Round($monotonicGuestMilliseconds, 3)
-        guestState = $state
+        Observation = [pscustomobject]@{
+            hostSendUtc = $hostSend.ToString('o')
+            hostReceiveUtc = $hostReceive.ToString('o')
+            hostSendMonotonicTimestamp = $hostSendMonotonicTimestamp
+            hostReceiveMonotonicTimestamp = $hostReceiveMonotonicTimestamp
+            guestReceiveUtc = $guestReceive.ToString('o')
+            guestSendUtc = $guestSend.ToString('o')
+            offsetMilliseconds = $measurement.OffsetMilliseconds
+            uncertaintyMilliseconds = $measurement.UncertaintyMilliseconds
+            networkDelayMilliseconds = $measurement.NetworkDelayMilliseconds
+            monotonicHostMilliseconds = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 3)
+            monotonicGuestMilliseconds = [Math]::Round($monotonicGuestMilliseconds, 3)
+            guestState = $state
+        }
+        TimeSourceRuntime = Get-CtsTsProp $result.data 'timeSourceRuntime'
+    }
+}
+
+# Policy and time-source fields every candidate of one observation must share.
+function Get-CtsClockGuestPolicyKey {
+    param($State)
+    $key = [ordered]@{}
+    foreach ($name in 'computerName', 'machineGuid', 'timeZoneId', 'windowsTimeState', 'windowsTimeStartMode', 'timeSource') {
+        $key[$name] = Get-CtsTsProp $State $name
+    }
+    return ConvertTo-Json -InputObject $key -Depth 10 -Compress
+}
+
+# Takes $script:CtsClockObservationSampleCount back-to-back samples and returns the one with the smallest
+# uncertainty (latest host send on a tie). Every candidate must be valid; the first bad one throws.
+function Get-CtsClockObservation {
+    param(
+        [Parameter(Mandatory)]$GuestSession,
+        [Parameter(Mandatory)][string]$ExpectedComputerName,
+        [string]$ExpectedMachineGuid,
+        [ValidateRange(1, 600)][int]$TimeoutSeconds = 60,
+        [switch]$VerifyTimeSourceRuntime
+    )
+    $candidates = [System.Collections.Generic.List[object]]::new()
+    $policyKey = $null
+    $runtime = $null
+    for ($i = 0; $i -lt $script:CtsClockObservationSampleCount; $i++) {
+        $verify = $VerifyTimeSourceRuntime -and $i -eq 0
+        $candidate = Get-CtsClockObservationCandidate -GuestSession $GuestSession -ExpectedComputerName $ExpectedComputerName `
+            -ExpectedMachineGuid $ExpectedMachineGuid -TimeoutSeconds $TimeoutSeconds -VerifyTimeSourceRuntime:$verify
+        $sample = $candidate.Observation
+        if ($verify) {
+            # Validated before selection and kept apart from the timing sample, so selection cannot drop it.
+            Assert-CtsClockGuestTimeSource -State $sample.guestState -VmName $ExpectedComputerName `
+                -RequireRuntime -Runtime $candidate.TimeSourceRuntime
+            $runtime = [pscustomobject]@{
+                candidateIndex = 1
+                hostSendMonotonicTimestamp = $sample.hostSendMonotonicTimestamp
+                hostReceiveMonotonicTimestamp = $sample.hostReceiveMonotonicTimestamp
+                result = $candidate.TimeSourceRuntime
+            }
+        }
+        $key = Get-CtsClockGuestPolicyKey -State $sample.guestState
+        if ($i -eq 0) { $policyKey = $key }
+        elseif ($key -cne $policyKey) {
+            throw "Guest identity, Windows Time policy or time source changed between clock samples for '$ExpectedComputerName'."
+        }
+        $candidates.Add($sample)
+    }
+    $selected = $candidates[0]
+    foreach ($candidate in $candidates) {
+        if ($candidate.uncertaintyMilliseconds -lt $selected.uncertaintyMilliseconds -or
+            ($candidate.uncertaintyMilliseconds -eq $selected.uncertaintyMilliseconds -and
+                $candidate.hostSendMonotonicTimestamp -gt $selected.hostSendMonotonicTimestamp)) {
+            $selected = $candidate
+        }
+    }
+    $selected | Add-Member -NotePropertyName sampleCount -NotePropertyValue $candidates.Count -Force
+    $selected | Add-Member -NotePropertyName candidateNetworkDelaysMilliseconds `
+        -NotePropertyValue @($candidates | ForEach-Object { $_.networkDelayMilliseconds }) -Force
+    if ($VerifyTimeSourceRuntime) {
+        $selected | Add-Member -NotePropertyName timeSourceRuntime -NotePropertyValue $runtime -Force
+    }
+    return $selected
+}
+
+# Guests may use only the Hyper-V time provider: no other input provider, Secure Time Seeding off, and no
+# pending activation. With -RequireRuntime, the running service must also confirm it (no "when present" path).
+function Assert-CtsClockGuestTimeSource {
+    param(
+        [Parameter(Mandatory)]$State,
+        [Parameter(Mandatory)][string]$VmName,
+        [switch]$RequireRuntime,
+        $Runtime
+    )
+    $problems = @(Get-CtsTimeSourceProblems -TimeSource (Get-CtsTsProp $State 'timeSource') `
+        -RequireRuntime:$RequireRuntime -Runtime $Runtime)
+    if ($problems.Count -gt 0) {
+        throw "Guest '$VmName' time source is not Hyper-V only: $($problems -join '; '). Only VMICTimeProvider is allowed, Secure Time Seeding must be off, and a pending time-source activation needs a reboot and verification."
     }
 }
 
@@ -472,6 +858,7 @@ function Assert-CtsClockGuestPolicy {
         $State.windowsTimeState -cne $ApprovedTarget.windowsTimeState) {
         throw "Guest identity, time zone, or Windows Time policy changed for '$($ApprovedTarget.vmName)'."
     }
+    Assert-CtsClockGuestTimeSource -State $State -VmName $ApprovedTarget.vmName
 }
 
 function Get-CtsGuestClockPlan {
@@ -492,9 +879,19 @@ function Get-CtsGuestClockPlan {
         $guestSession = $null
         try {
             $guestSession = New-CtsGuestSession -VMName $live.name -Channel Direct -Credential $credential
-            $sample = Get-CtsClockObservation -GuestSession $guestSession -ExpectedComputerName $vm.ComputerName -TimeoutSeconds $TimeoutSeconds
+            $sample = Get-CtsClockObservation -GuestSession $guestSession -ExpectedComputerName $vm.ComputerName `
+                -TimeoutSeconds $TimeoutSeconds -VerifyTimeSourceRuntime
             $state = $sample.guestState
             if (-not $state.machineGuid) { throw "Guest machine identity is unavailable for '$($vm.Name)'." }
+            if (-not $live.timeSyncEnabled) {
+                throw "Hyper-V Time Synchronization is disabled for '$($live.name)'; the guest must use the Hyper-V time provider."
+            }
+            if ($state.windowsTimeState -cne 'Running' -or $state.windowsTimeStartMode -cne 'Auto') {
+                throw "W32Time must be Automatic and Running so the Hyper-V time provider is active on '$($live.name)' (found $($state.windowsTimeState)/$($state.windowsTimeStartMode))."
+            }
+            $runtime = Get-CtsTsProp $sample 'timeSourceRuntime'
+            Assert-CtsClockGuestTimeSource -State $state -VmName $live.name -RequireRuntime `
+                -Runtime $(if ($runtime) { $runtime.result } else { $null })
             $targets.Add([ordered]@{
                 vmName = $live.name
                 vmId = $live.id
@@ -505,6 +902,10 @@ function Get-CtsGuestClockPlan {
                 windowsTimeStartMode = $state.windowsTimeStartMode
                 hyperVTimeSyncEnabled = $live.timeSyncEnabled
                 hyperVTimeSyncStatus = $live.timeSyncStatus
+                guestTimeSource = [ordered]@{
+                    registry = Get-CtsTsProp $state 'timeSource'
+                    runtime = $runtime
+                }
                 initialSample = [ordered]@{
                     hostSendUtc = $sample.hostSendUtc
                     hostReceiveUtc = $sample.hostReceiveUtc
@@ -628,8 +1029,11 @@ function Open-CtsApprovedClockTargets {
             $item = [pscustomobject]@{ Vm = $vm; Live = $live; Approved = $approvedTarget; Session = $guestSession }
             $opened.Add($item)
             $observation = Get-CtsClockObservation -GuestSession $guestSession -ExpectedComputerName $vm.ComputerName `
-                -ExpectedMachineGuid $approvedTarget.guestMachineGuid -TimeoutSeconds $TimeoutSeconds
+                -ExpectedMachineGuid $approvedTarget.guestMachineGuid -TimeoutSeconds $TimeoutSeconds -VerifyTimeSourceRuntime
             Assert-CtsClockGuestPolicy -State $observation.guestState -ApprovedTarget $approvedTarget
+            $runtime = Get-CtsTsProp $observation 'timeSourceRuntime'
+            Assert-CtsClockGuestTimeSource -State $observation.guestState -VmName $vm.Name -RequireRuntime `
+                -Runtime $(if ($runtime) { $runtime.result } else { $null })
             $item | Add-Member -NotePropertyName Observation -NotePropertyValue $observation -Force
         }
         if ($opened.Count -ne $Approved.Topology.Vms.Count) { throw 'Not every approved guest was reached.' }

@@ -98,18 +98,19 @@ Describe 'finite pilot process specifications' {
             $run = 'C:\ctsReliability\runs\pilot-0123456789abcdef0123456789abcdef'
             $exe = 'C:\ctsReliability\tools\ctsTraffic.exe'
             $server = New-CtsPilotProcessSpec -Role Server -Executable $exe -RunDirectory $run -ServerAddress '192.168.1.1'
-            $client = New-CtsPilotProcessSpec -Role Client -Executable $exe -RunDirectory $run -ServerAddress '192.168.1.1'
+            $client = New-CtsPilotProcessSpec -Role Client -Executable $exe -RunDirectory $run -ServerAddress '192.168.1.1' -ClientAddress '192.168.1.2'
+            $endpoint = Resolve-CtsTestEndpoint -Topology (Get-CtsLabTopology -Definition (Get-CtsLabDefinition)) -ServerVmName 'ctsRel-A' -ClientVmName 'ctsRel-B' -AddressFamily IPv4
             $approval = @{
                 ServerVMName = 'ctsRel-A'; ClientVMName = 'ctsRel-B'
-                ServerAddress = '192.168.1.1'; ClientAddress = '192.168.1.2'
+                ServerAddress = '192.168.1.1'; ClientAddress = '192.168.1.2'; AddressFamily = 'IPv4'; Link = 'AB'
                 RunDirectory = $run; Sha256 = 'A' * 64
                 ServerCommand = "$exe -Listen:192.168.1.1 -Pattern:duplex -ServerExitLimit:1024 -TimeLimit:810000 -ConsoleVerbosity:0 -ConnectionFilename:$run\g1b-pilot-server-connection.csv -ErrorFilename:$run\g1b-pilot-server-error.log -StatusFilename:$run\g1b-pilot-server-status.csv"
-                ClientCommand = "$exe -Target:192.168.1.1 -Pattern:duplex -Iterations:128 -TimeLimit:720000 -ConsoleVerbosity:0 -ConnectionFilename:$run\g1b-pilot-client-connection.csv -ErrorFilename:$run\g1b-pilot-client-error.log -StatusFilename:$run\g1b-pilot-client-status.csv"
+                ClientCommand = "$exe -Target:192.168.1.1 -Bind:192.168.1.2 -Pattern:duplex -Iterations:128 -TimeLimit:720000 -ConsoleVerbosity:0 -ConnectionFilename:$run\g1b-pilot-client-connection.csv -ErrorFilename:$run\g1b-pilot-client-error.log -StatusFilename:$run\g1b-pilot-client-status.csv"
             }
             $inputs = @{
                 Approval = $approval; Server = $server; Client = $client; Executable = $exe; ExpectedSha256 = 'a' * 64
                 ServerVMName = 'ctsRel-A'; ClientVMName = 'ctsRel-B'
-                ServerAddress = '192.168.1.1'; ClientAddress = '192.168.1.2'; RunDirectory = $run
+                ServerAddress = '192.168.1.1'; ClientAddress = '192.168.1.2'; RunDirectory = $run; Endpoint = $endpoint
             }
             @(Test-CtsPilotApprovedPlan @inputs).Count | Should -Be 0
             $approval.ServerCommand = $approval.ServerCommand.Replace('-TimeLimit:810000', '-TimeLimit:720000')
@@ -148,6 +149,63 @@ Describe 'finite pilot process specifications' {
                 -ServerAddress '192.168.1.1' -ClientAddress '192.168.1.2' -RunDirectory $run)
             $findings | Should -Contain 'Command: Client arguments do not match the selected pilot template'
             $findings | Should -Contain 'Pilot directory must be a run-token path under C:\ctsReliability\runs'
+        }
+    }
+
+    It 'adds only -Bind after -Target to the IPv4 client and uses unbracketed IPv6 literals' {
+        InModuleScope CtsReliability {
+            $common = @{ Executable = 'C:\tools\ctsTraffic.exe'; RunDirectory = 'C:\runs\pilot' }
+            $plain = New-CtsPilotProcessSpec -Role Client @common -ServerAddress '192.168.1.1'
+            $bound = New-CtsPilotProcessSpec -Role Client @common -ServerAddress '192.168.1.1' -ClientAddress '192.168.1.2'
+            $bound.Arguments | Should -Be (@($plain.Arguments[0], '-Bind:192.168.1.2') + @($plain.Arguments[1..($plain.Arguments.Count - 1)]))
+            $server6 = New-CtsPilotProcessSpec -Role Server @common -ServerAddress 'fd00:1::1'
+            $client6 = New-CtsPilotProcessSpec -Role Client @common -ServerAddress 'fd00:1::1' -ClientAddress 'fd00:1::2'
+            $server6.Arguments[0] | Should -BeExactly '-Listen:fd00:1::1'
+            $client6.Arguments[0..1] | Should -Be @('-Target:fd00:1::1', '-Bind:fd00:1::2')
+        }
+    }
+
+    It 'rejects a client address of the other family, a duplicate, or a non-canonical IPv6 form' {
+        InModuleScope CtsReliability {
+            $common = @{ Role = 'Client'; Executable = 'C:\tools\ctsTraffic.exe'; RunDirectory = 'C:\runs\pilot' }
+            { New-CtsPilotProcessSpec @common -ServerAddress 'fd00:1::1' -ClientAddress '192.168.1.2' } | Should -Throw '*same family*'
+            { New-CtsPilotProcessSpec @common -ServerAddress '192.168.1.1' -ClientAddress 'fd00:1::2' } | Should -Throw '*same family*'
+            { New-CtsPilotProcessSpec @common -ServerAddress '192.168.1.1' -ClientAddress '192.168.1.1' } | Should -Throw '*differ*'
+            foreach ($ip in @('[fd00:1::1]', 'FD00:1::1', 'fd00:1:0::1', 'fe80::1', 'fd00:1::1%3')) {
+                { New-CtsPilotProcessSpec @common -ServerAddress $ip } | Should -Throw '*canonical*'
+            }
+        }
+    }
+
+    It 'rejects an approval whose family or link differs from the resolved endpoint, or addresses off the link' {
+        InModuleScope CtsReliability {
+            $run = 'C:\ctsReliability\runs\pilot-0123456789abcdef0123456789abcdef'
+            $exe = 'C:\ctsReliability\tools\ctsTraffic.exe'
+            $topology = Get-CtsLabTopology -Definition (Get-CtsLabDefinition) -VmCount 3
+            $endpoint = Resolve-CtsTestEndpoint -Topology $topology -ServerVmName 'ctsRel-A' -ClientVmName 'ctsRel-B' -AddressFamily IPv6
+            $server = New-CtsPilotProcessSpec -Role Server -Executable $exe -RunDirectory $run -ServerAddress 'fd00:1::1'
+            $client = New-CtsPilotProcessSpec -Role Client -Executable $exe -RunDirectory $run -ServerAddress 'fd00:1::1' -ClientAddress 'fd00:1::2'
+            $approval = @{
+                ServerVMName = 'ctsRel-A'; ClientVMName = 'ctsRel-B'; ServerAddress = 'fd00:1::1'; ClientAddress = 'fd00:1::2'
+                AddressFamily = 'IPv6'; Link = 'AB'; RunDirectory = $run; Sha256 = 'A' * 64
+                ServerCommand = "$exe $($server.Arguments -join ' ')"; ClientCommand = "$exe $($client.Arguments -join ' ')"
+            }
+            $inputs = @{
+                Approval = $approval; Server = $server; Client = $client; Executable = $exe; ExpectedSha256 = 'a' * 64
+                ServerVMName = 'ctsRel-A'; ClientVMName = 'ctsRel-B'; ServerAddress = 'fd00:1::1'; ClientAddress = 'fd00:1::2'
+                RunDirectory = $run; Endpoint = $endpoint
+            }
+            @(Test-CtsPilotApprovedPlan @inputs).Count | Should -Be 0
+            $approval.AddressFamily = 'IPv4'
+            @(Test-CtsPilotApprovedPlan @inputs) | Should -Be @('Approval AddressFamily does not match the proposed pilot')
+            $approval.AddressFamily = 'IPv6'
+            $approval.Link = 'AC'
+            @(Test-CtsPilotApprovedPlan @inputs) | Should -Be @('Approval Link does not match the proposed pilot')
+            $approval.Link = 'AB'
+            $inputs.Endpoint = Resolve-CtsTestEndpoint -Topology $topology -ServerVmName 'ctsRel-A' -ClientVmName 'ctsRel-C' -AddressFamily IPv6
+            @(Test-CtsPilotApprovedPlan @inputs) | Should -Contain 'Pilot endpoints must be the two ends of one declared test link'
+            $inputs.Remove('Endpoint')
+            @(Test-CtsPilotApprovedPlan @inputs) | Should -Contain 'Pilot endpoints must be the two ends of one declared test link'
         }
     }
 }

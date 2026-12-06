@@ -77,6 +77,11 @@ function Get-CtsLabDefinition {
             }
         }
         catch { $errors.Add("management.hostAddress: $($_.Exception.Message)") }
+        # Test addresses are 192.168.L.V and fd00:L::V; other prefix lengths would change the link prefixes.
+        $testIPv4Prefix = $definition.test.PSObject.Properties['ipv4Prefix']
+        $testIPv6Prefix = $definition.test.PSObject.Properties['ipv6Prefix']
+        if (-not $testIPv4Prefix -or [string]$testIPv4Prefix.Value -cne '24') { $errors.Add('test.ipv4Prefix must be 24') }
+        if (-not $testIPv6Prefix -or [string]$testIPv6Prefix.Value -cne '64') { $errors.Add('test.ipv6Prefix must be 64') }
     }
     if ($errors.Count -gt 0) {
         throw "Invalid lab definition '$Path': $($errors -join '; ')"

@@ -588,7 +588,30 @@ Describe 'combined pilot run review' {
         $script:Specs = & (Get-Module CtsReliability) {
             foreach ($role in 'Server', 'Client') {
                 New-CtsPilotProcessSpec -Role $role -Executable 'C:\ctsReliability\tools\ctsTraffic.exe' `
-                    -RunDirectory 'C:\ctsReliability\runs\pilot-test' -ServerAddress '192.168.1.1'
+                    -RunDirectory 'C:\ctsReliability\runs\pilot-test' -ServerAddress '192.168.1.1' -ClientAddress '192.168.1.2'
+            }
+        }
+        $script:Definition = Get-CtsLabDefinition
+        $script:IsolationStatus = 'Isolated'
+        $script:ReadinessStatus = 'Ready'
+        $script:FailedReach = @()
+        Mock -ModuleName CtsReliability Get-CtsTestNetworkObservation { [pscustomobject]@{ Host = [pscustomobject]@{}; Guests = @() } }
+        Mock -ModuleName CtsReliability Test-CtsExternalIsolation {
+            [pscustomobject]@{ Status = $script:IsolationStatus; Findings = @(); Insufficient = @()
+                HostInformation = @([pscustomobject]@{ Rule = 'H4'; State = 'Present' }, [pscustomobject]@{ Rule = 'H9'; State = 'Present' }) }
+        }
+        Mock -ModuleName CtsReliability Test-CtsTestNetworkReadiness { [pscustomobject]@{ Status = $script:ReadinessStatus } }
+        # Reachability runs for real; only the guest probe is mocked. A VM name in FailedReach gets no echo reply.
+        Mock -ModuleName CtsReliability Invoke-CtsTestNetworkGuest {
+            $from = $GuestSession.VMName
+            $index = if ($from -eq 'ctsRel-A') { 11 } else { 21 }
+            $source = if ($from -eq 'ctsRel-A') { '192.168.1.1' } else { '192.168.1.2' }
+            $peer = $ArgumentList[5]
+            [pscustomobject]@{
+                Adapter = [pscustomobject]@{ Ok = $true; Data = @([pscustomobject]@{ Name = 'test'; ifIndex = $index }) }
+                Route = [pscustomobject]@{ Completed = $true; Routes = @([pscustomobject]@{ InterfaceIndex = $index; SourceAddress = $source; NextHop = '0.0.0.0'; DestinationPrefix = '192.168.1.0/24' }) }
+                Ping = [pscustomobject]@{ Ok = $true; Data = @([pscustomobject]@{ StatusCode = $(if ($script:FailedReach -contains $from) { 11010 } else { 0 }); ProtocolAddress = $peer }) }
+                Neighbor = [pscustomobject]@{ Ok = $true; Data = @([pscustomobject]@{ InterfaceIndex = $index; State = 'Reachable' }) }
             }
         }
         Mock -ModuleName CtsReliability Get-CtsPilotLiveBinary {
@@ -609,7 +632,7 @@ Describe 'combined pilot run review' {
             [pscustomobject]@{
                 Role = $Role; Guest = $GuestSession.Target.ToUpperInvariant(); ObservedUtc = '2026-01-01T00:00:00Z'
                 ServerAddress = $ServerAddress; SelectedAddress = if ($Role -eq 'Server') { '192.168.1.1' } else { '192.168.1.2' }
-                AddressState = 'Preferred'; InterfaceIndex = 4; InterfaceAlias = 'test'; AdapterStatus = 'Up'
+                AddressState = 'Preferred'; InterfaceIndex = 4; InterfaceAlias = $(if ($Role -eq 'Server') { 'NIC-AB' } else { 'NIC-BA' }); AdapterStatus = 'Up'
                 RoutePrefix = '192.168.1.0/24'; NextHop = '0.0.0.0'; RouteMetric = 1
             }
         }
@@ -635,7 +658,7 @@ Describe 'combined pilot run review' {
                 -Executable 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64) `
                 -ServerAddress '192.168.1.1' -ClientAddress '192.168.1.2' `
                 -ServerRunDirectory 'C:\ctsReliability\runs\pilot-test' -ClientRunDirectory 'C:\ctsReliability\runs\pilot-test' `
-                -WerDirectory 'C:\ctsReliability\dumps' -SystemDumpPaths @('C:\Windows\MEMORY.DMP')
+                -WerDirectory 'C:\ctsReliability\dumps' -SystemDumpPaths @('C:\Windows\MEMORY.DMP') -Definition $script:Definition
         }
         function Invoke-FiniteRunReview {
             Test-CtsPilotRunReview -FinitePilot -ReferenceSnapshotPath $script:Reference `
@@ -645,7 +668,7 @@ Describe 'combined pilot run review' {
                 -Executable 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64) `
                 -ServerAddress '192.168.1.1' -ClientAddress '192.168.1.2' `
                 -ServerRunDirectory 'C:\ctsReliability\runs\pilot-test' -ClientRunDirectory 'C:\ctsReliability\runs\pilot-test' `
-                -WerDirectory 'C:\ctsReliability\dumps' -SystemDumpPaths @('C:\Windows\MEMORY.DMP')
+                -WerDirectory 'C:\ctsReliability\dumps' -SystemDumpPaths @('C:\Windows\MEMORY.DMP') -Definition $script:Definition
         }
     }
 
@@ -725,5 +748,69 @@ Describe 'combined pilot run review' {
         $result.Blockers | Should -Contain 'Capture baselines were not attempted without both live guest observations'
         $result.CaptureBaselines | Should -BeNullOrEmpty
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotWerInventory -Times 0
+    }
+
+    It 'records the resolved link, isolation, readiness and reachability in both directions' {
+        $result = Invoke-FiniteRunReview
+        $result.Outcome | Should -Be 'ReviewInputsValid'
+        $result.AddressFamily | Should -Be 'IPv4'
+        $result.Link | Should -Be 'AB'
+        $result.Endpoint.ClientNic | Should -Be 'NIC-BA'
+        $result.Reachability.Status | Should -Be 'Reachable'
+        @($result.Reachability.Results | ForEach-Object From) | Should -Be @('ctsRel-B', 'ctsRel-A')
+    }
+
+    It 'blocks when reachability fails from <From> only' -ForEach @(@{ From = 'ctsRel-A' }, @{ From = 'ctsRel-B' }) {
+        $script:FailedReach = @($From)
+        $result = Invoke-FiniteRunReview
+        $result.Outcome | Should -Be 'Blocked'
+        $result.Blockers | Should -Contain 'Test network: reachability is Blocked'
+        @($result.Reachability.Results | Where-Object Outcome -eq 'Failed').From | Should -Be $From
+    }
+
+    It 'blocks when isolation is <Isolation> or readiness is <Readiness>' -ForEach @(
+        @{ Isolation = 'Blocked'; Readiness = 'Ready'; Blocker = 'Test network: isolation is Blocked' }
+        @{ Isolation = 'InsufficientEvidence'; Readiness = 'Ready'; Blocker = 'Test network: isolation is InsufficientEvidence' }
+        @{ Isolation = 'RemediationPlanned'; Readiness = 'Ready'; Blocker = 'Test network: isolation is RemediationPlanned' }
+        @{ Isolation = 'Isolated'; Readiness = 'Blocked'; Blocker = 'Test network: readiness is Blocked' }
+    ) {
+        $script:IsolationStatus = $Isolation
+        $script:ReadinessStatus = $Readiness
+        $result = Invoke-FiniteRunReview
+        $result.Outcome | Should -Be 'Blocked'
+        $result.Blockers | Should -Contain $Blocker
+    }
+
+    It 'does not block on host information findings alone' {
+        $result = Invoke-FiniteRunReview
+        @($result.Isolation.HostInformation | Where-Object State -eq 'Present').Count | Should -Be 2
+        @($result.Blockers).Count | Should -Be 0
+    }
+
+    It 'blocks addresses that are not the declared ends of the link without observing the network' {
+        $result = Test-CtsPilotRunReview -FinitePilot -ReferenceSnapshotPath $script:Reference `
+            -CurrentSnapshotPath $script:Current -SnapshotId 'snap-20260101T000000Z-HOST1' `
+            -SystemClass 'desktop' -OutputDirectory $TestDrive -ServerSession $script:Sessions[0] `
+            -ClientSession $script:Sessions[1] -ServerSpec $script:Specs[0] -ClientSpec $script:Specs[1] `
+            -Executable 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64) `
+            -ServerAddress '192.168.2.1' -ClientAddress '192.168.2.3' `
+            -ServerRunDirectory 'C:\ctsReliability\runs\pilot-test' -ClientRunDirectory 'C:\ctsReliability\runs\pilot-test' `
+            -WerDirectory 'C:\ctsReliability\dumps' -SystemDumpPaths @('C:\Windows\MEMORY.DMP') -Definition $script:Definition
+        $result.Outcome | Should -Be 'Blocked'
+        $result.Blockers | Should -Contain "Test network: pilot addresses are not the declared IPv4 ends of link 'AB'"
+        Should -Invoke -ModuleName CtsReliability Get-CtsTestNetworkObservation -Times 0
+    }
+
+    It 'blocks without a lab definition' {
+        $result = Test-CtsPilotRunReview -FinitePilot -ReferenceSnapshotPath $script:Reference `
+            -CurrentSnapshotPath $script:Current -SnapshotId 'snap-20260101T000000Z-HOST1' `
+            -SystemClass 'desktop' -OutputDirectory $TestDrive -ServerSession $script:Sessions[0] `
+            -ClientSession $script:Sessions[1] -ServerSpec $script:Specs[0] -ClientSpec $script:Specs[1] `
+            -Executable 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64) `
+            -ServerAddress '192.168.1.1' -ClientAddress '192.168.1.2' `
+            -ServerRunDirectory 'C:\ctsReliability\runs\pilot-test' -ClientRunDirectory 'C:\ctsReliability\runs\pilot-test' `
+            -WerDirectory 'C:\ctsReliability\dumps' -SystemDumpPaths @('C:\Windows\MEMORY.DMP')
+        $result.Outcome | Should -Be 'Blocked'
+        $result.Blockers | Should -Contain 'Test network: a lab definition is required for the isolation and reachability checks'
     }
 }

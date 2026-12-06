@@ -60,6 +60,10 @@ Describe 'Get-CtsLabDefinition' {
         @{ Case = 'an ISO SHA-256 for an unknown architecture'; Mutate = { param($d) $d.goldenImage.iso.sha256 | Add-Member x86 ('a' * 64) }; Message = '*amd64 and arm64 keys*' }
         @{ Case = 'an ISO file name with a path'; Mutate = { param($d) $d.goldenImage.iso.fileName = '..\x.iso' }; Message = '*goldenImage.iso.fileName*' }
         @{ Case = 'a golden image file name with a path'; Mutate = { param($d) $d.goldenImage.fileName = '..\{arch}.vhdx' }; Message = '*goldenImage.fileName*' }
+        @{ Case = 'a test IPv4 prefix other than 24'; Mutate = { param($d) $d.test.ipv4Prefix = 16 }; Message = '*test.ipv4Prefix must be 24*' }
+        @{ Case = 'a missing test IPv4 prefix'; Mutate = { param($d) $d.test.PSObject.Properties.Remove('ipv4Prefix') }; Message = '*test.ipv4Prefix must be 24*' }
+        @{ Case = 'a test IPv6 prefix other than 64'; Mutate = { param($d) $d.test.ipv6Prefix = 48 }; Message = '*test.ipv6Prefix must be 64*' }
+        @{ Case = 'a missing test IPv6 prefix'; Mutate = { param($d) $d.test.PSObject.Properties.Remove('ipv6Prefix') }; Message = '*test.ipv6Prefix must be 64*' }
     ) {
         $path = New-TestDefinitionFile -Mutate $Mutate
         { Get-CtsLabDefinition -Path $path } | Should -Throw -ExpectedMessage $Message

@@ -5,7 +5,8 @@ function New-CtsPilotProcessSpec {
         [Parameter(Mandatory)][ValidateSet('Server', 'Client')][string]$Role,
         [Parameter(Mandatory)][string]$Executable,
         [Parameter(Mandatory)][string]$RunDirectory,
-        [Parameter(Mandatory)][string]$ServerAddress
+        [Parameter(Mandatory)][string]$ServerAddress,
+        [string]$ClientAddress
     )
 
     foreach ($path in @($Executable, $RunDirectory)) {
@@ -16,12 +17,12 @@ function New-CtsPilotProcessSpec {
         }
     }
 
-    $address = $null
-    if (-not [System.Net.IPAddress]::TryParse($ServerAddress, [ref]$address) -or
-        $address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork -or
-        $ServerAddress -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or
-        $ServerAddress -cne $address.ToString()) {
-        throw 'ServerAddress must be a canonical IPv4 address.'
+    try { $server = ConvertTo-CtsTestAddress -Address $ServerAddress }
+    catch { throw 'ServerAddress must be a canonical IPv4 or IPv6 address.' }
+    if ($ClientAddress) {
+        try { $null = ConvertTo-CtsTestAddress -Address $ClientAddress -AddressFamily $server.AddressFamily }
+        catch { throw 'ClientAddress must be a canonical address of the same family as ServerAddress.' }
+        if ($ClientAddress -ceq $ServerAddress) { throw 'ClientAddress must differ from ServerAddress.' }
     }
 
     $prefix = 'g1b-pilot-' + $Role.ToLowerInvariant()
@@ -32,7 +33,7 @@ function New-CtsPilotProcessSpec {
         @("-Listen:$ServerAddress", '-Pattern:duplex', '-ServerExitLimit:1024', '-TimeLimit:810000')
     }
     else {
-        @("-Target:$ServerAddress", '-Pattern:duplex', '-Iterations:128', '-TimeLimit:720000')
+        @("-Target:$ServerAddress") + @(if ($ClientAddress) { "-Bind:$ClientAddress" }) + @('-Pattern:duplex', '-Iterations:128', '-TimeLimit:720000')
     }
     $arguments += @('-ConsoleVerbosity:0', "-ConnectionFilename:$connection", "-ErrorFilename:$errorLog", "-StatusFilename:$status")
 
@@ -65,7 +66,8 @@ function Test-CtsPilotCommandPlan {
         [Parameter(Mandatory)][string]$ExpectedSha256,
         [Parameter(Mandatory)][string]$ServerAddress,
         [Parameter(Mandatory)][string]$ServerRunDirectory,
-        [Parameter(Mandatory)][string]$ClientRunDirectory
+        [Parameter(Mandatory)][string]$ClientRunDirectory,
+        [string]$ClientAddress
     )
 
     'Pilot execution validation is incomplete; execution is not supported'
@@ -81,7 +83,8 @@ function Test-CtsPilotCommandTemplate {
         [Parameter(Mandatory)][string]$ExpectedSha256,
         [Parameter(Mandatory)][string]$ServerAddress,
         [Parameter(Mandatory)][string]$ServerRunDirectory,
-        [Parameter(Mandatory)][string]$ClientRunDirectory
+        [Parameter(Mandatory)][string]$ClientRunDirectory,
+        [string]$ClientAddress
     )
 
     Assert-CtsPilotBinaryIdentity -Path $Executable -ExpectedSha256 $ExpectedSha256
@@ -90,7 +93,7 @@ function Test-CtsPilotCommandTemplate {
             @{ Role = 'Client'; Actual = $Client; Directory = $ClientRunDirectory }
         )) {
         $expected = New-CtsPilotProcessSpec -Role $entry.Role -Executable $Executable `
-            -RunDirectory $entry.Directory -ServerAddress $ServerAddress
+            -RunDirectory $entry.Directory -ServerAddress $ServerAddress -ClientAddress $ClientAddress
         foreach ($name in 'Role', 'FilePath', 'StdoutPath', 'StderrPath', 'ConnectionPath', 'ErrorPath', 'StatusPath') {
             $actual = Get-CtsProp $entry.Actual $name
             if ($actual -isnot [string] -or $actual -cne (Get-CtsProp $expected $name)) {
@@ -124,18 +127,23 @@ function Test-CtsPilotApprovedPlan {
         [Parameter(Mandatory)][string]$ClientVMName,
         [Parameter(Mandatory)][string]$ServerAddress,
         [Parameter(Mandatory)][string]$ClientAddress,
-        [Parameter(Mandatory)][string]$RunDirectory
+        [Parameter(Mandatory)][string]$RunDirectory,
+        $Endpoint
     )
 
     foreach ($finding in @(Test-CtsPilotCommandTemplate -Server $Server -Client $Client `
             -Executable $Executable -ExpectedSha256 $ExpectedSha256 -ServerAddress $ServerAddress `
-            -ServerRunDirectory $RunDirectory -ClientRunDirectory $RunDirectory)) {
+            -ServerRunDirectory $RunDirectory -ClientRunDirectory $RunDirectory -ClientAddress $ClientAddress)) {
         "Command: $finding"
     }
     Assert-CtsPilotListenerAddress -Address $ClientAddress
     if ($ServerAddress -ceq $ClientAddress -or [string]::IsNullOrWhiteSpace($ServerVMName) -or
         [string]::IsNullOrWhiteSpace($ClientVMName) -or $ServerVMName -ieq $ClientVMName) {
         'Pilot endpoints must have distinct VM names and addresses'
+    }
+    if (-not $Endpoint -or (Get-CtsProp $Endpoint 'ServerAddress') -cne $ServerAddress -or (Get-CtsProp $Endpoint 'ClientAddress') -cne $ClientAddress -or
+        (Get-CtsProp $Endpoint 'ServerVmName') -ine $ServerVMName -or (Get-CtsProp $Endpoint 'ClientVmName') -ine $ClientVMName) {
+        'Pilot endpoints must be the two ends of one declared test link'
     }
     if ($RunDirectory -cnotmatch '^C:\\ctsReliability\\runs\\pilot-[0-9a-f]{32}$') {
         'Pilot directory must be a run-token path under C:\ctsReliability\runs'
@@ -145,6 +153,8 @@ function Test-CtsPilotApprovedPlan {
         @{ Name = 'ClientVMName'; Expected = $ClientVMName },
         @{ Name = 'ServerAddress'; Expected = $ServerAddress },
         @{ Name = 'ClientAddress'; Expected = $ClientAddress },
+        @{ Name = 'AddressFamily'; Expected = [string](Get-CtsProp $Endpoint 'AddressFamily') },
+        @{ Name = 'Link'; Expected = [string](Get-CtsProp $Endpoint 'Link') },
         @{ Name = 'RunDirectory'; Expected = $RunDirectory },
         @{ Name = 'Sha256'; Expected = $ExpectedSha256.ToUpperInvariant() },
         @{ Name = 'ServerCommand'; Expected = "$((Get-CtsProp $Server 'FilePath')) $(@(Get-CtsProp $Server 'Arguments') -join ' ')" },

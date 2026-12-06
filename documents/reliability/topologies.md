@@ -55,15 +55,31 @@ management switch is for host-to-guest control, not an external network path.
 Private IPv4 and IPv6 unique-local addresses must be reachable between the
 intended peers, not from the public Internet.
 
-Before a workload, inventory every guest vNIC and its switch attachment,
-addresses and routes, and the relevant host forwarding, bridging and NAT
-configuration. Block if an unexpected adapter or route, an External switch,
-host forwarding, bridging, NAT, or another path provides external connectivity
-to a test VM, or if the evidence is insufficient to establish isolation.
-Do not assume an Internal switch alone prevents the host from forwarding
-traffic. Verify that management remains reachable from the host without
-providing an external path; do not modify host networking or probe external
-systems without separate approval.
+The tooling never changes host configuration other than VMs and Hyper-V
+(VMs, virtual switches and VM network adapters); isolation is established from
+the guests and the Hyper-V switch configuration (operator decision, Keith
+Horton, 2026-12-05). Before a workload, inventory every guest vNIC and its
+switch attachment, addresses and routes. Block if there is an External or
+physically bound switch, an undeclared adapter on a lab switch, an unexpected
+guest adapter or route (including any default route, any route with a next hop
+such as the host's management address, and persistent routes), guest
+forwarding, router advertisement or RRAS, a host network bridge on the
+management adapter, or if the evidence is insufficient to establish isolation.
+Host forwarding, NAT, RRAS and port proxy configuration are recorded as
+information only; the host-mediated paths they allow are part of the accepted
+risk below. Verify that management
+remains reachable from the host without providing an external path; do not
+probe external systems without separate approval.
+
+The isolation check proves only that no guest-configured route reaches an
+off-lab destination. It does not prove that nothing on the host carries guest
+traffic further: a guest can reach a proxy, including a host port proxy,
+listening on the host's management address over its permitted on-link route,
+and a forwarding host can answer for an in-subnet address (proxy ARP) or
+translate it (NAT) and route it outside the lab. Because the host is a dedicated,
+operator-controlled lab machine, the operator accepts that residual risk
+(Keith Horton, 2026-12-05). Re-evaluate if untrusted software runs on the host
+or if strict proof of no external connectivity is required.
 
 ## Address and adapter inventory
 
@@ -86,9 +102,14 @@ AB = 1, AC = 2, BC = 3, then AD = 4, BD = 5, CD = 6, AE = 7, BE = 8, CE = 9,
 DE = 10. Test NICs have no default gateway and no DNS servers. The management
 subnet (`192.168.250.0/24`, see [lab configuration](lab-configuration.md#management-path))
 is outside this range. A run uses one address family (see
-[goals and scenarios](goals-and-scenarios.md)); setup assigns only that
-family's test addresses and records it. IPv6 link-local addresses remain but
-are never used for test traffic.
+[goals and scenarios](goals-and-scenarios.md)). Both families are
+configured on the test NICs by provisioning; test-network setup verifies and
+repairs one family at a time and never changes the other family's addresses,
+and each run records its family. IPv6
+link-local addresses remain but are never used for test traffic. The
+`fd00:L::/64` prefixes omit the random global ID that RFC 4193 recommends;
+this deviation is accepted because the links are isolated private switches
+(see [test network](deliverables/test-network.md#addressing)).
 
 Addresses must be usable and routable
 between the intended test peers, and IPv6 test addresses must not be

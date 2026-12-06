@@ -100,6 +100,34 @@ Describe 'listener observation' {
         }
         Should -Invoke -ModuleName CtsReliability Write-CtsPilotHeartbeat -Times 0
     }
+
+    It 'observes an IPv6 listener address' {
+        Mock -ModuleName CtsReliability Invoke-CtsLogged {
+            [pscustomobject]@{ Address = 'fd00:1::1'; Port = 4444; ChildProcessId = 123; Listening = $true }
+        }
+        InModuleScope CtsReliability -Parameters @{ Guest = $script:Guest; Launch = $script:Launch; Startup = $script:Startup } {
+            param($Guest, $Launch, $Startup)
+            (Get-CtsPilotListenerObservation -GuestSession $Guest -Directory 'C:\runs\pilot' -Launch $Launch `
+                -Startup $Startup -Address 'fd00:1::1' -Port 4444 -TimeoutSeconds 2).Outcome | Should -Be 'Listening'
+            { Get-CtsPilotListenerObservation -GuestSession $Guest -Directory 'C:\runs\pilot' -Launch $Launch `
+                -Startup $Startup -Address '[fd00:1::1]' -Port 4444 -TimeoutSeconds 2 } | Should -Throw '*address*'
+        }
+    }
+}
+
+Describe 'listener CIM matching (mocked)' {
+    It 'matches the local address by value, not by text, and only for the owning process' {
+        Mock -ModuleName CtsReliability Get-CimInstance {
+            [pscustomobject]@{ LocalAddress = 'fd00:1:0:0:0:0:0:1'; OwningProcess = 123 }
+            [pscustomobject]@{ LocalAddress = 'fd00:1::2'; OwningProcess = 123 }
+            [pscustomobject]@{ LocalAddress = 'fd00:1::1'; OwningProcess = 999 }
+        }
+        InModuleScope CtsReliability {
+            (& $script:CtsPilotListenerScript 'fd00:1::1' 4444 123).Listening | Should -BeTrue
+            (& $script:CtsPilotListenerScript 'fd00:1::1' 4444 124).Listening | Should -BeFalse
+            (& $script:CtsPilotListenerScript 'fd00:1::3' 4444 123).Listening | Should -BeFalse
+        }
+    }
 }
 
 Describe 'listener CIM probe' -Tag 'Live' {

@@ -39,6 +39,9 @@ function Get-CtsGuestConfiguration {
         }
     }
 
+    # Isolation rule G5-Cfg: no interface may learn routes or addresses (router discovery, DHCPv6), whatever the run's family.
+    $learning = @($adapters | ForEach-Object { [ordered]@{ name = $_.name; mac = $_.mac; ipv6 = [bool]$_.ipv6Enabled } })
+
     $rule = { param($name, $display, $protocol, $port, $icmp, $local, $remote)
         [ordered]@{ name = $name; displayName = $display; group = $group; direction = 'Inbound'; action = 'Allow'; profile = 'Any'
             protocol = $protocol; localPort = $port; icmpType = $icmp
@@ -59,6 +62,7 @@ function Get-CtsGuestConfiguration {
         rootPath       = $root
         directories    = @($root, (Join-Path $root 'tools'), (Join-Path $root 'dumps'), (Join-Path $root 'runs'))
         adapters       = $adapters
+        interfaceLearning = $learning
         unattendCleanup = $true
         firewall       = [ordered]@{ group = $group; rules = $rules; disableBuiltinWinRMRules = $true }
         winrm          = [ordered]@{ enable = $true }
@@ -77,6 +81,16 @@ function Get-CtsGuestConfiguration {
         power          = [ordered]@{ schemeGuid = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'; hibernate = $false }
         windowsUpdate  = [ordered]@{ disable = $true; policyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' }
         defender       = [ordered]@{ realTimeProtection = $false }
+        # Hyper-V time provider only: NtpClient disabled, VMICTimeProvider enabled, Secure Time Seeding off, W32Time running.
+        timeSync       = [ordered]@{
+            w32TimeRegistryPath    = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time'
+            policyRegistryPath     = 'HKLM:\SOFTWARE\Policies\Microsoft\W32Time'
+            activationRegistryPath = $script:CtsTimeSyncActivationRegistryPath
+            allowedInputProvider   = 'VMICTimeProvider'
+            utilizeSslTimeData     = 0
+            windowsTimeStartMode   = 'Automatic'
+            windowsTimeState       = 'Running'
+        }
     }
 }
 
@@ -88,25 +102,32 @@ $ErrorActionPreference = 'Stop'
 $results = [System.Collections.Generic.List[object]]::new()
 
 function Invoke-ConfigItem {
-    param([string]$Name, [scriptblock]$Get, [scriptblock]$Test, [scriptblock]$Set, [switch]$NeedsReboot, [string]$BlockedHint)
+    param([string]$Name, [scriptblock]$Get, [scriptblock]$Test, [scriptblock]$Set, [switch]$NeedsReboot, [string]$BlockedHint, [scriptblock]$Precondition)
     $r = [ordered]@{ item = $Name; status = $null; before = $null; after = $null; error = $null; rebootRequired = $false }
     try {
         $before = & $Get
         $r.before = $before
         if (& $Test $before) { $r.status = 'Compliant' }
-        elseif ($DryRun) { $r.status = 'WouldChange' }
         else {
-            & $Set $before
-            $after = & $Get
-            $r.after = $after
-            if (& $Test $after) { $r.status = 'Changed'; $r.rebootRequired = [bool]$NeedsReboot }
-            elseif ($BlockedHint) { $r.status = 'Blocked'; $r.error = $BlockedHint }
-            else { $r.status = 'Failed'; $r.error = 'State still differs after apply.' }
+            # A precondition reason blocks the item in dry run and apply alike, before Set can mutate anything.
+            $blockedReason = if ($Precondition) { [string](& $Precondition $before) } else { $null }
+            if ($blockedReason) { $r.status = 'Blocked'; $r.error = $blockedReason }
+            elseif ($DryRun) { $r.status = 'WouldChange' }
+            else {
+                & $Set $before
+                $after = & $Get
+                $r.after = $after
+                if (& $Test $after) { $r.status = 'Changed'; $r.rebootRequired = [bool]$NeedsReboot }
+                elseif ($BlockedHint) { $r.status = 'Blocked'; $r.error = $BlockedHint }
+                else { $r.status = 'Failed'; $r.error = 'State still differs after apply.' }
+            }
         }
     }
     catch { $r.status = 'Failed'; $r.error = $_.Exception.Message }
     $results.Add([pscustomobject]$r)
 }
+
+#CtsTimeSourceReader
 
 function ConvertTo-MaskForm([string]$a) {
     if ($a -match '^(\d+\.\d+\.\d+\.\d+)/(\d+)$') {
@@ -190,6 +211,33 @@ foreach ($adapter in @($Config.adapters | Where-Object { $_ })) {
                 $parts = $w.Split('/')
                 $null = New-NetIPAddress -InterfaceIndex $i -IPAddress $parts[0] -PrefixLength ([int]$parts[1]) -SkipAsSource $false
             }
+        }
+    }
+}
+
+# Runs after the adapter items so names and the IPv6 binding are already in place.
+foreach ($learn in @($Config.interfaceLearning | Where-Object { $_ })) {
+    Invoke-ConfigItem -Name "Adapter:$($learn.name):Learning" -Get {
+        $na = @(Get-NetAdapter | Where-Object { $_.MacAddress -eq $learn.mac })
+        if ($na.Count -ne 1) { throw "Expected one adapter with MAC $($learn.mac); found $($na.Count)." }
+        $v4 = Get-NetIPInterface -InterfaceIndex $na[0].ifIndex -AddressFamily IPv4
+        $s = [ordered]@{ ifIndex = $na[0].ifIndex; ipv4RouterDiscovery = [string]$v4.RouterDiscovery }
+        if ([bool]$learn.ipv6) {
+            $v6 = Get-NetIPInterface -InterfaceIndex $na[0].ifIndex -AddressFamily IPv6
+            $s.ipv6RouterDiscovery = [string]$v6.RouterDiscovery
+            $s.ipv6Dhcp = [string]$v6.Dhcp
+            $s.ipv6ManagedAddressConfiguration = [string]$v6.ManagedAddressConfiguration
+            $s.ipv6OtherStatefulConfiguration = [string]$v6.OtherStatefulConfiguration
+        }
+        [pscustomobject]$s
+    } -Test { param($s)
+        foreach ($p in $s.PSObject.Properties) { if ($p.Name -ne 'ifIndex' -and $p.Value -ne 'Disabled') { return $false } }
+        $true
+    } -Set { param($s)
+        Set-NetIPInterface -InterfaceIndex $s.ifIndex -AddressFamily IPv4 -RouterDiscovery Disabled
+        if ([bool]$learn.ipv6) {
+            Set-NetIPInterface -InterfaceIndex $s.ifIndex -AddressFamily IPv6 -RouterDiscovery Disabled -Dhcp Disabled `
+                -ManagedAddressConfiguration Disabled -OtherStatefulConfiguration Disabled
         }
     }
 }
@@ -339,6 +387,74 @@ if ($Config.defender) {
     }
 }
 
+if ($Config.timeSync) {
+    $timeSync = $Config.timeSync
+
+    # Marker key, then its volatile CurrentBoot subkey, then values. Rewriting refreshes an existing marker.
+    function Set-CtsTimeSyncActivationMarker([string]$Path) {
+        if ($Path -notmatch '^(HKLM|HKCU):\\(.+)$') { throw "Unsupported time-sync activation marker path '$Path'." }
+        $hive = if ($Matches[1] -eq 'HKLM') { [Microsoft.Win32.Registry]::LocalMachine } else { [Microsoft.Win32.Registry]::CurrentUser }
+        $key = $hive.CreateSubKey($Matches[2])
+        if ($null -eq $key) { throw "Cannot create the time-sync activation marker '$Path'." }
+        try {
+            $boot = $key.CreateSubKey('CurrentBoot', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+                [Microsoft.Win32.RegistryOptions]::Volatile)
+            if ($null -eq $boot) { throw "Cannot create the volatile CurrentBoot subkey under '$Path'." }
+            $boot.Close()
+            $lastBoot = try { (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().ToString('o') } catch { 'unavailable' }
+            $key.SetValue('Pending', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+            $key.SetValue('WrittenUtc', [DateTime]::UtcNow.ToString('o'), [Microsoft.Win32.RegistryValueKind]::String)
+            $key.SetValue('Reason', 'Windows Time source changed; reboot and verification required.', [Microsoft.Win32.RegistryValueKind]::String)
+            $key.SetValue('LastBootUpTime', [string]$lastBoot, [Microsoft.Win32.RegistryValueKind]::String)
+        }
+        finally { $key.Close() }
+    }
+    Invoke-ConfigItem -Name 'TimeSync' -NeedsReboot -Get {
+        $svc = Get-Service -Name W32Time
+        $serviceKey = Read-CtsTimeRegistryKey $timeSync.w32TimeRegistryPath
+        if ($serviceKey.error) { throw $serviceKey.error }
+        $source = Get-CtsTimeSourceState -W32TimePath $timeSync.w32TimeRegistryPath -PolicyPath $timeSync.policyRegistryPath `
+            -ActivationPath $timeSync.activationRegistryPath
+        $running = [string]$svc.Status -eq 'Running'
+        $registryCompliant = @(Get-CtsTimeSourceProblems -TimeSource $source -IgnoreActivation).Count -eq 0
+        # Wait for the first VMIC sample only when the registry is already right (for example just after Set started the service).
+        $runtime = if ($running) { Get-CtsTimeSourceRuntime -SourceWaitSeconds $(if ($registryCompliant) { 30 } else { 0 }) } else { $null }
+        $triggers = & { $ErrorActionPreference = 'Continue'; (@(& sc.exe qtriggerinfo W32Time 2>&1 | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ }) -join ' | ') }
+        $vmicService = Get-Service -Name vmictimesync -ErrorAction SilentlyContinue
+        [pscustomobject]@{
+            status           = [string]$svc.Status
+            startMode        = ConvertTo-CtsServiceStartMode (Get-CtsTsProp $serviceKey.values 'Start')
+            delayedAutostart = Get-CtsTimeRawValue $serviceKey 'DelayedAutostart'
+            triggers         = $triggers
+            vmictimesync     = if ($vmicService) { "$($vmicService.Status)/$($vmicService.StartType)" } else { 'NotInstalled' }
+            timeSource       = $source
+            runtime          = $runtime
+        }
+    } -Test { param($s)
+        # The activation marker is evidence only here; the clock gate and the post-reboot clear step act on it.
+        $s.startMode -eq 'Auto' -and $s.status -eq 'Running' -and
+            @(Get-CtsTimeSourceProblems -TimeSource $s.timeSource -RequireRuntime -Runtime $s.runtime -IgnoreActivation).Count -eq 0
+    } -Precondition { param($s)
+        if ($s.timeSource.readError) { return "The Windows Time configuration could not be read: $($s.timeSource.readError)" }
+        $remaining = @(Get-CtsTimeSourceProblems -TimeSource $s.timeSource -AssumeLocalRepair -IgnoreActivation)
+        if ($remaining.Count -gt 0) {
+            return "Provisioning cannot make the guest use only the Hyper-V time provider: $($remaining -join '; '). Remove the conflicting W32Time policy or provider, then rerun."
+        }
+        $null
+    } -Set { param($s)
+        # The marker goes first so a guest changed but not yet rebooted and verified always blocks the clock.
+        Set-CtsTimeSyncActivationMarker -Path $timeSync.activationRegistryPath
+        $w32 = $timeSync.w32TimeRegistryPath
+        if (Test-Path -LiteralPath "$w32\TimeProviders\NtpClient") { Set-RegValues "$w32\TimeProviders\NtpClient" ([ordered]@{ Enabled = 0 }) }
+        Set-RegValues "$w32\TimeProviders\$($timeSync.allowedInputProvider)" ([ordered]@{ Enabled = 1; InputProvider = 1 })
+        Set-RegValues "$w32\Config" ([ordered]@{ UtilizeSslTimeData = [int]$timeSync.utilizeSslTimeData })
+        Set-Service -Name W32Time -StartupType Automatic
+        # Restart rather than w32tm /config /update so the provider and Secure Time Seeding settings are reloaded.
+        if ([string](Get-Service -Name W32Time).Status -eq 'Running') { Restart-Service -Name W32Time -Force }
+        else { Start-Service -Name W32Time }
+    }
+}
+
 $all = @($results)
 [pscustomobject]@{
     computerName   = $env:COMPUTERNAME
@@ -355,6 +471,7 @@ $all = @($results)
     }
 }
 '@
+$script:CtsGuestConfigScript = $script:CtsGuestConfigScript.Replace('#CtsTimeSourceReader', $script:CtsTimeSourceReaderScript)
 
 function Get-CtsGuestConfigScript {
     <#
@@ -386,4 +503,52 @@ function Invoke-CtsGuestConfiguration {
         return Invoke-CtsGuestCommand -GuestSession $GuestSession -ScriptBlock $block -ArgumentList @($Configuration, $dry) -Operation $op
     }
     return & $block -Config $Configuration -DryRun $dry
+}
+
+function Clear-CtsGuestTimeSyncActivation {
+    <#
+    .SYNOPSIS
+    Removes the guest's time-sync activation marker after a reboot and a verify in which TimeSync is Compliant.
+    Throws if the marker is still from the current boot, cannot be read, or survives removal.
+    #>
+    [CmdletBinding()]
+    param(
+        [object]$GuestSession,
+        [Parameter(Mandatory)]$VerifyResult,
+        [string]$ActivationRegistryPath = $script:CtsTimeSyncActivationRegistryPath
+    )
+    $timeSyncItems = @($VerifyResult.items | Where-Object { $_.item -eq 'TimeSync' })
+    if ($timeSyncItems.Count -ne 1 -or $timeSyncItems[0].status -ne 'Compliant') {
+        throw 'TimeSync must be Compliant in the post-reboot verification before its activation marker is cleared.'
+    }
+    $text = @'
+param([string]$Path)
+Set-StrictMode -Off
+$ErrorActionPreference = 'Stop'
+#CtsTimeSourceReader
+$before = Get-CtsTimeSyncActivationState $Path
+switch ($before.state) {
+    'None' { $cleared = $false }
+    'PendingRebooted' {
+        Remove-Item -LiteralPath $Path -Recurse -Force
+        $cleared = $true
+    }
+    'PendingSameBoot' { throw "The time-sync activation marker '$Path' is from the current boot; reboot the guest and verify again." }
+    default { throw "The time-sync activation marker '$Path' cannot be read: $($before.error)" }
+}
+$after = Get-CtsTimeSyncActivationState $Path
+if ($after.state -ne 'None') { throw "The time-sync activation marker '$Path' is still present ($($after.state)) after clearing." }
+[pscustomobject]@{
+    computerName = $env:COMPUTERNAME
+    capturedUtc  = [DateTime]::UtcNow.ToString('o')
+    before       = $before
+    after        = $after
+    cleared      = $cleared
+}
+'@
+    $block = [scriptblock]::Create($text.Replace('#CtsTimeSourceReader', $script:CtsTimeSourceReaderScript))
+    if ($GuestSession) {
+        return Invoke-CtsGuestCommand -GuestSession $GuestSession -ScriptBlock $block -ArgumentList @($ActivationRegistryPath) -Operation 'ClearTimeSyncActivation'
+    }
+    return & $block -Path $ActivationRegistryPath
 }
