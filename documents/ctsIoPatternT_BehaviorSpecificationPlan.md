@@ -2,7 +2,12 @@
 
 ## Resume here before implementation
 
-**Next action: perform a deeper source investigation and write the behavior
+**Status: the deliverable below is complete at
+[ctsIoPattern_BehaviorContract.md](ctsIoPattern_BehaviorContract.md),
+independently challenged, and the refactor plan is reconciled with it. Q3 and
+Q7 are decided; next is batch 1 planning.**
+
+**Original next action: perform a deeper source investigation and write the behavior
 specification described below. Do not start source implementation first.**
 
 Saved 2026-12-06 before reboot at Keith Horton's request.
