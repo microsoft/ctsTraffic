@@ -160,7 +160,7 @@ only in using a dedicated RIO completion queue bridged to an IOCP wakeup thread.
 
 ## 5. The pattern engine: InitiateIo / CompleteIo (`ctsIOPattern.cpp`)
 
-`InitiateIo()` (`ctsIOPattern.cpp:250`) consults the protocol state machine
+`InitiateIo()` (`ctsIOPattern.cpp:252`) consults the protocol state machine
 (`m_patternState.GetNextPatternType()`) and returns the right task:
 
 ```
@@ -176,7 +176,7 @@ NoIo              → empty task
 → m_patternState.NotifyNextTask(task)
 ```
 
-`CompleteIo(task, bytes, status)` (`ctsIOPattern.cpp:363`):
+`CompleteIo(task, bytes, status)` (`ctsIOPattern.cpp:365`):
 - Recycles dynamic recv buffers and RIO buffer-ids back to their free lists.
 - On error: sets last-error (unless it's an extra recv canceled after completion).
 - On success: `m_patternState.CompletedTask()` advances the protocol machine,

@@ -442,6 +442,7 @@
     <ClInclude Include="..\ctl\ctCpuAffinity.hpp" />
     <ClInclude Include="..\ctl\ctEtwReader.hpp" />
     <ClInclude Include="..\ctl\ctEtwRecord.hpp" />
+    <ClInclude Include="..\ctl\ctlFailfast.hpp" />
     <ClInclude Include="..\ctl\ctMath.hpp" />
     <ClInclude Include="..\ctl\ctNetAdapterAddresses.hpp" />
     <ClInclude Include="..\ctl\ctPerformanceCounter.hpp" />
@@ -457,7 +458,6 @@
     <ClInclude Include="..\ctl\ctWmiVariant.hpp" />
     <ClInclude Include="..\SdkChanges\WbemDisp.h" />
     <ClInclude Include="ctsConfig.h" />
-    <ClInclude Include="ctsFailFast.hpp" />
     <ClInclude Include="ctsIOPattern.h" />
     <ClInclude Include="ctsIOPatternBufferPolicy.hpp" />
     <ClInclude Include="ctsIOPatternProtocolPolicy.hpp" />

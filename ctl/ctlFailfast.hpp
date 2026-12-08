@@ -23,6 +23,19 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // - the condition is evaluated exactly once
 // - wil::verify_bool keeps FAIL_FAST_IF_MSG's compile-time check that the condition is a bool
 // - ##__VA_ARGS__ matches WIL's own macros: it compiles with zero format arguments under both preprocessors
+//
+// WIL records the condition text (#condition) in a fail-fast record only when
+// RESULT_DIAGNOSTICS_LEVEL_FAIL_FAST >= 5 (result_macros.h: __RFF_IF_CODE; level 5 is the default only
+// with RESULT_DEBUG / RESULT_DEBUG_INFO; WIL sets RESULT_DEBUG for _DEBUG unless NDEBUG or RESULT_NO_DEBUG),
+// while FAIL_FAST_MSG passes no condition text
+// - those builds forward to WIL's FAIL_FAST_IF_MSG, so they record the condition text, after macro
+//   expansion: condition is not an operand of # or ## here, so it is expanded before WIL stringizes it
+//   (for example, MAXDWORD is recorded as 0xffffffff)
+// - all other builds never record it, so the inline form below loses nothing they recorded
+// - WIL's macro returns the condition value; treat CTS_FAIL_FAST_IF_MSG as a statement in all builds
+#if RESULT_DIAGNOSTICS_LEVEL_FAIL_FAST >= 5
+#define CTS_FAIL_FAST_IF_MSG(condition, fmt, ...) FAIL_FAST_IF_MSG(condition, fmt, ##__VA_ARGS__)
+#else
 #define CTS_FAIL_FAST_IF_MSG(condition, fmt, ...) \
     __pragma(warning(push)) __pragma(warning(disable : 4127)) do \
     { \
@@ -32,3 +45,4 @@ See the Apache Version 2.0 License for specific language governing permissions a
         } \
     } \
     __pragma(warning(pop)) while ((void)0, 0)
+#endif

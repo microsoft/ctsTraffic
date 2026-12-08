@@ -17,6 +17,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // cpp headers
 #include <vector>
 // ctl headers
+#include <ctlFailfast.hpp>
 #include <ctTimer.hpp>
 // project headers
 #include "ctsMediaStreamProtocol.hpp"
@@ -61,10 +62,10 @@ namespace ctsTraffic
 		g_maxNumberOfRioSendBuffers = c_maxSupportedBytesInFlight / ctsConfig::GetMinBufferSize() + 1;
 
 		g_receiverSharedBuffer = static_cast<char*>(VirtualAlloc(nullptr, g_maximumBufferSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-		FAIL_FAST_IF_MSG(!g_receiverSharedBuffer, "VirtualAlloc alloc failed: %lu", GetLastError());
+		CTS_FAIL_FAST_IF_MSG(!g_receiverSharedBuffer, "VirtualAlloc alloc failed: %lu", GetLastError());
 
 		g_senderSharedBuffer = static_cast<char*>(VirtualAlloc(nullptr, g_maximumBufferSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-		FAIL_FAST_IF_MSG(!g_senderSharedBuffer, "VirtualAlloc alloc failed: %lu", GetLastError());
+		CTS_FAIL_FAST_IF_MSG(!g_senderSharedBuffer, "VirtualAlloc alloc failed: %lu", GetLastError());
 
 		// fill in this allocated buffer while we can write to it
 		auto* protectedDestination = g_senderSharedBuffer;
@@ -83,7 +84,7 @@ namespace ctsTraffic
 		if (WI_IsFlagClear(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO))
 		{
 			DWORD oldSetting;
-			FAIL_FAST_IF_MSG(!VirtualProtect(g_senderSharedBuffer, g_maximumBufferSize, PAGE_READONLY, &oldSetting), "VirtualProtect failed: %lu", GetLastError());
+			CTS_FAIL_FAST_IF_MSG(!VirtualProtect(g_senderSharedBuffer, g_maximumBufferSize, PAGE_READONLY, &oldSetting), "VirtualProtect failed: %lu", GetLastError());
 		}
 
 		return TRUE;
@@ -223,7 +224,7 @@ namespace ctsTraffic
 		m_bytesSendingPerQuantum{ ctsConfig::GetTcpBytesPerSecond() * g_configSettings->TcpBytesPerSecondPeriod / 1000LL },
 		m_quantumStartTimeMs{ ctTimer::snap_qpc_as_msec() }
 	{
-		FAIL_FAST_IF_MSG(
+		CTS_FAIL_FAST_IF_MSG(
 			ctsConfig::g_configSettings->UseSharedBuffer && ctsConfig::g_configSettings->ShouldVerifyBuffers,
 			"Cannot use a shared buffer across connections and still verify buffers");
 
@@ -478,7 +479,7 @@ namespace ctsTraffic
 					originalTask.m_trackIo &&
 					(ctsIoPatternError::SuccessfullyCompleted == patternStatus || ctsIoPatternError::NoError == patternStatus))
 				{
-					FAIL_FAST_IF_MSG(
+					CTS_FAIL_FAST_IF_MSG(
 						originalTask.m_expectedPatternOffset != m_recvPatternOffset,
 						"ctsIOPattern::complete_io() : ctsIOTask (%p) expected_pattern_offset (%u) does not match the current pattern_offset (%u)",
 						&originalTask, originalTask.m_expectedPatternOffset, m_recvPatternOffset);
@@ -567,7 +568,7 @@ namespace ctsTraffic
 		}
 
 		// guard against hitting a 32-bit overflow
-		FAIL_FAST_IF_MSG(
+		CTS_FAIL_FAST_IF_MSG(
 			newBufferSize > MAXDWORD,
 			"ctsIOPattern internal error: next buffer size (%llu) is greater than MAXDWORD (%u)",
 			newBufferSize, MAXDWORD);
@@ -683,7 +684,7 @@ namespace ctsTraffic
 			// every RIOSend must have unique RIO buffer IDs - it can't reuse buffers ID's like WSASend can use the same m_buffer
 			if (WI_IsFlagSet(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO))
 			{
-				FAIL_FAST_IF_MSG(
+				CTS_FAIL_FAST_IF_MSG(
 					m_sendingRioBufferIds.empty(),
 					"m_sendingRioBufferIds is empty for a new Send task  (dt ctsTraffic!ctsTraffic::ctsIOPattern %p)", this);
 				returnTask.m_bufferType = ctsTask::BufferType::Dynamic;
@@ -696,11 +697,11 @@ namespace ctsTraffic
 			m_sendPatternOffset += verifiedNewBufferSize;
 			m_sendPatternOffset %= c_bufferPatternSize;
 
-			FAIL_FAST_IF_MSG(
+			CTS_FAIL_FAST_IF_MSG(
 				m_sendPatternOffset >= c_bufferPatternSize,
 				"pattern_offset being too large (larger than BufferPatternSize %u) means we might walk off the end of our shared buffer (dt ctsTraffic!ctsTraffic::ctsIOPattern %p)",
 				c_bufferPatternSize, this);
-			FAIL_FAST_IF_MSG(
+			CTS_FAIL_FAST_IF_MSG(
 				returnTask.m_bufferLength + returnTask.m_bufferOffset > g_maximumBufferSize,
 				"return_task (%p) for a Send request is specifying a buffer that is larger than the static SharedBufferSize (%u) (dt ctsTraffic!ctsTraffic::ctsIOPattern %p)",
 				&returnTask, g_maximumBufferSize, this);
@@ -713,7 +714,7 @@ namespace ctsTraffic
 			returnTask.m_bufferOffset = 0; // always recv to the beginning of the buffer
 			returnTask.m_expectedPatternOffset = m_recvPatternOffset;
 
-			FAIL_FAST_IF_MSG(
+			CTS_FAIL_FAST_IF_MSG(
 				m_recvBufferFreeList.empty(),
 				"m_recvBufferFreeList is empty for a new Recv task  (dt ctsTraffic!ctsTraffic::ctsIOPattern %p)", this);
 			returnTask.m_buffer = *m_recvBufferFreeList.rbegin();
@@ -721,7 +722,7 @@ namespace ctsTraffic
 
 			if (WI_IsFlagSet(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO))
 			{
-				FAIL_FAST_IF_MSG(
+				CTS_FAIL_FAST_IF_MSG(
 					m_receivingRioBufferIds.empty(),
 					"m_receivingRioBufferIds is empty for a new Recv task  (dt ctsTraffic!ctsTraffic::ctsIOPattern %p)", this);
 				returnTask.m_rioBufferid = m_receivingRioBufferIds.rbegin()->m_bufferId;
@@ -730,10 +731,10 @@ namespace ctsTraffic
 				m_receivingRioBufferIds.pop_back();
 			}
 
-			FAIL_FAST_IF_MSG(
+			CTS_FAIL_FAST_IF_MSG(
 				m_recvPatternOffset >= c_bufferPatternSize,
 				"pattern_offset being too large means we might walk off the end of our shared buffer (dt ctsTraffic!ctsTraffic::ctsIOPattern %p)", this);
-			FAIL_FAST_IF_MSG(
+			CTS_FAIL_FAST_IF_MSG(
 				returnTask.m_bufferLength + returnTask.m_bufferOffset > verifiedNewBufferSize,
 				"return_task (%p) for a Recv request is specifying a buffer that is larger than buffer_size (%u) (dt ctsTraffic!ctsTraffic::ctsIOPattern %p)",
 				&returnTask, verifiedNewBufferSize, this);
@@ -930,7 +931,7 @@ namespace ctsTraffic
 			segmentSize = m_sending ? m_pushSegmentSize : m_pullSegmentSize;
 		}
 
-		FAIL_FAST_IF_MSG(
+		CTS_FAIL_FAST_IF_MSG(
 			m_intraSegmentTransfer >= segmentSize,
 			"Invalid ctsIOPatternPushPull state: intra_segment_transfer (%u), segment_size (%u)",
 			m_intraSegmentTransfer, segmentSize);
@@ -977,7 +978,7 @@ namespace ctsTraffic
 			segmentSize = m_sending ? m_pushSegmentSize : m_pullSegmentSize;
 		}
 
-		FAIL_FAST_IF_MSG(
+		CTS_FAIL_FAST_IF_MSG(
 			m_intraSegmentTransfer > segmentSize,
 			"Invalid ctsIOPatternPushPull state: intra_segment_transfer (%u), segment_size (%u)",
 			m_intraSegmentTransfer, segmentSize);
@@ -1013,7 +1014,7 @@ namespace ctsTraffic
 		m_remainingSendBytes = currentMaxTransfer / 2;
 		m_remainingRecvBytes = m_remainingSendBytes;
 
-		FAIL_FAST_IF_MSG(
+		CTS_FAIL_FAST_IF_MSG(
 			m_remainingSendBytes + m_remainingRecvBytes != GetTotalTransfer(),
 			"ctsIOPatternDuplex: internal failure - send_bytes (%llu) + recv_bytes (%llu) must equal total bytes (%llu)",
 			m_remainingSendBytes,

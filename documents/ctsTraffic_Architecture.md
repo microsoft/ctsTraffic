@@ -143,7 +143,7 @@ Structure:
 - Concrete patterns (in `ctsIOPattern.h`): `ctsIoPatternPull`,
   `ctsIoPatternPush`, `ctsIoPatternPushPull`, `ctsIoPatternDuplex` (all TCP),
   and `ctsIoPatternMediaStreamServer` / `ctsIoPatternMediaStreamClient` (UDP).
-- `MakeIoPattern()` is the factory (`ctsIOPattern.cpp:96`) selecting the pattern
+- `MakeIoPattern()` is the factory (`ctsIOPattern.cpp:98`) selecting the pattern
   from `IoPattern` + listening role.
 
 The **protocol state machine** lives in the policy headers, driving the framing

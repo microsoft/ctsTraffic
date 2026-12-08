@@ -13,6 +13,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 #pragma once
 
+// ctl headers
+#include <ctlFailfast.hpp>
 // project headers
 #include "ctsIOTask.hpp"
 #include "ctsConfig.h"
@@ -149,7 +151,7 @@ public:
         //
         const auto alreadyTransferred = m_confirmedBytes + m_inFlightBytes;
 
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             alreadyTransferred < m_confirmedBytes || alreadyTransferred < m_inFlightBytes,
             "ctsIOPatternState internal overflow (already_transferred = m_confirmedBytes + m_inFlightBytes)\n"
             "already_transferred: %llu\n"
@@ -158,7 +160,7 @@ public:
             alreadyTransferred,
             m_confirmedBytes,
             m_inFlightBytes);
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             alreadyTransferred > m_maxTransfer,
             "ctsIOPatternState internal error: bytes already transferred (%llu) is >= the total we're expected to transfer (%llu)\n",
             alreadyTransferred, m_maxTransfer);
@@ -374,15 +376,15 @@ void ctsIoPatternProtocolPolicy<Protocol>::CompletedTask(const ctsTask& complete
         // 
         // Checking for an inconsistent internal state 
         //
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             completedTransferredBytes > m_inFlightBytes,
             "ctsIOPatternState::completedTask : ctsIOTask (%p) returned more bytes (%u) than were in flight (%llu)",
             &completedTask, completedTransferredBytes, m_inFlightBytes);
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             completedTask.m_bufferLength > m_inFlightBytes,
             "ctsIOPatternState::completedTask : the ctsIOTask (%p) had requested more bytes (%u) than were in-flight (%llu)\n",
             &completedTask, completedTask.m_bufferLength, m_inFlightBytes);
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             completedTransferredBytes > completedTask.m_bufferLength,
             "ctsIOPatternState::completedTask : ctsIOTask (%p) returned more bytes (%u) than were posted (%u)\n",
             &completedTask, completedTransferredBytes, completedTask.m_bufferLength);
@@ -444,7 +446,7 @@ template <>
 inline ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolUdp>::GetNextPatternTypePerProtocol() const noexcept
 {
     // if we get here, the state is either completed or failed
-    FAIL_FAST_IF_MSG(
+    CTS_FAIL_FAST_IF_MSG(
         !IsCompleted(),
         "ctsIOPatternState::get_next_task was called in an invalid state (%d) - should be completed: dt %p ctsTraffic!ctsTraffic::ctsIOPatternProtocolPolicy<ctsIOPatternProtocolUdp>",
         m_internalState, this);

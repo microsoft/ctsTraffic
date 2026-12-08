@@ -23,9 +23,10 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <optional>
 #include <type_traits>
 #include <vector>
+// ctl headers
+#include <ctlFailfast.hpp>
 // project headers
 #include "ctsConfig.h"
-#include "ctsFailFast.hpp"
 #include "ctsIOPatternState.hpp"
 #include "ctsIOTask.hpp"
 // wil headers always included last

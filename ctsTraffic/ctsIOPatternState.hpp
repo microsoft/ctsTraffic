@@ -15,6 +15,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 // os headers
 #include <Windows.h>
+// ctl headers
+#include <ctlFailfast.hpp>
 // project headers
 #include "ctsIOTask.hpp"
 #include "ctsConfig.h"
@@ -119,7 +121,7 @@ inline uint64_t ctsIoPatternState::GetRemainingTransfer() const noexcept
     // Guard our internal tracking - all protocol logic assumes these rules
     //
     const auto alreadyTransferred = m_confirmedBytes + m_inFlightBytes;
-    FAIL_FAST_IF_MSG(
+    CTS_FAIL_FAST_IF_MSG(
         alreadyTransferred < m_confirmedBytes || alreadyTransferred < m_inFlightBytes,
         "ctsIOPatternState internal overflow (already_transferred = m_confirmedBytes + m_inFlightBytes)\n"
         "already_transferred: %llu\n"
@@ -129,7 +131,7 @@ inline uint64_t ctsIoPatternState::GetRemainingTransfer() const noexcept
         static_cast<uint64_t>(m_confirmedBytes),
         static_cast<uint64_t>(m_inFlightBytes));
 
-    FAIL_FAST_IF_MSG(
+    CTS_FAIL_FAST_IF_MSG(
         alreadyTransferred > m_maxTransfer,
         "ctsIOPatternState internal error: bytes already transferred (%llu) is >= the total we're expected to transfer (%llu)\n",
         static_cast<uint64_t>(alreadyTransferred), static_cast<uint64_t>(m_maxTransfer));
@@ -322,15 +324,15 @@ inline ctsIoPatternError ctsIoPatternState::CompletedTask(const ctsTask& complet
     if (completedTask.m_trackIo)
     {
         // Checking for an inconsistent internal state 
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             completedTransferBytes > m_inFlightBytes,
             "ctsIOPatternState::CompletedTask : ctsIOTask (%p) returned more bytes (%u) than were in flight (%llu)",
             &completedTask, completedTransferBytes, m_inFlightBytes);
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             completedTask.m_bufferLength > m_inFlightBytes,
             "ctsIOPatternState::CompletedTask : the ctsIOTask (%p) had requested more bytes (%u) than were in-flight (%llu)\n",
             &completedTask, completedTask.m_bufferLength, m_inFlightBytes);
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             completedTransferBytes > completedTask.m_bufferLength,
             "ctsIOPatternState::CompletedTask : ctsIOTask (%p) returned more bytes (%u) than were posted (%u)\n",
             &completedTask, completedTransferBytes, completedTask.m_bufferLength);

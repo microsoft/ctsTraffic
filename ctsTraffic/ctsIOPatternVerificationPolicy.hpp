@@ -15,6 +15,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 // cpp headers
 #include <cstdint>
+// ctl headers
+#include <ctlFailfast.hpp>
 // project headers
 #include "ctsConfig.h"
 #include "ctsIOPatternBufferPolicy.hpp"
@@ -53,7 +55,7 @@ public:
         m_pattern{shared.m_sendBuffer},
         m_sharedSize{shared.m_sharedBufferSize}
     {
-        FAIL_FAST_IF_MSG(!m_pattern, "ctsIoPatternVerifyData: null send pattern buffer");
+        CTS_FAIL_FAST_IF_MSG(!m_pattern, "ctsIoPatternVerifyData: null send pattern buffer");
     }
 
     // the send-pattern offset the next received byte must match;
@@ -73,7 +75,7 @@ public:
             return true;
         }
 
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             task.m_expectedPatternOffset != m_receiveOffset,
             "ctsIoPatternVerifyData::Verify: ctsTask (%p) expected_pattern_offset (%u) does not match the current pattern_offset (%u)",
             &task, task.m_expectedPatternOffset, m_receiveOffset);
@@ -83,7 +85,7 @@ public:
             return true;
         }
 
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             static_cast<uint64_t>(m_receiveOffset) + bytes > m_sharedSize,
             "ctsIoPatternVerifyData::Verify: pattern offset (%u) + bytes (%u) exceeds the shared buffer size (%u)",
             m_receiveOffset, bytes, m_sharedSize);

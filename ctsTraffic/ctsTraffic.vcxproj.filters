@@ -115,9 +115,6 @@
     <ClInclude Include="ctsIOTask.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="ctsFailFast.hpp">
-      <Filter>Header Files</Filter>
-    </ClInclude>
     <ClInclude Include="ctsLogger.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -227,6 +224,9 @@
       <Filter>ctl</Filter>
     </ClInclude>
     <ClInclude Include="..\ctl\ctEtwRecord.hpp">
+      <Filter>ctl</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ctl\ctlFailfast.hpp">
       <Filter>ctl</Filter>
     </ClInclude>
     <ClInclude Include="..\ctl\ctPerformanceCounter.hpp">

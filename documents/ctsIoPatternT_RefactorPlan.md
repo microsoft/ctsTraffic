@@ -5,11 +5,12 @@
 **Batch 1 of 6 is complete; batches 2-6 are proposals.** Planning baseline:
 commit `4468b8085b6ac58c531596216f10e812287174ea`, inspected 2026-12-06.
 All project changes belong only in
-`C:\Users\khorton\source\repos\ctsTraffic_refactor`.
+`C:\Users\khorton\source\repos\ctsTraffic_refactor`. Source file:line
+citations in this document refer to commit `4fa7a1c`.
 
 Batch 1 (Buffer and Verification policies and their MSTest projects) is
 committed at `66c2e9a`. On 2026-12-07 the solution built in Debug and Release
-x64, and all 317 unit tests passed in each configuration. Commit `7caa93f`
+x64, and all 316 unit tests passed in each configuration. Commit `7caa93f`
 then fixed two C++ conformance errors in `ctl\ctPerformanceCounter.hpp`
 (ctsPerf only) that clang-cl rejects and MSVC accepts. No network testing has
 been run. Nothing reaches the product yet: legacy is still the only engine.
