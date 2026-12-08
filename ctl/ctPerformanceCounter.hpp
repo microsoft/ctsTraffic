@@ -361,6 +361,7 @@ namespace ctl
 			void clear() noexcept;
 		};
 
+		template<>
 		inline ctPerformanceCounterDataAccessor<IWbemHiPerfEnum, IWbemObjectAccess>::ctPerformanceCounterDataAccessor(
 			ctWmiService wmi, const wil::com_ptr<IWbemConfigureRefresher>& config, _In_ PCWSTR classname) :
 			m_currentIterator(m_accessorObjects.end())
@@ -369,6 +370,7 @@ namespace ctl
 			THROW_IF_FAILED(config->AddEnum(wmi.get(), classname, 0, nullptr, m_enumerationObject.addressof(), &lid));
 		}
 
+		template<>
 		inline ctPerformanceCounterDataAccessor<IWbemClassObject, IWbemClassObject>::ctPerformanceCounterDataAccessor(
 			ctWmiService wmi, const wil::com_ptr<IWbemConfigureRefresher>& config, _In_ PCWSTR classname) :
 			m_currentIterator(m_accessorObjects.end())
@@ -395,6 +397,23 @@ namespace ctl
 
 			// setting the raw pointer in the access vector to behave with the iterator
 			m_accessorObjects.push_back(m_enumerationObject.get());
+		}
+
+		template <>
+		inline void ctPerformanceCounterDataAccessor<IWbemHiPerfEnum, IWbemObjectAccess>::clear() noexcept
+		{
+			for (IWbemObjectAccess* object : m_accessorObjects)
+			{
+				object->Release();
+			}
+			m_accessorObjects.clear();
+			m_currentIterator = m_accessorObjects.end();
+		}
+
+		template <>
+		inline void ctPerformanceCounterDataAccessor<IWbemClassObject, IWbemClassObject>::clear() noexcept
+		{
+			m_currentIterator = m_accessorObjects.end();
 		}
 
 		template <>
@@ -435,23 +454,6 @@ namespace ctl
 				m_accessorObjects.size());
 
 			m_currentIterator = m_accessorObjects.begin();
-		}
-
-		template <>
-		inline void ctPerformanceCounterDataAccessor<IWbemHiPerfEnum, IWbemObjectAccess>::clear() noexcept
-		{
-			for (IWbemObjectAccess* object : m_accessorObjects)
-			{
-				object->Release();
-			}
-			m_accessorObjects.clear();
-			m_currentIterator = m_accessorObjects.end();
-		}
-
-		template <>
-		inline void ctPerformanceCounterDataAccessor<IWbemClassObject, IWbemClassObject>::clear() noexcept
-		{
-			m_currentIterator = m_accessorObjects.end();
 		}
 
 		// Structure to track the performance data for each property desired for the instance being tracked
