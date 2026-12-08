@@ -81,8 +81,8 @@ Abbreviations:
 status.
 
 - It is returned while a control step is pending (`m_pendedState`), while
-  payload bytes are fully posted, or when the traffic policy has no slot.
-  The traffic-policy cases are the receive count, the ISB, a PushPull IO
+  payload bytes are fully posted, or when the Pattern policy has no slot.
+  The Pattern-policy cases are the receive count, the ISB, a PushPull IO
   already pending, and RIO send-ID exhaustion (`ctsIOPattern.cpp:578-584`).
 - All three TCP functors stop looping on `None`. They do not call
   `CompleteIo` for it:
@@ -195,7 +195,7 @@ exact ordering above. Behavior the template must reproduce:
 | L1 | The start-statistics call happens before the first protocol decision. |
 | L2 | Resources are returned before any status processing, on every outcome. |
 | L3 | `wasIoRequestedFromPattern` is captured before the state machine advances. |
-| L4 | The derived/traffic completion is called only when the status is `NO_ERROR`, the action is not None, and the captured state was MoreIo. |
+| L4 | The derived/Pattern completion is called only when the status is `NO_ERROR`, the action is not None, and the captured state was MoreIo. |
 | L5 | Global byte counters include control bytes. |
 | L6 | The final `UpdateLastError(NO_ERROR)` runs after all other checks. |
 | L7 | `None` is never a terminal indication. |
@@ -221,8 +221,8 @@ Source: `ctsIOPatternState.hpp:51-67` (internal states), `170-245`
 | S2 | ID send completes OK | bytes == 37 | pended cleared (`:305-320`) | Next `InitiateIo` → MoreIo | ContinueIo |
 | S2e | ID send: bytes ≠ 37 | — | → ErrorIoFailed; TooFewBytes | none | FailedIo, `NotAllDataTransferred` |
 | S2x | ID send fails | status ≠ 0 | `UpdateError` → ErrorIoFailed | none | FailedIo, Win32 error |
-| S3 | `InitiateIo` after ID | ServerSendConnectionId | → MoreIo (`:196-201`) | traffic task | Task or None |
-| S4 | Tracked completion, total < maximum | bytes > 0 | in-flight/confirmed updated | more traffic | ContinueIo |
+| S3 | `InitiateIo` after ID | ServerSendConnectionId | → MoreIo (`:196-201`) | payload task | Task or None |
+| S4 | Tracked completion, total < maximum | bytes > 0 | in-flight/confirmed updated | more payload | ContinueIo |
 | S4z | Tracked completion, total < maximum, 0 bytes | — | → ErrorIoFailed; TooFewBytes (`:357-370`) | none | FailedIo, `NotAllDataTransferred` |
 | S5 | Tracked completion, total == maximum, in-flight == 0 | MoreIo | → ServerSendCompletion; pended cleared | Send "DONE" (untracked, `EndStatistics`) | ContinueIo |
 | S5w | total == maximum, in-flight > 0 | — | none | wait for remaining | ContinueIo; `InitiateIo` returns None |
@@ -297,11 +297,11 @@ See §11 for where the draft differs.
 
 ---
 
-## 3. Traffic scheduling
+## 3. Pattern scheduling (Push, Pull, PushPull, Duplex)
 
 ### Legacy (current)
 
-All traffic is in `ctsIOPattern.cpp`.
+All pattern scheduling is in `ctsIOPattern.cpp`.
 
 | Pattern | Construction | Issue rule | Completion rule |
 | --- | --- | --- | --- |
@@ -354,7 +354,7 @@ Rules that apply across patterns:
 
 ### Proposed contract
 
-The traffic policy owns:
+The Pattern policy (named after `-Pattern`) owns:
 
 - direction;
 - slots and the send backlog;
@@ -362,14 +362,14 @@ The traffic policy owns:
 - the Duplex directional budgets.
 
 Its request, `NextRequest()`, is **non-mutating**: it returns
-`(action, maxTransfer)` or "none now" and changes no traffic state. After the
+`(action, maxTransfer)` or "none now" and changes no Pattern state. After the
 engine has successfully acquired the task's resources, it calls
-`NotifyIssued(task)` with the task actually built; traffic state (slots, send
+`NotifyIssued(task)` with the task actually built; Pattern state (slots, send
 backlog, segment cursor, Duplex budgets) is updated from that task's length.
 The built length is `min(protocol remaining bytes, sampled buffer size,
-traffic maxTransfer when nonzero)` (`ctsIOPattern.cpp:558-567`), so it may be
+Pattern maxTransfer when nonzero)` (`ctsIOPattern.cpp:558-567`), so it may be
 shorter than requested. If acquisition fails, `NotifyIssued` is not called and
-no traffic, pacing or send-offset state changes. Legacy has the same effect:
+no Pattern, pacing or send-offset state changes. Legacy has the same effect:
 the derived patterns account using the built task's `m_bufferLength`, which is
 0 for a None task (`ctsIOPattern.cpp:816-821`, `:1042-1057`). Its completion
 input is `(task, completedBytes)`.
@@ -382,7 +382,7 @@ Behavior to preserve:
 
 The legacy send-backlog decrement by completed bytes (P4) can produce a None
 with zero outstanding IO while running (above). Before enabling any affected
-traffic mode (Push, Pull, Duplex) in the template, the user chooses either a
+Pattern (Push, Pull, Duplex) in the template, the user chooses either a
 separately tested correction or a documented compatibility exception (Q4c).
 Legacy/template parity comparisons need not reproduce the stall; the legacy
 failure is characterized separately.
@@ -770,64 +770,378 @@ initiated:
 
 ---
 
-## 9. Policy contracts (proposed)
+## 9. Policy call contract (proposed)
 
-These are proposed. They are derived from §1–§8 and are not yet an approved
-design.
+This is the single authority for how the engine calls its policies. Implementation
+plans refer to it and do not restate it. §1-§8 still govern legacy behavior.
+Where this section narrows them, the narrowing applies only to the engine.
 
-| Policy | Construction inputs | Owns | Request API | Completion API | Must not |
+### 9.1 Policies and responsibilities
+
+| Policy | Construction inputs (sampled once) | Owns | Request API | Completion API | Must not |
 | --- | --- | --- | --- | --- | --- |
-| Statistics (existing `ctsTcpStatistics`/`ctsUdpStatistics`) | listening flag | ID storage (sole owner; Buffer borrows and, under RIO, registers it), start/end times, per-connection bytes | `Start()`; `End()` (first wins) | add payload bytes | decide traffic |
-| Protocol | role, transfer size, shutdown sampler | state, pended flag, in-flight/confirmed bytes, last error | `Next() → {kind}`; `NotifyIssued(task)` | `Completed(task, bytes) → patternError`; `UpdateError(status)` | allocate, pace, verify payload |
-| Traffic | pattern settings, prepost counts, ISB | direction, slots, send backlog, segment cursor, Duplex budgets | `NextRequest() → {action, max} or none` (non-mutating); `NotifyIssued(task)` after successful acquisition | `Completed(task, bytes)`, called only under L4 | handshake, verify |
-| Buffer | verify/shared mode, RIO flag, receive count, borrowed ID storage | leases, free lists, RIO IDs, "DONE"/FIN storage, offsets | `Acquire(role, action, len) → lease or no-resource` (no-resource only for payload; control storage is reserved at construction); `Capacity()` | `Return(lease)` on every outcome | protocol progress |
-| Verification | verify flag | expected receive offset | — | `Verify(task, bytes) → ok/corrupt`, after the protocol result is NoError/Success | allocate |
-| Pacing | rate (sampled once), period, burst | quantum state | `Delay(len, now) → ms` for payload sends only | — | timers, control tasks |
+| Statistics (existing `ctsTcpStatistics`/`ctsUdpStatistics`) | listening flag; servers generate the connection ID (`ctsIOPattern.h:424-427`) | connection-ID storage (sole owner; `ctsStatistics.hpp:259`, `:323`), start/end times, per-connection bytes | `Start()`; `End()` (first wins, `ctsStatistics.hpp:69`, `:81`) | add payload bytes | decide the Pattern |
+| Protocol | role, transfer size, shutdown sampler | state, pended flag, in-flight/confirmed bytes, last error | `Next() -> kind`; `NotifyIssued(task)` | `Completed(task, bytes) -> patternError`; `UpdateError(status)` | allocate, pace, verify payload |
+| Pattern | pattern settings, prepost counts, initial ISB | direction, slots, send backlog, segment cursor, Duplex budgets; the payload receive-slot count it needs (§9.3) | `NextRequest() -> optional<{action, maxTransfer}>` (non-mutating); `NotifyIssued(task)` | `Completed(task, bytes)` | handshake, verify |
+| Buffer: `ctsIoPatternBufferPolicy<ReceiveStorage, Registration>` | the borrowed shared-buffer descriptor; payload receive-slot count (may be 0); borrowed connection-ID storage | receive storage and receive-slot table, "DONE"/FIN storage, the send pattern offset, all RIO registrations | `AcquireDataBuffer(action, len) -> optional<lease>`; `AcquireControlBuffer(role, action) -> lease`; `Capacity()` | `ReturnBuffer(lease)` on every outcome | protocol progress; write the shared send buffer |
+| Verification: `ctsIoPatternVerifyData` or `ctsIoPatternVerifyNone` | the borrowed shared-buffer descriptor | expected receive offset (VerifyData only) | `ExpectedReceiveOffset()` | `Verify(task, bytes) -> bool`, after the protocol result is NoError or Success | allocate; own storage |
+| Pacing | rate (sampled once), period, burst | quantum state | `Delay(len, now) -> ms`, for payload sends only | none | timers, control tasks |
 
-Declare Statistics before Buffer (§4).
+**Composition legality** (compile time):
 
-**Issue commit point.** State is committed only for a task actually built.
-There is no transaction framework; the order alone guarantees it:
+- `ctsIoPatternIsValidBufferVerification<Buffer, Verification>` is false for a
+  shared receive with VerifyData. Legacy treats that combination as FAIL_FAST
+  (`ctsIOPattern.cpp:226-228`), and configuration never produces it for TCP
+  (`ctsConfig.cpp:2507-2530`, `:3442-3445`).
+- The engine must `static_assert` it.
+- The factory must never map a shared+verify configuration onto a composition.
 
-1. protocol decision;
-2. traffic request (non-mutating);
-3. buffer acquire with the task role. Payload no-resource → return None with
-   no traffic, pacing or send-offset change; control acquisition cannot fail;
-4. pacing (payload sends only), using the built length;
-5. send offset advance;
-6. Traffic `NotifyIssued(task)` for payload tasks;
-7. Protocol `NotifyIssued(task)` (in-flight bytes, tracked tasks only).
+### 9.2 Member order (construction and destruction)
 
-The built length is `min(protocol remaining bytes, sampled buffer size,
-traffic maxTransfer when nonzero)` (§3). Legacy performs the RIO exhaustion
-check before pacing and takes the lease after it (`ctsIOPattern.cpp:580-693`);
-the lease cannot fail once the check passes, so the order above is
-equivalent.
+The final template is
+`ctsIoPatternT<Stats, Protocol, Pattern, Buffer, Verification, Pacing>`.
 
-**Completion order** (L2–L6):
+| Member (declaration order) | Notes |
+| --- | --- |
+| `m_parentSocket` (`weak_ptr<ctsSocket>`) | Set later by `SetParent`. Never a `shared_ptr`, so there is no cycle with `ctsSocket::m_pattern`. |
+| `m_callback` | Set later by `RegisterCallback`. `ctsSocket::CompleteState` clears it (`ctsSocket.cpp:153`). |
+| Stats | **Declared before Buffer.** Buffer borrows and, under RIO, registers its ID storage. Reverse destruction order deregisters before the storage dies, which avoids legacy P9 (`ctsIOPattern.h:266-269` versus `:492`). |
+| Protocol, Pattern | |
+| Buffer | Reserves all control storage and every RIO registration at construction. |
+| Verification, Pacing | |
 
-1. return the lease;
-2. dispatch the action;
-3. protocol completion and error;
-4. verification;
-5. global counters;
-6. traffic completion;
-7. terminal success.
+Rules:
 
-**Normal sequence (TCP Push client):**
+- The engine is not copyable or movable, so the borrowed addresses (ID storage,
+  completion storage) stay stable.
+- Construction may throw: allocation, registration, or the configuration checks
+  legacy performs at `ctsIOPattern.cpp:219-246`. Every partial registration is
+  undone, and deregistration completes before any registered storage is freed,
+  before the exception escapes (§12 item 8). The exception reaches
+  `ctsSocketState.cpp:190-206`, which calls
+  `CompleteState(ResultFromCaughtException())`, as legacy does.
+- No member may hold a `shared_ptr` to the socket, a functor or the parent.
+
+### 9.3 Buffer policy
+
+**Template axes.**
+
+- `ReceiveStorage` ∈ {Shared, Private}:
+  - Shared: every receive slot aliases the process-wide receive sink
+    (`ctsIOPattern.cpp:139-153`).
+  - Private: each slot is `GetMaxBufferSize()` bytes of per-connection storage
+    (`:155-176`).
+  - Send always reads the process-wide send buffer (`:676-681`).
+- `Registration` ∈ {Heap, RIO}.
+
+**Shared-buffer descriptor (borrowed).** It contains:
+
+- the send buffer: pattern-filled and read-only to policies;
+- the receive sink;
+- the shared size, `0x10000 + GetMaxBufferSize()` (`:60`);
+- the max slot size;
+- the RIO send-ID pool size, `0x1000000 / GetMinBufferSize() + 1` (`:61`).
+
+The policies never allocate, free or write these buffers. The process-wide
+INIT_ONCE owns them (`:44-90`). [batch 4: a single shared accessor that legacy and
+the engine both use]
+
+**Receive-slot count.** This is the payload receive-slot count of the selected
+Pattern, exactly as legacy:
+
+| Pattern | Count | Legacy |
+| --- | --- | --- |
+| Pull | server 0, client `PrePostRecvs` | `ctsIOPattern.cpp:797` |
+| Push | server `PrePostRecvs`, client 0 | `:850` |
+| PushPull | 1 | `:907` |
+| Duplex | `PrePostRecvs` | `:1001` |
+
+A count of 0 is valid. Control storage is still reserved and registered
+(`:178-192`), and a payload receive is then an invariant breach.
+
+**Control storage.** It is reserved at construction and cannot run out.
+
+| Role | Storage | Length | `m_bufferType` | Legacy |
+| --- | --- | --- | --- | --- |
+| Connection ID (send on the server, receive on the client) | Stats-owned ID bytes (borrowed) | `ctsStatistics::ConnectionIdLength` = 37 (`ctsStatistics.hpp:36`) | `TcpConnectionId` | `ctsIOPattern.cpp:266-286` |
+| Completion message, "DONE" (send on the server, receive on the client) | policy-owned 4 bytes, initialized to "DONE" (`:197`), writable even when the payload is shared | `c_completionMessageSize` = 4 (`ctsIOPatternState.hpp:25`) | `CompletionMessage` | `:288-312` |
+| FIN receive | the same completion storage | 4 | `Static` | `:330-342` |
+| Graceful/hard shutdown | no buffer | 0 | `Null` | `:314-328` |
+
+The completion storage serves one control task at a time; the protocol's pended
+flag serializes control tasks.
+
+**Payload leases.**
+
+- **Send.** Buffer = the shared send buffer at the current send pattern offset.
+  - `m_bufferType` is `Static` under Heap, and `Dynamic` with a pooled RIO ID
+    under RIO (`ctsIOPattern.cpp:676-692`).
+  - The send offset advances by the length, mod 0x10000, inside a successful
+    acquisition (`:695-697`).
+  - `m_buffer` is `char*` (`ctsIOTask.hpp:42`), but the bytes are read-only by
+    contract: neither the policy nor any executor writes through a send lease.
+    Until batch 5, the policy makes one localized `const_cast` when it fills the task. In batch 5, `ctsTask` gains typed accessors over its single buffer pointer, `const char* SendBuffer() const` and `char* RecvBuffer()`, each FAIL_FAST on a mismatched `m_ioAction`; the cast moves inside `ctsTask`, and executors read send bytes through `SendBuffer()`. A union is not used: reading an inactive member is undefined behavior, and `WSABUF.buf` is non-const regardless. The
+    compiler does not enforce this end to end. Under Heap the buffer is
+    `PAGE_READONLY` in production (`ctsIOPattern.cpp:82-87`).
+- **Receive.** The buffer is the next free slot, at offset 0, with
+  `m_bufferType` `Dynamic` and, under RIO, that slot's own RIO ID
+  (`:708-731`).
+- **No-resource.** `AcquireDataBuffer` returns no-resource **only** for a RIO send
+  when every pool ID is leased (`:580-587`). Control acquisition cannot fail.
+- **Invariant breaches (FAIL_FAST):**
+  - a receive with no free slot (`:716-718`);
+  - a send whose offset plus length exceeds the shared size (`:699-706`);
+  - a receive longer than its slot;
+  - a control role that is already leased;
+  - an invalid role/action pair.
+
+**Lease identity and return.**
+
+- The lease is the `ctsTask` itself: `m_buffer`, `m_bufferLength`,
+  `m_bufferOffset`, `m_rioBufferid`, `m_bufferType` and `m_ioAction`. The caller
+  returns that task, or a copy with those fields unchanged.
+- Every lease is returned exactly once, on every outcome.
+- The policy validates as follows:
+
+  | Lease kind | Validation |
+  | --- | --- |
+  | Private receive | Exact: slot membership and leased state. |
+  | Shared receive under RIO | Exact, by the slot's RIO ID. |
+  | Send under RIO | Exact: pool membership and leased state. |
+  | Control roles | Exact: leased flag. |
+  | Shared receive under Heap | Slots are indistinguishable, so exactly-once is a **caller precondition**. The policy detects only a return with nothing leased. |
+  | Send under Heap | Holds no resource. Return is a no-op, and exactly-once is a caller precondition. |
+
+- A RIO ID is never in two outstanding leases (§12 item 7).
+
+**RIO registrations** [batch 1]:
+
+- Order: one registration per receive slot, then the ID storage, then the
+  completion storage, then every send-pool ID. Each send-pool ID registers the
+  whole send buffer separately (`ctsIOPattern.cpp:139-211`). The send pool is
+  registered regardless of traffic direction, as legacy.
+- One owner holds all registrations, at the same memory cost per send ID as
+  legacy (`:203`). It deregisters every ID exactly once: in the destructor before
+  any storage is freed, and on partial-construction failure.
+- Under Heap, no RIO function is called.
+- `Capacity()` is 0 under Heap. Under RIO it is
+  `receive slots + send-pool size + 2`. It is constant for the object's life and
+  equals legacy `GetRioBufferIdCount()` before the first lease
+  (`ctsIOPattern.h:114-123`). `ctsRioIocp.cpp:513` reads it once to size its
+  task array.
+
+### 9.4 Verification policy
+
+- `ExpectedReceiveOffset()` gives the offset in the send pattern that the next
+  received byte must match. The engine stamps it into `m_expectedPatternOffset`
+  of every payload receive it builds (`ctsIOPattern.cpp:714`).
+- The engine calls `Verify(task, bytes)` only on a TCP composition, only for a
+  tracked receive, and only when the protocol result for that completion is
+  NoError or Success (`:475-479`).
+  - **VerifyData** compares `bytes` received at `m_buffer + m_bufferOffset`
+    against the send pattern at `m_expectedPatternOffset` (`:745-775`).
+    - FAIL_FAST if the task's expected offset differs from the current offset
+      (`:481-484`).
+    - On a mismatch it prints the corruption message and returns false; the
+      engine records DataDidNotMatch (`:486-489`).
+    - The offset advances by `bytes`, mod 0x10000, on match **and** mismatch
+      (`:491-492`).
+  - **VerifyNone** always returns true and keeps no state.
+
+### 9.5 Pattern request shape
+
+- `Protocol::Next()` returns one kind: payload, connection-ID send/receive,
+  completion-message send/receive, graceful shutdown, hard shutdown, FIN
+  request, or none. Repeated calls without an intervening issue or completion
+  return the same answer.
+- `Pattern::NextRequest()` is non-mutating, and is called only when `Next()`
+  says payload. A `maxTransfer` of 0 means no limit.
+- `Pattern::NotifyIssued(task)` is called only for payload tasks, after a
+  successful acquisition.
+- `Protocol::NotifyIssued(task)` is called for every built task. It counts
+  in-flight bytes only for tracked tasks (`ctsIOTask.hpp:60`).
+
+### 9.6 Issue order and commit point (`InitiateIo`)
+
+Nothing is committed until the task is built. There is no transaction framework;
+the order alone guarantees it.
+
+1. `Protocol::Next()`.
+2. Payload only: `Pattern::NextRequest()`.
+3. Acquire.
+   - Payload: `AcquireDataBuffer(action, len)`. No-resource returns
+     `ctsTask{ m_ioAction = None }` with **no** Pattern, pacing, send-offset or
+     in-flight change.
+   - Control: `AcquireControlBuffer(role, action)`, which cannot fail.
+   - A shutdown acquires nothing.
+4. Engine stamping, payload only: set `m_trackIo` as the Pattern requests
+   (`ctsIOPattern.cpp:536-548`), and for a receive set
+   `m_expectedPatternOffset = Verification::ExpectedReceiveOffset()`.
+5. Pacing `Delay(len, now)`, for payload sends only, using the built length.
+6. Payload only: `Pattern::NotifyIssued(task)`.
+7. `Protocol::NotifyIssued(task)`.
+
+Notes:
+
+- **The send offset advances inside step 3.** Legacy decides RIO exhaustion,
+  then paces, then takes the lease and advances the offset
+  (`ctsIOPattern.cpp:580-697`). The lease cannot fail once the check passes, and
+  pacing never reads the offset, so the order above is equivalent.
+- **Payload length** is
+  `min(protocol remaining, sampled buffer size, Pattern maxTransfer when nonzero)`
+  (`:557-574`), and only payload tasks use it. Control lengths are fixed by role
+  (§9.3).
+- Statistics `Start()` happens at the first `InitiateIo` (§12 item 12).
+- `End()` happens at the first control step that legacy ends at
+  (`:288-342`).
+- `InitiateIo` returning None does not mean completion. It must not add a new
+  way to reach None with 0 outstanding IO while running (§12 item 2).
+
+### 9.7 Completion order (`CompleteIo`)
+
+This follows legacy branch by branch (`ctsIOPattern.cpp:364-534`).
+
+1. **Capture MoreIo first:** `wasIoRequested = IsCurrentStateMoreIo()` (`:367`).
+2. **Return the lease, on every outcome,** before anything else changes state
+   (`:369-389`; legacy returns only `Dynamic` buffers).
+3. **Dispatch on `m_ioAction`:**
+   - None is ignored.
+   - FatalAbort records NotAllDataTransferred.
+   - Abort makes no change.
+   - GracefulShutdown, HardShutdown, Recv and Send are processed as follows
+     (`:391-421`):
+     - **Control framing** (`TcpConnectionId` or `CompletionMessage`,
+       `:424-438`). It is never verified. A nonzero status gives `UpdateError`
+       and skips the protocol completion. A zero status gives
+       `Protocol::Completed`.
+     - **Other tasks with a nonzero status** (`:440-459`).
+       - A receive that fails after the pattern has completed is ignored.
+       - Otherwise call `UpdateError(status)`. If the connection is no longer
+         running, skip the protocol completion and verification.
+       - Only the server in RequestFin tolerates WSAETIMEDOUT, WSAECONNRESET
+         and WSAECONNABORTED, over TCP (`ctsIOPatternState.hpp:276-284`). That
+         FIN task is `Static`, so it takes this path.
+     - **Successful or tolerated other tasks** (`:461-494`).
+       `Protocol::Completed`, then Verification (§9.4).
+4. **Global counters and `Pattern::Completed`** (`:498-521`) run only when the
+   action is not None and the status is zero. `Pattern::Completed` also requires
+   step 1 to have captured MoreIo.
+5. **Terminal success:** if the protocol has completed, record `NO_ERROR` and
+   call `End()` (`:527-531`).
+6. Return the status.
+
+Error rules:
+
+- The first error wins (§12 item 3; `ctsIOPattern.h:344-365`).
+- The server-only RequestFin tolerance above (§12 item 4).
+- The client rejects a "DONE" with the wrong length or content (§12 item 5;
+  `ctsIOPatternState.hpp:430-438`).
+- Abort and FatalAbort are always accepted.
+- `GetLastPatternError()` returns `c_statusIoRunning` while running, 0 on
+  success, and otherwise a Win32 code or one of the three legacy protocol codes
+  (§14 Q3). No internal error value crosses the interface.
+
+### 9.8 Resource return and retention
+
+- The IO executor passes every task returned by `InitiateIo` back to
+  `CompleteIo` exactly once. That includes success, error, abort and the inline
+  failure paths (`CompleteIo(task, 0, error)`).
+- §9.7 step 2 returns the lease even after the pattern has failed.
+- Known executor gaps (P1, P1b) are legacy defects. Template delayed sends on
+  SendRecv stay rejected until those are resolved (Q4a, Q4b; §12 item 1).
+- **Retention.**
+  - `ctsSocket` is the only long-lived owner of the pattern
+    (`ctsSocket.h:195`).
+  - A pending request holds only a `weak_ptr<ctsSocket>` and a copy of the task
+    (`ctsSendRecvIocp.cpp:176-178`). It does **not** hold a pattern reference.
+  - Completion takes a temporary pattern reference under the socket lock
+    (`ctsSendRecvIocp.cpp:51-97`).
+  - The socket closes, which drains outstanding IO, before its destructor
+    releases the pattern (`ctsSocket.cpp:40-62`, `:316-328`).
+  - Pattern-owned buffers and RIO registrations must stay valid until every
+    issued task has been returned, or cancelled and drained.
+  - No change may make a pending request hold a pattern reference without a new
+    decision.
+- When the Buffer policy is destroyed, it deregisters every RIO ID, including
+  any still leased. Legacy leaked a leased ID because the task carried it
+  (`ctsIOPattern.h:256-261`, `ctsIOPattern.cpp:689-691`). That difference is not
+  observable after the drain above.
+
+### 9.9 Hot path: no heap operations
+
+- No policy allocates or frees memory in `InitiateIo` or `CompleteIo`, which run
+  under `ctsSocket::m_lock`. Every buffer, receive-slot table, RIO registration and
+  bitmap is sized and allocated at construction and freed at destruction.
+  Acquire and Return only move indices and flip bits in pre-reserved storage.
+- Unit tests assert zero allocations and zero frees across acquire and return
+  for every composition.
+- One exception is a terminal failure path. When `ctsIoPatternVerifyData::Verify`
+  finds a data mismatch, it calls `ctsConfig::PrintErrorInfo`
+  (`ctsIOPatternVerificationPolicy.hpp:96-107`). That call formats the message
+  into a `std::wstring` and can allocate (`ctsConfig.cpp:4643-4665`). Legacy
+  `VerifyBuffer` does the same (`ctsIOPattern.cpp:761-772`). A mismatch ends the
+  connection with DataDidNotMatch, so this is not the steady state. The
+  zero-allocation tests cover a match and `ctsIoPatternVerifyNone`, not a
+  mismatch.
+- This covers the pattern engine only. The executors still allocate one
+  `ctThreadIocpCallbackInfo` (with its `std::function`) per IO under the
+  socket lock (`ctThreadIocp.hpp:147-157`) and free it on the completion
+  thread after the callback returns (`:197-199`), as legacy does. Whether to remove that is §14 Q9.
+
+### 9.10 Statistics and pacing
+
+- Stats exclusively owns the ID storage and the start and end times.
+- Payload bytes are counted; control bytes are not. Statistics never decide
+  traffic.
+- `Delay` applies only to payload sends, never to receives or control tasks
+  (§12 item 10).
+- Pacing owns no timers. The executor delays a task that has a nonzero
+  `m_timeOffsetMilliseconds` (`ctsIOTask.hpp:39`).
+
+### 9.11 Synchronization
+
+- **The only lock is `ctsSocket::m_lock`**, a recursive `wil::critical_section`
+  (`ctsSocket.h:189`). The engine and its policies take no lock of their own
+  (§5; §12 item 9).
+- Every engine entry point runs with `m_lock` held:
+  - the IO functors through `SocketReference` (`ctsSocket.cpp:64-69`);
+  - `CloseSocket` (`:86`, `:102`);
+  - `PrintPatternResults` (`:127-130`);
+  - `CompleteState` (`:143-153`);
+  - the ISB lambda (`:243-249`).
+- `SetParent` runs unlocked during `SetIoPattern`, before the pattern is
+  published to any IO context (`:193`). It must not rely on the lock.
+- The engine may invoke the registered out-of-band callback while holding
+  `m_lock` (`ctsIOPattern.h:331-339`). It must tolerate re-entry from that
+  callback, with no state half-updated across the call, and must never invoke the
+  callback after `RegisterCallback(nullptr)`.
+- The engine must not:
+  - call `ctsSocket::CompleteState`;
+  - call out to the parent other than through the callback;
+  - wait on any event, timer drain or IO completion while holding `m_lock`;
+  - take any other lock.
+- An engine-owned asynchronous context (later, UDP timers) takes `m_lock` through
+  the weak parent, as legacy `AcquireIoPatternLock` does
+  (`ctsIOPattern.cpp:777-787`). It returns without touching state if the parent
+  has expired.
+- `SetIdealSendBacklog` stores the value and triggers no IO (§14 Q8 stays open).
+
+### 9.12 Sequences
+
+**Normal TCP Push client:**
 
 1. ID receive;
 2. N × send;
 3. "DONE" receive;
-4. Graceful shutdown;
+4. graceful shutdown;
 5. FIN receive;
 6. CompletedIo.
 
-**Failure sequence:**
+**Failure:**
 
-- A send error gives `UpdateError`, which moves to ErrorIoFailed.
-- Later completions return their leases and report FailedIo.
-- When the IO count reaches 0, `CompleteState` reports the Win32 error.
+1. A send error gives `UpdateError`, which moves to ErrorIoFailed.
+2. Later completions return their leases and report FailedIo.
+3. When the IO count reaches 0, `CompleteState` reports the Win32 error.
 
 ---
 
@@ -859,7 +1173,8 @@ Layer key:
 | Burst | **none** | Count/delay sequence; reset after delay | CE |
 | Draft rate policy | `ctsIOPatternRateLimitPolicyUnitTest.cpp` :123-727 | Equivalence with legacy | IP |
 | Draft protocol policy | `ctsIOPatternProtocolPolicyUnitTest.cpp` :431-1998 | Equivalence with legacy (codes, "DONE" content) | IP |
-| Buffer and RIO ownership | **none** | Lease/return per outcome; registration failure partway with a fake `rioFunctions`; capacity before lease | CE |
+| Buffer and RIO ownership | `ctsIOPatternBufferPolicyUnitTest.cpp` (29 tests, :1368-1668): lease and return for every role in all four compositions; exact, lowest-index-first recycling; RIO pool exhaustion and recovery; the RIO send-ID search wrapping from the last bitmap word to word 0; constant capacity; registration order; registration failure partway with fake `rioFunctions`, unwound in reverse order; every ID deregistered before its storage is freed; zero receive slots; zero allocations in acquire and return | Lease/return per outcome through `InitiateIo`/`CompleteIo`; FAIL_FAST checks (double return, unknown buffer, invalid shared buffers) are not unit-tested by design; Win32 size wrap (P12) | IP / CE |
+| Draft verification policy | `ctsIOPatternVerificationPolicyUnitTest.cpp` (12 tests, :257-426): match, corruption reported once, short receive, offset wrap at 0x10000, offset advance on corruption, zero bytes, send and untracked receive ignored, `ctsIoPatternVerifyNone`, buffer/verification legality, zero allocations on a match | Verification through `CompleteIo`; FAIL_FAST checks (offset mismatch, overflow) are not unit-tested by design | IP / CE |
 | Statistics boundaries | `ctsStatisticsUnitTest` `Default` (:120) only | Start at the first initiate; end at the first control step; zero-byte success reporting (P5) | CE |
 | Socket IO count / `CompleteState` | `ctsSocketUnitTest` `IOCounters` (:302); `ctsSocketStateUnitTest` `IOFails` (:317) | No-progress None with 0 outstanding (P3) | CE |
 | Timer slot overwrite; `SetTimer` exception | **none** | Two delayed sends concurrently (P1); `SetTimer` throws with a task initiated (P1b) | LI or bounded fixture |
@@ -890,7 +1205,7 @@ Layer key:
 | UDP completion | Sets CompletedTransfer; adds TooManyBytes | Returns success without a state change | — |
 | ISB, burst | Absent | In state/base | — |
 | Rate algorithm | Resets the quantum to now; computes a new start from bytes sent (`ctsIOPatternRateLimitPolicy.hpp:70-115`) | Carry-forward with quantum skipping (`ctsIOPattern.cpp:589-656`) | — |
-| Buffer policy | All four specializations are empty (`ctsIOPatternBufferPolicy.hpp:38-72`); the fourth is mislabelled "Static RIO" in a comment | Full implementation | — |
+| Buffer policy | Batch 1 replaced the four empty specializations with `ctsIoPatternBufferPolicy<ReceiveStorage, Registration>` and added `ctsIOPatternVerificationPolicy.hpp` (§9.3-§9.4) | Full implementation | — |
 
 ---
 
@@ -901,12 +1216,12 @@ Layer key:
    the IO executor returns every task through `CompleteIo`. The SendRecv
    executor does not when `SetTimer` throws (P1b), and can lose a delayed task
    when the single timer slot is overwritten (P1). Repairing the executor is
-   **out of batch 1**; it is a separate prerequisite before template delayed
+   **out of the policy batches**; it is a separate prerequisite before template delayed
    sends (rate or burst on SendRecv) are enabled (Q4a, Q4b).
 2. The template does not add new ways to return `None` with 0 outstanding IO
    while running (P3 must not get worse). Legacy itself reaches that state
    through P4 (§3); whether the template corrects P4 or documents a
-   compatibility exception is decided before the affected traffic modes are
+   compatibility exception is decided before the affected Pattern modes are
    enabled (Q4c). Parity comparisons need not reproduce the stall.
 3. First error wins. A zero error never overwrites a failure.
 4. Server tolerates reset, abort and timeout only in RequestFin.
@@ -957,6 +1272,20 @@ Layer key:
   (`ctsIOPattern.cpp:1011`). Duplex receives may complete out of order when
   verification is off. This is benign only because verification requires
   `PrePostRecvs == 1`.
+- **P12.** On Win32 builds `size_t` is 32 bits. Private receive storage is sized
+  as max buffer size × receive count, which can wrap (legacy
+  `ctsIOPattern.cpp:158`; the buffer policy `ctsIOPatternBufferPolicy.hpp:103`, with slot addresses at `:359`).
+  `-buffer` has no upper bound (`ctsConfig.cpp:1702`, `:4690`). For UDP the max
+  buffer size is the frame size (`ctsConfig.cpp:3341-3345`), which is bounded
+  only by 32 bits (`ctsConfig.h:343-350`). It is reachable only with private
+  storage and many receive slots. TCP cannot get there: verification forces
+  private storage and limits `PrePostRecvs` to 1, and turning verification
+  off selects shared storage (`ctsConfig.cpp:148-150`, `:2517-2526`, `:3376-3385`,
+  `:3440-3445`). Only the legacy UDP client path can reach it. It always uses
+  private storage with `PrePostRecvs` receive slots
+  (`ctsIOPatternMediaStream.cpp:53-54`, `ctsConfig.cpp:3379-3385`). If UDP moves
+  to the template engine, add a 64-bit size check in the buffer policy's
+  `ValidateSharedBuffers` before allocating. *Inference; runtime-unproven.*
 
 ---
 
@@ -972,7 +1301,7 @@ Layer key:
   text at the engine boundary; no new external codes.
 - **Q4.** Legacy defects, as separate decision items:
   - **Q4a (P1, timer-slot overwrite).** The SendRecv executor is shared by
-    both engines. Repairing it is out of batch 1 and is a prerequisite before
+    both engines. Repairing it is out of the policy batches and is a prerequisite before
     template delayed sends (rate or burst on SendRecv) are enabled; until
     then those template combinations are rejected. Decide when and how to
     repair it, given that the repair also changes legacy behavior.
@@ -993,10 +1322,32 @@ Layer key:
   carry out-of-band callbacks, Abort and FatalAbort.
 - **Q8.** Does the ISB notification need to trigger IO? Legacy does not.
   Changing it alters timing.
+- **Q9.** Should the IOCP executors stop allocating and freeing a
+  `ctThreadIocpCallbackInfo` (OVERLAPPED plus `std::function`) for every IO
+  (§9.9)? Options include reusing the OVERLAPPED of an IO that just completed
+  for the next request on the same socket, or a fixed per-socket pool. This is
+  an executor change affecting both engines; measure before deciding.
+- **Q10.** Should the RIO send pool find a returned buffer ID without a
+  binary search? `ReturnSendId` in `ctsIOPatternBufferPolicy.hpp` runs a
+  `lower_bound` over the sorted pool on every RIO send return (`:602` calls
+  `Find`, `:415-424`; `lower_bound` at `:418`; the pool is sorted at `:121`
+  and `:400-407`). The pool holds 16 MB / minimum buffer size + 1 IDs
+  (`ctsIOPattern.cpp:61`), so a search takes up to 9 comparisons for 257 IDs at
+  the 64 KB default and 15 for 16,385 IDs at 1 KB, with data-dependent branches. Reading
+  the Release x64 disassembly suggests this costs more than all of a RIO
+  send's checks combined (an estimate, not a measurement). Options include
+  carrying the pool index in the task, or a pre-sized hash map. Measure
+  before deciding.
 
 **Recommended decision timing** (a recommendation, not a decision):
 
-- Before batch 1: Q3 and Q7. Q4 needs only a scope decision before batch 1
-  (no unrelated fixes in batch 1).
-- Before batch 3: Q1, Q5 and Q6.
-- Before batch 4: Q2 and Q8.
+Batch numbers follow the refactor plan's order (policies first, interface and
+factory last; reordered 2026-12-06).
+
+- Before batch 1: Q3 and Q7 (both decided). Q4 needs only a scope decision
+  before batch 1 (no unrelated legacy fixes in any policy batch).
+- Before batch 2 (Protocol and pacing): Q1, Q5 and Q6.
+- Before batch 3 (Pattern policies): Q8 and Q4c.
+- Before batch 5 (interface, factory and option): Q2, and Q4a/Q4b before
+  template delayed sends on SendRecv are accepted.
+- After batch 6 (with measurements): Q9 and Q10.

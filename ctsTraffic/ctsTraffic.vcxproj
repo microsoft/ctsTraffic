@@ -457,12 +457,14 @@
     <ClInclude Include="..\ctl\ctWmiVariant.hpp" />
     <ClInclude Include="..\SdkChanges\WbemDisp.h" />
     <ClInclude Include="ctsConfig.h" />
+    <ClInclude Include="ctsFailFast.hpp" />
     <ClInclude Include="ctsIOPattern.h" />
     <ClInclude Include="ctsIOPatternBufferPolicy.hpp" />
     <ClInclude Include="ctsIOPatternProtocolPolicy.hpp" />
     <ClInclude Include="ctsIOPatternRateLimitPolicy.hpp" />
     <ClInclude Include="ctsIOPatternState.hpp" />
     <ClInclude Include="ctsIOPatternT.h" />
+    <ClInclude Include="ctsIOPatternVerificationPolicy.hpp" />
     <ClInclude Include="ctsIOTask.hpp" />
     <ClInclude Include="ctsLogger.hpp" />
     <ClInclude Include="ctsPrintStatus.hpp" />

@@ -153,7 +153,10 @@ around raw data transfer:
   send/recv completion message, graceful/hard shutdown, request-FIN. This is how
   both sides agree on exact byte counts and detect protocol errors.
 - `ctsIOPatternRateLimitPolicy.hpp`: throttles send rate to a target bitrate.
-- `ctsIOPatternBufferPolicy.hpp`: buffer allocation strategy.
+- `ctsIOPatternBufferPolicy.hpp`: per-connection buffer leasing (shared or private
+  receive storage, heap or RIO registration, control buffers).
+- `ctsIOPatternVerificationPolicy.hpp`: receive-data verification (verify or
+  not) against the shared send pattern.
 
 ### 3.7 The IO task — `ctsIOTask.hpp`
 `ctsTask` is the unit of work passed between pattern and functor: an action
