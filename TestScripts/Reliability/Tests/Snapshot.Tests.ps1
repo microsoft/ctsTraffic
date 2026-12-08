@@ -232,6 +232,74 @@ Describe 'Compare-CtsSnapshot' {
     }
 }
 
+Describe 'Compare-CtsSnapshot: Defender exclusion visibility' {
+    BeforeAll {
+        # Builds the defender section with the real inventory code (only that section runs) and mocked Defender.
+        $ast = (Get-CtsDeviceInventoryScript).Ast
+        $sectionFn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Section' }, $true)
+        $assignment = $ast.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$sections.defender' }, $true)
+        $script:SnapDefender = [scriptblock]::Create(
+            "param([string]`$RootPath)`n`$ErrorActionPreference = 'Stop'`n$($sectionFn.Extent.Text)`n`$sections = [ordered]@{}`n$($assignment.Extent.Text)`n`$sections.defender")
+        $script:NotReadable = @('N/A: Must be an administrator to view exclusions')
+        function New-DefenderSection($Paths, $Processes, [string]$Throw) {
+            $script:SnapMp = [pscustomobject]@{ ExclusionPath = $Paths; ExclusionProcess = $Processes }
+            $script:SnapMpThrow = $Throw
+            $s = & $script:SnapDefender 'C:\ctsReliability'
+            $s.capturedUtc = '2026-01-01T00:00:00.0000000Z'
+            $s
+        }
+        # Snapshot whose device at $Index has the given defender section.
+        function New-DefenderSnapshot([int]$Index, $Section) {
+            New-SyntheticSnapshot -Mutate { param($s) $s.devices[$Index].inventory.sections['defender'] = $Section }.GetNewClosure()
+        }
+        $script:Lab = @('C:\ctsReliability\tools', 'C:\ctsReliability\dumps', 'C:\ctsReliability\runs')
+        $script:LabProcess = @('C:\ctsReliability\tools\ctsTraffic.exe')
+    }
+
+    BeforeEach {
+        Mock Get-MpComputerStatus { [pscustomobject]@{ RealTimeProtectionEnabled = $true; AntivirusEnabled = $true; IsTamperProtected = $true; AMProductVersion = '4.18.1' } }
+        Mock Get-MpPreference { if ($script:SnapMpThrow) { throw $script:SnapMpThrow }; $script:SnapMp }
+    }
+
+    It 'reports no drift when two hosts differ only in unrelated exclusions' {
+        $a = New-DefenderSnapshot 0 (New-DefenderSection ($script:Lab + 'D:\first-unrelated') ($script:LabProcess + 'first.exe'))
+        $b = New-DefenderSnapshot 0 (New-DefenderSection (@('C:\ctsReliabilityOther', 'E:\second-unrelated') + $script:Lab) (@('second.exe') + $script:LabProcess))
+        @(Compare-CtsSnapshot -Reference $a -Difference $b) | Should -BeNullOrEmpty
+    }
+
+    It 'reports a host that became unreadable (mixed privilege) as drift on readStatus and both lists' {
+        $a = New-DefenderSnapshot 0 (New-DefenderSection @() @())
+        $b = New-DefenderSnapshot 0 (New-DefenderSection $script:NotReadable $script:NotReadable)
+        $drift = @(Compare-CtsSnapshot -Reference $a -Difference $b)
+        @($drift | Sort-Object Path | ForEach-Object { "$($_.Path) $($_.Change)" }) | Should -Be @(
+            'HOST1.sections.defender.data.exclusions.labPaths added'
+            'HOST1.sections.defender.data.exclusions.labProcesses added'
+            'HOST1.sections.defender.data.exclusions.readStatus changed')
+        ($drift | Where-Object { $_.Path -like '*.readStatus' }).Difference | Should -Be 'notReadable'
+    }
+
+    It 'reports a guest that became unreadable as drift, including each lab entry it no longer shows' {
+        $a = New-DefenderSnapshot 1 (New-DefenderSection $script:Lab $script:LabProcess)
+        $b = New-DefenderSnapshot 1 (New-DefenderSection $script:NotReadable $script:NotReadable)
+        $drift = @(Compare-CtsSnapshot -Reference $a -Difference $b)
+        @($drift | ForEach-Object DeviceId | Sort-Object -Unique) | Should -Be @('CTSREL-A')
+        @($drift | Sort-Object Path | ForEach-Object { "$($_.Path) $($_.Change)" }) | Should -Be @(
+            'CTSREL-A.sections.defender.data.exclusions.labPaths added'
+            'CTSREL-A.sections.defender.data.exclusions.labPaths[0] removed'
+            'CTSREL-A.sections.defender.data.exclusions.labPaths[1] removed'
+            'CTSREL-A.sections.defender.data.exclusions.labPaths[2] removed'
+            'CTSREL-A.sections.defender.data.exclusions.labProcesses added'
+            'CTSREL-A.sections.defender.data.exclusions.labProcesses[0] removed'
+            'CTSREL-A.sections.defender.data.exclusions.readStatus changed')
+    }
+
+    It 'ignores a difference only in the reason text' {
+        $a = New-DefenderSnapshot 0 (New-DefenderSection @() @() 'first failure text')
+        $b = New-DefenderSnapshot 0 (New-DefenderSection @() @() 'second failure text')
+        $a.devices[0].inventory.sections.defender.data.exclusions.reason | Should -Be 'first failure text'
+        @(Compare-CtsSnapshot -Reference $a -Difference $b) | Should -BeNullOrEmpty
+    }
+}
 Describe 'New-CtsSnapshot -HostOnly (this machine)' -Tag 'Live' {
     BeforeAll {
         $script:Out = Join-Path $TestDrive 'snapshots'

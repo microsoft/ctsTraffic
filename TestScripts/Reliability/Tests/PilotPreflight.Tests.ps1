@@ -538,6 +538,37 @@ Describe 'Test-CtsPilotPreflight' {
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 0
     }
 
+    It 'blocks Defender exclusions that became unreadable on the host and on a guest, and never treats them as non-blocking' {
+        Mock -ModuleName CtsReliability Test-CtsScenario { }
+        $defender = {
+            param([string]$ReadStatus, $Paths, $Processes)
+            [ordered]@{
+                status = 'ok'; source = 'test'; capturedUtc = '2026-01-01T00:01:00Z'
+                data = [ordered]@{
+                    realTimeProtectionEnabled = $true; isTamperProtected = $true
+                    exclusions = [ordered]@{ readStatus = $ReadStatus; reason = $null; labPaths = $Paths; labProcesses = $Processes }
+                }
+            }
+        }
+        New-PreflightSnapshotDirectory -Path $script:Reference -SnapshotId 'snap-20260101T000000Z-HOST1' -Mutate {
+            param($snapshot)
+            $snapshot.devices[0].inventory.sections.defender = & $defender 'ok' @() @()
+            $snapshot.devices[1].inventory.sections.defender = & $defender 'ok' @('C:\ctsReliability\dumps') @('C:\ctsReliability\tools\ctsTraffic.exe')
+        }
+        New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20260101T000200Z-HOST1' -CaptureOffsetMinutes 2 -Mutate {
+            param($snapshot)
+            $snapshot.devices[0].inventory.sections.defender = & $defender 'notReadable' $null $null
+            $snapshot.devices[1].inventory.sections.defender = & $defender 'notReadable' $null $null
+        }
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+        $result.Blockers | Should -Contain 'Unexplained snapshot drift: HOST1 HOST1.sections.defender.data.exclusions.readStatus (changed)'
+        $result.Blockers | Should -Contain 'Unexplained snapshot drift: HOST1 HOST1.sections.defender.data.exclusions.labPaths (added)'
+        $result.Blockers | Should -Contain 'Unexplained snapshot drift: CTSREL-A CTSREL-A.sections.defender.data.exclusions.readStatus (changed)'
+        $result.Blockers | Should -Contain 'Unexplained snapshot drift: CTSREL-A CTSREL-A.sections.defender.data.exclusions.labPaths[0] (removed)'
+        @($result.NonBlockingDrift | Where-Object { $_.Path -like '*defender*' }).Count | Should -Be 0
+        $result.Blockers | Should -Contain 'Live executable checks were not attempted because input validation failed'
+    }
+
     It 'blocks a missing output directory without creating it' {
         $output = Join-Path $TestDrive 'missing-output'
         $result = Invoke-Preflight $script:Reference $script:Current -Output $output

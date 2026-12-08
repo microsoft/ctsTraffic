@@ -355,6 +355,27 @@ Describe 'Clock guest script (HKCU time-source fixture)' {
             Should -Invoke Set-Date -Times 0
         }
     }
+
+    It 'passes its W32Time registry path to runtime verification when w32tm prints no UtilizeSslTimeData line' {
+        InModuleScope CtsReliability {
+            # Build 26300 output shape: no UtilizeSslTimeData line, so only the fixture's Config DWORD 0 can satisfy it.
+            Mock w32tm.exe {
+                if ($args -contains '/source') { $global:LASTEXITCODE = 0; return 'VM IC Time Synchronization Provider' }
+                $global:LASTEXITCODE = 0
+                @('[Configuration]', '', 'EventLogFlags: 2 (Local)', '', '[TimeProviders]', '', 'NtpClient (Local)', 'Enabled: 0 (Local)',
+                    'InputProvider: 1 (Local)', '', 'VMICTimeProvider (Local)', 'Enabled: 1 (Local)', 'InputProvider: 1 (Local)')
+            }
+            $result = & $script:CtsClockGuestScript $env:COMPUTERNAME 'guest-machine-guid' 'UTC' 'Running' 'Auto' `
+                $false 0 $true -W32TimeRegistryPath "$script:ClockGuestRoot\W32Time" `
+                -PolicyRegistryPath "$script:ClockGuestRoot\Policy" -ActivationRegistryPath "$script:ClockGuestRoot\Activation"
+            $runtime = $result.timeSourceRuntime
+            $runtime.passed | Should -BeTrue -Because ($runtime.problems -join '; ')
+            $runtime.utilizeSslTimeData | Should -Be '0'
+            $runtime.utilizeSslTimeDataSource | Should -Be 'registry'
+            { Assert-CtsClockGuestTimeSource -State $result.after -VmName 'ctsRel-A' -RequireRuntime -Runtime $runtime } |
+                Should -Not -Throw
+        }
+    }
 }
 
 Describe 'Clock observation candidates and selection' {
@@ -528,6 +549,50 @@ Describe 'Clock observation candidates and selection' {
             Should -Invoke Invoke-Command -Times 1 -Exactly
         }
     }
+
+    It 'reports a guest job that fails early as a failure with its reason, not a timeout (<Mode>)' -ForEach @(
+        @{ Mode = 'observation' }, @{ Mode = 'SetClock' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ Mode = $Mode } {
+            param($Mode)
+            Mock Invoke-Command { Start-Job { throw 'simulated guest-side failure' } } -RemoveParameterType Session
+            $call = @{
+                GuestSession = [pscustomobject]@{ Session = [pscustomobject]@{} }; ExpectedComputerName = 'CTSREL-A'
+                ExpectedMachineGuid = 'machine-guid'; TimeoutSeconds = 120
+            }
+            if ($Mode -eq 'SetClock') {
+                $result = Invoke-CtsClockGuestOperation @call -SetClock -TargetUtcTicks 638712864000000000
+                $result.outcome | Should -Be 'Unknown'
+                $result.reason | Should -BeLike 'Clock command failed*simulated guest-side failure*'
+                $result.reason | Should -Not -BeLike '*did not complete within*'
+            } else {
+                $message = $null
+                try { $null = Invoke-CtsClockGuestOperation @call } catch { $message = $_.Exception.Message }
+                $message | Should -BeLike '*failed*simulated guest-side failure*'
+                $message | Should -Not -BeLike '*did not complete within*'
+            }
+        }
+    }
+
+    It 'keeps the timeout wording when the guest job is still running at the timeout (<Mode>)' -ForEach @(
+        @{ Mode = 'observation' }, @{ Mode = 'SetClock' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ Mode = $Mode } {
+            param($Mode)
+            Mock Invoke-Command { Start-Job { Start-Sleep -Seconds 60 } } -RemoveParameterType Session
+            $call = @{
+                GuestSession = [pscustomobject]@{ Session = [pscustomobject]@{} }; ExpectedComputerName = 'CTSREL-A'
+                ExpectedMachineGuid = 'machine-guid'; TimeoutSeconds = 1
+            }
+            if ($Mode -eq 'SetClock') {
+                $result = Invoke-CtsClockGuestOperation @call -SetClock -TargetUtcTicks 638712864000000000
+                $result.outcome | Should -Be 'Unknown'
+                $result.reason | Should -BeLike 'Clock command did not complete within 1 seconds*'
+            } else {
+                { Invoke-CtsClockGuestOperation @call } | Should -Throw 'Guest clock observation did not complete within 1 seconds.'
+            }
+        }
+    }
 }
 
 Describe 'Guest time-source evidence' {
@@ -633,6 +698,53 @@ Describe 'Guest time-source evidence' {
                 $runtime.passed | Should -BeFalse
                 ($runtime.problems -join '; ') | Should -BeLike "*$Expected*"
             }
+        }
+    }
+
+    It 'uses registry Config\UtilizeSslTimeData only as a readable DWORD 0 when w32tm prints no line: <Case>' -ForEach @(
+        @{ Case = 'registry DWORD 0'; Line = $false; Exit = 0; Value = 0; Kind = 'DWord'; Deny = $false; Ssl = '0'; SslSource = 'registry'; Expected = $null }
+        @{ Case = 'registry value missing'; Line = $false; Exit = 0; Value = $null; Kind = $null; Deny = $false; Ssl = $null; SslSource = $null; Expected = 'output could not be parsed' }
+        @{ Case = 'registry DWORD 1'; Line = $false; Exit = 0; Value = 1; Kind = 'DWord'; Deny = $false; Ssl = $null; SslSource = $null; Expected = 'output could not be parsed' }
+        @{ Case = 'registry string 0'; Line = $false; Exit = 0; Value = '0'; Kind = 'String'; Deny = $false; Ssl = $null; SslSource = $null; Expected = 'output could not be parsed' }
+        @{ Case = 'registry key unreadable'; Line = $false; Exit = 0; Value = 0; Kind = 'DWord'; Deny = $true; Ssl = $null; SslSource = $null; Expected = 'output could not be parsed' }
+        @{ Case = 'w32tm exits non-zero'; Line = $false; Exit = 5; Value = 0; Kind = 'DWord'; Deny = $false; Ssl = $null; SslSource = $null; Expected = 'configuration exited with 5' }
+        @{ Case = 'w32tm line present (registry 1 ignored)'; Line = $true; Exit = 0; Value = 1; Kind = 'DWord'; Deny = $false; Ssl = '0'; SslSource = 'w32tm'; Expected = $null }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            Line = $Line; Exit = $Exit; Value = $Value; Kind = $Kind; Deny = $Deny; Ssl = $Ssl; SslSource = $SslSource; Expected = $Expected
+        } {
+            param($Line, $Exit, $Value, $Kind, $Deny, $Ssl, $SslSource, $Expected)
+            $relative = "Software\ctsReliabilityPester-$([guid]::NewGuid().ToString('n'))"
+            $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("$relative\W32Time\Config")
+            if ($null -ne $Value) { $key.SetValue('UtilizeSslTimeData', $Value, [Microsoft.Win32.RegistryValueKind]$Kind) }
+            $key.Close()
+            try {
+                $script:ClockSslW32tm = @{ Line = $Line; Exit = $Exit }
+                Mock w32tm.exe {
+                    if ($args -contains '/source') { $global:LASTEXITCODE = 0; return 'VM IC Time Synchronization Provider' }
+                    $global:LASTEXITCODE = $script:ClockSslW32tm.Exit
+                    @('[Configuration]', '', 'EventLogFlags: 2 (Local)')
+                    if ($script:ClockSslW32tm.Line) { 'UtilizeSslTimeData: 0 (Local)' }
+                    @('', '[TimeProviders]', '', 'NtpClient (Local)', 'Enabled: 0 (Local)', 'InputProvider: 1 (Local)', '',
+                        'VMICTimeProvider (Local)', 'Enabled: 1 (Local)', 'InputProvider: 1 (Local)')
+                }
+                $script:ClockSslDenied = if ($Deny) { "HKCU:\$relative\W32Time\Config" } else { $null }
+                Mock Get-Item {
+                    if ($script:ClockSslDenied -and $LiteralPath -eq $script:ClockSslDenied) { throw [System.UnauthorizedAccessException]::new('Access is denied.') }
+                    & $ExecutionContext.InvokeCommand.GetCmdlet('Microsoft.PowerShell.Management\Get-Item') -LiteralPath $LiteralPath -ErrorAction Stop
+                }
+                $runtime = Get-CtsTimeSourceRuntime -W32TimeRegistryPath "HKCU:\$relative\W32Time"
+                if ($null -eq $Expected) {
+                    $runtime.passed | Should -BeTrue -Because ($runtime.problems -join '; ')
+                } else {
+                    $runtime.passed | Should -BeFalse
+                    ($runtime.problems -join '; ') | Should -BeLike "*$Expected*"
+                }
+                $runtime.utilizeSslTimeData | Should -Be $Ssl
+                $runtime.utilizeSslTimeDataSource | Should -Be $SslSource
+                if ($Deny) { Should -Invoke Get-Item -ParameterFilter { $LiteralPath -eq $script:ClockSslDenied } -Times 1 -Exactly }
+            }
+            finally { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($relative, $false) }
         }
     }
 }

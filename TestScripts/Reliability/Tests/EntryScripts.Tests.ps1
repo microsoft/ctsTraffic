@@ -262,6 +262,41 @@ Describe 'New-CtsSystemSnapshot.ps1' {
     }
 }
 
+Describe 'Invoke-CtsBugcheckCaptureTest.ps1' {
+    BeforeEach {
+        Mock Invoke-CtsBugcheckCaptureTest { 'result' }
+        Mock Get-CtsStoredCredential { New-TestCredential }
+    }
+
+    It 'plans by default with the lab definition and the stored guest credential' {
+        Invoke-Entry 'Invoke-CtsBugcheckCaptureTest.ps1' @{ VMName = 'ctsRel-A'; Stage = 'Prepare'; NotMyFaultPath = 'C:\n\notmyfaultc64.exe' } | Should -Be 'result'
+        Should -Invoke Get-CtsStoredCredential -Times 1 -Exactly -ParameterFilter { $Target -eq 'ctsReliability/guest' }
+        Should -Invoke Invoke-CtsBugcheckCaptureTest -Times 1 -Exactly -ParameterFilter {
+            $VMName -eq 'ctsRel-A' -and $Stage -eq 'Prepare' -and $NotMyFaultPath -eq 'C:\n\notmyfaultc64.exe' -and -not $Apply -and
+            $Definition.labId -eq 'ctsrel-v1' -and $Credential.UserName -eq 'ctsadmin' -and -not $PSBoundParameters.ContainsKey('LabDefinitionPath')
+        }
+    }
+    It 'passes -Apply and the optional crash parameters' {
+        Invoke-Entry 'Invoke-CtsBugcheckCaptureTest.ps1' @{
+            VMName = 'ctsRel-A'; Stage = 'Crash'; NotMyFaultPath = 'C:\n.exe'; Apply = $true; WaitSeconds = 120
+            RecoveryDeadlineSeconds = 900; DebuggerPath = 'C:\d\cdb.exe'; PreviousAttemptReviewed = 'C:\e\bugcheck-x'
+        } | Out-Null
+        Should -Invoke Invoke-CtsBugcheckCaptureTest -Times 1 -Exactly -ParameterFilter {
+            $Stage -eq 'Crash' -and $Apply -and $WaitSeconds -eq 120 -and $RecoveryDeadlineSeconds -eq 900 -and
+            $DebuggerPath -eq 'C:\d\cdb.exe' -and $PreviousAttemptReviewed -eq 'C:\e\bugcheck-x'
+        }
+    }
+    It 'runs the supervisor mode without a credential' {
+        Invoke-Entry 'Invoke-CtsBugcheckCaptureTest.ps1' @{ SupervisedRecovery = $true; EvidenceDirectory = 'C:\e\bugcheck-x' } | Out-Null
+        Should -Invoke Get-CtsStoredCredential -Times 0
+        Should -Invoke Invoke-CtsBugcheckCaptureTest -Times 1 -Exactly -ParameterFilter { $SupervisedRecovery -and $EvidenceDirectory -eq 'C:\e\bugcheck-x' }
+    }
+    It 'rejects a stage other than Prepare or Crash' {
+        { Invoke-Entry 'Invoke-CtsBugcheckCaptureTest.ps1' @{ VMName = 'ctsRel-A'; Stage = 'Trigger'; NotMyFaultPath = 'C:\n.exe' } } | Should -Throw
+        Should -Invoke Invoke-CtsBugcheckCaptureTest -Times 0
+    }
+}
+
 Describe 'Compare-CtsSystemSnapshot.ps1' {
     BeforeEach {
         foreach ($n in 'a', 'b') {

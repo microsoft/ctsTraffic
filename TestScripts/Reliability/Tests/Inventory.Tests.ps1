@@ -82,6 +82,76 @@ Describe 'Get-CtsDeviceInventory (local machine)' -Tag 'Live' {
     }
 }
 
+Describe 'Inventory defender section (mocked Defender)' {
+    BeforeAll {
+        # Runs only the Section helper and the defender section of the inventory script, so nothing else on
+        # this machine is read. Defender cmdlets are mocked in the test scope.
+        $ast = (Get-CtsDeviceInventoryScript).Ast
+        $sectionFn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Section' }, $true)
+        $script:InvAssignments = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -like '$sections.*' }, $true))
+        $defender = @($script:InvAssignments | Where-Object { $_.Left.Extent.Text -eq '$sections.defender' })[0]
+        $script:InvDefender = [scriptblock]::Create(
+            "param([string]`$RootPath)`n`$ErrorActionPreference = 'Stop'`n$($sectionFn.Extent.Text)`n`$sections = [ordered]@{}`n$($defender.Extent.Text)`n`$sections.defender")
+        $script:InvStatus = [pscustomobject]@{ RealTimeProtectionEnabled = $true; AntivirusEnabled = $true; IsTamperProtected = $true; AMProductVersion = '4.18.1' }
+        function Set-InvMp($Paths, $Processes) { $script:InvPaths = $Paths; $script:InvProcesses = $Processes }
+    }
+
+    BeforeEach {
+        Mock Get-MpComputerStatus { $script:InvStatus }
+        Mock Get-MpPreference { [pscustomobject]@{ ExclusionPath = $script:InvPaths; ExclusionProcess = $script:InvProcesses } }
+    }
+
+    It 'still assigns the same 21 sections in order' {
+        @($script:InvAssignments | ForEach-Object { $_.Left.Extent.Text -replace '^\$sections\.', '' }) | Should -Be $script:ExpectedSections
+    }
+
+    It 'keeps only lab entries, sorted, and drops unrelated and sibling-prefix entries before they leave the section' {
+        Set-InvMp @('C:\ctsReliability\tools', 'D:\secret-unrelated', 'C:\CTSRELIABILITY\Runs', 'C:\ctsReliabilityOther', 'C:\ctsReliability\dumps') `
+            @('C:\ctsReliabilityOther\other.exe', 'C:\ctsReliability\tools\ctsTraffic.exe', 'unrelated-proc.exe')
+        $s = & $script:InvDefender 'C:\ctsReliability'
+        $s.status | Should -Be 'ok'
+        $ex = $s.data.exclusions
+        $ex.readStatus | Should -Be 'ok'
+        $ex.reason | Should -BeNullOrEmpty
+        @($ex.labPaths) | Should -Be @('C:\ctsReliability\dumps', 'C:\CTSRELIABILITY\Runs', 'C:\ctsReliability\tools')
+        @($ex.labProcesses) | Should -Be @('C:\ctsReliability\tools\ctsTraffic.exe')
+        $json = $s | ConvertTo-Json -Depth 6
+        foreach ($text in 'ctsReliabilityOther', 'secret-unrelated', 'unrelated-proc') { $json | Should -Not -Match $text }
+    }
+
+    It 'reports a readable empty list as ok with empty arrays, not null' {
+        Set-InvMp @() @()
+        $ex = (& $script:InvDefender 'C:\ctsReliability').data.exclusions
+        $ex.readStatus | Should -Be 'ok'
+        $null -eq $ex.labPaths | Should -BeFalse
+        $null -eq $ex.labProcesses | Should -BeFalse
+        @($ex.labPaths).Count | Should -Be 0
+        ($ex | ConvertTo-Json -Compress) | Should -Match '"labPaths":\[\],"labProcesses":\[\]'
+    }
+
+    It 'reports N/A entries as notReadable with null lists and keeps the status fields' {
+        Set-InvMp @('N/A: Must be an administrator to view exclusions') @('N/A: Must be an administrator to view exclusions')
+        $s = & $script:InvDefender 'C:\ctsReliability'
+        $s.status | Should -Be 'ok'
+        $s.data.exclusions.readStatus | Should -Be 'notReadable'
+        $s.data.exclusions.reason | Should -Match 'not readable'
+        $null -eq $s.data.exclusions.labPaths | Should -BeTrue
+        $null -eq $s.data.exclusions.labProcesses | Should -BeTrue
+        $s.data.realTimeProtectionEnabled | Should -BeTrue
+        $s.data.isTamperProtected | Should -BeTrue
+    }
+
+    It 'reports a Get-MpPreference failure as unavailable with the reason, and the section stays ok with the status fields' {
+        Mock Get-MpPreference { throw 'simulated preference failure' }
+        $s = & $script:InvDefender 'C:\ctsReliability'
+        $s.status | Should -Be 'ok'
+        $s.data.exclusions.readStatus | Should -Be 'unavailable'
+        $s.data.exclusions.reason | Should -Match 'simulated preference failure'
+        $null -eq $s.data.exclusions.labPaths | Should -BeTrue
+        $s.data.amProductVersion | Should -Be '4.18.1'
+    }
+}
+
 Describe 'Get-CtsHyperVInventory (mocked Hyper-V)' {
     It 'returns unavailable with the reason when Hyper-V access is denied' {
         Mock -ModuleName CtsReliability Get-VMHost { throw 'You do not have the required permission to complete this task.' }

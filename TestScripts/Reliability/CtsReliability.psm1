@@ -64,4 +64,5 @@ Export-ModuleMember -Function @(
     'Get-CtsHyperVState'
     'Get-CtsProvisionPlan'
     'Invoke-CtsLabProvision'
+    'Invoke-CtsBugcheckCaptureTest'
 )

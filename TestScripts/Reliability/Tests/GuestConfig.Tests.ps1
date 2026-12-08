@@ -68,8 +68,37 @@ Describe 'Get-CtsGuestConfiguration' {
         @($j.firewall.rules).Count | Should -Be 4
     }
 
+    It 'excludes only the lab folders and the full ctsTraffic.exe path from Defender, and keeps real-time protection out of the config' {
+        $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A'
+        $j = $c | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+        $root = $c.rootPath
+        @($j.defender.exclusionPaths) | Should -Be @("$root\tools", "$root\dumps", "$root\runs")
+        @($j.defender.exclusionProcesses) | Should -Be @("$root\tools\ctsTraffic.exe")
+        @($j.defender.PSObject.Properties.Name | Sort-Object) | Should -Be @('exclusionPaths', 'exclusionProcesses')
+        @($j.directories) | Should -Be @($root, "$root\tools", "$root\dumps", "$root\runs")
+        $j.werLocalDumps[0].folder | Should -Be "$root\dumps"
+    }
+
     It 'throws for a VM that is not in the topology' {
         { Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-C' } | Should -Throw '*not in the topology*'
+    }
+
+    # A definition built in memory skips Get-CtsLabDefinition, so the exclusions must be derived from a checked root.
+    It 'refuses to derive Defender exclusions from guest.rootPath <Root>' -ForEach @(
+        @{ Root = 'C:\' }, @{ Root = 'C:\Windows' }, @{ Root = 'C:\Users\lab\cts' }, @{ Root = '\\server\share\cts' }, @{ Root = 'C:\cts\..\Windows' }
+    ) {
+        $d = $script:Def | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+        $d.guest.rootPath = $Root
+        { Get-CtsGuestConfiguration -Definition $d -Topology $script:Top2 -VmName 'ctsRel-A' } | Should -Throw -ExpectedMessage '*guest.rootPath*must be a dedicated folder*'
+    }
+
+    It 'derives the exclusions from the canonical root when guest.rootPath has a lowercase drive and a trailing separator' {
+        $d = $script:Def | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+        $d.guest.rootPath = 'c:\ctsTest\'
+        $c = Get-CtsGuestConfiguration -Definition $d -Topology $script:Top2 -VmName 'ctsRel-A'
+        $c.rootPath | Should -BeExactly 'C:\ctsTest'
+        @($c.defender.exclusionPaths) | Should -BeExactly @('C:\ctsTest\tools', 'C:\ctsTest\dumps', 'C:\ctsTest\runs')
+        @($c.defender.exclusionProcesses) | Should -BeExactly @('C:\ctsTest\tools\ctsTraffic.exe')
     }
 }
 
@@ -397,37 +426,168 @@ Describe 'Guest script: page file (mocked)' {
     }
 }
 
-Describe 'Guest script: Defender (mocked)' {
-    It 'reports Tamper Protection as Blocked during verification without trying to disable protection' {
-        Mock Get-MpComputerStatus { [pscustomobject]@{ RealTimeProtectionEnabled = $true; IsTamperProtected = $true } }
+Describe 'Guest script: Defender exclusions (mocked)' {
+    BeforeAll {
+        $script:DefRoot = 'C:\ctsReliability'
+        $script:DefConfig = @{ defender = @{
+                exclusionPaths     = @("$script:DefRoot\tools", "$script:DefRoot\dumps", "$script:DefRoot\runs")
+                exclusionProcesses = @("$script:DefRoot\tools\ctsTraffic.exe") } }
+        function Set-DefState($Paths, $Processes) { $script:MpPaths = $Paths; $script:MpProcesses = $Processes }
+    }
+
+    BeforeEach {
+        Set-DefState @() @()
+        $script:MpStatus = [pscustomobject]@{ RealTimeProtectionEnabled = $true; IsTamperProtected = $false; AntivirusEnabled = $true }
+        Mock Get-MpPreference { [pscustomobject]@{ ExclusionPath = $script:MpPaths; ExclusionProcess = $script:MpProcesses } }
+        Mock Get-MpComputerStatus { $script:MpStatus }
+        # Records the add in the mocked state, as Defender does.
+        Mock Add-MpPreference {
+            if ($ExclusionPath) { $script:MpPaths = @($script:MpPaths) + @($ExclusionPath) }
+            if ($ExclusionProcess) { $script:MpProcesses = @($script:MpProcesses) + @($ExclusionProcess) }
+        }
         Mock Set-MpPreference { }
-        $r = Get-Item1 (Invoke-Script @{ defender = @{ realTimeProtection = $false } } $true) 'DefenderRealTimeProtection'
-        $r.status | Should -Be 'Blocked'
-        $r.error | Should -Match 'Tamper Protection'
+        Mock Remove-MpPreference { }
+    }
+
+    AfterEach {
         Should -Invoke Set-MpPreference -Times 0
+        Should -Invoke Remove-MpPreference -Times 0
     }
 
-    It 'does not classify enabling protection as blocked by Tamper Protection' {
-        Mock Get-MpComputerStatus { [pscustomobject]@{ RealTimeProtectionEnabled = $false; IsTamperProtected = $true } }
-        Mock Set-MpPreference { }
-        (Get-Item1 (Invoke-Script @{ defender = @{ realTimeProtection = $true } } $true) 'DefenderRealTimeProtection').status | Should -Be 'WouldChange'
-        Should -Invoke Set-MpPreference -Times 0
+    It 'is Compliant when every entry is present with a different case and a trailing backslash' {
+        Set-DefState @('C:\CTSRELIABILITY\Tools\', 'c:\ctsreliability\dumps', 'C:\ctsReliability\RUNS\') @('C:\CtsReliability\TOOLS\CTSTRAFFIC.EXE')
+        (Get-Item1 (Invoke-Script $script:DefConfig $false) 'DefenderExclusions').status | Should -Be 'Compliant'
+        Should -Invoke Add-MpPreference -Times 0
     }
 
-    It 'reports Blocked with the Tamper Protection hint when real-time protection stays on' {
-        Mock Get-MpComputerStatus { [pscustomobject]@{ RealTimeProtectionEnabled = $true; IsTamperProtected = $true } }
-        Mock Set-MpPreference { }
-        $r = Get-Item1 (Invoke-Script @{ defender = @{ realTimeProtection = $false } } $false) 'DefenderRealTimeProtection'
+    # The guest refuses an exclusion less than two folders below a drive root even if the host check is bypassed.
+    It 'fails and reads or adds nothing when the config asks to exclude the too-broad <Kind> <Entry> (dry run <DryRun>)' -ForEach @(
+        @{ Kind = 'path'; Entry = 'C:\ctsReliability'; DryRun = $false }
+        @{ Kind = 'path'; Entry = 'C:\'; DryRun = $true }
+        @{ Kind = 'path'; Entry = '\\server\share\cts'; DryRun = $false }
+        @{ Kind = 'process'; Entry = 'C:\ctsTraffic.exe'; DryRun = $false }
+        @{ Kind = 'process'; Entry = 'ctsTraffic.exe'; DryRun = $true }
+    ) {
+        $config = @{ defender = @{
+                exclusionPaths     = @("$script:DefRoot\tools") + @(if ($Kind -eq 'path') { $Entry })
+                exclusionProcesses = @("$script:DefRoot\tools\ctsTraffic.exe") + @(if ($Kind -eq 'process') { $Entry }) } }
+        $r = Get-Item1 (Invoke-Script $config $DryRun) 'DefenderExclusions'
+        $r.status | Should -Be 'Failed'
+        $r.error | Should -BeLike "*too-broad Defender exclusion*$Entry*"
+        Should -Invoke Add-MpPreference -Times 0
+        Should -Invoke Get-MpPreference -Times 0
+    }
+
+    It 'is Compliant with unrelated entries present and keeps them in before' {
+        Set-DefState @('D:\other', "$script:DefRoot\tools", "$script:DefRoot\dumps", "$script:DefRoot\runs") @('other.exe', "$script:DefRoot\tools\ctsTraffic.exe")
+        $r = Get-Item1 (Invoke-Script $script:DefConfig $false) 'DefenderExclusions'
+        $r.status | Should -Be 'Compliant'
+        @($r.before.exclusionPaths) | Should -Contain 'D:\other'
+        @($r.before.exclusionProcesses) | Should -Contain 'other.exe'
+        Should -Invoke Add-MpPreference -Times 0
+    }
+
+    It 'is WouldChange in a dry run with entries missing and Tamper Protection on, and adds nothing' {
+        $script:MpStatus.IsTamperProtected = $true
+        $r = Get-Item1 (Invoke-Script $script:DefConfig $true) 'DefenderExclusions'
+        $r.status | Should -Be 'WouldChange'
+        $r.before.tamperProtected | Should -BeTrue
+        Should -Invoke Add-MpPreference -Times 0
+    }
+
+    It 'adds exactly the missing path and the missing process, once each, and reports Changed' {
+        Set-DefState @("$script:DefRoot\tools", "$script:DefRoot\runs") @()
+        (Get-Item1 (Invoke-Script $script:DefConfig $false) 'DefenderExclusions').status | Should -Be 'Changed'
+        Should -Invoke Add-MpPreference -Times 2 -Exactly
+        Should -Invoke Add-MpPreference -Times 1 -Exactly -ParameterFilter { ($ExclusionPath -join '|') -eq "$script:DefRoot\dumps" -and -not $ExclusionProcess }
+        Should -Invoke Add-MpPreference -Times 1 -Exactly -ParameterFilter { ($ExclusionProcess -join '|') -eq "$script:DefRoot\tools\ctsTraffic.exe" -and -not $ExclusionPath }
+    }
+
+    It 'calls Add-MpPreference only for the list that has missing entries (<Missing> missing)' -ForEach @(
+        @{ Missing = 'paths'; Paths = @(); Processes = @('C:\ctsReliability\tools\ctsTraffic.exe') }
+        @{ Missing = 'process'; Paths = @('C:\ctsReliability\tools', 'C:\ctsReliability\dumps', 'C:\ctsReliability\runs'); Processes = @() }
+    ) {
+        Set-DefState $Paths $Processes
+        (Get-Item1 (Invoke-Script $script:DefConfig $false) 'DefenderExclusions').status | Should -Be 'Changed'
+        Should -Invoke Add-MpPreference -Times 1 -Exactly
+        if ($Missing -eq 'paths') { Should -Invoke Add-MpPreference -Times 0 -ParameterFilter { $ExclusionProcess } }
+        else { Should -Invoke Add-MpPreference -Times 0 -ParameterFilter { $ExclusionPath } }
+    }
+
+    It 'reports Blocked when Defender does not record the add, without suggesting Windows Security' {
+        Mock Add-MpPreference { }
+        $r = Get-Item1 (Invoke-Script $script:DefConfig $false) 'DefenderExclusions'
         $r.status | Should -Be 'Blocked'
-        $r.error | Should -Match 'Tamper Protection'
-        Should -Invoke Set-MpPreference -Times 1 -Exactly -ParameterFilter { $DisableRealtimeMonitoring -eq $true }
+        $r.error | Should -Match 'did not record'
+        $r.error | Should -Not -Match 'Windows Security'
+        Should -Invoke Add-MpPreference -Times 2 -Exactly
     }
 
-    It 'reports Changed when real-time protection turns off' {
-        $script:Rtp = $true
-        Mock Get-MpComputerStatus { [pscustomobject]@{ RealTimeProtectionEnabled = $script:Rtp; IsTamperProtected = $false } }
-        Mock Set-MpPreference { $script:Rtp = $false }
-        (Get-Item1 (Invoke-Script @{ defender = @{ realTimeProtection = $false } } $false) 'DefenderRealTimeProtection').status | Should -Be 'Changed'
+    It 'reports Failed with the message when Add-MpPreference throws' {
+        Mock Add-MpPreference { throw 'simulated add failure' }
+        $r = Get-Item1 (Invoke-Script $script:DefConfig $false) 'DefenderExclusions'
+        $r.status | Should -Be 'Failed'
+        $r.error | Should -Match 'simulated add failure'
+    }
+
+    It 'completes a partial add on the next apply, then is Compliant without adding' {
+        Mock Add-MpPreference {
+            if ($ExclusionProcess) { throw 'simulated process add failure' }
+            $script:MpPaths = @($script:MpPaths) + @($ExclusionPath)
+        }
+        (Get-Item1 (Invoke-Script $script:DefConfig $false) 'DefenderExclusions').status | Should -Be 'Failed'
+        @($script:MpPaths).Count | Should -Be 3
+
+        $script:MpAdds = [Collections.Generic.List[string]]::new()
+        Mock Add-MpPreference {
+            if ($ExclusionPath) { $script:MpAdds.Add("path:$($ExclusionPath -join '|')") }
+            if ($ExclusionProcess) { $script:MpAdds.Add("process:$($ExclusionProcess -join '|')"); $script:MpProcesses = @($script:MpProcesses) + @($ExclusionProcess) }
+        }
+        (Get-Item1 (Invoke-Script $script:DefConfig $false) 'DefenderExclusions').status | Should -Be 'Changed'
+        @($script:MpAdds) | Should -Be @("process:$script:DefRoot\tools\ctsTraffic.exe")
+
+        $script:MpAdds.Clear()
+        (Get-Item1 (Invoke-Script $script:DefConfig $false) 'DefenderExclusions').status | Should -Be 'Compliant'
+        $script:MpAdds.Count | Should -Be 0
+    }
+
+    It 'reports Failed and adds nothing when Get-MpPreference throws' {
+        Mock Get-MpPreference { throw 'simulated read failure' }
+        $r = Get-Item1 (Invoke-Script $script:DefConfig $false) 'DefenderExclusions'
+        $r.status | Should -Be 'Failed'
+        $r.error | Should -Match 'simulated read failure'
+        Should -Invoke Add-MpPreference -Times 0
+    }
+
+    It 'reports Failed and adds nothing when the exclusions are not readable without elevation' {
+        Set-DefState @('N/A: Must be an administrator to view exclusions') @('N/A: Must be an administrator to view exclusions')
+        $r = Get-Item1 (Invoke-Script $script:DefConfig $false) 'DefenderExclusions'
+        $r.status | Should -Be 'Failed'
+        $r.error | Should -Match 'Cannot read Defender exclusions'
+        Should -Invoke Add-MpPreference -Times 0
+    }
+
+    It 'is Compliant with statusError when Get-MpComputerStatus throws and the exclusions are present' {
+        Set-DefState @("$script:DefRoot\tools", "$script:DefRoot\dumps", "$script:DefRoot\runs") @("$script:DefRoot\tools\ctsTraffic.exe")
+        Mock Get-MpComputerStatus { throw 'simulated status failure' }
+        $r = Get-Item1 (Invoke-Script $script:DefConfig $true) 'DefenderExclusions'
+        $r.status | Should -Be 'Compliant'
+        $r.before.statusError | Should -Match 'simulated status failure'
+    }
+
+    It 'is WouldChange when Defender returns null exclusion lists' {
+        Set-DefState $null $null
+        (Get-Item1 (Invoke-Script $script:DefConfig $true) 'DefenderExclusions').status | Should -Be 'WouldChange'
+    }
+
+    It 'is Compliant with real-time protection and Tamper Protection on when the exclusions are present' {
+        Set-DefState @("$script:DefRoot\tools", "$script:DefRoot\dumps", "$script:DefRoot\runs") @("$script:DefRoot\tools\ctsTraffic.exe")
+        $script:MpStatus.IsTamperProtected = $true
+        $r = Get-Item1 (Invoke-Script $script:DefConfig $false) 'DefenderExclusions'
+        $r.status | Should -Be 'Compliant'
+        $r.before.realTimeProtection | Should -BeTrue
+        $r.before.tamperProtected | Should -BeTrue
+        Should -Invoke Add-MpPreference -Times 0
     }
 }
 
@@ -621,6 +781,26 @@ Describe 'Guest script: TimeSync, Hyper-V time provider only (HKCU test key, moc
         $r.before.delayedAutostart | Should -Be '1'
     }
 
+    It 'checks the configured W32Time registry path when w32tm prints no UtilizeSslTimeData line' {
+        Set-TsCompliant
+        Mock w32tm.exe {
+            if ($args -contains '/source') { $global:LASTEXITCODE = 0; return 'VM IC Time Synchronization Provider' }
+            $global:LASTEXITCODE = 0
+            @('[Configuration]', '', 'EventLogFlags: 2 (Local)', '', '[TimeProviders]', '', 'NtpClient (Local)', 'Enabled: 0 (Local)',
+                'InputProvider: 1 (Local)', '', 'VMICTimeProvider (Local)', 'Enabled: 1 (Local)', 'InputProvider: 1 (Local)')
+        }
+        $script:TsReads = [System.Collections.Generic.List[string]]::new()
+        Mock Get-Item {
+            $script:TsReads.Add([string]$LiteralPath)
+            & $ExecutionContext.InvokeCommand.GetCmdlet('Microsoft.PowerShell.Management\Get-Item') -LiteralPath $LiteralPath -ErrorAction Stop
+        }
+        $r = Invoke-TimeSync $true
+        $r.status | Should -Be 'Compliant' -Because "runtime problems: $($r.before.runtime.problems -join '; ')"
+        $r.before.runtime.utilizeSslTimeData | Should -Be '0'
+        $r.before.runtime.utilizeSslTimeDataSource | Should -Be 'registry'
+        @($script:TsReads | Where-Object { $_ -notlike "HKCU:\$script:TsRel\*" }) | Should -BeNullOrEmpty
+    }
+
     It 'reports trigger-start Start=3 as WouldChange in a dry run' {
         Set-TsCompliant
         Set-TsValues 'W32Time' @{ Start = 3 }
@@ -784,7 +964,7 @@ Describe 'Clear-CtsGuestTimeSyncActivation (HKCU marker)' {
             param([string]$TimeSync = 'Compliant', [string]$Defender = 'Compliant')
             [pscustomobject]@{ items = @(
                 if ($TimeSync) { [pscustomobject]@{ item = 'TimeSync'; status = $TimeSync } }
-                [pscustomobject]@{ item = 'DefenderRealTimeProtection'; status = $Defender }
+                [pscustomobject]@{ item = 'DefenderExclusions'; status = $Defender }
             ) }
         }
         $script:ClrClear = {
@@ -853,13 +1033,14 @@ Describe 'Guest script: live dry run on this machine' -Tag 'Live' {
         $r = Invoke-CtsGuestConfiguration -Configuration $c
         $r.dryRun | Should -BeTrue
         @($r.items | Where-Object status -eq 'Changed').Count | Should -Be 0
-        foreach ($blocked in @($r.items | Where-Object status -eq 'Blocked')) {
-            $blocked.item | Should -Be 'DefenderRealTimeProtection'
-            $blocked.before.tamperProtected | Should -BeTrue
-        }
+        @($r.items | Where-Object status -eq 'Blocked').Count | Should -Be 0
+        $defender = @($r.items | Where-Object item -eq 'DefenderExclusions')
+        $defender.Count | Should -Be 1
+        if ($defender[0].status -eq 'Failed') { $defender[0].error | Should -Match 'Cannot read Defender exclusions' -Because 'only a non-elevated read may fail' }
+        else { $defender[0].status | Should -BeIn @('Compliant', 'WouldChange') }
         @($r.items).Count | Should -Be ($r.counts.compliant + $r.counts.wouldChange + $r.counts.blocked + $r.counts.failed)
         @($r.items | ForEach-Object item) | Should -Contain 'PageFile'
         @($r.items | ForEach-Object item) | Should -Contain 'Firewall:ctsRel-ctsTraffic-TCP'
-        foreach ($f in @($r.items | Where-Object status -eq 'Failed')) { $f.item | Should -BeLike 'Adapter:*' -Because 'only the lab MACs are absent on the host' }
+        foreach ($f in @($r.items | Where-Object { $_.status -eq 'Failed' -and $_.item -ne 'DefenderExclusions' })) { $f.item | Should -BeLike 'Adapter:*' -Because 'only the lab MACs are absent on the host' }
     }
 }

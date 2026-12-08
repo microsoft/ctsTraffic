@@ -37,6 +37,20 @@ Detection and collection:
 - Test recovery and verified dump transfer, including missing and uncertain
   evidence. Deliberately inducing a real bugcheck requires separate explicit
   operator approval; synthetic tests do not prove dump creation.
+- `Invoke-CtsBugcheckCaptureTest.ps1` is the real bugcheck test, run on one
+  guest with Defender real-time protection on and the lab exclusions in place
+  (`C:\Windows\MEMORY.DMP` is not excluded). `-Stage Prepare -Apply` stages
+  Sysinternals NotMyFault and verifies its EULA; `-Stage Crash -Apply` runs
+  `crash 0x01` once (expected bugcheck 0xD1). Both stages can crash the guest,
+  so each needs separate approval and neither is retried automatically; both
+  plans block unless the VM's clean checkpoint is recorded in the ownership
+  journal and still exists with the recorded Id. Recovery and dump transfer run under an overall
+  deadline; a timeout keeps partial evidence and reports the outcome as
+  unknown. The test passes only when the dump is complete (a Complete dump
+  must be at least as large as guest memory; a Bitmap dump may be smaller), the guest,
+  preserved and host copies match by hash, the host `cdb` reading of the dump
+  agrees with at least one bugcheck event (41 or 1001), and Defender reports no
+  new or changed detection. An unresolved attempt blocks the next one until it is reviewed.
 
 ### Kernel debugger over KDNET (optional)
 

@@ -19,10 +19,11 @@ service, or interface filters; the guest configurator detects legacy filters.
 | `Update-CtsDebuggerCache.ps1` | Refresh the host's cached debugger MSI when the share has a newer version | No |
 | `Get-CtsWindowsIso.ps1 [-Source <url-or-path>] [-ExpectedSha256 <hash>] [-Apply]` | Plan or cache the Windows ISO under `C:\ctsReliability\iso`, verifying its SHA-256. A cached ISO is reused and only replaced with `-Refresh` | No |
 | `New-CtsGoldenImage.ps1 [-IsoPath <iso>] [-Apply]` | Plan or build the read-only golden VHDX, from the cached ISO by default | For `-Apply` |
-| `Invoke-CtsLabProvision.ps1 [-Apply]` | Plan or create switches, VMs and disks, configure guests, install the debugger, reboot each guest once, verify, and take the clean checkpoint | For `-Apply` |
+| `Invoke-CtsLabProvision.ps1 [-Apply]` | Plan or create switches, VMs and disks, configure guests, install the debugger, restart each guest once (a guest restart that must produce a new boot, never a hard reset), verify, then take and record the clean checkpoint. A VM whose recorded clean checkpoint exists is only verified, read-only; an unrecorded checkpoint with that name blocks the plan | For `-Apply` |
 | `Set-CtsGuestClock.ps1 -ToleranceMilliseconds <ms> [-PlanPath <json>] [-Apply -ApprovedPlanSha256 <hash> -EvidencePath <json>] [-PreTrafficCheck]` | Plan all declared guest UTC alignment; apply only against a reviewed, hash-pinned plan, or perform a read-only pre-traffic check | Hyper-V Administrators (all modes) |
 | `Set-CtsTestNetwork.ps1 -AddressFamily IPv4\|IPv6 [-PlanPath <json>] [-Apply -ApprovedPlanSha256 <hash> -EvidencePath <jsonl>] [-Verify -EvidencePath <json>]` | Plan one family's test-NIC addresses and the external-isolation check; apply only a reviewed, hash-pinned plan (guests only, never the host), or verify read-only before and after each run | Hyper-V Administrators (all modes) |
-| `New-CtsSystemSnapshot.ps1 [-HostOnly]` | Capture a read-only host and guest snapshot | Hyper-V Administrators |
+| `New-CtsSystemSnapshot.ps1 [-HostOnly]` | Capture a read-only host and guest snapshot. By procedure (the script does not check), capture the reference and every later snapshot from an elevated session over the same guest channel, so Defender exclusions are readable in both | Yes, by procedure |
+| `Invoke-CtsBugcheckCaptureTest.ps1 -VMName <vm> -NotMyFaultPath <exe> -Stage Prepare\|Crash [-Apply]` | Plan, or with `-Apply` run, the deliberate bugcheck and MEMORY.DMP capture test on one guest with NotMyFault `crash 0x01`. `Prepare` stages the exe and verifies its EULA; `Crash` bugchecks the guest once, supervises recovery with a deadline, reads the dump with the host `cdb` and checks the bugcheck events and Defender. Both `-Apply` stages can crash the guest: each needs separate approval and is never retried, and both plans block unless the VM's `ctsReliability-clean` checkpoint is recorded in the ownership journal and the live checkpoint still has the recorded Id. The exe must be Sysinternals-signed AMD64 and sit next to (or one folder below) a `metadata.json` with `exeName`, `exeSha256` and `peMachine`. Evidence goes to `<labRoot>\lab\bugcheck-<time>-<vm>`; an unresolved attempt blocks the next one until `-PreviousAttemptReviewed <folder>` | Yes |
 | `Compare-CtsSystemSnapshot.ps1 -Reference <dir> -Difference <dir>` | Report drift between two snapshots | No |
 | `Get-CtsPoolTagSnapshot.ps1 [-Path <csv>]` | Capture kernel pool usage per tag | Yes |
 | `Compare-CtsPoolTagSnapshot.ps1 -Reference <csv> -Difference <csv>` | Report pool growth per tag | No |
@@ -64,10 +65,13 @@ VMs. See [test network](../../documents/reliability/deliverables/test-network.md
 for the rules, the accepted host-trust risk and the commands.
 
 Microsoft does not offer a stable download URL for the Windows ISO, so
-`Get-CtsWindowsIso.ps1` does not scrape microsoft.com. Get a link from the
+`Get-CtsWindowsIso.ps1` does not scrape microsoft.com. Get a link for the
+host's architecture from the
+[Windows 11 x64 download page](https://www.microsoft.com/en-us/software-download/windows11)
+("Download Windows 11 Disk Image (ISO) for x64 devices") or the
 [Windows 11 Arm64 download page](https://www.microsoft.com/en-us/software-download/windows11arm64)
-(it expires after about 24 hours) and pass it, quoted, with the SHA-256 the
-page publishes. Only the URL without its query string is recorded. If no hash
+(the link expires after about 24 hours) and pass it, quoted, with the SHA-256
+the page publishes for the chosen language. Only the URL without its query string is recorded. If no hash
 is published, `-AllowUnverified` caches the ISO and records it as unverified.
 
 The implementation is the `CtsReliability` module: `CtsReliability.psm1`

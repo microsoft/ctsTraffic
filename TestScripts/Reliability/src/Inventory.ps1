@@ -246,11 +246,34 @@ $script:CtsDeviceInventoryScript = {
 
     $sections.defender = Section 'Get-MpComputerStatus' {
         $s = Get-MpComputerStatus
+        # Read separately so status survives a Get-MpPreference failure. Only entries under $RootPath are kept;
+        # other exclusions are discarded before the object is built.
+        $exclusions = [ordered]@{ readStatus = 'ok'; reason = $null; labPaths = $null; labProcesses = $null }
+        try {
+            $mp = Get-MpPreference
+            $paths = @($mp.ExclusionPath | Where-Object { $_ })
+            $processes = @($mp.ExclusionProcess | Where-Object { $_ })
+            if (@($paths + $processes | Where-Object { [string]$_ -match '^N/A:' }).Count -gt 0) {
+                $exclusions.readStatus = 'notReadable'
+                $exclusions.reason = 'Defender reports exclusions as not readable (administrator required).'
+            }
+            else {
+                $root = $RootPath.TrimEnd('\')
+                $isLab = { param($v) $v = [string]$v; $v -ieq $root -or $v.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase) }
+                $exclusions.labPaths = @($paths | Where-Object { & $isLab $_ } | ForEach-Object { [string]$_ } | Sort-Object)
+                $exclusions.labProcesses = @($processes | Where-Object { & $isLab $_ } | ForEach-Object { [string]$_ } | Sort-Object)
+            }
+        }
+        catch {
+            $exclusions.readStatus = 'unavailable'
+            $exclusions.reason = $_.Exception.Message
+        }
         [ordered]@{
             realTimeProtectionEnabled = $s.RealTimeProtectionEnabled
             antivirusEnabled = $s.AntivirusEnabled
             isTamperProtected = $s.IsTamperProtected
             amProductVersion = $s.AMProductVersion
+            exclusions = $exclusions
         }
     }
 

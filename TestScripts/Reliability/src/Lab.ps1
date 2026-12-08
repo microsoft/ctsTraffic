@@ -20,6 +20,29 @@ function Merge-CtsObject {
     }
 }
 
+# Top-level guest folders that guest.rootPath may not be, or be under (compared case-insensitively).
+$script:CtsGuestRootPathReserved = @(
+    'Windows', 'Program Files', 'Program Files (x86)', 'ProgramData', 'Users', 'Documents and Settings',
+    'System Volume Information', 'Recovery', 'Boot', 'EFI', 'PerfLogs', 'Config.Msi'
+)
+
+function ConvertTo-CtsGuestRootPath {
+    # Returns guest.rootPath in canonical form (no trailing separator) or throws. Its tools, dumps and runs
+    # folders become Defender exclusions, so it must be a dedicated folder on a drive letter: not a drive root,
+    # UNC, device or relative path, with no '.' or '..' segments, wildcards, variables or 8.3 names, and not a
+    # system folder or under one. The guest drive type cannot be read from the host; lab guests have one disk.
+    param([AllowNull()][AllowEmptyString()][string]$Path)
+    $text = [string]$Path
+    $bad = "guest.rootPath '$text' must be a dedicated folder below a drive root, such as C:\ctsReliability"
+    # '$' also rules out $Recycle.Bin, $WinREAgent and similar; '~' rules out 8.3 aliases such as PROGRA~1.
+    if ($text -notmatch '^[A-Za-z]:\\[^\\]' -or $text.Substring(2) -match '[\x00-\x1f"<>|?*%$~/:]') { throw $bad }
+    $canonical = $text.Substring(0, 1).ToUpperInvariant() + $text.Substring(1).TrimEnd('\')
+    $segments = $canonical.Substring(3).Split('\')
+    if (@($segments | Where-Object { $_ -eq '' -or $_ -cne $_.Trim().TrimEnd('.') }).Count -gt 0) { throw $bad }
+    if ($segments[0] -in $script:CtsGuestRootPathReserved) { throw "$bad; '$($segments[0])' is a system folder" }
+    return $canonical
+}
+
 function Get-CtsLabDefinition {
     <#
     .SYNOPSIS
@@ -53,6 +76,9 @@ function Get-CtsLabDefinition {
         if ($definition.vm.memoryGB -lt 1) { $errors.Add('vm.memoryGB must be at least 1') }
         if ($definition.vm.diskMode -notin 'Differencing', 'Copy') { $errors.Add("vm.diskMode must be Differencing or Copy") }
         if ($definition.namePrefix -notmatch '^[A-Za-z][A-Za-z0-9-]{0,9}$') { $errors.Add('namePrefix must be 1-10 letters, digits, or hyphens, starting with a letter') }
+        $rootPath = $definition.guest.PSObject.Properties['rootPath']
+        try { $definition.guest.rootPath = ConvertTo-CtsGuestRootPath $(if ($rootPath) { $rootPath.Value }) }
+        catch { $errors.Add($_.Exception.Message) }
         if ([string]$definition.goldenImage.fileName -notmatch '^(?:[\w.-]|\{arch\})+\.vhdx$') { $errors.Add('goldenImage.fileName must be a plain file name ending in .vhdx; {arch} is replaced by the host architecture') }
         $isoProperty = $definition.goldenImage.PSObject.Properties['iso']
         if ($isoProperty -and $isoProperty.Value) {

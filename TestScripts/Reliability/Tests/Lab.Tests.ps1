@@ -68,6 +68,54 @@ Describe 'Get-CtsLabDefinition' {
         $path = New-TestDefinitionFile -Mutate $Mutate
         { Get-CtsLabDefinition -Path $path } | Should -Throw -ExpectedMessage $Message
     }
+
+    It 'accepts guest.rootPath <Root> as <Expected>' -ForEach @(
+        @{ Root = 'C:\ctsReliability'; Expected = 'C:\ctsReliability' }
+        @{ Root = 'c:\ctsReliability\'; Expected = 'C:\ctsReliability' }
+        @{ Root = 'D:\lab\cts\\'; Expected = 'D:\lab\cts' }
+        @{ Root = 'C:\Windows.old.cts'; Expected = 'C:\Windows.old.cts' }
+    ) {
+        $path = New-TestDefinitionFile -Mutate { param($d) $d.guest.rootPath = $Root }
+        (Get-CtsLabDefinition -Path $path).guest.rootPath | Should -BeExactly $Expected
+    }
+
+    # The root's tools, dumps and runs folders become Defender exclusions, so a broad root must not load.
+    It 'rejects guest.rootPath <Root> (<Case>)' -ForEach @(
+        @{ Case = 'drive root'; Root = 'C:\' }
+        @{ Case = 'drive-relative'; Root = 'C:' }
+        @{ Case = 'drive-relative folder'; Root = 'C:cts' }
+        @{ Case = 'UNC'; Root = '\\server\share\cts' }
+        @{ Case = 'device path'; Root = '\\?\C:\cts' }
+        @{ Case = 'relative'; Root = 'relative\cts' }
+        @{ Case = 'rooted without a drive'; Root = '\cts' }
+        @{ Case = 'dot-dot segment'; Root = 'C:\cts\..\Windows' }
+        @{ Case = 'dot segment'; Root = 'C:\cts\.\x' }
+        @{ Case = 'empty segment'; Root = 'C:\cts\\x' }
+        @{ Case = 'wildcard *'; Root = 'C:\cts*' }
+        @{ Case = 'wildcard ?'; Root = 'C:\cts?' }
+        @{ Case = 'environment variable'; Root = 'C:\%TEMP%\cts' }
+        @{ Case = 'dollar folder'; Root = 'C:\$Recycle.Bin\cts' }
+        @{ Case = '8.3 alias'; Root = 'C:\PROGRA~1\cts' }
+        @{ Case = 'forward slash'; Root = 'C:\cts/x' }
+        @{ Case = 'stream colon'; Root = 'C:\cts:x' }
+        @{ Case = 'trailing dot'; Root = 'C:\cts.' }
+        @{ Case = 'trailing space'; Root = 'C:\cts ' }
+        @{ Case = 'Windows'; Root = 'C:\Windows' }
+        @{ Case = 'under Windows, other case'; Root = 'C:\windows\Temp\cts' }
+        @{ Case = 'under Program Files'; Root = 'C:\Program Files\cts' }
+        @{ Case = 'under Program Files (x86)'; Root = 'C:\Program Files (x86)\cts' }
+        @{ Case = 'under ProgramData'; Root = 'C:\ProgramData\cts' }
+        @{ Case = 'under Users'; Root = 'C:\Users\Public\cts' }
+        @{ Case = 'under System Volume Information on another drive'; Root = 'D:\System Volume Information\cts' }
+        @{ Case = 'empty'; Root = '' }
+        @{ Case = 'missing'; Root = $null }
+    ) {
+        $path = New-TestDefinitionFile -Mutate {
+            param($d)
+            if ($null -eq $Root) { $d.guest.PSObject.Properties.Remove('rootPath') } else { $d.guest.rootPath = $Root }
+        }
+        { Get-CtsLabDefinition -Path $path } | Should -Throw -ExpectedMessage '*guest.rootPath*must be a dedicated folder below a drive root*'
+    }
 }
 
 Describe 'IPv4 helpers' {

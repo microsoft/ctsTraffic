@@ -124,3 +124,10 @@ The host also installs the package from the same cache, using the MSI for the
 host's architecture, for dump analysis and optional KDNET debugging. Setup
 records the host's installed version. It does not need to match the guests'
 version, but a host older than the guests' version produces a warning.
+
+The bugcheck capture test (`Invoke-CtsBugcheckCaptureTest.ps1`) reads the
+guest's MEMORY.DMP with the host's signed `cdb.exe` (or `-DebuggerPath`) and is
+Blocked when none is found. Its Sysinternals NotMyFault executable is supplied
+by path. The executable must be Sysinternals-signed AMD64 and must match a
+`metadata.json` in its folder or the folder above (`exeName`, `exeSha256`,
+`peMachine`). Downloading NotMyFault is a separately approved step.

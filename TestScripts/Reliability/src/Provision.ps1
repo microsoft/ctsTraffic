@@ -4,8 +4,10 @@
 # objects that are not recorded as owned are collisions: provisioning stops and never adopts or deletes them.
 
 $script:CtsCleanCheckpointName = 'ctsReliability-clean'
+# How long to look up the clean checkpoint by name when Checkpoint-VM -Passthru returns no object.
+$script:CtsCheckpointLookupSeconds = 30
 # Items whose Blocked verify status fails provisioning (other Blocked items are reported as findings only).
-$script:CtsGuestConfigFatalWhenBlocked = @('TimeSync')
+$script:CtsGuestConfigFatalWhenBlocked = @('TimeSync', 'DefenderExclusions')
 
 function Get-CtsLabPaths {
     param([Parameter(Mandatory)]$Definition)
@@ -85,7 +87,7 @@ function Get-CtsHyperVState {
                     AutomaticCheckpointsEnabled = [bool]$vm.AutomaticCheckpointsEnabled
                     Disks                       = $disks
                     DiskAncestors               = $diskAncestors
-                    Checkpoints                 = @(Get-VMSnapshot -VM $vm -ErrorAction SilentlyContinue | ForEach-Object Name)
+                    Checkpoints                 = @(Get-VMSnapshot -VM $vm -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Id = $_.Id.ToString() } })
                     Adapters                    = @(Get-VMNetworkAdapter -VM $vm | ForEach-Object {
                             [pscustomobject]@{ Name = $_.Name; SwitchName = $_.SwitchName; MacAddress = $_.MacAddress; DynamicMacAddressEnabled = [bool]$_.DynamicMacAddressEnabled; DeviceNaming = [string]$_.DeviceNaming }
                         })
@@ -189,6 +191,13 @@ function Get-CtsProvisionPlan {
         }
         $r = & $classify 'VM' $vm.Name $liveVm $diff
         & $add 'VM' $vm.Name $r[0] $r[1] ([pscustomobject]@{ Name = $vm.Name; DiskPath = $diskPath; Nics = $nics })
+
+        # The clean checkpoint is created by the guest phase, not by the Create loop. Keep means it is recorded
+        # and matches; an unrecorded checkpoint with this name is a Collision and is never adopted.
+        $cpName = "$($vm.Name)/$($script:CtsCleanCheckpointName)"
+        $liveCp = @(if ($liveVm.Count -eq 1) { @(Get-CtsProp $liveVm[0] 'Checkpoints') | Where-Object { $null -ne $_ -and $_.Name -eq $script:CtsCleanCheckpointName } })
+        $r = & $classify 'Checkpoint' $cpName $liveCp @()
+        & $add 'Checkpoint' $cpName $r[0] $r[1] ([pscustomobject]@{ VmName = $vm.Name; Name = $script:CtsCleanCheckpointName })
     }
     if ($needGolden -and -not $State.GoldenImage.Exists) { $reasons.Add("Golden image '$($State.GoldenImage.Path)' does not exist. Run New-CtsGoldenImage.ps1 -Apply first.") }
     elseif ($needGolden -and -not $State.GoldenImage.MetadataExists) { $reasons.Add("Golden image metadata is missing next to '$($State.GoldenImage.Path)'; the image is not a recorded build.") }
@@ -213,14 +222,29 @@ function Write-CtsJsonFile {
     [IO.File]::WriteAllText($Path, ($InputObject | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
 }
 
+function Get-CtsGuestBootTime {
+    # Returns the guest's last boot time (UTC) over PowerShell Direct. Throws if it cannot be read.
+    param([Parameter(Mandatory)][string]$VMName, [Parameter(Mandatory)][pscredential]$Credential)
+    $text = @(Invoke-Command -VMName $VMName -Credential $Credential -ErrorAction Stop -ScriptBlock {
+            (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().ToString('o')
+        })
+    if ($text.Count -ne 1 -or [string]::IsNullOrEmpty([string]$text[0])) { throw "Guest '$VMName' did not report its last boot time." }
+    return [DateTime]::Parse([string]$text[0], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+}
+
 function Invoke-CtsLabProvision {
     <#
     .SYNOPSIS
     Plans (default) or applies (-Apply) lab provisioning. Apply requires elevation and the guest credential.
     .DESCRIPTION
-    Apply creates only planned Create items, then for every lab VM: starts it, waits for PowerShell Direct,
-    applies and verifies the guest configuration (rebooting when needed), installs the debugger package,
-    and takes the clean checkpoint if it does not exist. Evidence goes to <labRoot>\lab\provision-<utc>.
+    Apply creates only planned Create items, then for every lab VM starts it and waits for PowerShell Direct.
+    A VM whose clean checkpoint is planned as Keep (recorded and matching) only gets a read-only guest
+    configuration verify: no apply, reboot or checkpoint, and the checkpoint is never restored; a non-compliant
+    result stops provisioning. Any other VM gets the guest configuration applied, the debugger package
+    installed, one guest restart (never a hard reset) that must produce a new boot, a verify, and a new clean
+    checkpoint, which is recorded in the ownership journal. An existing unrecorded checkpoint with the clean
+    name is a Collision and is never adopted. With -SkipGuestConfiguration no checkpoint is taken.
+    Evidence goes to <labRoot>\lab\provision-<utc>.
     Stops at the first failure; created resources stay recorded in the ownership journal.
     #>
     [CmdletBinding()]
@@ -256,10 +280,25 @@ function Invoke-CtsLabProvision {
             return $out
         }
         catch {
-            $results.Add([pscustomobject]@{ step = $name; success = $false; startUtc = $start.ToString('o'); detail = $_.Exception.Message })
-            Write-CtsLogEntry -LogPath $logPath -Entry ([ordered]@{ startUtc = $start.ToString('o'); endUtc = [DateTime]::UtcNow.ToString('o'); channel = 'Host'; operation = $name; success = $false; error = $_.Exception.Message })
+            $err = $_
+            # Where the failure was raised. Never let collecting it fail while handling the original error.
+            $where = [ordered]@{ scriptName = $null; scriptLine = $null; positionMessage = $null; scriptStackTrace = $null }
+            try {
+                $inv = $err.InvocationInfo
+                if ($null -ne $inv) {
+                    if ($inv.ScriptName) { $where.scriptName = [IO.Path]::GetFileName([string]$inv.ScriptName) }
+                    $where.scriptLine = [int]$inv.ScriptLineNumber
+                    $where.positionMessage = [string]$inv.PositionMessage
+                }
+                $where.scriptStackTrace = [string]$err.ScriptStackTrace
+            }
+            catch { $null = $_ }
+            $location = if ($where.scriptName) { " ($($where.scriptName):$($where.scriptLine))" } else { '' }
+            $message = $err.Exception.Message
+            $results.Add([pscustomobject]@{ step = $name; success = $false; startUtc = $start.ToString('o'); detail = $message; scriptName = $where.scriptName; scriptLine = $where.scriptLine; positionMessage = $where.positionMessage; scriptStackTrace = $where.scriptStackTrace })
+            Write-CtsLogEntry -LogPath $logPath -Entry ([ordered]@{ startUtc = $start.ToString('o'); endUtc = [DateTime]::UtcNow.ToString('o'); channel = 'Host'; operation = $name; success = $false; error = $message; scriptName = $where.scriptName; scriptLine = $where.scriptLine; positionMessage = $where.positionMessage; scriptStackTrace = $where.scriptStackTrace })
             Write-CtsJsonFile -Path (Join-Path $evidence 'results.json') -InputObject @($results)
-            throw "Provisioning step '$name' failed: $($_.Exception.Message). Evidence: $evidence. Created resources are recorded in $($paths.Journal); rerun to continue."
+            throw "Provisioning step '$name' failed: $message$location. Evidence: $evidence. Created resources are recorded in $($paths.Journal); rerun to continue."
         }
     }
     $notes = "ctsReliability labId=$($Definition.labId). Owned by TestScripts\Reliability; do not edit."
@@ -308,6 +347,8 @@ function Invoke-CtsLabProvision {
                     $vm.Id.ToString()
                 }
             }
+            # Clean checkpoints are taken in the guest phase below, after the guest is verified.
+            'Checkpoint' { }
         }
     }
     Write-CtsJsonFile -Path (Join-Path $evidence 'results.json') -InputObject @($results)
@@ -315,32 +356,67 @@ function Invoke-CtsLabProvision {
 
     & $step "UpdateDebuggerCache:$arch" { Update-CtsDebuggerCache -Definition $Definition -Architecture $arch -LogPath $logPath }
     $findings = [System.Collections.Generic.List[string]]::new()
+    # Records verify findings and stops when an item is non-compliant. Blocked items are fatal only when listed in
+    # CtsGuestConfigFatalWhenBlocked.
+    $assertVerified = { param([string]$vmName, $verify, [string]$advice)
+        $bad = @($verify.items | Where-Object { $_.status -notin 'Compliant' })
+        foreach ($b in $bad) { $findings.Add("$vmName $($b.item): $($b.status) $($b.error)") }
+        if (@($bad | Where-Object { $_.status -ne 'Blocked' -or $_.item -in $script:CtsGuestConfigFatalWhenBlocked }).Count -gt 0) {
+            & $step "GuestConfigVerified:$vmName" { throw "Guest configuration is not compliant: $(@($bad | ForEach-Object item) -join ', ')$advice" }
+        }
+    }
     foreach ($vm in $topology.Vms) {
         $config = Get-CtsGuestConfiguration -Definition $Definition -Topology $topology -VmName $vm.Name
         Write-CtsJsonFile -Path (Join-Path $evidence "guestconfig-desired-$($vm.Name).json") -InputObject $config
+        $cpItems = @($plan.Items | Where-Object { $_.Kind -eq 'Checkpoint' -and $_.Desired.VmName -eq $vm.Name })
+        $checkpointKept = ($cpItems.Count -eq 1 -and $cpItems[0].Action -eq 'Keep')
         & $step "StartVM:$($vm.Name)" { if ((Get-VM -Name $vm.Name).State -ne 'Running') { Start-VM -Name $vm.Name -ErrorAction Stop } }
         & $step "WaitGuest:$($vm.Name)" { Wait-CtsGuestReady -VMName $vm.Name -Credential $credential -TimeoutSeconds $GuestReadyTimeoutSeconds -LogPath $logPath }
         $session = New-CtsGuestSession -VMName $vm.Name -Channel Direct -Credential $credential -LogPath $logPath
         try {
+            if ($checkpointKept) {
+                # Provisioned earlier: verify read-only against today's definition. Never apply, reboot,
+                # checkpoint or restore here.
+                $verify = & $step "GuestConfigVerify:$($vm.Name)" { Invoke-CtsGuestConfiguration -Configuration $config -GuestSession $session }
+                Write-CtsJsonFile -Path (Join-Path $evidence "guestconfig-verify-$($vm.Name).json") -InputObject $verify
+                & $assertVerified $vm.Name $verify ". '$($vm.Name)' already has its recorded clean checkpoint, so provisioning changed nothing; reconfiguring the guest or replacing its checkpoint needs separate approval."
+                continue
+            }
             $applied = & $step "GuestConfigApply:$($vm.Name)" { Invoke-CtsGuestConfiguration -Configuration $config -GuestSession $session -Apply }
             Write-CtsJsonFile -Path (Join-Path $evidence "guestconfig-apply-$($vm.Name).json") -InputObject $applied
             $debugger = & $step "InstallDebugger:$($vm.Name)" { Install-CtsDebuggerPackage -Definition $Definition -Architecture $arch -GuestSession $session -EvidenceDirectory $evidence }
             foreach ($t in @($debugger.missingTools)) { $findings.Add("$($vm.Name) debugger tool not found after install: $t") }
-            # Always reboot once after the setup phase, so verify and the clean checkpoint never depend on
+            # Always restart once after the setup phase, so verify and the clean checkpoint never depend on
             # a reboot requirement reported by an earlier, possibly interrupted, run. rebootRequired stays evidence only.
+            # The restart is a guest restart (-Type Reboot), never a hard reset, and must produce a new boot.
             Remove-PSSession -Session $session.Session -ErrorAction SilentlyContinue
-            & $step "Reboot:$($vm.Name)" {
-                Restart-VM -Name $vm.Name -Force -Wait -For Heartbeat -Timeout $GuestReadyTimeoutSeconds -ErrorAction Stop
-                Wait-CtsGuestReady -VMName $vm.Name -Credential $credential -TimeoutSeconds $GuestReadyTimeoutSeconds -LogPath $logPath
+            $boot = & $step "Reboot:$($vm.Name)" {
+                $before = Get-CtsGuestBootTime -VMName $vm.Name -Credential $credential
+                Restart-VM -Name $vm.Name -Type Reboot -Force -Wait -For Heartbeat -Timeout $GuestReadyTimeoutSeconds -ErrorAction Stop
+                $deadline = [DateTime]::UtcNow.AddSeconds($GuestReadyTimeoutSeconds)
+                $last = $null
+                $lastError = $null
+                while ($true) {
+                    $remaining = [int][Math]::Ceiling(($deadline - [DateTime]::UtcNow).TotalSeconds)
+                    if ($remaining -le 0) { break }
+                    Wait-CtsGuestReady -VMName $vm.Name -Credential $credential -TimeoutSeconds $remaining -LogPath $logPath
+                    try {
+                        $last = Get-CtsGuestBootTime -VMName $vm.Name -Credential $credential
+                        if ($last -gt $before) {
+                            return [pscustomobject]@{ bootBeforeUtc = $before.ToString('o'); bootAfterUtc = $last.ToString('o') }
+                        }
+                    }
+                    catch { $lastError = $_.Exception.Message }
+                    Start-Sleep -Seconds 5
+                }
+                $lastText = if ($last) { $last.ToString('o') } else { 'none' }
+                throw "Guest '$($vm.Name)' did not report a new boot within $GuestReadyTimeoutSeconds seconds of the restart request (boot before $($before.ToString('o')), last seen $lastText$(if ($lastError) { "; last error: $lastError" })). Provisioning never falls back to a hard reset."
             }
+            Write-CtsJsonFile -Path (Join-Path $evidence "reboot-$($vm.Name).json") -InputObject $boot
             $session = New-CtsGuestSession -VMName $vm.Name -Channel Direct -Credential $credential -LogPath $logPath
             $verify = & $step "GuestConfigVerify:$($vm.Name)" { Invoke-CtsGuestConfiguration -Configuration $config -GuestSession $session }
             Write-CtsJsonFile -Path (Join-Path $evidence "guestconfig-verify-$($vm.Name).json") -InputObject $verify
-            $bad = @($verify.items | Where-Object { $_.status -notin 'Compliant' })
-            foreach ($b in $bad) { $findings.Add("$($vm.Name) $($b.item): $($b.status) $($b.error)") }
-            if (@($bad | Where-Object { ($_.status -ne 'Blocked' -or $_.item -in $script:CtsGuestConfigFatalWhenBlocked) -and $_.item -ne 'DefenderRealTimeProtection' }).Count -gt 0) {
-                & $step "GuestConfigVerified:$($vm.Name)" { throw "Guest configuration is not compliant: $(@($bad | ForEach-Object item) -join ', ')" }
-            }
+            & $assertVerified $vm.Name $verify ''
             if ($config.PSObject.Properties['timeSync'] -and $config.timeSync) {
                 $activation = & $step "ClearTimeSyncActivation:$($vm.Name)" { Clear-CtsGuestTimeSyncActivation -GuestSession $session -VerifyResult $verify -ActivationRegistryPath $config.timeSync.activationRegistryPath }
                 Write-CtsJsonFile -Path (Join-Path $evidence "timesync-activation-$($vm.Name).json") -InputObject $activation
@@ -348,14 +424,38 @@ function Invoke-CtsLabProvision {
         }
         finally { Remove-PSSession -Session $session.Session -ErrorAction SilentlyContinue }
         & $step "CleanCheckpoint:$($vm.Name)" {
-            $existing = @(Get-VMSnapshot -VMName $vm.Name -ErrorAction SilentlyContinue | Where-Object Name -eq $script:CtsCleanCheckpointName)
-            if ($existing.Count -eq 0) {
-                Checkpoint-VM -Name $vm.Name -SnapshotName $script:CtsCleanCheckpointName -ErrorAction Stop
-                $cp = @(Get-VMSnapshot -VMName $vm.Name | Where-Object Name -eq $script:CtsCleanCheckpointName)[0]
-                Add-CtsOwnershipRecord -Definition $Definition -Kind Checkpoint -Name "$($vm.Name)/$($script:CtsCleanCheckpointName)" -Id $cp.Id.ToString()
-                'created'
+            $cpName = $script:CtsCleanCheckpointName
+            $recordName = "$($vm.Name)/$cpName"
+            # Lookup errors stop the step: a failed query must never look like "no checkpoint".
+            $existing = @(Get-VMSnapshot -VMName $vm.Name -ErrorAction Stop | Where-Object Name -eq $cpName)
+            if ($existing.Count -gt 0) {
+                throw "Checkpoint '$cpName' already exists on '$($vm.Name)' but is not recorded as owned by this lab; provisioning does not adopt it. Removing it needs separate approval."
             }
-            else { 'exists' }
+            $created = @(Checkpoint-VM -Name $vm.Name -SnapshotName $cpName -Passthru -ErrorAction Stop)
+            if ($created.Count -gt 1) {
+                throw "Checkpoint-VM returned $($created.Count) objects for '$cpName' on '$($vm.Name)'; nothing was recorded."
+            }
+            if ($created.Count -eq 0) {
+                $deadline = [DateTime]::UtcNow.AddSeconds($script:CtsCheckpointLookupSeconds)
+                while ($true) {
+                    $created = @(Get-VMSnapshot -VMName $vm.Name -ErrorAction Stop | Where-Object Name -eq $cpName)
+                    if ($created.Count -gt 0 -or [DateTime]::UtcNow -ge $deadline) { break }
+                    Start-Sleep -Seconds 1
+                }
+                if ($created.Count -ne 1) {
+                    throw "Checkpoint-VM returned no object and $($created.Count) checkpoints named '$cpName' were found on '$($vm.Name)' within $($script:CtsCheckpointLookupSeconds) seconds; nothing was recorded. Check Get-VMSnapshot -VMName '$($vm.Name)': an unrecorded checkpoint blocks the next plan, and removing it needs separate approval."
+                }
+            }
+            $cp = $created[0]
+            $cpVm = [string](Get-CtsProp $cp 'VMName')
+            $cpLabel = [string](Get-CtsProp $cp 'Name')
+            $cpId = [string](Get-CtsProp $cp 'Id')
+            $parsedId = [guid]::Empty
+            if ($cpVm -ne $vm.Name -or $cpLabel -ne $cpName -or -not [guid]::TryParse($cpId, [ref]$parsedId) -or $parsedId -eq [guid]::Empty) {
+                throw "The checkpoint returned for '$($vm.Name)' does not match (VM '$cpVm', name '$cpLabel', Id '$cpId'); nothing was recorded."
+            }
+            Add-CtsOwnershipRecord -Definition $Definition -Kind Checkpoint -Name $recordName -Id $parsedId.ToString()
+            $parsedId.ToString()
         }
     }
     $snapshot = $null

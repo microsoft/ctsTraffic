@@ -128,9 +128,11 @@ from Disabled to Manual under LocalSystem. On 2026-11-27 UTC, its startup type
 was restored to Disabled while stopped; both channels verified the service and
 `NoAutoUpdate=1` after a short interval. The cause remains unknown, so
 recurrence must be checked during preflight. Evidence is in
-`guest-b-update-remediation-20261127T013331Z`. The existing Defender Tamper
-Protection findings also remain for the readiness assessment; the checks
-above do not authorize a workload.
+`guest-b-update-remediation-20261127T013331Z`. The Defender Tamper Protection
+findings recorded then are superseded: provisioning now leaves real-time
+protection on and requires lab Defender exclusions instead
+([lab configuration](lab-configuration.md)). The checks above do not authorize
+a workload.
 
 On 2026-11-29, read-only snapshots and live queries found the service Manual
 and stopped on both guests, with `NoAutoUpdate=1`. System event 7040 records

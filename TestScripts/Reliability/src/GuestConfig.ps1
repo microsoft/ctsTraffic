@@ -22,7 +22,10 @@ function Get-CtsGuestConfiguration {
     $vm = @($Topology.Vms | Where-Object { $_.Name -eq $VmName })
     if ($vm.Count -ne 1) { throw "VM '$VmName' is not in the topology." }
     $vm = $vm[0]
-    $root = $Definition.guest.rootPath
+    $root = ConvertTo-CtsGuestRootPath $Definition.guest.rootPath
+    $tools = Join-Path $root 'tools'
+    $dumps = Join-Path $root 'dumps'
+    $runs = Join-Path $root 'runs'
     $group = 'ctsTraffic Reliability'
     $testLocal = @($vm.TestNics | ForEach-Object { $_.IPv4Address; $_.IPv6Address })
     $testRemote = @($vm.TestNics | ForEach-Object { "192.168.$($_.LinkNumber).0/$($_.IPv4Prefix)"; "fd00:$($_.LinkNumber)::/$($_.IPv6Prefix)" })
@@ -60,7 +63,7 @@ function Get-CtsGuestConfiguration {
         vmName         = $vm.Name
         computerName   = $vm.ComputerName
         rootPath       = $root
-        directories    = @($root, (Join-Path $root 'tools'), (Join-Path $root 'dumps'), (Join-Path $root 'runs'))
+        directories    = @($root, $tools, $dumps, $runs)
         adapters       = $adapters
         interfaceLearning = $learning
         unattendCleanup = $true
@@ -76,11 +79,15 @@ function Get-CtsGuestConfiguration {
         pageFile       = [ordered]@{ path = 'C:\pagefile.sys'; initialMB = $memoryMB + 1024; maximumMB = $memoryMB + 1024 }
         werLocalDumps  = @([ordered]@{
                 registryPath = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\ctsTraffic.exe'
-                image = 'ctsTraffic.exe'; folder = (Join-Path $root 'dumps'); dumpType = 2; dumpCount = 10
+                image = 'ctsTraffic.exe'; folder = $dumps; dumpType = 2; dumpCount = 10
             })
         power          = [ordered]@{ schemeGuid = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'; hibernate = $false }
         windowsUpdate  = [ordered]@{ disable = $true; policyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' }
-        defender       = [ordered]@{ realTimeProtection = $false }
+        # Real-time protection stays on; only lab-owned folders and the full ctsTraffic.exe path are excluded.
+        defender       = [ordered]@{
+            exclusionPaths     = @($tools, $dumps, $runs)
+            exclusionProcesses = @(Join-Path $tools 'ctsTraffic.exe')
+        }
         # Hyper-V time provider only: NtpClient disabled, VMICTimeProvider enabled, Secure Time Seeding off, W32Time running.
         timeSync       = [ordered]@{
             w32TimeRegistryPath    = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time'
@@ -374,17 +381,41 @@ if ($Config.windowsUpdate -and $Config.windowsUpdate.disable) {
 }
 
 if ($Config.defender) {
-    Invoke-ConfigItem -Name 'DefenderRealTimeProtection' -Get {
-        $mp = Get-MpComputerStatus
-        [pscustomobject]@{ realTimeProtection = [bool]$mp.RealTimeProtectionEnabled; tamperProtected = [bool]$mp.IsTamperProtected }
-    } -Test { param($s) $s.realTimeProtection -eq [bool]$Config.defender.realTimeProtection } `
-      -Set { param($s) Set-MpPreference -DisableRealtimeMonitoring (-not [bool]$Config.defender.realTimeProtection) } `
-      -BlockedHint 'Real-time protection did not change; Tamper Protection is probably on. Turn it off in Windows Security, then rerun.'
-    $defenderResult = $results[$results.Count - 1]
-    if ($defenderResult.status -eq 'WouldChange' -and $defenderResult.before.tamperProtected -and -not [bool]$Config.defender.realTimeProtection) {
-        $defenderResult.status = 'Blocked'
-        $defenderResult.error = 'Tamper Protection is enabled. Turn it off in Windows Security, then rerun.'
-    }
+    $requiredPaths = @($Config.defender.exclusionPaths | Where-Object { $_ })
+    $requiredProcesses = @($Config.defender.exclusionProcesses | Where-Object { $_ })
+    # Add-only: never Set-MpPreference (replaces lists) or Remove-MpPreference; unrelated exclusions are left alone.
+    Invoke-ConfigItem -Name 'DefenderExclusions' -Get {
+        # Defense in depth for the host-side rootPath check: never exclude a drive root or a top-level folder.
+        $shallow = @($requiredPaths + $requiredProcesses | Where-Object { [string]$_ -notmatch '^[A-Za-z]:\\[^\\]+\\[^\\]+' })
+        if ($shallow.Count -gt 0) { throw "Refusing too-broad Defender exclusion: $($shallow[0])" }
+        $mp = Get-MpPreference
+        $paths = @($mp.ExclusionPath | Where-Object { $_ })
+        $processes = @($mp.ExclusionProcess | Where-Object { $_ })
+        $unreadable = @($paths + $processes | Where-Object { [string]$_ -match '^N/A:' })
+        if ($unreadable.Count -gt 0) { throw "Cannot read Defender exclusions: $($unreadable[0])" }
+        $norm = { param($v) ([string]$v).Trim().TrimEnd('\') }
+        $missing = { param($required, $present)
+            $have = @($present | ForEach-Object { & $norm $_ })
+            @($required | Where-Object { $r = & $norm $_; -not ($have | Where-Object { $_ -ieq $r }) })
+        }
+        $status = [ordered]@{ realTimeProtection = $null; tamperProtected = $null; antivirusEnabled = $null; statusError = $null }
+        try {
+            $cs = Get-MpComputerStatus
+            $status.realTimeProtection = [bool]$cs.RealTimeProtectionEnabled
+            $status.tamperProtected = [bool]$cs.IsTamperProtected
+            $status.antivirusEnabled = [bool]$cs.AntivirusEnabled
+        }
+        catch { $status.statusError = $_.Exception.Message }
+        [pscustomobject]@{
+            exclusionPaths = $paths; exclusionProcesses = $processes
+            missingPaths = @(& $missing $requiredPaths $paths); missingProcesses = @(& $missing $requiredProcesses $processes)
+            realTimeProtection = $status.realTimeProtection; tamperProtected = $status.tamperProtected
+            antivirusEnabled = $status.antivirusEnabled; statusError = $status.statusError
+        }
+    } -Test { param($s) @($s.missingPaths).Count -eq 0 -and @($s.missingProcesses).Count -eq 0 } -Set { param($s)
+        if (@($s.missingPaths).Count -gt 0) { Add-MpPreference -ExclusionPath @($s.missingPaths) }
+        if (@($s.missingProcesses).Count -gt 0) { Add-MpPreference -ExclusionProcess @($s.missingProcesses) }
+    } -BlockedHint 'Defender did not record the required exclusions after Add-MpPreference; a Defender policy or Tamper Protection may block local exclusion changes.'
 }
 
 if ($Config.timeSync) {

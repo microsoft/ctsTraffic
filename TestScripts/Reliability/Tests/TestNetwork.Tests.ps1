@@ -2,13 +2,15 @@
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
+    # The module's own reviewed patterns, captured before any test replaces them.
+    $script:ShippedNoRoutePatterns = & (Get-Module CtsReliability) { @($script:CtsNoRoutePatterns) }
     $script:Definition = Get-CtsLabDefinition
     $secure = New-Object System.Security.SecureString
     foreach ($ch in 'unused-Pw1'.ToCharArray()) { $secure.AppendChar($ch) }
     $script:Credential = New-Object System.Management.Automation.PSCredential('ctsadmin', $secure)
 
-    # A stand-in for a reviewed L0 Find-NetRoute "no match" capture. The module ships no patterns; tests that
-    # need a recognized no-route outcome install this one and the module is re-imported for each file.
+    # A stand-in for a reviewed L0 Find-NetRoute "no match" capture. Tests that need a recognized no-route
+    # outcome install this one in place of the shipped patterns; the module is re-imported for each file.
     $script:L0Fixture = [pscustomobject]@{
         Completed = $false; ErrorType = 'Microsoft.Management.Infrastructure.CimException'
         HResult = -2146233088; NativeErrorCode = 'NotFound'; CategoryReason = 'CimException'
@@ -436,6 +438,32 @@ Describe 'route lookup classifier' {
         function New-Lookup([bool]$Completed, [object[]]$Routes = @(), $ErrorType = $null, $HResult = $null, $Native = $null, $Reason = $null) {
             [pscustomobject]@{ Destination = 'fd00:1::2'; Completed = $Completed; Routes = @($Routes); ErrorType = $ErrorType; HResult = $HResult; NativeErrorCode = $Native; CategoryReason = $Reason }
         }
+        # The lab no-route signature recorded on L0 (Win32 1231), as the guest reports it, with one field changed or removed.
+        function New-SignatureLookup([hashtable]$Change = @{}, [string[]]$Remove = @()) {
+            $record = [ordered]@{
+                Destination = '192.0.2.1'; Completed = $false; Routes = @(); ErrorType = 'Microsoft.Management.Infrastructure.CimException'
+                HResult = -2146233088; NativeErrorCode = 'Failed'; CategoryReason = 'CimException'; MessageId = 'Windows System Error 1231'
+            }
+            foreach ($name in $Change.Keys) { $record[$name] = $Change[$name] }
+            foreach ($name in $Remove) { $record.Remove($name) }
+            [pscustomobject]$record
+        }
+        $script:LabSignature = New-SignatureLookup -Remove 'Destination', 'Routes'
+        # Runs the real guest script in Reach mode with stand-in cmdlets; Find-NetRoute throws, optionally with a MessageId.
+        function Invoke-FakeRouteRecord($MessageId) {
+            $fakeMessageId = $MessageId
+            function Get-NetAdapter { [CmdletBinding()] param([switch]$IncludeHidden) }
+            function Find-NetRoute {
+                [CmdletBinding()] param([string]$RemoteIPAddress)
+                $ex = [System.InvalidOperationException]::new('simulated route lookup failure')
+                if ($null -ne $fakeMessageId) { Add-Member -InputObject $ex -NotePropertyName MessageId -NotePropertyValue $fakeMessageId }
+                throw $ex
+            }
+            function Get-CimInstance { [CmdletBinding()] param([string]$ClassName, [string]$Filter) }
+            function Get-NetNeighbor { [CmdletBinding()] param([string]$IPAddress) }
+            $guest = [scriptblock]::Create((& (Get-Module CtsReliability) { $script:CtsTestNetworkGuestScript }).ToString())
+            (& $guest -Mode Reach -NicMac '00155D000001' -PeerAddress '192.0.2.1' -TimeoutMs 100).Route
+        }
     }
     BeforeEach { Set-NoRoutePatterns @($script:L0Fixture) }
 
@@ -461,6 +489,41 @@ Describe 'route lookup classifier' {
     It 'gives QueryFailed for the L0 record when the pattern list is empty' {
         Set-NoRoutePatterns @()
         Get-RouteOutcome (New-NoRouteProbe 'fd00:1::2') | Should -Be 'QueryFailed'
+    }
+
+    It 'gives NoRoute for the lab no-route signature with the shipped patterns (<Form>)' -ForEach @(@{ Form = 'live' }, @{ Form = 'deserialized' }) {
+        Set-NoRoutePatterns $script:ShippedNoRoutePatterns
+        $record = New-SignatureLookup
+        if ($Form -eq 'deserialized') { $record = ConvertTo-Deserialized $record }
+        Get-RouteOutcome $record | Should -Be 'NoRoute'
+    }
+
+    It 'gives QueryFailed for the lab signature with <Case>' -ForEach @(
+        @{ Case = 'MessageId missing'; Change = @{}; Remove = @('MessageId') }
+        @{ Case = 'a different MessageId'; Change = @{ MessageId = 'Windows System Error 1232' }; Remove = @() }
+        @{ Case = 'a MessageId differing only in letter case'; Change = @{ MessageId = 'windows system error 1231' }; Remove = @() }
+    ) {
+        Set-NoRoutePatterns @($script:LabSignature)
+        Get-RouteOutcome (New-SignatureLookup) | Should -Be 'NoRoute' -Because 'the unchanged signature matches the installed pattern'
+        Get-RouteOutcome (New-SignatureLookup -Change $Change -Remove $Remove) | Should -Be 'QueryFailed'
+    }
+
+    It 'gives QueryFailed, not RouteFound, for a completed lookup with routes and a MessageId' {
+        Get-RouteOutcome (New-Lookup $true @($script:Route)) | Should -Be 'RouteFound'
+        $record = New-Lookup $true @($script:Route)
+        $record | Add-Member -NotePropertyName MessageId -NotePropertyValue 'Windows System Error 1231'
+        Get-RouteOutcome $record | Should -Be 'QueryFailed'
+    }
+
+    It 'records the Find-NetRoute exception MessageId in the guest route record (<Case>)' -ForEach @(
+        @{ Case = 'exception has MessageId'; MessageId = 'Windows System Error 1231' }
+        @{ Case = 'exception has no MessageId'; MessageId = $null }
+    ) {
+        $record = Invoke-FakeRouteRecord $MessageId
+        $record.Completed | Should -BeFalse
+        $record.ErrorType | Should -Be 'System.InvalidOperationException'
+        $record.PSObject.Properties.Name | Should -Contain 'MessageId'
+        $record.MessageId | Should -Be $MessageId
     }
 
     It 'treats NoRoute to the peer as Failed and QueryFailed as Insufficient' {

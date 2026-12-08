@@ -21,23 +21,36 @@ BeforeAll {
             GoldenImage = [pscustomobject]@{ Path = 'C:\ctsReliability\vhdx\golden-win11-arm64.vhdx'; Exists = $Golden; MetadataExists = $Metadata }
         }
     }
-    function Get-DiskPath($vmName) { Join-Path $script:Def.labRoot "vhdx\vms\$vmName.vhdx" }
-    function New-LiveVm($vm, [string]$Id = [guid]::NewGuid().ToString()) {
+    function Get-DiskPath($vmName, [string]$LabRoot = $script:Def.labRoot) { Join-Path $LabRoot "vhdx\vms\$vmName.vhdx" }
+    function New-LiveVm($vm, [string]$Id = [guid]::NewGuid().ToString(), [string]$LabRoot = $script:Def.labRoot) {
         [pscustomobject]@{
             Name = $vm.Name; Id = $Id; State = 'Running'; Notes = ''; Generation = 2; ProcessorCount = 4; MemoryStartupBytes = 8GB
-            DynamicMemoryEnabled = $false; AutomaticCheckpointsEnabled = $false; Disks = @(Get-DiskPath $vm.Name); Checkpoints = @()
+            DynamicMemoryEnabled = $false; AutomaticCheckpointsEnabled = $false; Disks = @(Get-DiskPath $vm.Name $LabRoot); Checkpoints = @()
             Adapters = @(@($vm.MgmtNic) + @($vm.TestNics) | ForEach-Object { [pscustomobject]@{ Name = $_.Name; SwitchName = $_.SwitchName; MacAddress = $_.MacAddress; DynamicMacAddressEnabled = $false; DeviceNaming = 'On' } })
         }
     }
-    # A fully provisioned, fully owned two-VM lab.
-    function New-OwnedState {
+    # A fully provisioned, fully owned two-VM lab (disk paths under -LabRoot).
+    function New-OwnedState([string]$LabRoot = $script:Def.labRoot) {
         $switches = @([pscustomobject]@{ Name = 'ctsRel-Mgmt'; Id = [guid]::NewGuid().ToString(); SwitchType = 'Internal'; Notes = '' }) +
         @($script:Top.Links | ForEach-Object { [pscustomobject]@{ Name = $_.SwitchName; Id = [guid]::NewGuid().ToString(); SwitchType = 'Private'; Notes = '' } })
-        $vms = @($script:Top.Vms | ForEach-Object { New-LiveVm $_ })
+        $vms = @($script:Top.Vms | ForEach-Object { New-LiveVm $_ -LabRoot $LabRoot })
+        foreach ($v in $vms) { $v.Checkpoints = @([pscustomobject]@{ Name = 'ctsReliability-clean'; Id = [guid]::NewGuid().ToString() }) }
         $journal = @($switches | ForEach-Object { [pscustomobject]@{ kind = 'Switch'; name = $_.Name; id = $_.Id } }) +
-        @($vms | ForEach-Object { [pscustomobject]@{ kind = 'VM'; name = $_.Name; id = $_.Id }; [pscustomobject]@{ kind = 'Disk'; name = (Get-DiskPath $_.Name); id = (Get-DiskPath $_.Name) } })
-        New-State -Switches $switches -Vms $vms -Journal $journal -Files @($vms | ForEach-Object { Get-DiskPath $_.Name }) `
+        @($vms | ForEach-Object { [pscustomobject]@{ kind = 'VM'; name = $_.Name; id = $_.Id }; [pscustomobject]@{ kind = 'Disk'; name = (Get-DiskPath $_.Name $LabRoot); id = (Get-DiskPath $_.Name $LabRoot) }; [pscustomobject]@{ kind = 'Checkpoint'; name = "$($_.Name)/ctsReliability-clean"; id = $_.Checkpoints[0].Id } })
+        New-State -Switches $switches -Vms $vms -Journal $journal -Files @($vms | ForEach-Object { Get-DiskPath $_.Name $LabRoot }) `
             -HostAddresses @([pscustomobject]@{ InterfaceAlias = 'vEthernet (ctsRel-Mgmt)'; IPAddress = '192.168.250.254'; PrefixLength = 24 })
+    }
+    # Changes ctsRel-A's clean checkpoint in an owned state so that it is no longer Keep.
+    function Set-CheckpointCase($State, [string]$Case) {
+        $a = $State.Vms[0]
+        switch ($Case) {
+            'unrecorded' { $State.Journal.resources = @($State.Journal.resources | Where-Object { -not ($_.kind -eq 'Checkpoint' -and $_.name -eq 'ctsRel-A/ctsReliability-clean') }) }
+            'Id mismatch' { $a.Checkpoints[0].Id = [guid]::NewGuid().ToString() }
+            'duplicate name' { $a.Checkpoints = @($a.Checkpoints) + @([pscustomobject]@{ Name = 'ctsReliability-clean'; Id = [guid]::NewGuid().ToString() }) }
+            'recorded but missing' { $a.Checkpoints = @() }
+            'VM missing' { $State.Vms = @($State.Vms | Where-Object Name -ne 'ctsRel-A') }
+            default { throw "Unknown checkpoint case '$Case'." }
+        }
     }
     function Get-Plan($State, $Topology = $script:Top) { Get-CtsProvisionPlan -Definition $script:Def -Topology $Topology -State $State }
     function Get-PlanItem($Plan, $Kind, $Name) { @($Plan.Items | Where-Object { $_.Kind -eq $Kind -and $_.Name -eq $Name })[0] }
@@ -47,8 +60,8 @@ Describe 'Get-CtsProvisionPlan' {
     It 'plans every resource as Create for an empty host, in dependency order' {
         $plan = Get-Plan (New-State)
         $plan.Blocked | Should -BeFalse
-        $plan.Counts.Create | Should -Be 7
-        @($plan.Items | ForEach-Object Kind) | Should -Be @('Switch', 'Switch', 'HostAddress', 'Disk', 'VM', 'Disk', 'VM')
+        $plan.Counts.Create | Should -Be 9
+        @($plan.Items | ForEach-Object Kind) | Should -Be @('Switch', 'Switch', 'HostAddress', 'Disk', 'VM', 'Checkpoint', 'Disk', 'VM', 'Checkpoint')
         (Get-PlanItem $plan 'Switch' 'ctsRel-Mgmt').Desired.SwitchType | Should -Be 'Internal'
         (Get-PlanItem $plan 'Switch' 'ctsRel-Private-AB').Desired.SwitchType | Should -Be 'Private'
     }
@@ -74,7 +87,7 @@ Describe 'Get-CtsProvisionPlan' {
         $state.GoldenImage.Exists = $false
         $plan = Get-Plan $state
         $plan.Blocked | Should -BeFalse
-        $plan.Counts.Keep | Should -Be 7
+        $plan.Counts.Keep | Should -Be 9
         $plan.Counts.Create | Should -Be 0
     }
 
@@ -84,7 +97,7 @@ Describe 'Get-CtsProvisionPlan' {
         $state.Vms[0] | Add-Member -NotePropertyName DiskAncestors -NotePropertyValue @((Get-DiskPath 'ctsRel-A'))
         $plan = Get-Plan $state
         $plan.Blocked | Should -BeFalse
-        $plan.Counts.Keep | Should -Be 7
+        $plan.Counts.Keep | Should -Be 9
     }
 
     It 'blocks a checkpoint disk whose ancestry does not include the owned VM disk' {
@@ -153,6 +166,47 @@ Describe 'Get-CtsProvisionPlan' {
         (Get-Plan $state).Blocked | Should -BeFalse
         $state.HostAddresses = @($state.HostAddresses) + @([pscustomobject]@{ InterfaceAlias = 'Wi-Fi'; IPAddress = '192.168.250.7'; PrefixLength = 24 })
         (Get-Plan $state).Reasons -join ' ' | Should -Match "'Wi-Fi' overlaps"
+    }
+
+    It 'keeps a clean checkpoint only when it is recorded with the live Id' {
+        $plan = Get-Plan (New-OwnedState)
+        foreach ($vm in 'ctsRel-A', 'ctsRel-B') {
+            $item = Get-PlanItem $plan 'Checkpoint' "$vm/ctsReliability-clean"
+            $item.Action | Should -Be 'Keep'
+            $item.Desired.VmName | Should -Be $vm
+            $item.Desired.Name | Should -Be 'ctsReliability-clean'
+        }
+    }
+
+    It 'reports a <Case> clean checkpoint as a Collision that blocks and is never adopted' -ForEach @(
+        @{ Case = 'unrecorded'; Detail = 'not recorded as owned' }
+        @{ Case = 'Id mismatch'; Detail = 'not recorded as owned' }
+        @{ Case = 'duplicate name'; Detail = '2 objects' }
+    ) {
+        $state = New-OwnedState
+        Set-CheckpointCase $state $Case
+        $plan = Get-Plan $state
+        $item = Get-PlanItem $plan 'Checkpoint' 'ctsRel-A/ctsReliability-clean'
+        $item.Action | Should -Be 'Collision'
+        $item.Detail | Should -Match $Detail
+        (Get-PlanItem $plan 'Checkpoint' 'ctsRel-B/ctsReliability-clean').Action | Should -Be 'Keep'
+        $plan.Blocked | Should -BeTrue
+        $plan.Reasons -join ' ' | Should -Match "Checkpoint 'ctsRel-A/ctsReliability-clean': Collision"
+    }
+
+    It 'plans the clean checkpoint as Create when <Case>' -ForEach @(
+        @{ Case = 'absent'; VmAction = 'Create'; Detail = $null }
+        @{ Case = 'recorded but missing'; VmAction = 'Keep'; Detail = 'recreated' }
+        @{ Case = 'VM missing'; VmAction = 'Create'; Detail = 'recreated' }
+    ) {
+        if ($Case -eq 'absent') { $state = New-State }
+        else { $state = New-OwnedState; Set-CheckpointCase $state $Case }
+        $plan = Get-Plan $state
+        (Get-PlanItem $plan 'VM' 'ctsRel-A').Action | Should -Be $VmAction
+        $item = Get-PlanItem $plan 'Checkpoint' 'ctsRel-A/ctsReliability-clean'
+        $item.Action | Should -Be 'Create'
+        if ($Detail) { $item.Detail | Should -Match $Detail } else { $item.Detail | Should -BeNullOrEmpty }
+        $plan.Blocked | Should -BeFalse
     }
 
     It 'plans the host address when the owned switch exists but the address is missing' {
@@ -244,7 +298,7 @@ Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
 
     It 'returns the plan and changes nothing without -Apply' {
         $plan = Invoke-CtsLabProvision -Definition $script:PDef
-        $plan.Counts.Create | Should -Be 7
+        $plan.Counts.Create | Should -Be 9
         Should -Invoke -ModuleName CtsReliability New-VMSwitch -Times 0
         Test-Path -LiteralPath $script:PDef.labRoot | Should -BeFalse
     }
@@ -314,15 +368,20 @@ Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
                     return [pscustomobject]@{ rebootRequired = $script:ProvRebootRequired; items = @() }
                 }
                 $script:ProvLog.Add("Verify:$vm")
-                $items = foreach ($name in 'TimeSync', 'DefenderRealTimeProtection') {
+                # TimeSync and DefenderExclusions always, plus any other item a case gives a status.
+                $names = @('TimeSync', 'DefenderExclusions') + @($script:ProvVerifyStatus.Keys | Where-Object { $_ -notin 'TimeSync', 'DefenderExclusions' })
+                $items = foreach ($name in $names) {
                     $status = if ($script:ProvVerifyStatus.ContainsKey($name)) { $script:ProvVerifyStatus[$name] } else { 'Compliant' }
                     [pscustomobject]@{ item = $name; status = $status; error = $null }
                 }
                 [pscustomobject]@{ rebootRequired = $false; items = @($items) }
             }
             Mock -ModuleName CtsReliability Install-CtsDebuggerPackage { $script:ProvLog.Add("Debugger:$($GuestSession.VmName)"); [pscustomobject]@{ missingTools = @() } }
+            # Fake guest boot clock: each restart produces a later boot time.
+            $script:ProvBoots = 0
+            Mock -ModuleName CtsReliability Get-CtsGuestBootTime { [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc).AddMinutes($script:ProvBoots) }
             Mock -ModuleName CtsReliability Restart-VM {
-                $script:ProvLog.Add("Reboot:$Name")
+                $script:ProvLog.Add("Reboot:$Name"); $script:ProvBoots++
                 if ($script:ProvMarker -eq 'PendingSameBoot') { $script:ProvMarker = 'PendingRebooted' }
             }
             Mock -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation {
@@ -333,11 +392,12 @@ Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
                 [pscustomobject]@{ before = $before; cleared = $before -ne 'None'; after = 'None' }
             }
             Mock -ModuleName CtsReliability Get-VMSnapshot {
-                if ($script:ProvCheckpoints -contains $VMName) { [pscustomobject]@{ Name = $script:ProvCheckpointName; Id = [guid]::NewGuid() } }
+                if ($script:ProvCheckpoints -contains $VMName) { [pscustomobject]@{ VMName = $VMName; Name = $script:ProvCheckpointName; Id = [guid]::NewGuid() } }
             }
             Mock -ModuleName CtsReliability Checkpoint-VM {
                 $script:ProvLog.Add("Checkpoint:$Name"); $script:ProvCheckpoints.Add($Name)
                 $script:ProvCheckpointMarker[[string]$Name] = $script:ProvMarker
+                [pscustomobject]@{ VMName = $Name; Name = $SnapshotName; Id = [guid]::NewGuid() }
             }
             $script:ProvVmSteps = {
                 param([string]$Vm)
@@ -422,11 +482,25 @@ Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
             @((Get-CtsOwnershipJournal -Definition $script:PDef).resources | Where-Object kind -eq 'Checkpoint').Count | Should -Be 0
         }
 
-        It 'still clears and checkpoints when only Defender real-time protection is Blocked' {
-            $script:ProvVerifyStatus = @{ DefenderRealTimeProtection = 'Blocked' }
+        It 'treats DefenderExclusions <Status> at verify as fatal: no activation clear, no checkpoint and no checkpoint record' -ForEach @(
+            @{ Status = 'Blocked' }
+            @{ Status = 'Failed' }
+            @{ Status = 'WouldChange' }
+        ) {
+            $script:ProvVerifyStatus = @{ DefenderExclusions = $Status }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                Should -Throw "*GuestConfigVerified:ctsRel-A*not compliant: DefenderExclusions*"
+            @($script:ProvLog) | Should -Be @('Apply:ctsRel-A', 'Debugger:ctsRel-A', 'Reboot:ctsRel-A', 'Verify:ctsRel-A')
+            Should -Invoke -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation -Times 0
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0
+            @((Get-CtsOwnershipJournal -Definition $script:PDef).resources | Where-Object kind -eq 'Checkpoint').Count | Should -Be 0
+        }
+
+        It 'records a Blocked item that is not in the fatal list as a finding and still clears and checkpoints' {
+            $script:ProvVerifyStatus = @{ NeutralTestItem = 'Blocked' }
             $r = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
             @($script:ProvLog) | Should -Be (@(& $script:ProvVmSteps 'ctsRel-A') + @(& $script:ProvVmSteps 'ctsRel-B'))
-            @($r.Findings) | Should -Contain 'ctsRel-A DefenderRealTimeProtection: Blocked '
+            @($r.Findings) | Should -Contain 'ctsRel-A NeutralTestItem: Blocked '
         }
 
         It 'does not checkpoint when clearing the activation fails, and a rerun reboots again before checkpointing' {
@@ -444,6 +518,284 @@ Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
             $script:ProvLog.Clear()
             $null = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
             @($script:ProvLog) | Should -Be (@(& $script:ProvVmSteps 'ctsRel-A') + @(& $script:ProvVmSteps 'ctsRel-B'))
+        }
+
+        Context 'clean checkpoint ownership' {
+            BeforeEach {
+                $script:ProvState = $null
+                $script:ProvCheckpointIds = @{}
+                $script:ProvJournalCheckpoints = {
+                    @((Get-CtsOwnershipJournal -Definition $script:PDef).resources | Where-Object kind -eq 'Checkpoint')
+                }
+                Mock -ModuleName CtsReliability Start-Sleep { }
+                # Checkpoint-VM -Passthru returns one checkpoint with a known Id per VM; Get-VMSnapshot finds nothing
+                # unless a case sets it up.
+                Mock -ModuleName CtsReliability Checkpoint-VM {
+                    $script:ProvLog.Add("Checkpoint:$Name")
+                    $script:ProvCheckpointIds[[string]$Name] = [guid]::NewGuid()
+                    [pscustomobject]@{ VMName = [string]$Name; Name = $SnapshotName; Id = $script:ProvCheckpointIds[[string]$Name] }
+                }
+                Mock -ModuleName CtsReliability Get-VMSnapshot { }
+            }
+
+            It 'blocks -Apply before touching any VM when the clean checkpoint is <Case>' -ForEach @(
+                @{ Case = 'unrecorded' }
+                @{ Case = 'Id mismatch' }
+                @{ Case = 'duplicate name' }
+            ) {
+                $script:ProvState = New-OwnedState $script:PDef.labRoot
+                Set-CheckpointCase $script:ProvState $Case
+                Mock -ModuleName CtsReliability Get-CtsHyperVState { $script:ProvState }
+                { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                    Should -Throw "*blocked*Checkpoint 'ctsRel-A/ctsReliability-clean': Collision*"
+                @($script:ProvLog).Count | Should -Be 0
+                foreach ($c in 'Start-VM', 'Invoke-CtsGuestConfiguration', 'Restart-VM', 'Checkpoint-VM') { Should -Invoke -ModuleName CtsReliability $c -Times 0 }
+                Test-Path -LiteralPath $script:PDef.labRoot | Should -BeFalse
+            }
+
+            It 'resumes a lab whose first VM has its recorded checkpoint: that VM is only started and verified' {
+                $script:ProvState = New-OwnedState $script:PDef.labRoot
+                $script:ProvState.Vms[1].Checkpoints = @()
+                $script:ProvState.Journal.resources = @($script:ProvState.Journal.resources | Where-Object { -not ($_.kind -eq 'Checkpoint' -and $_.name -eq 'ctsRel-B/ctsReliability-clean') })
+                Mock -ModuleName CtsReliability Get-CtsHyperVState { $script:ProvState }
+                Mock -ModuleName CtsReliability Get-VM { [pscustomobject]@{ Name = $Name; State = 'Off' } }
+                Mock -ModuleName CtsReliability Start-VM { $script:ProvLog.Add("Start:$Name") }
+                Mock -ModuleName CtsReliability Wait-CtsGuestReady { $script:ProvLog.Add("Wait:$VMName") }
+                $r = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
+                @($script:ProvLog) | Should -Be @(
+                    'Start:ctsRel-A', 'Wait:ctsRel-A', 'Verify:ctsRel-A'
+                    'Start:ctsRel-B', 'Wait:ctsRel-B', 'Apply:ctsRel-B', 'Debugger:ctsRel-B', 'Reboot:ctsRel-B', 'Wait:ctsRel-B', 'Verify:ctsRel-B', 'Clear:ctsRel-B', 'Checkpoint:ctsRel-B')
+                Should -Invoke -ModuleName CtsReliability Get-CtsGuestBootTime -Times 0 -ParameterFilter { $VMName -eq 'ctsRel-A' }
+                Should -Invoke -ModuleName CtsReliability Restart-VM -Times 1 -Exactly
+                @($r.Results | Where-Object { -not $_.success }).Count | Should -Be 0
+                @($r.Results | ForEach-Object step | Where-Object { $_ -like '*:ctsRel-A' }) | Should -Be @('StartVM:ctsRel-A', 'WaitGuest:ctsRel-A', 'GuestConfigVerify:ctsRel-A')
+                @(& $script:ProvJournalCheckpoints | ForEach-Object { "$($_.name)=$($_.id)" }) | Should -Be @("ctsRel-B/ctsReliability-clean=$($script:ProvCheckpointIds['ctsRel-B'])")
+            }
+
+            It 'stops a VM with a recorded checkpoint that is no longer compliant and says a change needs separate approval' {
+                $script:ProvState = New-OwnedState $script:PDef.labRoot
+                Mock -ModuleName CtsReliability Get-CtsHyperVState { $script:ProvState }
+                $script:ProvVerifyStatus = @{ TimeSync = 'WouldChange' }
+                { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                    Should -Throw "*GuestConfigVerified:ctsRel-A*not compliant: TimeSync*already has its recorded clean checkpoint*separate approval*"
+                @($script:ProvLog) | Should -Be @('Verify:ctsRel-A')
+                foreach ($c in 'Install-CtsDebuggerPackage', 'Restart-VM', 'Clear-CtsGuestTimeSyncActivation', 'Checkpoint-VM') { Should -Invoke -ModuleName CtsReliability $c -Times 0 }
+                @(& $script:ProvJournalCheckpoints).Count | Should -Be 0
+            }
+
+            It 'stops a VM with a recorded checkpoint whose DefenderExclusions are WouldChange and changes nothing' {
+                $script:ProvState = New-OwnedState $script:PDef.labRoot
+                Mock -ModuleName CtsReliability Get-CtsHyperVState { $script:ProvState }
+                $script:ProvVerifyStatus = @{ DefenderExclusions = 'WouldChange' }
+                { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                    Should -Throw "*GuestConfigVerified:ctsRel-A*not compliant: DefenderExclusions*already has its recorded clean checkpoint*separate approval*"
+                @($script:ProvLog) | Should -Be @('Verify:ctsRel-A')
+                foreach ($c in 'Install-CtsDebuggerPackage', 'Restart-VM', 'Clear-CtsGuestTimeSyncActivation', 'Checkpoint-VM') { Should -Invoke -ModuleName CtsReliability $c -Times 0 }
+            }
+
+            It 'replaces recorded-but-missing checkpoints, records the new Ids in place, and then keeps them' {
+                $script:ProvState = New-OwnedState $script:PDef.labRoot
+                foreach ($v in $script:ProvState.Vms) { $v.Checkpoints = @() }
+                $oldIds = @($script:ProvState.Journal.resources | Where-Object kind -eq 'Checkpoint' | ForEach-Object id)
+                $labDir = Join-Path $script:PDef.labRoot 'lab'
+                $null = New-Item -ItemType Directory -Path $labDir -Force
+                [pscustomobject]@{ schemaVersion = 1; labId = $script:PDef.labId; resources = @($script:ProvState.Journal.resources) } |
+                    ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $labDir 'ownership.json') -Encoding UTF8
+                $journalCount = @($script:ProvState.Journal.resources).Count
+                Mock -ModuleName CtsReliability Get-CtsHyperVState { $script:ProvState }
+
+                $plan = Invoke-CtsLabProvision -Definition $script:PDef
+                $plan.Counts.Create | Should -Be 2
+                $plan.Counts.Keep | Should -Be 7
+                @($plan.Items | Where-Object Kind -eq 'VM' | ForEach-Object Action) | Should -Be @('Keep', 'Keep')
+
+                $r = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
+                @($r.Results | Where-Object { -not $_.success }).Count | Should -Be 0
+                @($script:ProvLog) | Should -Be (@(& $script:ProvVmSteps 'ctsRel-A') + @(& $script:ProvVmSteps 'ctsRel-B'))
+                $journal = Get-CtsOwnershipJournal -Definition $script:PDef
+                @($journal.resources).Count | Should -Be $journalCount
+                @($journal.resources | Where-Object kind -eq 'Checkpoint' | Sort-Object name | ForEach-Object { "$($_.name)=$($_.id)" }) | Should -Be @(
+                    "ctsRel-A/ctsReliability-clean=$($script:ProvCheckpointIds['ctsRel-A'])"
+                    "ctsRel-B/ctsReliability-clean=$($script:ProvCheckpointIds['ctsRel-B'])")
+                foreach ($old in $oldIds) { @($journal.resources | ForEach-Object id) | Should -Not -Contain $old }
+
+                # The host now has the new checkpoints; the next plan keeps everything and -Apply only verifies.
+                foreach ($v in $script:ProvState.Vms) { $v.Checkpoints = @([pscustomobject]@{ Name = 'ctsReliability-clean'; Id = $script:ProvCheckpointIds[$v.Name].ToString() }) }
+                $script:ProvState.Journal = $journal
+                $plan = Invoke-CtsLabProvision -Definition $script:PDef
+                @($plan.Items | Where-Object Kind -eq 'Checkpoint' | ForEach-Object Action) | Should -Be @('Keep', 'Keep')
+                $plan.Counts.Create | Should -Be 0
+                $plan.Counts.Keep | Should -Be 9
+                $script:ProvLog.Clear()
+                $null = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
+                @($script:ProvLog) | Should -Be @('Verify:ctsRel-A', 'Verify:ctsRel-B')
+                Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 2 -Exactly
+                Should -Invoke -ModuleName CtsReliability Restart-VM -Times 2 -Exactly
+            }
+
+            It 'records the Passthru checkpoint Id even when Get-VMSnapshot does not list it yet' {
+                $r = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
+                @($r.Results | Where-Object { -not $_.success }).Count | Should -Be 0
+                Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 2 -Exactly -ParameterFilter { $Passthru -and $SnapshotName -eq 'ctsReliability-clean' }
+                @(& $script:ProvJournalCheckpoints | ForEach-Object { "$($_.name)=$($_.id)" }) | Should -Be @(
+                    "ctsRel-A/ctsReliability-clean=$($script:ProvCheckpointIds['ctsRel-A'])"
+                    "ctsRel-B/ctsReliability-clean=$($script:ProvCheckpointIds['ctsRel-B'])")
+                Should -Invoke -ModuleName CtsReliability Start-Sleep -Times 0
+            }
+
+            It 'looks the checkpoint up by name when Checkpoint-VM returns no object, and records the one it finds' {
+                $script:ProvPolls = @{}
+                Mock -ModuleName CtsReliability Checkpoint-VM {
+                    $script:ProvLog.Add("Checkpoint:$Name")
+                    $script:ProvCheckpointIds[[string]$Name] = [guid]::NewGuid()
+                    $script:ProvPolls[[string]$Name] = 0
+                }
+                # Listed only on the third lookup after Checkpoint-VM.
+                Mock -ModuleName CtsReliability Get-VMSnapshot {
+                    $n = [string]$VMName
+                    if ($script:ProvPolls.ContainsKey($n) -and ++$script:ProvPolls[$n] -ge 3) {
+                        [pscustomobject]@{ VMName = $n; Name = 'ctsReliability-clean'; Id = $script:ProvCheckpointIds[$n] }
+                    }
+                }
+                $r = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
+                @($r.Results | Where-Object { -not $_.success }).Count | Should -Be 0
+                @(& $script:ProvJournalCheckpoints | ForEach-Object { "$($_.name)=$($_.id)" }) | Should -Be @(
+                    "ctsRel-A/ctsReliability-clean=$($script:ProvCheckpointIds['ctsRel-A'])"
+                    "ctsRel-B/ctsReliability-clean=$($script:ProvCheckpointIds['ctsRel-B'])")
+                Should -Invoke -ModuleName CtsReliability Start-Sleep -Times 4 -Exactly -ParameterFilter { $Seconds -eq 1 }
+            }
+
+            It 'records nothing when the lookup after an empty Passthru finds <Found> checkpoints' -ForEach @(
+                @{ Found = 0 }
+                @{ Found = 2 }
+            ) {
+                $script:ProvFound = $Found
+                $script:ProvCheckpointed = $false
+                Mock -ModuleName CtsReliability Checkpoint-VM { $script:ProvLog.Add("Checkpoint:$Name"); $script:ProvCheckpointed = $true }
+                Mock -ModuleName CtsReliability Get-VMSnapshot {
+                    if ($script:ProvCheckpointed -and $script:ProvFound -gt 0) { 1..$script:ProvFound | ForEach-Object { [pscustomobject]@{ VMName = [string]$VMName; Name = 'ctsReliability-clean'; Id = [guid]::NewGuid() } } }
+                }
+                # Bounded wait: a short lookup window and a real (short) sleep so the deadline passes.
+                Mock -ModuleName CtsReliability Start-Sleep { [Threading.Thread]::Sleep(50) }
+                $saved = InModuleScope CtsReliability { $script:CtsCheckpointLookupSeconds }
+                InModuleScope CtsReliability { $script:CtsCheckpointLookupSeconds = 1 }
+                try {
+                    { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                        Should -Throw "*CleanCheckpoint:ctsRel-A*returned no object and $Found checkpoints named 'ctsReliability-clean' were found on 'ctsRel-A' within 1 seconds*nothing was recorded*"
+                }
+                finally { InModuleScope CtsReliability -Parameters @{ S = $saved } { param($S) $script:CtsCheckpointLookupSeconds = $S } }
+                Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 1 -Exactly
+                if ($Found -eq 0) { Should -Invoke -ModuleName CtsReliability Start-Sleep -Times 1 -ParameterFilter { $Seconds -eq 1 } }
+                else { Should -Invoke -ModuleName CtsReliability Start-Sleep -Times 0 }
+                @(& $script:ProvJournalCheckpoints).Count | Should -Be 0
+            }
+
+            It 'fails at once when Checkpoint-VM returns more than one object, and records where the step failed' {
+                Mock -ModuleName CtsReliability Checkpoint-VM {
+                    $script:ProvLog.Add("Checkpoint:$Name")
+                    1..2 | ForEach-Object { [pscustomobject]@{ VMName = [string]$Name; Name = $SnapshotName; Id = [guid]::NewGuid() } }
+                }
+                $throwLine = @(Select-String -LiteralPath (Join-Path $PSScriptRoot '..\src\Provision.ps1') -SimpleMatch 'throw "Checkpoint-VM returned $($created.Count) objects')[0].LineNumber
+                $err = { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                    Should -Throw "*CleanCheckpoint:ctsRel-A*returned 2 objects*nothing was recorded*" -PassThru
+                $err.Exception.Message | Should -BeLike "*(Provision.ps1:$throwLine). Evidence:*"
+                Should -Invoke -ModuleName CtsReliability Get-VMSnapshot -Times 1 -Exactly
+                Should -Invoke -ModuleName CtsReliability Start-Sleep -Times 0
+                @(& $script:ProvJournalCheckpoints).Count | Should -Be 0
+
+                $evidence = @(Get-ChildItem -LiteralPath (Join-Path $script:PDef.labRoot 'lab') -Directory -Filter 'provision-*')[0].FullName
+                $logged = @(Get-Content -LiteralPath (Join-Path $evidence 'provision.jsonl') | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object operation -eq 'CleanCheckpoint:ctsRel-A')
+                $results = Get-Content -LiteralPath (Join-Path $evidence 'results.json') -Raw | ConvertFrom-Json
+                $result = @($results)[-1]
+                $result.step | Should -Be 'CleanCheckpoint:ctsRel-A'
+                foreach ($entry in @($logged[-1], $result)) {
+                    $entry.success | Should -BeFalse
+                    $entry.scriptName | Should -Be 'Provision.ps1'
+                    $entry.scriptLine | Should -Be $throwLine
+                    $entry.positionMessage | Should -Match 'Checkpoint-VM returned'
+                    $entry.scriptStackTrace | Should -Match 'Provision\.ps1'
+                }
+            }
+
+            It 'stops the checkpoint step when Get-VMSnapshot fails <Phase>, without reporting the checkpoint as missing' -ForEach @(
+                @{ Phase = 'before Checkpoint-VM'; Checkpoints = 0 }
+                @{ Phase = 'during the lookup'; Checkpoints = 1 }
+            ) {
+                $script:ProvCheckpointed = $false
+                $script:ProvFailFirst = $Checkpoints -eq 0
+                Mock -ModuleName CtsReliability Checkpoint-VM { $script:ProvLog.Add("Checkpoint:$Name"); $script:ProvCheckpointed = $true }
+                # A non-terminating error that honours the caller's -ErrorAction, as a Hyper-V cmdlet's does.
+                Mock -ModuleName CtsReliability Get-VMSnapshot {
+                    if ($script:ProvFailFirst -or $script:ProvCheckpointed) {
+                        $ea = if ($PesterBoundParameters.ContainsKey('ErrorAction')) { $PesterBoundParameters['ErrorAction'] } else { 'Continue' }
+                        Write-Error 'simulated checkpoint query failure' -ErrorAction $ea
+                    }
+                }
+                $err = { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                    Should -Throw "*CleanCheckpoint:ctsRel-A*simulated checkpoint query failure*" -PassThru
+                $err.Exception.Message | Should -Not -BeLike '*checkpoints named*'
+                $err.Exception.Message | Should -Not -BeLike '*already exists*'
+                Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times $Checkpoints -Exactly
+                Should -Invoke -ModuleName CtsReliability Start-Sleep -Times 0
+                @(& $script:ProvJournalCheckpoints).Count | Should -Be 0
+            }
+
+            It 'refuses a clean checkpoint that appeared after planning and does not take another' {
+                Mock -ModuleName CtsReliability Get-VMSnapshot { [pscustomobject]@{ VMName = [string]$VMName; Name = 'ctsReliability-clean'; Id = [guid]::NewGuid() } }
+                { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                    Should -Throw "*CleanCheckpoint:ctsRel-A*already exists on 'ctsRel-A' but is not recorded*does not adopt*"
+                Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0
+                @(& $script:ProvJournalCheckpoints).Count | Should -Be 0
+            }
+
+            It 'plans a Collision after the checkpoint record failed to write, and a rerun does not adopt it' {
+                # Only the checkpoint record fails; every other record is written by the real function.
+                $script:ProvRealAddRecord = InModuleScope CtsReliability { ${function:Add-CtsOwnershipRecord} }
+                Mock -ModuleName CtsReliability Add-CtsOwnershipRecord {
+                    if ($Kind -eq 'Checkpoint') { throw 'simulated journal write failure' }
+                    & $script:ProvRealAddRecord -Definition $Definition -Kind $Kind -Name $Name -Id $Id -Detail $Detail
+                }
+                { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                    Should -Throw "*CleanCheckpoint:ctsRel-A*simulated journal write failure*"
+                @(& $script:ProvJournalCheckpoints).Count | Should -Be 0
+                @((Get-CtsOwnershipJournal -Definition $script:PDef).resources | Where-Object kind -eq 'VM').Count | Should -Be 2
+
+                # Rerun against the host as it now is: ctsRel-A has the unrecorded checkpoint, ctsRel-B has none.
+                $script:ProvState = New-OwnedState $script:PDef.labRoot
+                Set-CheckpointCase $script:ProvState 'unrecorded'
+                $script:ProvState.Vms[0].Checkpoints[0].Id = $script:ProvCheckpointIds['ctsRel-A'].ToString()
+                $script:ProvState.Vms[1].Checkpoints = @()
+                $script:ProvState.Journal.resources = @($script:ProvState.Journal.resources | Where-Object kind -ne 'Checkpoint')
+                Mock -ModuleName CtsReliability Get-CtsHyperVState { $script:ProvState }
+                $plan = Invoke-CtsLabProvision -Definition $script:PDef
+                (Get-PlanItem $plan 'Checkpoint' 'ctsRel-A/ctsReliability-clean').Action | Should -Be 'Collision'
+                (Get-PlanItem $plan 'Checkpoint' 'ctsRel-B/ctsReliability-clean').Action | Should -Be 'Create'
+                $plan.Blocked | Should -BeTrue
+                { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } | Should -Throw '*blocked*Collision*'
+                Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 1 -Exactly
+                Should -Invoke -ModuleName CtsReliability Restart-VM -Times 1 -Exactly
+                Should -Invoke -ModuleName CtsReliability Add-CtsOwnershipRecord -Times 1 -Exactly -ParameterFilter { $Kind -eq 'Checkpoint' }
+                @(& $script:ProvJournalCheckpoints).Count | Should -Be 0
+            }
+
+            It 'restarts the guest with -Type Reboot and fails without a new boot, never resetting, verifying or checkpointing' {
+                Mock -ModuleName CtsReliability Get-CtsGuestBootTime { [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) }
+                Mock -ModuleName CtsReliability Start-Sleep { [Threading.Thread]::Sleep(50) }
+                { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 1 } |
+                    Should -Throw "*Reboot:ctsRel-A*did not report a new boot within 1 seconds*never falls back to a hard reset*"
+                @($script:ProvLog) | Should -Be @('Apply:ctsRel-A', 'Debugger:ctsRel-A', 'Reboot:ctsRel-A')
+                Should -Invoke -ModuleName CtsReliability Restart-VM -Times 1 -Exactly
+                Should -Invoke -ModuleName CtsReliability Restart-VM -Times 1 -Exactly -ParameterFilter { $Type -eq 'Reboot' -and $Name -eq 'ctsRel-A' }
+                foreach ($c in 'Start-VM', 'Clear-CtsGuestTimeSyncActivation', 'Checkpoint-VM') { Should -Invoke -ModuleName CtsReliability $c -Times 0 }
+            }
+
+            It 'takes no checkpoint with -SkipGuestConfiguration' {
+                $r = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipGuestConfiguration
+                @($r.Plan.Items | Where-Object Kind -eq 'Checkpoint' | ForEach-Object Action) | Should -Be @('Create', 'Create')
+                @($r.Results | Where-Object { $_.step -like 'CleanCheckpoint:*' }).Count | Should -Be 0
+                foreach ($c in 'Invoke-CtsGuestConfiguration', 'Restart-VM', 'Get-VMSnapshot', 'Checkpoint-VM') { Should -Invoke -ModuleName CtsReliability $c -Times 0 }
+                @(& $script:ProvJournalCheckpoints).Count | Should -Be 0
+            }
         }
     }
 }
