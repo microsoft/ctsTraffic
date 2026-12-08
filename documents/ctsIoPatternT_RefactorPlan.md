@@ -2,11 +2,17 @@
 
 ## Current state and next action
 
-**Proposal, not an implemented design.** Planning baseline: commit
-`4468b8085b6ac58c531596216f10e812287174ea`, inspected 2026-12-06.
+**Batch 1 of 6 is complete; batches 2-6 are proposals.** Planning baseline:
+commit `4468b8085b6ac58c531596216f10e812287174ea`, inspected 2026-12-06.
 All project changes belong only in
 `C:\Users\khorton\source\repos\ctsTraffic_refactor`.
-No implementation, build, unit-test execution, or network testing has started.
+
+Batch 1 (Buffer and Verification policies and their MSTest projects) is
+committed at `66c2e9a`. On 2026-12-07 the solution built in Debug and Release
+x64, and all 317 unit tests passed in each configuration. Commit `7caa93f`
+then fixed two C++ conformance errors in `ctl\ctPerformanceCounter.hpp`
+(ctsPerf only) that clang-cl rejects and MSVC accepts. No network testing has
+been run. Nothing reaches the product yet: legacy is still the only engine.
 
 The immediate deliverable is an opt-in, policy-composed `ctsIoPatternT` that
 coexists with the legacy engine in one executable. Legacy remains the default
@@ -21,10 +27,11 @@ challenged, and this roadmap is reconciled with it. Decided 2026-12-06: Q3
 (TCP-first milestone; UDP stays legacy-only). Also decided 2026-12-06: build
 and test every policy and the composed engine first, and extract the common
 interface, socket change and factory last (batch 5); the traffic-direction
-policy is called the Pattern policy, after `-Pattern`. Next: plan batch 1
-(Buffer and Verification). The other
-open questions are decided before the batches that depend on them (contract
-§14). The contract owns recovered legacy behavior and policy
+policy is called the Pattern policy, after `-Pattern`. Next: plan the
+solution-wide `FAIL_FAST_IF_MSG` rollout (see "Subsequent product work and
+decisions"), and decide Q1, Q5 and Q6 before planning batch 2 (Protocol and
+pacing). The other open questions are decided before the batches that
+depend on them (contract §14). The contract owns recovered legacy behavior and policy
 contracts; this document owns the proposed design,
 implementation sequence, coverage requirements, and future product work.
 The existing [architecture](ctsTraffic_Architecture.md) and

@@ -5,8 +5,9 @@
 **Status: the deliverable below is complete at
 [ctsIoPattern_BehaviorContract.md](ctsIoPattern_BehaviorContract.md),
 independently challenged, and the refactor plan is reconciled with it. Q3 and
-Q7 are decided; next is batch 1 planning (Buffer and Verification policies;
-the interface and factory are now the last code batch).**
+Q7 are decided. Implementation batch 1 is committed (`66c2e9a`); the
+[refactor plan](ctsIoPatternT_RefactorPlan.md) tracks current status and next
+steps.**
 
 **Original next action: perform a deeper source investigation and write the behavior
 specification described below. Do not start source implementation first.**
