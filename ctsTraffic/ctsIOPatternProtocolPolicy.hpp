@@ -109,7 +109,6 @@ inline const wchar_t* ctsIoPatternBuildProtocolErrorString(uint32_t status) noex
 
 using ctsIoPatternProtocolTcpClient = struct ctsIOPatternProtocolTcpClient_t;
 using ctsIoPatternProtocolTcpServer = struct ctsIOPatternProtocolTcpServer_t;
-using ctsIoPatternProtocolUdp = struct ctsIOPatternProtocolUdp_t;
 
 template <typename Protocol>
 class ctsIoPatternProtocolPolicy
@@ -406,16 +405,6 @@ void ctsIoPatternProtocolPolicy<Protocol>::CompletedTask(const ctsTask& complete
 }
 
 template <>
-inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolUdp>::UpdateErrorPerProtocol(DWORD errorCode) const noexcept
-{
-    if (errorCode != 0)
-    {
-        PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::update_error : ErrorIoFailed\n");
-        m_internalState = InternalPatternState::ErrorIoFailed;
-    }
-}
-
-template <>
 inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient>::UpdateErrorPerProtocol(DWORD errorCode) const noexcept
 {
     if (errorCode != 0 && !IsCompleted())
@@ -445,18 +434,6 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::UpdateErr
             m_internalState = InternalPatternState::ErrorIoFailed;
         }
     }
-}
-
-template <>
-inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolUdp>::GetNextPatternTypePerProtocol() const noexcept
-{
-    // if we get here, the state is either completed or failed
-    CTS_FAIL_FAST_IF_MSG(
-        !IsCompleted(),
-        "ctsIOPatternState::get_next_task was called in an invalid state (%d) - should be completed: dt %p ctsTraffic!ctsTraffic::ctsIOPatternProtocolPolicy<ctsIOPatternProtocolUdp>",
-        m_internalState, this);
-
-    return details::pattern::ctsIoPatternType::NoIo;
 }
 
 template <>
@@ -514,33 +491,6 @@ inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatter
             FAIL_FAST_MSG(
                 "ctsIOPatternState::get_next_task was called in an invalid state (%d): dt %p ctsTraffic!ctsTraffic::ctsIOPatternState",
                 m_internalState, this);
-    }
-}
-
-template <>
-inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolUdp>::CompletedTaskPerProtocol(const ctsTask&, uint32_t) noexcept
-{
-    // UDP pattern is not concerned about in-flight bytes
-    // - this function is only concerned about bytes that have been completed to determine completion
-
-    // the common case - check this first
-    if (m_confirmedBytes < m_maxTransfer)
-    {
-        return;
-    }
-
-    if (m_confirmedBytes == m_maxTransfer)
-    {
-        m_internalState = InternalPatternState::CompletedTransfer;
-        return;
-    }
-
-    if (m_confirmedBytes > m_maxTransfer)
-    {
-        PRINT_DEBUG_INFO(
-            L"\t\tctsIOPatternState::completedTask : ErrorIoFailed (TooManyBytes) [transferred %llu, expected transfer %llu]\n",
-            m_confirmedBytes, m_maxTransfer);
-        UpdateProtocolError(details::pattern::ctsIoPatternError::TooManyBytes);
     }
 }
 

@@ -209,30 +209,6 @@ private:
         return returnPattern;
     }
 
-    [[nodiscard]] std::unique_ptr<ctsIoPatternProtocolPolicy<ctsIoPatternProtocolUdp>> InitUdpClientTest(uint64_t testTransferSize) const
-    {
-        g_isListening = false;
-        g_transferSize = testTransferSize;
-
-        auto returnPattern(std::make_unique<ctsIoPatternProtocolPolicy<ctsIoPatternProtocolUdp>>());
-        Assert::IsFalse(returnPattern->IsCompleted());
-        Assert::AreEqual(g_transferSize, returnPattern->GetMaxTransfer());
-        Assert::AreEqual(g_transferSize, returnPattern->GetRemainingTransfer());
-        return returnPattern;
-    }
-
-    [[nodiscard]] std::unique_ptr<ctsIoPatternProtocolPolicy<ctsIoPatternProtocolUdp>> InitUdpServerTest(uint64_t testTransferSize) const
-    {
-        g_isListening = true;
-        g_transferSize = testTransferSize;
-
-        auto returnPattern(std::make_unique<ctsIoPatternProtocolPolicy<ctsIoPatternProtocolUdp>>());
-        Assert::IsFalse(returnPattern->IsCompleted());
-        Assert::AreEqual(g_transferSize, returnPattern->GetMaxTransfer());
-        Assert::AreEqual(g_transferSize, returnPattern->GetRemainingTransfer());
-        return returnPattern;
-    }
-
     //
     // Private members to implement building out a ctsIOTask for each task
     //
@@ -504,32 +480,6 @@ public:
         Assert::AreEqual(testTransferSize, testPattern->GetRemainingTransfer());
     }
 
-    TEST_METHOD(UdpClientSetMaxTransfer)
-    {
-	    constexpr uint64_t testTransferSize(100);
-
-        const auto testPattern = InitUdpClientTest(250);
-        Assert::AreEqual(g_transferSize, testPattern->GetMaxTransfer());
-        Assert::AreEqual(250ull, testPattern->GetRemainingTransfer());
-
-        testPattern->SetMaxTransfer(testTransferSize);
-        Assert::AreEqual(testTransferSize, testPattern->GetMaxTransfer());
-        Assert::AreEqual(testTransferSize, testPattern->GetRemainingTransfer());
-    }
-
-    TEST_METHOD(UdpServerSetMaxTransfer)
-    {
-	    constexpr uint64_t testTransferSize(100);
-
-        const auto testPattern = InitUdpServerTest(250);
-        Assert::AreEqual(g_transferSize, testPattern->GetMaxTransfer());
-        Assert::AreEqual(250ull, testPattern->GetRemainingTransfer());
-
-        testPattern->SetMaxTransfer(testTransferSize);
-        Assert::AreEqual(testTransferSize, testPattern->GetMaxTransfer());
-        Assert::AreEqual(testTransferSize, testPattern->GetRemainingTransfer());
-    }
-
 
     TEST_METHOD(SuccessfullySendConnectionGuid)
     {
@@ -539,25 +489,9 @@ public:
         Assert::IsFalse(testPattern->IsCompleted());
     }
 
-    TEST_METHOD(UDPSuccessfullySendConnectionGuid)
-    {
-        auto testPattern = InitUdpServerTest(100);
-        const ctsTask testTask = RequestConnectionGuid(testPattern);
-        testPattern->CompletedTask(testTask, ctsStatistics::ConnectionIdLength);
-        Assert::IsFalse(testPattern->IsCompleted());
-    }
-
     TEST_METHOD(FailedSendConnectionGuid)
     {
         auto testPattern = InitServerGracefulShutdownTest(100);
-        [[maybe_unused]] ctsTask testTask = RequestConnectionGuid(testPattern);
-        FailIoAndVerify(testPattern);
-        VerifyNoMoreIo(testPattern);
-    }
-
-    TEST_METHOD(UDPFailedSendConnectionGuid)
-    {
-        auto testPattern = InitUdpServerTest(100);
         [[maybe_unused]] ctsTask testTask = RequestConnectionGuid(testPattern);
         FailIoAndVerify(testPattern);
         VerifyNoMoreIo(testPattern);
@@ -579,14 +513,6 @@ public:
         Assert::IsFalse(testPattern->IsCompleted());
     }
 
-    TEST_METHOD(UDPSuccessfullyReceiveConnectionGuid)
-    {
-        auto testPattern = InitUdpClientTest(250);
-        const ctsTask testTask = RequestConnectionGuid(testPattern);
-        testPattern->CompletedTask(testTask, ctsStatistics::ConnectionIdLength);
-        Assert::IsFalse(testPattern->IsCompleted());
-    }
-
     TEST_METHOD(GracefulShutdownFailedReceiveConnectionGuid)
     {
         auto testPattern = InitClientGracefulShutdownTest(250);
@@ -603,14 +529,6 @@ public:
         VerifyNoMoreIo(testPattern);
     }
 
-    TEST_METHOD(UDPFailedReceiveConnectionGuid)
-    {
-        auto testPattern = InitUdpClientTest(250);
-        [[maybe_unused]] ctsTask testTask = RequestConnectionGuid(testPattern);
-        FailIoAndVerify(testPattern);
-        VerifyNoMoreIo(testPattern);
-    }
-
     TEST_METHOD(GracefulShutdownContinueIoAfterFailure)
     {
         auto testPattern = InitClientGracefulShutdownTest(100);
@@ -622,14 +540,6 @@ public:
     TEST_METHOD(HardShutdownContinueIoAfterFailure)
     {
         auto testPattern = InitClientHardShutdownTest(100);
-        RequestAndCompleteConnectionGuid(testPattern);
-        FailIoAndVerify(testPattern);
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
-    }
-
-    TEST_METHOD(UDPContinueIoAfterFailure)
-    {
-        auto testPattern = InitUdpClientTest(100);
         RequestAndCompleteConnectionGuid(testPattern);
         FailIoAndVerify(testPattern);
         Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
@@ -655,16 +565,6 @@ public:
         VerifyNoMoreIo(testPattern);
     }
 
-    TEST_METHOD(UDPReceivedTooFewBytesForConnectionGuid)
-    {
-        auto testPattern = InitUdpClientTest(250);
-        const ctsTask testTask = RequestConnectionGuid(testPattern);
-        testPattern->CompletedTask(testTask, ctsStatistics::ConnectionIdLength - 1);
-        Assert::AreEqual(ctsIoPatternError::NoConnectionGuid, ctsIoPatternStateCheckProtocolError(testPattern->GetLastError()));
-        Assert::IsTrue(testPattern->IsCompleted());
-        VerifyNoMoreIo(testPattern);
-    }
-
     TEST_METHOD(GracefulShutdownReceivedZeroBytes)
     {
         auto testPattern = InitClientGracefulShutdownTest(100);
@@ -678,16 +578,6 @@ public:
     TEST_METHOD(HardShutdownReceivedZeroBytes)
     {
         auto testPattern = InitClientHardShutdownTest(100);
-        const ctsTask testTask = RequestConnectionGuid(testPattern);
-        testPattern->CompletedTask(testTask, 0);
-        Assert::AreEqual(ctsIoPatternError::NoConnectionGuid, ctsIoPatternStateCheckProtocolError(testPattern->GetLastError()));
-        Assert::IsTrue(testPattern->IsCompleted());
-        VerifyNoMoreIo(testPattern);
-    }
-
-    TEST_METHOD(UDPReceivedZeroBytes)
-    {
-        auto testPattern = InitUdpClientTest(100);
         const ctsTask testTask = RequestConnectionGuid(testPattern);
         testPattern->CompletedTask(testTask, 0);
         Assert::AreEqual(ctsIoPatternError::NoConnectionGuid, ctsIoPatternStateCheckProtocolError(testPattern->GetLastError()));
@@ -731,18 +621,6 @@ public:
         VerifyNoMoreIo(testPattern);
     }
 
-    /* Receiving a 0-byte datagram is just fine, differing from TCP behavior */
-    TEST_METHOD(UDPReceivedZeroBytesAfterConnectionGuid)
-    {
-        auto testPattern = InitUdpClientTest(100);
-        RequestAndCompleteConnectionGuid(testPattern);
-
-        const ctsTask testTask = RequestMoreIo(testPattern, 100);
-        testPattern->CompletedTask(testTask, 0);
-        Assert::AreEqual(ctsIoPatternError::NotProtocolError, ctsIoPatternStateCheckProtocolError(testPattern->GetLastError()));
-        Assert::IsFalse(testPattern->IsCompleted());
-    }
-
     TEST_METHOD(GracefulShutdownClientFailIo)
     {
         auto testPattern = InitClientGracefulShutdownTest(250);
@@ -776,36 +654,6 @@ public:
     TEST_METHOD(TCPServerFailIo)
     {
         auto testPattern = InitServerGracefulShutdownTest(100);
-        RequestAndCompleteConnectionGuid(testPattern);
-
-        const ctsTask testTask = RequestMoreIo(testPattern, 50);
-        FailIoAndVerify(testPattern);
-        testPattern->CompletedTask(testTask, 50);
-        Assert::AreEqual(m_testError, testPattern->GetLastError());
-        Assert::IsTrue(testPattern->IsCompleted());
-        Assert::AreEqual(m_testError, testPattern->UpdateLastError(m_testError));
-        Assert::IsTrue(testPattern->IsCompleted());
-        VerifyNoMoreIo(testPattern);
-    }
-
-    TEST_METHOD(UDPClientFailIo)
-    {
-        auto testPattern = InitUdpClientTest(100);
-        RequestAndCompleteConnectionGuid(testPattern);
-
-        const ctsTask testTask = RequestMoreIo(testPattern, 50);
-        FailIoAndVerify(testPattern);
-        testPattern->CompletedTask(testTask, 50);
-        Assert::AreEqual(m_testError, testPattern->GetLastError());
-        Assert::IsTrue(testPattern->IsCompleted());
-        Assert::AreEqual(m_testError, testPattern->UpdateLastError(m_testError));
-        Assert::IsTrue(testPattern->IsCompleted());
-        VerifyNoMoreIo(testPattern);
-    }
-
-    TEST_METHOD(UDPServerFailIo)
-    {
-        auto testPattern = InitUdpServerTest(100);
         RequestAndCompleteConnectionGuid(testPattern);
 
         const ctsTask testTask = RequestMoreIo(testPattern, 50);
@@ -855,40 +703,6 @@ public:
     TEST_METHOD(TCPServerFailTooManyBytes)
     {
         auto testPattern = InitServerGracefulShutdownTest(150);
-        RequestAndCompleteConnectionGuid(testPattern);
-
-        ctsTask testTask = RequestMoreIo(testPattern, 100);
-        CompleteIoAndVerifySuccess(testPattern, testTask, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-
-        testTask = RequestMoreIo(testPattern, 100);
-        testPattern->CompletedTask(testTask, 100);
-        Assert::AreEqual(ctsIoPatternError::TooManyBytes, ctsIoPatternStateCheckProtocolError(testPattern->GetLastError()));
-        Assert::AreEqual(c_statusErrorTooMuchDataTransferred, testPattern->UpdateLastError(m_zero));
-        Assert::IsTrue(testPattern->IsCompleted());
-        VerifyNoMoreIo(testPattern);
-    }
-
-    TEST_METHOD(UDPClientFailTooManyBytes)
-    {
-        auto testPattern = InitUdpClientTest(150);
-        RequestAndCompleteConnectionGuid(testPattern);
-
-        ctsTask testTask = RequestMoreIo(testPattern, 100);
-        CompleteIoAndVerifySuccess(testPattern, testTask, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-
-        testTask = RequestMoreIo(testPattern, 100);
-        testPattern->CompletedTask(testTask, 100);
-        Assert::AreEqual(ctsIoPatternError::TooManyBytes, ctsIoPatternStateCheckProtocolError(testPattern->GetLastError()));
-        Assert::AreEqual(c_statusErrorTooMuchDataTransferred, testPattern->UpdateLastError(m_zero));
-        Assert::IsTrue(testPattern->IsCompleted());
-        VerifyNoMoreIo(testPattern);
-    }
-
-    TEST_METHOD(UDPServerFailTooManyBytes)
-    {
-        auto testPattern = InitUdpServerTest(150);
         RequestAndCompleteConnectionGuid(testPattern);
 
         ctsTask testTask = RequestMoreIo(testPattern, 100);
@@ -994,8 +808,6 @@ public:
         Assert::IsTrue(testPattern->IsCompleted());
         VerifyNoMoreIo(testPattern);
     }
-
-    /* UDP doesn't send a final status */
 
     TEST_METHOD(GracefulShutdownClientFailFinalStatusZeroBytes)
     {
@@ -1146,32 +958,6 @@ public:
         // Shutdown Task
         testTask = RequestHardShutdown(testPattern);
         CompleteIoAndVerifySuccess(testPattern, testTask, 0);
-        Assert::IsTrue(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        VerifyNoMoreIo(testPattern);
-    }
-
-    TEST_METHOD(UDPClientSingleIo)
-    {
-        auto testPattern = InitUdpClientTest(100);
-        RequestAndCompleteConnectionGuid(testPattern);
-
-        // IO Task
-        const ctsTask testTask = RequestMoreIo(testPattern, 100);
-        CompleteIoAndVerifySuccess(testPattern, testTask, 100);
-        Assert::IsTrue(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        VerifyNoMoreIo(testPattern);
-    }
-
-    TEST_METHOD(UDPServerSingleIo)
-    {
-        auto testPattern = InitUdpServerTest(100);
-        RequestAndCompleteConnectionGuid(testPattern);
-
-        // IO Task
-        const ctsTask testTask = RequestMoreIo(testPattern, 100);
-        CompleteIoAndVerifySuccess(testPattern, testTask, 100);
         Assert::IsTrue(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
         VerifyNoMoreIo(testPattern);
@@ -1437,70 +1223,6 @@ public:
         VerifyNoMoreIo(testPattern);
     }
 
-    TEST_METHOD(UDPClientMultipleIo)
-    {
-        auto testPattern = InitUdpClientTest(100 * 3);
-        RequestAndCompleteConnectionGuid(testPattern);
-
-        // IO Task #1
-        ctsTask testTask = RequestMoreIo(testPattern, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(200), testPattern->GetRemainingTransfer());
-        CompleteIoAndVerifySuccess(testPattern, testTask, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(200), testPattern->GetRemainingTransfer());
-
-        // IO Task #2
-        testTask = RequestMoreIo(testPattern, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(100), testPattern->GetRemainingTransfer());
-        CompleteIoAndVerifySuccess(testPattern, testTask, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(100), testPattern->GetRemainingTransfer());
-
-        // IO Task #3
-        testTask = RequestMoreIo(testPattern, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        CompleteIoAndVerifySuccess(testPattern, testTask, 100);
-        Assert::IsTrue(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-
-        VerifyNoMoreIo(testPattern);
-    }
-
-    TEST_METHOD(UDPServerMultipleIo)
-    {
-        auto testPattern = InitUdpServerTest(100 * 3);
-        RequestAndCompleteConnectionGuid(testPattern);
-
-        // IO Task #1
-        ctsTask testTask = RequestMoreIo(testPattern, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(200), testPattern->GetRemainingTransfer());
-        CompleteIoAndVerifySuccess(testPattern, testTask, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(200), testPattern->GetRemainingTransfer());
-
-        // IO Task #2
-        testTask = RequestMoreIo(testPattern, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(100), testPattern->GetRemainingTransfer());
-        CompleteIoAndVerifySuccess(testPattern, testTask, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(100), testPattern->GetRemainingTransfer());
-
-        // IO Task #3
-        testTask = RequestMoreIo(testPattern, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        CompleteIoAndVerifySuccess(testPattern, testTask, 100);
-        Assert::IsTrue(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-
-        VerifyNoMoreIo(testPattern);
-    }
-
     TEST_METHOD(GracefulShutdownClientOverlappingMultipleIo)
     {
         auto testPattern = InitClientGracefulShutdownTest(100 * 3);
@@ -1703,106 +1425,6 @@ public:
         VerifyNoMoreIo(testPattern);
     }
 
-    TEST_METHOD(UDPClientOverlappingMultipleIo)
-    {
-        auto testPattern = InitUdpClientTest(100 * 3);
-        RequestAndCompleteConnectionGuid(testPattern);
-
-        // IO Task #1
-        const ctsTask testTask1 = RequestMoreIo(testPattern, 100);
-        Assert::AreEqual(static_cast<uint64_t>(200), testPattern->GetRemainingTransfer());
-        // IO Task #2
-        const ctsTask testTask2 = RequestMoreIo(testPattern, 100);
-        Assert::AreEqual(static_cast<uint64_t>(100), testPattern->GetRemainingTransfer());
-        // IO Task #3
-        const ctsTask testTask3 = RequestMoreIo(testPattern, 100);
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        //
-        // all IO is now posted
-        //
-        VerifyNoMoreIo(testPattern);
-        //
-        // complete_io 1
-        //
-        CompleteIoAndVerifySuccess(testPattern, testTask1, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
-        //
-        // should return NoIO while IO is still pended
-        //
-        VerifyNoMoreIo(testPattern);
-        //
-        // complete_io 2
-        //
-        CompleteIoAndVerifySuccess(testPattern, testTask2, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
-        //
-        // should return NoIO while IO is still pended
-        //
-        VerifyNoMoreIo(testPattern);
-        //
-        // complete_io 3
-        //
-        CompleteIoAndVerifySuccess(testPattern, testTask3, 100);
-        Assert::IsTrue(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-
-        VerifyNoMoreIo(testPattern);
-    }
-
-    TEST_METHOD(UDPServerOverlappingMultipleIo)
-    {
-        auto testPattern = InitUdpServerTest(100 * 3);
-        RequestAndCompleteConnectionGuid(testPattern);
-
-        // IO Task #1
-        const ctsTask testTask1 = RequestMoreIo(testPattern, 100);
-        Assert::AreEqual(static_cast<uint64_t>(200), testPattern->GetRemainingTransfer());
-        // IO Task #2
-        const ctsTask testTask2 = RequestMoreIo(testPattern, 100);
-        Assert::AreEqual(static_cast<uint64_t>(100), testPattern->GetRemainingTransfer());
-        // IO Task #3
-        const ctsTask testTask3 = RequestMoreIo(testPattern, 100);
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        //
-        // all IO is now posted
-        //
-        VerifyNoMoreIo(testPattern);
-        //
-        // complete_io 1
-        //
-        CompleteIoAndVerifySuccess(testPattern, testTask1, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
-        //
-        // should return NoIO while IO is still pended
-        //
-        VerifyNoMoreIo(testPattern);
-        //
-        // complete_io 2
-        //
-        CompleteIoAndVerifySuccess(testPattern, testTask2, 100);
-        Assert::IsFalse(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
-        //
-        // should return NoIO while IO is still pended
-        //
-        VerifyNoMoreIo(testPattern);
-        //
-        // complete_io 3
-        //
-        CompleteIoAndVerifySuccess(testPattern, testTask3, 100);
-        Assert::IsTrue(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-
-        VerifyNoMoreIo(testPattern);
-    }
-
     TEST_METHOD(GracefulShutdownFailingOneIoWithClientOverlappingMultipleIo)
     {
         auto testPattern = InitClientGracefulShutdownTest(100 * 3);
@@ -1975,118 +1597,5 @@ public:
         VerifyNoMoreIo(testPattern);
     }
 
-    TEST_METHOD(UDPClientFailingOneIoWithOverlappingMultipleIo)
-    {
-        auto testPattern = InitUdpClientTest(100 * 3);
-        RequestAndCompleteConnectionGuid(testPattern);
-
-        // IO Task #1
-        [[maybe_unused]] ctsTask testTask1 = RequestMoreIo(testPattern, 100);
-        Assert::AreEqual(static_cast<uint64_t>(200), testPattern->GetRemainingTransfer());
-        // IO Task #2
-        const ctsTask testTask2 = RequestMoreIo(testPattern, 100);
-        Assert::AreEqual(static_cast<uint64_t>(100), testPattern->GetRemainingTransfer());
-        // IO Task #3
-        const ctsTask testTask3 = RequestMoreIo(testPattern, 100);
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        //
-        // all IO is now posted
-        //
-        VerifyNoMoreIo(testPattern);
-        //
-        // complete_io 1
-        //
-        FailIoAndVerify(testPattern);
-        Assert::IsTrue(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
-        //
-        // should return NoIO while IO is still pended
-        //
-        VerifyNoMoreIo(testPattern);
-        //
-        // complete_io 2 successfully - after the first failed
-        //
-        Assert::AreEqual(g_TestErrorCode, testPattern->UpdateLastError(m_zero));
-        testPattern->CompletedTask(testTask2, 100);
-        Assert::AreEqual(g_TestErrorCode, testPattern->GetLastError());
-        Assert::IsTrue(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
-        //
-        // should return NoIO while IO is still pended
-        //
-        VerifyNoMoreIo(testPattern);
-        //
-        // complete_io 3 successfully - after the first failed
-        //
-        Assert::AreEqual(g_TestErrorCode, testPattern->UpdateLastError(m_zero));
-        testPattern->CompletedTask(testTask3, 100);
-        Assert::AreEqual(g_TestErrorCode, testPattern->GetLastError());
-        Assert::IsTrue(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
-        //
-        // Since failed should be no more IO
-        //
-        VerifyNoMoreIo(testPattern);
-    }
-
-    TEST_METHOD(UDPServerFailingOneIoWithOverlappingMultipleIo)
-    {
-        auto testPattern = InitUdpServerTest(100 * 3);
-        RequestAndCompleteConnectionGuid(testPattern);
-
-        // IO Task #1
-        [[maybe_unused]] ctsTask testTask1 = RequestMoreIo(testPattern, 100);
-        Assert::AreEqual(static_cast<uint64_t>(200), testPattern->GetRemainingTransfer());
-        // IO Task #2
-        const ctsTask testTask2 = RequestMoreIo(testPattern, 100);
-        Assert::AreEqual(static_cast<uint64_t>(100), testPattern->GetRemainingTransfer());
-        // IO Task #3
-        const ctsTask testTask3 = RequestMoreIo(testPattern, 100);
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        //
-        // all IO is now posted
-        //
-        VerifyNoMoreIo(testPattern);
-        //
-        // complete_io 1
-        //
-        FailIoAndVerify(testPattern);
-        Assert::IsTrue(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
-        //
-        // should return NoIO while IO is still pended
-        //
-        VerifyNoMoreIo(testPattern);
-        //
-        // complete_io 2 successfully - after the first failed
-        //
-        Assert::AreEqual(g_TestErrorCode, testPattern->UpdateLastError(m_zero));
-        testPattern->CompletedTask(testTask2, 100);
-        Assert::AreEqual(g_TestErrorCode, testPattern->GetLastError());
-        Assert::IsTrue(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
-        //
-        // should return NoIO while IO is still pended
-        //
-        VerifyNoMoreIo(testPattern);
-        //
-        // complete_io 3 successfully - after the first failed
-        //
-        Assert::AreEqual(g_TestErrorCode, testPattern->UpdateLastError(m_zero));
-        testPattern->CompletedTask(testTask3, 100);
-        Assert::AreEqual(g_TestErrorCode, testPattern->GetLastError());
-        Assert::IsTrue(testPattern->IsCompleted());
-        Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
-        //
-        // Since failed should be no more IO
-        //
-        VerifyNoMoreIo(testPattern);
-    }
 };
 }
