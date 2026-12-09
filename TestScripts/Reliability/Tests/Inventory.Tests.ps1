@@ -152,6 +152,55 @@ Describe 'Inventory defender section (mocked Defender)' {
     }
 }
 
+Describe 'Inventory windowsUpdate section (mocked registry and service)' {
+    BeforeAll {
+        # Runs only the Section and RegValues helpers and the windowsUpdate section; the registry and the
+        # service query are mocked in the test scope and answer only for the exact policy keys.
+        $ast = (Get-CtsDeviceInventoryScript).Ast
+        $fnText = foreach ($name in 'Section', 'RegValues') {
+            $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }.GetNewClosure(), $true).Extent.Text
+        }
+        $wu = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$sections.windowsUpdate' }, $true))
+        $wu.Count | Should -Be 1
+        $script:InvWindowsUpdate = [scriptblock]::Create(
+            "`$ErrorActionPreference = 'Stop'`n$($fnText -join "`n")`n`$sections = [ordered]@{}`n$($wu[0].Extent.Text)`n`$sections.windowsUpdate")
+        $script:InvReg = @{
+            'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'     = [ordered]@{ NoAutoUpdate = 1 }
+            'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'        = [ordered]@{ ConfigureDeadlineForQualityUpdates = 2; PauseQualityUpdatesStartTime = '2026-12-01' }
+            'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' = [ordered]@{ DODownloadMode = 99 }
+        }
+    }
+
+    BeforeEach {
+        Mock Test-Path { $script:InvReg.ContainsKey([string]$LiteralPath) }
+        Mock Get-ItemProperty {
+            $values = $script:InvReg[[string]$LiteralPath]
+            if ($null -eq $values) { throw "unexpected registry read: $LiteralPath" }
+            $o = [ordered]@{ PSPath = "Microsoft.PowerShell.Core\Registry::$LiteralPath"; PSChildName = 'leaf'; PSProvider = 'Registry' }
+            foreach ($k in $values.Keys) { $o[$k] = $values[$k] }
+            [pscustomobject]$o
+        }
+        Mock Get-CimInstance { [pscustomobject]@{ Name = 'wuauserv'; StartMode = 'Manual'; State = 'Running' } } -ParameterFilter { $Filter -eq "Name='wuauserv'" }
+    }
+
+    # I1
+    It 'records the AU policy, the policy root, the Delivery Optimization policy and the start mode separately' {
+        $s = & $script:InvWindowsUpdate
+        $s.status | Should -Be 'ok'
+        $d = $s.data
+        @($d.policy.Keys) | Should -Be @('NoAutoUpdate')
+        $d.policy.NoAutoUpdate | Should -Be 1
+        @($d.updatePolicy.Keys) | Should -Be @('ConfigureDeadlineForQualityUpdates', 'PauseQualityUpdatesStartTime')
+        $d.updatePolicy.ConfigureDeadlineForQualityUpdates | Should -Be 2
+        $d.updatePolicy.PauseQualityUpdatesStartTime | Should -Be '2026-12-01'
+        $d.updatePolicy.Contains('NoAutoUpdate') | Should -BeFalse
+        @($d.deliveryOptimizationPolicy.Keys) | Should -Be @('DODownloadMode')
+        $d.deliveryOptimizationPolicy.DODownloadMode | Should -Be 99
+        $d.wuauservStartMode | Should -Be 'Manual'
+        Should -Invoke Get-CimInstance -Times 1 -Exactly
+    }
+}
+
 Describe 'Get-CtsHyperVInventory (mocked Hyper-V)' {
     It 'returns unavailable with the reason when Hyper-V access is denied' {
         Mock -ModuleName CtsReliability Get-VMHost { throw 'You do not have the required permission to complete this task.' }

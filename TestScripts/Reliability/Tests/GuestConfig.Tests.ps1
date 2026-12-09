@@ -154,6 +154,120 @@ Describe 'Guest script: registry sections (HKCU test key)' {
     }
 }
 
+Describe 'Guest script: Windows Update policy (HKCU test keys, mocked service)' {
+    BeforeAll {
+        $script:WuKey = "HKCU:\Software\ctsReliabilityPester-$([guid]::NewGuid().ToString('n'))"
+        $script:AuKey = "$script:WuKey\WindowsUpdate\AU"
+        $script:DoKey = "$script:WuKey\DeliveryOptimization"
+        function New-WuConfig {
+            @{ windowsUpdate = @{
+                    policies         = @(
+                        @{ registryPath = $script:AuKey; values = [ordered]@{ NoAutoUpdate = 1 } }
+                        @{ registryPath = $script:DoKey; values = [ordered]@{ DODownloadMode = 99 } }
+                    )
+                    service          = 'wuauserv'
+                    serviceStartType = 'Manual'
+                } }
+        }
+        function Set-WuValue($Key, $Name, $Value) {
+            $null = New-Item -Path $Key -Force
+            $null = New-ItemProperty -LiteralPath $Key -Name $Name -Value $Value -PropertyType DWord -Force
+        }
+    }
+    AfterAll { Remove-Item -LiteralPath $script:WuKey -Recurse -Force -ErrorAction SilentlyContinue }
+
+    BeforeEach {
+        Remove-Item -LiteralPath $script:WuKey -Recurse -Force -ErrorAction SilentlyContinue
+        $script:Wu = @{ StartType = 'Disabled' }
+        $script:SetServiceLeavesDisabled = $false
+        Mock Get-Service { [pscustomobject]@{ Name = 'wuauserv'; Status = 'Stopped'; StartType = $script:Wu.StartType } }
+        Mock Set-Service { if (-not $script:SetServiceLeavesDisabled) { $script:Wu.StartType = [string]$StartupType } }
+        Mock Stop-Service { }
+        Mock Start-Service { }
+    }
+
+    # G1
+    It 'sets both policy values as DWORD and the service to Manual without stopping or starting it' {
+        $applied = Get-Item1 (Invoke-Script (New-WuConfig) $false) 'WindowsUpdate'
+        $applied.status | Should -Be 'Changed'
+        $applied.error | Should -BeNullOrEmpty
+        (Get-Item -LiteralPath $script:AuKey).GetValueKind('NoAutoUpdate') | Should -Be 'DWord'
+        (Get-Item -LiteralPath $script:AuKey).GetValue('NoAutoUpdate') | Should -Be 1
+        (Get-Item -LiteralPath $script:DoKey).GetValueKind('DODownloadMode') | Should -Be 'DWord'
+        (Get-Item -LiteralPath $script:DoKey).GetValue('DODownloadMode') | Should -Be 99
+        Should -Invoke Set-Service -Times 1 -Exactly -ParameterFilter { $Name -eq 'wuauserv' -and $StartupType -eq 'Manual' }
+        (Get-Item1 (Invoke-Script (New-WuConfig) $false) 'WindowsUpdate').status | Should -Be 'Compliant'
+        Should -Invoke Set-Service -Times 1 -Exactly
+        Should -Invoke Stop-Service -Times 0
+        Should -Invoke Start-Service -Times 0
+    }
+
+    # G2
+    It 'is Compliant with a Manual service and both values present, without calling Set-Service' {
+        $script:Wu.StartType = 'Manual'
+        Set-WuValue $script:AuKey 'NoAutoUpdate' 1
+        Set-WuValue $script:DoKey 'DODownloadMode' 99
+        (Get-Item1 (Invoke-Script (New-WuConfig) $false) 'WindowsUpdate').status | Should -Be 'Compliant'
+        Should -Invoke Set-Service -Times 0
+        Should -Invoke Stop-Service -Times 0
+        Should -Invoke Start-Service -Times 0
+    }
+
+    # G3
+    It 'reports WouldChange for a Disabled service in a dry run and changes nothing' {
+        Set-WuValue $script:AuKey 'NoAutoUpdate' 1
+        Set-WuValue $script:DoKey 'DODownloadMode' 99
+        $dry = Get-Item1 (Invoke-Script (New-WuConfig) $true) 'WindowsUpdate'
+        $dry.status | Should -Be 'WouldChange'
+        $dry.before.startType | Should -Be 'Disabled'
+        Should -Invoke Set-Service -Times 0
+        Should -Invoke Stop-Service -Times 0
+        Should -Invoke Start-Service -Times 0
+        $script:Wu.StartType | Should -Be 'Disabled'
+    }
+
+    It 'writes no registry value in a dry run when the keys are empty' {
+        (Get-Item1 (Invoke-Script (New-WuConfig) $true) 'WindowsUpdate').status | Should -Be 'WouldChange'
+        Test-Path -LiteralPath $script:AuKey | Should -BeFalse
+        Test-Path -LiteralPath $script:DoKey | Should -BeFalse
+    }
+
+    # G4
+    It 'corrects DODownloadMode=1 to 99 on a Manual service' {
+        $script:Wu.StartType = 'Manual'
+        Set-WuValue $script:AuKey 'NoAutoUpdate' 1
+        Set-WuValue $script:DoKey 'DODownloadMode' 1
+        (Get-Item1 (Invoke-Script (New-WuConfig) $false) 'WindowsUpdate').status | Should -Be 'Changed'
+        (Get-Item -LiteralPath $script:DoKey).GetValue('DODownloadMode') | Should -Be 99
+        Should -Invoke Set-Service -Times 0
+    }
+
+    # G5
+    It 'fails when the service start type does not change after apply' {
+        $script:SetServiceLeavesDisabled = $true
+        $applied = Get-Item1 (Invoke-Script (New-WuConfig) $false) 'WindowsUpdate'
+        $applied.status | Should -Be 'Failed'
+        $applied.error | Should -Be 'State still differs after apply.'
+        Should -Invoke Stop-Service -Times 0
+        Should -Invoke Start-Service -Times 0
+    }
+
+    # G6
+    It 'rejects the retired disable/policyPath format in <Mode> without writing or touching the service' -ForEach @(
+        @{ Mode = 'a dry run'; DryRun = $true }
+        @{ Mode = 'an apply'; DryRun = $false }
+    ) {
+        $cfg = @{ windowsUpdate = @{ disable = $true; policyPath = $script:AuKey } }
+        $item = Get-Item1 (Invoke-Script $cfg $DryRun) 'WindowsUpdate'
+        $item.status | Should -Be 'Failed'
+        $item.error | Should -Be 'Unsupported windowsUpdate configuration: the disable/policyPath format is retired; regenerate it with Get-CtsGuestConfiguration.'
+        Test-Path -LiteralPath $script:AuKey | Should -BeFalse
+        Should -Invoke Set-Service -Times 0
+        Should -Invoke Stop-Service -Times 0
+        Should -Invoke Start-Service -Times 0
+    }
+}
+
 Describe 'Guest script: adapters (mocked)' {
     BeforeEach {
         $script:Nic = [pscustomobject]@{ Name = 'Ethernet 2'; ifIndex = 7; MacAddress = '00-15-5D-CE-01-01' }

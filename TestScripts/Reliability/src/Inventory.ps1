@@ -236,10 +236,13 @@ $script:CtsDeviceInventoryScript = {
         [ordered]@{ activeScheme = ((& powercfg.exe /getactivescheme) -join ' ').Trim() }
     }
 
-    $sections.windowsUpdate = Section 'HKLM Policies WindowsUpdate\AU, Win32_Service wuauserv' {
+    # Deadline, pause and deferral values under the WindowsUpdate policy root are recorded only, never gated.
+    $sections.windowsUpdate = Section 'HKLM Policies WindowsUpdate, WindowsUpdate\AU, DeliveryOptimization; Win32_Service wuauserv' {
         $svc = Get-CimInstance Win32_Service -Filter "Name='wuauserv'"
         [ordered]@{
             policy = RegValues 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+            updatePolicy = RegValues 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+            deliveryOptimizationPolicy = RegValues 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'
             wuauservStartMode = if ($svc) { $svc.StartMode } else { $null }
         }
     }

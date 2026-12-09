@@ -59,12 +59,27 @@ $script:CtsPilotLiveUpdateScript = {
     $ErrorActionPreference = 'Stop'
     $service = Get-CimInstance Win32_Service -Filter "Name='wuauserv'"
     if ($null -eq $service) { throw 'Windows Update service is unavailable.' }
-    $policy = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -Name NoAutoUpdate -ErrorAction Stop
+    # A missing policy value is a finding for the caller, not a probe failure.
+    $au = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -Name NoAutoUpdate -ErrorAction SilentlyContinue
+    $do = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' -Name DODownloadMode -ErrorAction SilentlyContinue
+    $updatePolicyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+    $updatePolicy = $null
+    if (Test-Path -LiteralPath $updatePolicyKey) {
+        $updatePolicy = [ordered]@{}
+        $props = Get-ItemProperty -LiteralPath $updatePolicyKey
+        foreach ($p in ($props.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | Sort-Object Name)) { $updatePolicy[$p.Name] = $p.Value }
+    }
+    $cbs = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
+    if (-not (Test-Path -LiteralPath $cbs)) { throw 'Pending-reboot state is unreadable.' }
     [pscustomobject]@{
         Guest = $env:COMPUTERNAME
         StartMode = $service.StartMode
         State = $service.State
-        NoAutoUpdate = $policy.NoAutoUpdate
+        NoAutoUpdate = if ($au) { $au.NoAutoUpdate } else { $null }
+        DODownloadMode = if ($do) { $do.DODownloadMode } else { $null }
+        UpdatePolicy = $updatePolicy
+        UpdateRebootPending = [bool]((Test-Path -LiteralPath "$cbs\RebootPending") -or
+            (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'))
     }
 }
 
@@ -97,13 +112,16 @@ function Test-CtsPilotLiveUpdate {
         $guestName -isnot [string] -or $guestName -ine $deviceId) {
         'Guest computer name does not match the snapshot'
     }
-    $startMode = Get-CtsProp $Sample 'StartMode'
-    $state = Get-CtsProp $Sample 'State'
-    $policy = Get-CtsProp $Sample 'NoAutoUpdate'
-    if ($startMode -isnot [string] -or $startMode -cne 'Disabled' -or
-        $state -isnot [string] -or $state -cne 'Stopped' -or
-        (($policy -isnot [int] -and $policy -isnot [long]) -or $policy -ne 1)) {
-        'Windows Update must be disabled and stopped with NoAutoUpdate=1'
+    # StartMode, State and UpdatePolicy are evidence only; start type is gated by provisioning and the snapshot.
+    $noAutoUpdate = Get-CtsProp $Sample 'NoAutoUpdate'
+    $doMode = Get-CtsProp $Sample 'DODownloadMode'
+    if (($noAutoUpdate -isnot [int] -and $noAutoUpdate -isnot [long]) -or $noAutoUpdate -ne 1 -or
+        ($doMode -isnot [int] -and $doMode -isnot [long]) -or $doMode -ne 99) {
+        'Automatic updates must be off by policy (NoAutoUpdate=1, DODownloadMode=99)'
+    }
+    $rebootPending = Get-CtsProp $Sample 'UpdateRebootPending'
+    if ($rebootPending -isnot [bool] -or $rebootPending) {
+        'A Windows Update or servicing reboot is pending, or its state is unknown'
     }
 }
 

@@ -82,7 +82,15 @@ function Get-CtsGuestConfiguration {
                 image = 'ctsTraffic.exe'; folder = $dumps; dumpType = 2; dumpCount = 10
             })
         power          = [ordered]@{ schemeGuid = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'; hibernate = $false }
-        windowsUpdate  = [ordered]@{ disable = $true; policyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' }
+        # Automatic updates off by policy; wuauserv stays at its default Manual start type (the OS resets Disabled).
+        windowsUpdate  = [ordered]@{
+            policies         = @(
+                [ordered]@{ registryPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'; values = [ordered]@{ NoAutoUpdate = 1 } }
+                [ordered]@{ registryPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'; values = [ordered]@{ DODownloadMode = 99 } }
+            )
+            service          = 'wuauserv'
+            serviceStartType = 'Manual'
+        }
         # Real-time protection stays on; only lab-owned folders and the full ctsTraffic.exe path are excluded.
         defender       = [ordered]@{
             exclusionPaths     = @($tools, $dumps, $runs)
@@ -368,15 +376,34 @@ if ($Config.power) {
     }
 }
 
-if ($Config.windowsUpdate -and $Config.windowsUpdate.disable) {
-    $wuPolicy = $Config.windowsUpdate.policyPath
-    Invoke-ConfigItem -Name 'WindowsUpdate' -Get {
-        $svc = Get-Service -Name wuauserv
-        [pscustomobject]@{ startType = [string]$svc.StartType; noAutoUpdate = (Get-RegValues $wuPolicy @('NoAutoUpdate')).NoAutoUpdate }
-    } -Test { param($s) $s.startType -eq 'Disabled' -and $s.noAutoUpdate -eq 1 } -Set { param($s)
-        Set-RegValues $wuPolicy ([ordered]@{ NoAutoUpdate = 1 })
-        Stop-Service -Name wuauserv -Force -ErrorAction SilentlyContinue
-        Set-Service -Name wuauserv -StartupType Disabled
+if ($Config.windowsUpdate) {
+    if (-not $Config.windowsUpdate.policies -or -not $Config.windowsUpdate.serviceStartType) {
+        # Reject, never migrate, the retired disable/policyPath shape: it would have to guess intent.
+        Invoke-ConfigItem -Name 'WindowsUpdate' -Get {
+            throw 'Unsupported windowsUpdate configuration: the disable/policyPath format is retired; regenerate it with Get-CtsGuestConfiguration.'
+        } -Test { param($s) $false } -Set { param($s) }
+    }
+    else {
+        $wuService = [string]$Config.windowsUpdate.service
+        $wuStartType = [string]$Config.windowsUpdate.serviceStartType
+        $wuPolicies = @(foreach ($p in $Config.windowsUpdate.policies) {
+                [pscustomobject]@{ path = [string]$p.registryPath; want = ConvertTo-Hashtable $p.values }
+            })
+        # Never stops or starts the service; only the start type and policy values are converged.
+        Invoke-ConfigItem -Name 'WindowsUpdate' -Get {
+            [pscustomobject]@{
+                policies  = @(foreach ($p in $wuPolicies) { [pscustomobject]@{ registryPath = $p.path; values = Get-RegValues $p.path @($p.want.Keys) } })
+                startType = [string](Get-Service -Name $wuService).StartType
+            }
+        } -Test { param($s)
+            for ($i = 0; $i -lt $wuPolicies.Count; $i++) {
+                foreach ($k in $wuPolicies[$i].want.Keys) { if ($s.policies[$i].values.$k -ne $wuPolicies[$i].want[$k]) { return $false } }
+            }
+            $s.startType -ceq $wuStartType
+        } -Set { param($s)
+            foreach ($p in $wuPolicies) { Set-RegValues $p.path $p.want }
+            if ($s.startType -cne $wuStartType) { Set-Service -Name $wuService -StartupType $wuStartType }
+        }
     }
 }
 

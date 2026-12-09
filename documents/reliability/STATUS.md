@@ -159,11 +159,27 @@ Deferred, non-blocking follow-ups from review:
   Free-memory (100 MiB) and free-disk (10 GiB) thresholds are warnings.
 - Host VPN (`MSFT-AzVPN-Auto`) address changes are nonblocking drift.
 - A deliberate reboot or bugcheck needs separate approval.
+- Windows Update (2026-12-08): automatic updates are turned off by policy
+  (`AU\NoAutoUpdate=1`, Delivery Optimization `DODownloadMode=99`), not by a
+  disabled service; `wuauserv` must be exactly Manual (provisioning and the
+  snapshot gate). Preflight blocks on the policy values, the Manual start type
+  (snapshot gate) and a pending update or servicing reboot; the live probe,
+  rechecked immediately before launch, blocks on the policy values and a
+  pending reboot. Any future longhaul runner must call the same recheck.
+  Deadline, pause and deferral policy values are recorded only, not blocking
+  (accepted risk). Verification is two 60-minute soaks (after provisioning
+  and after checkpoint restore), a smoke test, not a qualification run
+  (accepted risk). Windows Update activity is recorded as
+  raw evidence only, never classified. Defender definition updates stay
+  allowed. Insider build expiry is tracked separately (`insider-expiry`).
 
 ## Open blockers
 
-- Windows Update service drifts from Disabled to Manual on both guests (seen
-  again 2026-12-06; cause unknown).
+- Windows Update by policy (2026-12-08) is implemented but not yet verified in
+  the lab: the settings evidence capture, checkpoint replacement and both
+  60-minute soaks are pending, each step separately approved.
+- Insider build expiry not checked (`insider-expiry`); blocks the first
+  unattended multi-day longhaul run.
 - Clock utility unvalidated in the lab (first read-only run unusable, fix
   reviewed); the 5000 ms decision-age limit is provisional until set from lab
   measurements.
@@ -193,7 +209,8 @@ Deferred, non-blocking follow-ups from review:
       pending, Defender Blocked.
    3. M2: guest reboot one at a time; everything Compliant except Defender;
       marker cleared; source VMIC; re-capture routes, IPv6 Dhcp/router
-      discovery (expect Disabled), addresses and `wuauserv` Disabled.
+      discovery (expect Disabled), addresses, `wuauserv` Manual and the
+      `NoAutoUpdate=1` and `DODownloadMode=99` policy values.
    4. M3: replace the clean checkpoints. M4: retire
       `clock-plan-20261205.json`.
    5. R3 (L0b burst benchmark) and R4 (read-only clock plan twice).

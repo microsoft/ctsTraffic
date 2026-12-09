@@ -263,10 +263,13 @@ function Test-CtsPilotPreflightCore {
             $update = Get-CtsProp $sections 'windowsUpdate'
             $updateData = Get-CtsProp $update 'data'
             $policy = Get-CtsProp (Get-CtsProp $updateData 'policy') 'NoAutoUpdate'
+            $doMode = Get-CtsProp (Get-CtsProp $updateData 'deliveryOptimizationPolicy') 'DODownloadMode'
+            # updatePolicy (deadline, pause, deferral) is recorded only and not checked here.
             if ((Get-CtsProp $update 'status') -cne 'ok' -or
-                (Get-CtsProp $updateData 'wuauservStartMode') -cne 'Disabled' -or
-                (($policy -isnot [int] -and $policy -isnot [long]) -or $policy -ne 1)) {
-                $blockers.Add("Target '$target' snapshot must show Windows Update disabled and NoAutoUpdate=1")
+                (Get-CtsProp $updateData 'wuauservStartMode') -cne 'Manual' -or
+                (($policy -isnot [int] -and $policy -isnot [long]) -or $policy -ne 1) -or
+                (($doMode -isnot [int] -and $doMode -isnot [long]) -or $doMode -ne 99)) {
+                $blockers.Add("Target '$target' snapshot must show automatic updates off by policy (NoAutoUpdate=1, DODownloadMode=99) and Windows Update Manual")
             }
             if ($hasBinaryInputs) {
                 try {

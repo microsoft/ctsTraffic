@@ -157,6 +157,15 @@ function Invoke-CtsFinitePilotRun {
             -Executable $exe -ExpectedSha256 $hash -ServerVMName $serverName -ClientVMName $clientName `
             -ServerAddress $serverAddress -ClientAddress $clientAddress -RunDirectory $directory -Endpoint $endpoint)
         if ($findings.Count -gt 0) { throw "Pilot approval changed before launch: $($findings -join '; ')" }
+        # Live update recheck immediately before launch; a probe failure propagates and fails closed.
+        $launchUpdateChecks = [ordered]@{}
+        foreach ($check in @(@{ Role = 'Server'; Session = $sessions[0] }, @{ Role = 'Client'; Session = $sessions[1] })) {
+            $updateSample = Get-CtsPilotLiveUpdate -GuestSession $check.Session -TimeoutSeconds 10
+            $updateFindings = @(Test-CtsPilotLiveUpdate -Sample $updateSample `
+                -SnapshotDevice @{ deviceId = $baselineMap[$check.Role].CrashContext.ExpectedGuest })
+            if ($updateFindings.Count -gt 0) { throw "Update state changed before launch: $($updateFindings -join '; ')" }
+            $launchUpdateChecks[$check.Role] = $updateSample
+        }
         $workers = @()
         foreach ($entry in @(
             @{ Role = 'Server'; Name = $serverName; Spec = $serverSpec },
@@ -185,7 +194,7 @@ function Invoke-CtsFinitePilotRun {
             RunToken = $runToken; EventLogPath = $eventPath
             ServerWorkerToken = $workers[0].Token; ClientWorkerToken = $workers[1].Token
             ServerCommand = $Approval.ServerCommand; ClientCommand = $Approval.ClientCommand
-            Sha256 = $hash; RebootBaselines = $reboots
+            Sha256 = $hash; RebootBaselines = $reboots; LaunchUpdateChecks = $launchUpdateChecks
         })
         $coordinatorInvoked = $true
         $coordinator = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $workers[0] -ClientWorker $workers[1] `

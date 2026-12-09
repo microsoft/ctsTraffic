@@ -36,7 +36,7 @@ BeforeAll {
                         }
                         windowsUpdate = [ordered]@{
                             status = 'ok'; source = 'test'; capturedUtc = $captureEnd
-                            data = [ordered]@{ wuauservStartMode = 'Disabled'; policy = [ordered]@{ NoAutoUpdate = 1 } }
+                            data = [ordered]@{ wuauservStartMode = 'Manual'; policy = [ordered]@{ NoAutoUpdate = 1 }; deliveryOptimizationPolicy = [ordered]@{ DODownloadMode = 99 } }
                         }
                         tools = [ordered]@{
                             status = 'ok'; source = 'test'; capturedUtc = $captureEnd
@@ -224,7 +224,7 @@ Describe 'Test-CtsPilotPreflight' {
             }
         }
         Mock -ModuleName CtsReliability Get-CtsPilotLiveUpdate {
-            [pscustomobject]@{ Guest = $GuestSession.Target.ToUpperInvariant(); StartMode = 'Disabled'; State = 'Stopped'; NoAutoUpdate = 1 }
+            [pscustomobject]@{ Guest = $GuestSession.Target.ToUpperInvariant(); StartMode = 'Manual'; State = 'Running'; NoAutoUpdate = 1; DODownloadMode = 99; UpdateRebootPending = $false }
         }
         Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureSample { New-PreflightCaptureSample $GuestSession.Target }
         Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureHostFreeBytes { 10GB }
@@ -394,13 +394,13 @@ Describe 'Test-CtsPilotPreflight' {
         Mock -ModuleName CtsReliability Test-CtsScenario { }
         Mock -ModuleName CtsReliability Get-CtsPilotLiveUpdate {
             if ($GuestSession.Target -eq 'ctsRel-A') {
-                [pscustomobject]@{ Guest = 'CTSREL-A'; StartMode = 'Manual'; State = 'Stopped'; NoAutoUpdate = 1 }
+                [pscustomobject]@{ Guest = 'CTSREL-A'; StartMode = 'Manual'; State = 'Running'; NoAutoUpdate = 1; UpdateRebootPending = $false }
             }
             else { throw 'probe failed' }
         }
         $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
         $result.Outcome | Should -Be 'Blocked'
-        $result.Blockers | Should -Contain "Target 'ctsRel-A' live update: Windows Update must be disabled and stopped with NoAutoUpdate=1"
+        $result.Blockers | Should -Contain "Target 'ctsRel-A' live update: Automatic updates must be off by policy (NoAutoUpdate=1, DODownloadMode=99)"
         $result.Blockers | Should -Contain "Target 'ctsRel-B' live update: probe failed"
         $result.LiveUpdateObservations.Count | Should -Be 1
         $result.LiveUpdateObservations[0].Valid | Should -BeFalse
@@ -444,26 +444,64 @@ Describe 'Test-CtsPilotPreflight' {
         $result.Blockers | Should -Not -Contain "Target VM 'ctsRel-B' must be running"
     }
 
+    # P2 (missing-do-policy, string-do-policy) plus the earlier cases with the Manual start type now required.
     It 'blocks noncompliant or missing update settings even when both snapshots agree' {
-        foreach ($case in @('manual', 'missing-policy', 'missing-section')) {
+        foreach ($case in @('disabled', 'missing-policy', 'missing-do-policy', 'string-do-policy', 'missing-section')) {
             $mutate = {
                 param($snapshot)
                 $sections = $snapshot.devices[1].inventory.sections
                 switch ($case) {
-                    'manual' { $sections.windowsUpdate.data.wuauservStartMode = 'Manual' }
+                    'disabled' { $sections.windowsUpdate.data.wuauservStartMode = 'Disabled' }
                     'missing-policy' { $sections.windowsUpdate.data.policy.Remove('NoAutoUpdate') }
+                    'missing-do-policy' { $sections.windowsUpdate.data.Remove('deliveryOptimizationPolicy') }
+                    'string-do-policy' { $sections.windowsUpdate.data.deliveryOptimizationPolicy.DODownloadMode = '99' }
                     'missing-section' { $sections.Remove('windowsUpdate') }
                 }
             }
             New-PreflightSnapshotDirectory -Path $script:Reference -SnapshotId 'snap-20260101T000000Z-HOST1' -Mutate $mutate
             New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20260101T000200Z-HOST1' -CaptureOffsetMinutes 2 -Mutate $mutate
             $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
-            $result.Blockers | Should -Contain "Target 'ctsRel-A' snapshot must show Windows Update disabled and NoAutoUpdate=1" -Because $case
+            $result.Blockers | Should -Contain "Target 'ctsRel-A' snapshot must show automatic updates off by policy (NoAutoUpdate=1, DODownloadMode=99) and Windows Update Manual" -Because $case
+            $result.Blockers | Should -Not -Contain "Target 'ctsRel-B' snapshot must show automatic updates off by policy (NoAutoUpdate=1, DODownloadMode=99) and Windows Update Manual" -Because $case
             @($result.Blockers | Where-Object { $_ -like 'Unexplained snapshot drift:*' }).Count | Should -Be 0 -Because $case
             $result.Blockers | Should -Contain 'Live executable checks were not attempted because input validation failed'
         }
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 0
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveUpdate -Times 0
+    }
+
+    # P1: deadline and pause policy are recorded but never classified (decision U-1).
+    It 'accepts a Manual service with both policies when the snapshots also record deadline and pause policy' {
+        $mutate = {
+            param($snapshot)
+            $guests = @($snapshot.devices | Where-Object { $_.role -eq 'guest' })
+            if ($guests.Count -ne 2) { throw "expected two guest devices, found $($guests.Count)" }
+            foreach ($device in $guests) {
+                $device.inventory.sections.windowsUpdate.data.updatePolicy = [ordered]@{
+                    ConfigureDeadlineForQualityUpdates = 2
+                    PauseQualityUpdatesStartTime       = '2026-12-01'
+                }
+            }
+        }
+        New-PreflightSnapshotDirectory -Path $script:Reference -SnapshotId 'snap-20260101T000000Z-HOST1' -Mutate $mutate
+        New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20260101T000200Z-HOST1' -CaptureOffsetMinutes 2 -Mutate $mutate
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+        @($result.Blockers | Where-Object { $_ -like '*snapshot must show*' -or $_ -like '*update*' -or $_ -like '*drift*' }) | Should -BeNullOrEmpty
+        $result.LiveUpdateObservations.Count | Should -Be 2
+        @($result.LiveUpdateObservations | Where-Object { -not $_.Valid }).Count | Should -Be 0
+    }
+
+    # P3
+    It 'blocks a guest whose live sample shows a pending update reboot, with the new finding text' {
+        Mock -ModuleName CtsReliability Get-CtsPilotLiveUpdate {
+            $pending = $GuestSession.Target -eq 'ctsRel-A'
+            [pscustomobject]@{ Guest = $GuestSession.Target.ToUpperInvariant(); StartMode = 'Manual'; State = 'Running'; NoAutoUpdate = 1; DODownloadMode = 99; UpdateRebootPending = $pending }
+        }
+        $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+        $result.Outcome | Should -Be 'Blocked'
+        @($result.Blockers | Where-Object { $_ -like '*live update:*' }) | Should -Be @("Target 'ctsRel-A' live update: A Windows Update or servicing reboot is pending, or its state is unknown")
+        @($result.Blockers | Where-Object { $_ -like '*Windows Update must be disabled*' }) | Should -BeNullOrEmpty
+        $result.WorkloadAuthorized | Should -BeFalse
     }
 
     It 'blocks a mismatched reference ID and reports configuration drift' {
@@ -655,7 +693,7 @@ Describe 'combined pilot run review' {
             }
         }
         Mock -ModuleName CtsReliability Get-CtsPilotLiveUpdate {
-            [pscustomobject]@{ Guest = $GuestSession.Target.ToUpperInvariant(); StartMode = 'Disabled'; State = 'Stopped'; NoAutoUpdate = 1 }
+            [pscustomobject]@{ Guest = $GuestSession.Target.ToUpperInvariant(); StartMode = 'Manual'; State = 'Running'; NoAutoUpdate = 1; DODownloadMode = 99; UpdateRebootPending = $false }
         }
         Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureSample { New-PreflightCaptureSample $GuestSession.Target }
         Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureHostFreeBytes { 10GB }

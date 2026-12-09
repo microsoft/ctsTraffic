@@ -43,6 +43,8 @@ Export-ModuleMember -Function @(
     'Get-CtsTrafficTcpConnectionResults'
     'Get-CtsTrafficTcpStatus'
     'Compare-CtsSnapshot'
+    'Get-CtsSettingsEvidenceFindings'
+    'Get-CtsGuestBcdDebugState'
     'ConvertTo-CtsSnapshotReport'
     'Get-CtsPoolTagSnapshot'
     'Compare-CtsPoolTagSnapshot'

@@ -146,6 +146,10 @@ independent later query confirmed Disabled, Stopped and `NoAutoUpdate=1`.
 Evidence is in `update-drift-remediation-20261129T205857Z`. The cause remains
 unknown, so recurrence still requires monitoring and preflight checks.
 
+Superseded 2026-12-08: the OS returns the service to Manual after every boot,
+so provisioning no longer disables it. Automatic updates are now turned off by
+policy and the service stays Manual ([lab configuration](lab-configuration.md)).
+
 ## Selection criteria
 
 Choose per operation, in this order:

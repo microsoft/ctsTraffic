@@ -141,7 +141,14 @@ Describe 'finite pilot runner' {
                 Reservations = @([pscustomobject]@{ Outcome = 'Reserved' }, [pscustomobject]@{ Outcome = $script:LayoutOutcome })
             }
         }
-        Mock -ModuleName CtsReliability Write-CtsPilotRunnerEvidence { }
+        $script:LaunchPlan = $null
+        Mock -ModuleName CtsReliability Write-CtsPilotRunnerEvidence {
+            if ($Path -like '*launch-plan.json') { $script:LaunchPlan = $Value | ConvertTo-Json -Depth 30 | ConvertFrom-Json }
+        }
+        # Pre-launch update recheck: compliant unless a test overrides it.
+        Mock -ModuleName CtsReliability Get-CtsPilotLiveUpdate {
+            [pscustomobject]@{ Guest = $GuestSession.Target.ToUpperInvariant(); StartMode = 'Manual'; State = 'Running'; NoAutoUpdate = 1; DODownloadMode = 99; UpdateRebootPending = $false }
+        }
         Mock -ModuleName CtsReliability Get-CtsPoolTagSnapshot {
             if ($script:PoolFailure) { throw 'pool unavailable' }
             [pscustomobject]@{ Tag = 'Test' }
@@ -271,6 +278,59 @@ Describe 'finite pilot runner' {
             $result.Errors[0] | Should -Match 'approval changed'
         }
         Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers -Times 0
+    }
+
+    # R1
+    It 'does not start when the pre-launch update recheck shows a pending reboot' {
+        Mock -ModuleName CtsReliability Get-CtsPilotLiveUpdate {
+            [pscustomobject]@{ Guest = $GuestSession.Target.ToUpperInvariant(); StartMode = 'Manual'; State = 'Running'; NoAutoUpdate = 1; DODownloadMode = 99; UpdateRebootPending = ($GuestSession.Target -eq 'ctsRel-B') }
+        }
+        InModuleScope CtsReliability -Parameters @{ Approval = $script:Approval; Credential = $script:Credential } {
+            param($Approval, $Credential)
+            $result = Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential `
+                -ReferenceSnapshotPath C:\reference -ReferenceSnapshotId reference -CurrentSnapshotPath C:\current -Apply
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.WorkloadStarted | Should -Be 'No'
+            @($result.Errors) | Should -Be @('Update state changed before launch: A Windows Update or servicing reboot is pending, or its state is unknown')
+        }
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveUpdate -Times 2 -Exactly
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers -Times 0
+        $script:LaunchPlan | Should -BeNullOrEmpty
+    }
+
+    # R2
+    It 'does not start when the pre-launch update probe fails' {
+        Mock -ModuleName CtsReliability Get-CtsPilotLiveUpdate { throw 'update probe timed out' }
+        InModuleScope CtsReliability -Parameters @{ Approval = $script:Approval; Credential = $script:Credential } {
+            param($Approval, $Credential)
+            $result = Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential `
+                -ReferenceSnapshotPath C:\reference -ReferenceSnapshotId reference -CurrentSnapshotPath C:\current -Apply
+            $result.Outcome | Should -Be 'Incomplete'
+            $result.WorkloadStarted | Should -Be 'No'
+            @($result.Errors) | Should -Be @('update probe timed out')
+        }
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers -Times 0
+        $script:LaunchPlan | Should -BeNullOrEmpty
+    }
+
+    # R3
+    It 'records both pre-launch update samples in the launch plan' {
+        InModuleScope CtsReliability -Parameters @{ Approval = $script:Approval; Credential = $script:Credential } {
+            param($Approval, $Credential)
+            $null = Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential `
+                -ReferenceSnapshotPath C:\reference -ReferenceSnapshotId reference -CurrentSnapshotPath C:\current -Apply
+        }
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers -Times 1 -Exactly
+        $checks = $script:LaunchPlan.LaunchUpdateChecks
+        @($checks.PSObject.Properties.Name) | Should -Be @('Server', 'Client')
+        $checks.Server.Guest | Should -Be 'CTSREL-A'
+        $checks.Client.Guest | Should -Be 'CTSREL-B'
+        foreach ($sample in @($checks.Server, $checks.Client)) {
+            $sample.StartMode | Should -Be 'Manual'
+            $sample.NoAutoUpdate | Should -Be 1
+            $sample.DODownloadMode | Should -Be 99
+            $sample.UpdateRebootPending | Should -BeExactly $false
+        }
     }
 
     It 'attempts conservative reboot closeout if the coordinator outcome is unknown' {

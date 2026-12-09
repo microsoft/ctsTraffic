@@ -342,6 +342,266 @@ function Compare-CtsSnapshot {
     }
 }
 
+# Returns a property value without unrolling arrays (Get-CtsProp unrolls one-element and empty arrays).
+function Get-CtsPropValue {
+    param($Object, [string]$Name)
+    if (-not (Test-CtsHasProp $Object $Name)) { return $null }
+    if ($Object -is [System.Collections.IDictionary]) { return , $Object[$Name] }
+    return , $Object.PSObject.Properties[$Name].Value
+}
+
+function Test-CtsEvidenceMap($Value) {
+    return $Value -is [System.Collections.IDictionary] -or $Value -is [System.Management.Automation.PSCustomObject]
+}
+
+function Test-CtsEvidenceInteger($Value) {
+    return $Value -is [int] -or $Value -is [long] -or $Value -is [uint32]
+}
+
+function Get-CtsSettingsEvidenceFindings {
+    <#
+    .SYNOPSIS
+    Read-only check that a snapshot's crash, page-file, WER, Defender, debugger and Windows Update settings
+    evidence is readable for each named guest VM. Returns finding strings; none means all evidence is readable.
+    .DESCRIPTION
+    Compare-CtsSnapshot compares flattened values only, so two unreadable captures compare equal. Run this on both
+    captures first and never compare or proceed when it returns findings.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)]$Snapshot,
+        [Parameter(Mandatory)][string[]]$VmName
+    )
+    foreach ($vm in $VmName) {
+        $devices = @(@(Get-CtsProp $Snapshot 'devices') | Where-Object {
+                (Get-CtsProp $_ 'role') -ceq 'guest' -and (Get-CtsProp $_ 'vmName') -ieq $vm })
+        if ($devices.Count -ne 1) { "${vm}: expected exactly one guest device, found $($devices.Count)"; continue }
+        $deviceStatus = Get-CtsProp $devices[0] 'status'
+        if ($deviceStatus -cne 'complete') { "${vm}: guest device status is '$deviceStatus', not 'complete'" }
+        $sections = Get-CtsProp (Get-CtsProp $devices[0] 'inventory') 'sections'
+        $data = @{}
+        foreach ($name in 'crashControl', 'defender', 'debuggers', 'windowsUpdate') {
+            $section = Get-CtsProp $sections $name
+            $sectionStatus = Get-CtsProp $section 'status'
+            if ($sectionStatus -cne 'ok') { "${vm}: section '$name' is not readable (status '$sectionStatus')"; continue }
+            $data[$name] = Get-CtsPropValue $section 'data'
+        }
+
+        if ($data.ContainsKey('crashControl')) {
+            $crash = $data.crashControl
+            $cc = Get-CtsPropValue $crash 'crashControl'
+            if (-not (Test-CtsEvidenceMap $cc) -or $null -eq (Get-CtsProp $cc 'CrashDumpEnabled')) {
+                "${vm}: crashControl values are not readable (CrashDumpEnabled missing)"
+            }
+            $automatic = Get-CtsPropValue $crash 'automaticManagedPagefile'
+            if ($automatic -isnot [bool]) { "${vm}: automaticManagedPagefile is not readable" }
+            $pageFiles = Get-CtsPropValue $crash 'pageFiles'
+            if ($pageFiles -isnot [System.Collections.IList]) { "${vm}: page-file settings are not readable" }
+            else {
+                if ($automatic -eq $false -and $pageFiles.Count -eq 0) { "${vm}: page file is manual but no page-file setting was read" }
+                foreach ($pf in $pageFiles) {
+                    $pfName = Get-CtsProp $pf 'name'
+                    $initial = Get-CtsPropValue $pf 'initialMB'
+                    $maximum = Get-CtsPropValue $pf 'maximumMB'
+                    if ($pfName -isnot [string] -or [string]::IsNullOrWhiteSpace($pfName) -or
+                        -not (Test-CtsEvidenceInteger $initial) -or $initial -lt 0 -or
+                        -not (Test-CtsEvidenceInteger $maximum) -or $maximum -lt 0) {
+                        "${vm}: a page-file setting record is incomplete"
+                    }
+                }
+            }
+            $wer = Get-CtsPropValue $crash 'werLocalDumps'
+            if ($wer -isnot [System.Collections.IList]) { "${vm}: WER LocalDumps entries are not readable" }
+            else {
+                $cts = @($wer | Where-Object { (Get-CtsProp $_ 'image') -ceq 'ctsTraffic.exe' })
+                if ($cts.Count -ne 1) { "${vm}: expected exactly one WER LocalDumps entry for ctsTraffic.exe, found $($cts.Count)" }
+                else {
+                    $values = Get-CtsPropValue $cts[0] 'values'
+                    $folder = Get-CtsPropValue $values 'DumpFolder'
+                    if (-not (Test-CtsEvidenceMap $values) -or $folder -isnot [string] -or [string]::IsNullOrWhiteSpace($folder) -or
+                        -not (Test-CtsEvidenceInteger (Get-CtsPropValue $values 'DumpType')) -or
+                        -not (Test-CtsEvidenceInteger (Get-CtsPropValue $values 'DumpCount'))) {
+                        "${vm}: WER LocalDumps values for ctsTraffic.exe are not readable"
+                    }
+                }
+                foreach ($entry in $wer) {
+                    if ($null -eq $entry) { "${vm}: a WER LocalDumps entry is not readable"; continue }
+                    if ((Get-CtsProp $entry 'image') -ceq 'ctsTraffic.exe') { continue }
+                    if (-not (Test-CtsEvidenceMap (Get-CtsPropValue $entry 'values'))) {
+                        "${vm}: WER LocalDumps values for '$(Get-CtsProp $entry 'image')' are not readable"
+                    }
+                }
+            }
+        }
+
+        if ($data.ContainsKey('defender')) {
+            $defender = $data.defender
+            if ((Get-CtsProp (Get-CtsProp $defender 'exclusions') 'readStatus') -cne 'ok') { "${vm}: Defender exclusions are not readable" }
+            foreach ($flag in 'realTimeProtectionEnabled', 'antivirusEnabled', 'isTamperProtected') {
+                if ((Get-CtsPropValue $defender $flag) -isnot [bool]) { "${vm}: Defender $flag is not readable" }
+            }
+            $product = Get-CtsProp $defender 'amProductVersion'
+            if ($product -isnot [string] -or [string]::IsNullOrWhiteSpace($product)) { "${vm}: Defender amProductVersion is not readable" }
+        }
+
+        if ($data.ContainsKey('debuggers')) {
+            $records = $data.debuggers
+            if ($records -isnot [System.Collections.IList]) { "${vm}: debugger records are not readable" }
+            else {
+                foreach ($tool in 'cdb.exe', 'ntsd.exe', 'appverif.exe') {
+                    $matched = @($records | Where-Object {
+                            $p = Get-CtsProp $_ 'path'
+                            $p -is [string] -and [IO.Path]::GetFileName($p) -ieq $tool })
+                    if ($matched.Count -ne 1) { "${vm}: expected exactly one debugger record for $tool, found $($matched.Count)"; continue }
+                    $present = Get-CtsPropValue $matched[0] 'present'
+                    if ($present -isnot [bool]) { "${vm}: debugger record for $tool is not readable"; continue }
+                    if ($present) {
+                        $sha = Get-CtsProp $matched[0] 'sha256'
+                        $version = Get-CtsProp $matched[0] 'fileVersion'
+                        if ($sha -isnot [string] -or [string]::IsNullOrWhiteSpace($sha) -or
+                            $version -isnot [string] -or [string]::IsNullOrWhiteSpace($version)) {
+                            "${vm}: debugger record for $tool is missing its hash or version"
+                        }
+                    }
+                    elseif ($tool -ceq 'cdb.exe') { "${vm}: cdb.exe is not present" }
+                }
+            }
+        }
+    }
+}
+
+# Guest-only, read-only BCD debugger capture. Raw bcdedit output, stderr, suppressed and unclassified values never
+# leave this script (not in results or errors). bcdedit /dbgsettings is never run.
+$script:CtsBcdDebugStateScript = {
+    $ErrorActionPreference = 'Stop'
+    $capturedNames = @('debug', 'bootdebug', 'debugtype', 'debugport', 'baudrate', 'hostip', 'port', 'busparams', 'dhcp',
+        'noumex', 'hypervisordebug', 'hypervisordebugtype', 'hypervisordebugport', 'hypervisorbaudrate',
+        'hypervisorhostip', 'hypervisorhostport', 'inherit')
+    $secretNames = @('key', 'hypervisorusekey')
+    $irrelevantNames = @('identifier', 'device', 'path', 'description', 'locale', 'osdevice', 'systemroot', 'resumeobject',
+        'recoverysequence', 'recoveryenabled', 'displaymessageoverride', 'isolatedcontext', 'allowedinmemorysettings',
+        'nx', 'bootmenupolicy', 'hypervisorlaunchtype', 'testsigning', 'flightsigning', 'bootstatuspolicy', 'bootems',
+        'ems', 'emsport', 'emsbaudrate', 'badmemoryaccess', 'badmemorylist', 'quietboot', 'bootux', 'bootlog', 'sos',
+        'vsmlaunchtype', 'loadoptions')
+    $maxObjects = 16
+    $maxDepth = 8
+    $state = @{
+        objects = [System.Collections.Generic.List[object]]::new()
+        resolved = [System.Collections.Generic.List[object]]::new()
+        unclassified = [System.Collections.Generic.List[object]]::new()
+        visited = @{}
+        unreadable = $false; cycle = $false; bound = $false
+    }
+
+    function Read-BcdObject([string]$Id) {
+        $record = [ordered]@{ id = $Id; readable = $false; exitCode = $null }
+        if ($Id -notmatch '^\{[0-9A-Za-z-]+\}$') { return @{ record = $record; elements = $null; inherit = @() } }
+        $lines = @()
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = 'SilentlyContinue'
+        try {
+            $global:LASTEXITCODE = -1
+            $lines = @(& bcdedit.exe /enum $Id 2>&1 | ForEach-Object { [string]$_ })
+            $record.exitCode = $global:LASTEXITCODE
+        }
+        catch { $record.exitCode = $null }
+        finally { $ErrorActionPreference = $previous }
+        if ($record.exitCode -ne 0) { return @{ record = $record; elements = $null; inherit = @() } }
+
+        $names = [System.Collections.Generic.List[string]]::new()
+        $values = @{}
+        $inherit = [System.Collections.Generic.List[string]]::new()
+        $identifier = $null
+        $inBody = $false
+        $current = $null
+        foreach ($line in $lines) {
+            if (-not $inBody) { if ($line -match '^-{3,}\s*$') { $inBody = $true }; continue }
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            if ($line -match '^\s+(\S+)') {
+                if ($current -ceq 'inherit') { $inherit.Add($Matches[1]) }
+                continue
+            }
+            if ($line -notmatch '^(\S+)\s*(.*)$') { continue }
+            $name = $Matches[1].ToLowerInvariant()
+            $value = $Matches[2].Trim()
+            $current = $name
+            $names.Add($name)
+            if ($name -ceq 'identifier') { $identifier = $value }
+            if ($name -ceq 'inherit') { if ($value) { $inherit.Add($value) } }
+            elseif ($capturedNames -contains $name) { $values[$name] = $value }
+            elseif ($secretNames -notcontains $name -and $irrelevantNames -notcontains $name) {
+                $state.unclassified.Add([ordered]@{ id = $Id; name = $name })
+            }
+        }
+        if (-not $inBody -or $identifier -ine $Id) { return @{ record = $record; elements = $null; inherit = @() } }
+        $record.readable = $true
+        $record.elementNames = @($names)
+        $record.inherit = @($inherit)
+        return @{ record = $record; elements = $values; inherit = @($inherit) }
+    }
+
+    function Search-BcdObject([string]$Id, [int]$Depth, [string[]]$Path) {
+        $key = $Id.ToLowerInvariant()
+        if ($Path -contains $key) { $state.cycle = $true; return }
+        if ($state.visited.ContainsKey($key)) { return }
+        if ($state.objects.Count -ge $maxObjects -or $Depth -gt $maxDepth) { $state.bound = $true; return }
+        $state.visited[$key] = $true
+        $read = Read-BcdObject $Id
+        $state.objects.Add($read.record)
+        $state.resolved.Add(@{ id = $Id; elements = $read.elements })
+        if ($null -eq $read.elements) { $state.unreadable = $true; return }
+        foreach ($child in $read.inherit) {
+            if ($state.bound) { return }
+            Search-BcdObject $child ($Depth + 1) (@($Path) + $key)
+        }
+    }
+
+    try {
+        Search-BcdObject '{current}' 1 @()
+        $status = if ($state.unreadable) { 'unreadable' } elseif ($state.cycle) { 'cycle' } elseif ($state.bound) { 'bound' }
+        elseif ($state.unclassified.Count -gt 0) { 'unclassified' } else { 'ok' }
+        $fields = [ordered]@{}
+        foreach ($name in $capturedNames) {
+            if ($name -ceq 'inherit') { continue }
+            $field = [ordered]@{ state = 'unknown'; value = $null; source = $null }
+            foreach ($entry in $state.resolved) {
+                # First object in visit order wins; an unreadable object hides everything after it.
+                if ($null -eq $entry.elements) { break }
+                if ($entry.elements.ContainsKey($name)) {
+                    $field.state = if ($entry.id -ceq '{current}') { 'explicit' } else { 'inherited' }
+                    $field.value = $entry.elements[$name]
+                    $field.source = $entry.id
+                    break
+                }
+            }
+            if ($field.state -ceq 'unknown' -and $status -ceq 'ok') { $field.state = 'notSet' }
+            $fields[$name] = $field
+        }
+        [pscustomobject]@{
+            status = $status
+            objects = @($state.objects)
+            unclassifiedElements = @($state.unclassified)
+            fields = $fields
+        }
+    }
+    catch { throw 'BCD debug state capture failed.' }
+}
+
+function Get-CtsGuestBcdDebugState {
+    <#
+    .SYNOPSIS
+    Read-only capture of the guest's kernel-debugger boot state from {current} and every object it inherits.
+    .DESCRIPTION
+    Each captured field is explicit, inherited (with source), notSet (whole tree read) or unknown.
+    status is 'ok' only when every visited object was readable with no cycle, bound hit or unclassified element.
+    The debugger key and raw bcdedit output never leave the guest.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$GuestSession)
+    Invoke-CtsGuestCommand -GuestSession $GuestSession -ScriptBlock $script:CtsBcdDebugStateScript -Operation 'BcdDebugState'
+}
+
 function ConvertTo-CtsSnapshotReport {
     <#
     .SYNOPSIS
