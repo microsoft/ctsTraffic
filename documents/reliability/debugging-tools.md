@@ -127,7 +127,20 @@ version, but a host older than the guests' version produces a warning.
 
 The bugcheck capture test (`Invoke-CtsBugcheckCaptureTest.ps1`) reads the
 guest's MEMORY.DMP with the host's signed `cdb.exe` (or `-DebuggerPath`) and is
-Blocked when none is found. Its Sysinternals NotMyFault executable is supplied
+Blocked when none is found. It runs `.bugcheck; .dumpdebug; q` with an empty
+local symbol path. The output format it accepts comes from cdb
+10.0.26100.6584 on the first lab crash; see the dump rules in
+[crash capture](crash-capture-and-triage.md). That cdb version also starts
+the Debugger Extensions Gallery on every run. In that run the gallery used
+only local repositories (`LocalInstalled` and `UserExtensions`), but its
+settings permit NuGet updates. No documented option was found to turn it off.
+The test fails when the gallery banner lists any other repository. It does
+not detect a missing banner or one printed in another format. Deferred,
+because each changes host configuration and needs user approval: dbgeng.dll
+10.0.26100.6584 appears to read `ExtensionRepository` (`Explicit`,
+`Implicit` or `Disable`) from `HKCU\Software\Microsoft\Debug Engine` (inferred
+from strings in the binary; undocumented), and cdb has a `-netsyms no` option
+whose effect on the gallery is unknown. Its Sysinternals NotMyFault executable is supplied
 by path. The executable must be Sysinternals-signed AMD64 and must match a
 `metadata.json` in its folder or the folder above (`exeName`, `exeSha256`,
 `peMachine`). Downloading NotMyFault is a separately approved step.

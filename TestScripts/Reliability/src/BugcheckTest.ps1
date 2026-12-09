@@ -448,13 +448,56 @@ function ConvertFrom-CtsBugcheckEvent {
 }
 
 function ConvertFrom-CtsBugcheckDebuggerOutput {
-    # Parses cdb output from ".bugcheck; .dumpdebug". Fails closed: anything unrecognized is reported as such.
+    # Parses cdb output from ".bugcheck; .dumpdebug" in the format of cdb 10.0.26100.6584 (first lab crash). Fails closed:
+    # output that is not recognized is reported as such, and only a dump of the full address space is Complete.
     param([AllowEmptyString()][string]$Text)
-    $result = [ordered]@{ Kind = $null; Coverage = $null; DumpType = $null; Complete = $false; Code = $null; Parameters = $null; Findings = @() }
-    $lines = @(([string]$Text) -split "`r?`n")
-    foreach ($line in $lines) {
-        if ($null -eq $result.Kind -and $line -match '^\s*Kernel (\w+) Dump File:\s*(.+?)\s*$') { $result.Kind = $Matches[1]; $result.Coverage = $Matches[2] }
-        if ($null -eq $result.DumpType -and $line -match '^\s*DumpType\s*[:=]?\s*(?:0x)?([0-9A-Fa-f]{1,8})\s*$') { $result.DumpType = [Convert]::ToInt32($Matches[1], 16) }
+    $result = [ordered]@{ Kind = $null; Coverage = $null; Analysis = $null; Complete = $false; Code = $null; Parameters = $null
+        HeaderCode = $null; HeaderParameters = $null; DumpOptions = $null; BitmapHeaderSize = $null; BitmapPages = $null; Findings = @() }
+    $warnings = [Collections.Generic.List[string]]::new()
+    $hex = { param($t) ConvertFrom-CtsBugcheckNumber -Text (([string]$t) -replace '`', '') -Hex }
+    $headerParameters = @($null, $null, $null, $null)
+    $section = $null
+    $seen = @{}
+    $fields = @{}
+    # The lab output prints each block, each field within a block and each .bugcheck line once; any repeat is not a
+    # format we have seen, so it fails as unrecognized rather than letting the first or last reading win.
+    $repeated = $false
+    $banners = 0
+    $analyses = 0
+    $codeLines = 0
+    $argumentLines = 0
+    foreach ($line in @(([string]$Text) -split "`r?`n")) {
+        if ($line -match '^\s*$') { $section = $null; continue }
+        # Exact cdb wording for these warnings is not confirmed for 10.0.26100.6584, so only the key phrases are matched.
+        if ($line -match '(?i)dump file has been truncated|partially corrupt') { $warnings.Add('Failed: cdb reports a truncated or corrupt dump') }
+        # The lab gallery banner lists only the local LocalInstalled and UserExtensions repositories; any other may fetch remote extensions.
+        if ($line -match '^\s*-+>\s*Repository\s*:\s*([^,\s]+)' -and $Matches[1] -cnotin @('LocalInstalled', 'UserExtensions')) {
+            $warnings.Add("Failed: debugger extension repository $($Matches[1]) is not local")
+        }
+        if ($line -match '^(DUMP_HEADER64|BITMAP_DUMP):\s*$') {
+            if ($seen.ContainsKey($Matches[1])) { $repeated = $true }
+            $section = $Matches[1]
+            $seen[$Matches[1]] = $true
+            $fields = @{}
+            continue
+        }
+        if ($section -cin @('DUMP_HEADER64', 'BITMAP_DUMP') -and $line -match '^\s*(\w+)(?:\s|$)') {
+            if ($fields.ContainsKey($Matches[1])) { $repeated = $true }
+            $fields[$Matches[1]] = $true
+        }
+        if ($line -match '^\s*Bugcheck code\b' -and ++$codeLines -gt 1) { $repeated = $true }
+        if ($line -match '^\s*Arguments\b' -and ++$argumentLines -gt 1) { $repeated = $true }
+        if ($line -match '^\s*(?:Kernel (\w+)|(Mini) Kernel) Dump File:\s*(.+?)\s*$') {
+            $banners++
+            if ($null -eq $result.Kind) {
+                $result.Kind = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+                $result.Coverage = $Matches[3]
+            }
+        }
+        if ($line -match '^-+\s*64 bit Kernel (\w+) Dump Analysis(?:\s+-\s+(.+?))?\s*$') {
+            $analyses++
+            if ($null -eq $result.Analysis) { $result.Analysis = [pscustomobject]@{ Kind = $Matches[1]; Coverage = $Matches[2] } }
+        }
         if ($null -eq $result.Code -and $line -match '^\s*Bugcheck code\s+([0-9A-Fa-f]{1,16})\s*$') { $result.Code = [Convert]::ToUInt64($Matches[1], 16) }
         if ($null -eq $result.Parameters -and $line -match '^\s*Arguments\s+(.+?)\s*$') {
             $parts = @(($Matches[1] -replace '`', '') -split '\s+' | Where-Object { $_ })
@@ -463,17 +506,62 @@ function ConvertFrom-CtsBugcheckDebuggerOutput {
                 if (@($values | Where-Object { $null -eq $_ }).Count -eq 0) { $result.Parameters = $values }
             }
         }
+        if ($section -ceq 'DUMP_HEADER64') {
+            if ($line -match '^\s*BugCheckCode\s+(\S+)\s*$') { $result.HeaderCode = & $hex $Matches[1] }
+            if ($line -match '^\s*BugCheckParameter([1-4])\s+(\S+)\s*$') { $headerParameters[[int]$Matches[1] - 1] = & $hex $Matches[2] }
+        }
+        elseif ($section -ceq 'BITMAP_DUMP') {
+            if ($line -match '^\s*DumpOptions\s+(\S+)\s*$') { $result.DumpOptions = & $hex $Matches[1] }
+            if ($line -match '^\s*HeaderSize\s+(\S+)\s*$') { $result.BitmapHeaderSize = & $hex $Matches[1] }
+            if ($line -match '^\s*Pages\s+(\S+)\s*$') { $result.BitmapPages = & $hex $Matches[1] }
+        }
     }
-    if ($null -eq $result.Kind -or $null -eq $result.DumpType -or $null -eq $result.Code -or $null -eq $result.Parameters) {
-        $result.Findings = @('Failed: DumpReaderOutputUnrecognized')
+    if (@($headerParameters | Where-Object { $null -eq $_ }).Count -eq 0) { $result.HeaderParameters = $headerParameters }
+    $hasBugcheck = $null -ne $result.Code -and $null -ne $result.Parameters
+    $hasHeader = $null -ne $result.HeaderCode -and $null -ne $result.HeaderParameters
+    # The header stands in for .bugcheck only when neither line was printed; a printed line that did not parse is unrecognized.
+    $badBugcheck = ($codeLines + $argumentLines) -gt 0 -and -not $hasBugcheck
+    if ($null -eq $result.Kind -or -not ($hasBugcheck -or $hasHeader) -or $repeated -or $badBugcheck) {
+        $result.Findings = @(@('Failed: DumpReaderOutputUnrecognized') + @($warnings))
         return [pscustomobject]$result
     }
-    # Provisional DUMP_TYPE values (1 full, 5 bitmap full); confirmed from the first real output.
-    $full = $result.Coverage -ceq 'Full address space is available'
-    $consistent = ($result.Kind -ceq 'Complete' -and $result.DumpType -eq 1) -or ($result.Kind -ceq 'Bitmap' -and $result.DumpType -eq 5)
-    if (-not $full -or $result.Kind -notin @('Complete', 'Bitmap')) { $result.Findings = @('Failed: not a complete dump') }
-    elseif (-not $consistent) { $result.Findings = @('Failed: dump type inconsistent') }
-    else { $result.Complete = $true }
+    $findings = [Collections.Generic.List[string]]::new()
+    foreach ($w in $warnings) { $findings.Add($w) }
+    if (-not $hasBugcheck) { $result.Code = $result.HeaderCode; $result.Parameters = $result.HeaderParameters }
+    elseif ($hasHeader) {
+        $same = $result.Code -eq $result.HeaderCode
+        for ($i = 0; $i -lt 4; $i++) { if ($result.Parameters[$i] -ne $result.HeaderParameters[$i]) { $same = $false } }
+        if (-not $same) { $findings.Add('Failed: .bugcheck and DUMP_HEADER64 disagree') }
+    }
+    $full = 'Full address space is available'
+    if ($banners -gt 1 -or $analyses -gt 1) {
+        # The lab output prints one dump banner and one analysis line; more than one cannot be read as a single dump kind.
+        $findings.Add('Failed: dump kind inconsistent')
+    }
+    elseif ($result.Kind -cnotin @('Complete', 'Bitmap') -or $result.Coverage -cne $full) {
+        # Kernel, automatic, active and summary dumps state only kernel coverage; Mini is a triage dump.
+        $findings.Add("Failed: not a complete memory dump ($($result.Kind) dump: $($result.Coverage))")
+    }
+    elseif (-not $hasHeader) { $findings.Add('Failed: DumpReaderOutputUnrecognized') }
+    elseif ($result.Kind -ceq 'Bitmap') {
+        # The first lab crash produced this exact shape; DumpOptions 0 and a page count are required until other values are seen.
+        $analysis = $result.Analysis
+        if ($null -eq $analysis -or $analysis.Kind -cne 'Bitmap' -or [string]$analysis.Coverage -ne $full -or
+            -not $seen.ContainsKey('BITMAP_DUMP') -or $null -eq $result.DumpOptions -or $null -eq $result.BitmapPages -or
+            $null -eq $result.BitmapHeaderSize) {
+            $findings.Add('Failed: DumpReaderOutputUnrecognized')
+        }
+        elseif ($result.DumpOptions -ne 0) { $findings.Add(('Failed: bitmap dump options 0x{0:X} are not a proven complete dump' -f $result.DumpOptions)) }
+        elseif ($result.BitmapPages -eq 0) { $findings.Add('Failed: bitmap page count 0x0 is not a proven complete dump') }
+    }
+    elseif ($seen.ContainsKey('BITMAP_DUMP') -or ($null -ne $result.Analysis -and
+            ($result.Analysis.Kind -cne 'Full' -or ($result.Analysis.Coverage -and [string]$result.Analysis.Coverage -ne $full)))) {
+        # A legacy Complete dump (public cdb output: "64 bit Kernel Full Dump Analysis") must not carry other kinds or bitmap detail.
+        $findings.Add('Failed: dump kind inconsistent')
+    }
+    elseif ($null -eq $result.Analysis) { $findings.Add('Failed: DumpReaderOutputUnrecognized') }
+    $result.Findings = @($findings)
+    $result.Complete = $findings.Count -eq 0
     [pscustomobject]$result
 }
 
@@ -1084,9 +1172,34 @@ function Invoke-CtsBugcheckCrash {
                     else {
                         $debugger = $run.Parsed
                         foreach ($f in $debugger.Findings) { $failed.Add($f) }
-                        # Only a Complete dump must hold all of memory; a Bitmap dump omits unused pages and may be smaller.
-                        if ($debugger.Kind -ceq 'Complete' -and $null -ne $dump -and $dump.Exists -and [long]$dump.Bytes -lt [long]$defenderBaseline.TotalMemoryBytes) {
-                            $failed.Add('Failed: MEMORY.DMP smaller than guest memory')
+                        # A legacy Complete dump must hold all of memory. A full-address-space Bitmap dump holds the pages its
+                        # bitmap marks after HeaderSize bytes of DUMP_HEADER64 and bitmap (first lab dump: 0x1FFA7B pages, 68
+                        # pages under guest memory; HeaderSize 0x44000 is 272 KiB, and the file had another 437 KiB after the
+                        # page data), so its file size is checked against HeaderSize plus its own page count instead.
+                        if ($null -ne $dump -and $dump.Exists) {
+                            $pages = Get-CtsProp $debugger 'BitmapPages'
+                            $headerSize = Get-CtsProp $debugger 'BitmapHeaderSize'
+                            if ($debugger.Kind -ceq 'Complete' -and [long]$dump.Bytes -lt [long]$defenderBaseline.TotalMemoryBytes) {
+                                $failed.Add('Failed: MEMORY.DMP smaller than guest memory')
+                            }
+                            elseif ($debugger.Kind -ceq 'Bitmap' -and $null -ne $pages -and $null -eq $headerSize) {
+                                $failed.Add('Failed: bitmap header size unknown, dump size not proven')
+                            }
+                            elseif ($debugger.Kind -ceq 'Bitmap' -and $null -ne $pages -and
+                                [decimal]$dump.Bytes -lt [decimal]$headerSize + [decimal]$pages * 4096) {
+                                $failed.Add('Failed: MEMORY.DMP smaller than its bitmap page count')
+                            }
+                        }
+                        # The bitmap must also mark nearly all of guest memory. The first lab dump was 68 pages (0.003%) short
+                        # of guest memory and 1,413 pages (0.067%) short of 8 GiB, which firmware and reserved ranges explain;
+                        # a 1% allowance leaves wide room for those while failing a dump that leaves out a real share of memory.
+                        $pages = Get-CtsProp $debugger 'BitmapPages'
+                        $memory = Get-CtsProp $defenderBaseline 'TotalMemoryBytes'
+                        if ($debugger.Kind -ceq 'Bitmap' -and $null -ne $pages) {
+                            if ($null -eq $memory -or [decimal]$memory -le 0) { $failed.Add('Failed: guest memory size unknown, bitmap coverage not proven') }
+                            elseif ([decimal]$pages * 4096 * 100 -lt [decimal]$memory * 99) {
+                                $failed.Add(('Failed: bitmap page count 0x{0:X} covers less than 99% of guest memory' -f [uint64]$pages))
+                            }
                         }
                     }
                 }

@@ -46,11 +46,65 @@ Detection and collection:
   plans block unless the VM's clean checkpoint is recorded in the ownership
   journal and still exists with the recorded Id. Recovery and dump transfer run under an overall
   deadline; a timeout keeps partial evidence and reports the outcome as
-  unknown. The test passes only when the dump is complete (a Complete dump
-  must be at least as large as guest memory; a Bitmap dump may be smaller), the guest,
+  unknown. The test passes only when the dump is complete, the guest,
   preserved and host copies match by hash, the host `cdb` reading of the dump
   agrees with at least one bugcheck event (41 or 1001), and Defender reports no
   new or changed detection. An unresolved attempt blocks the next one until it is reviewed.
+- The dump is complete only when `cdb` reports the full address space. The
+  format was taken from the first lab crash (2026-12-08, `ctsRel-A`, cdb
+  10.0.26100.6584), whose dump the earlier parser wrongly rejected; the
+  parser was rewritten from that output. The rerun passed on 2026-12-09 (UTC)
+  on `ctsRel-A`: bugcheck 0xD1 with identical parameters in cdb `.bugcheck`,
+  `DUMP_HEADER64`, event 41 and event 1001; an 8,584,875,560-byte
+  full-address-space Bitmap MEMORY.DMP (`HeaderSize` 0x44000, 0x1FFA7B
+  pages, 99.997% of guest memory); guest and host copies share one SHA-256;
+  no Defender detection. Evidence is in
+  `C:\ctsReliability\lab\bugcheck-20261209T070656Z-ctsRel-A`. A Bitmap dump needs the banner
+  `Kernel Bitmap Dump File: Full address space is available`, the matching
+  `64 bit Kernel Bitmap Dump Analysis - full address space is available`
+  line, a `DUMP_HEADER64` block with the bugcheck code and four parameters,
+  and a `BITMAP_DUMP` block with `DumpOptions 0`, a `HeaderSize` and a nonzero
+  page count. Other
+  `DumpOptions` values fail until a real dump shows what they mean. A legacy
+  `Kernel Complete Dump File: Full address space is available` dump (known
+  only from public `cdb` output) needs the `64 bit Kernel Full Dump Analysis`
+  line, the `DUMP_HEADER64` block and no bitmap detail. Kernel, automatic,
+  active, summary and Mini (triage) dumps fail as not complete. Output without
+  a dump banner, or without a bugcheck code and four parameters from either
+  `.bugcheck` or `DUMP_HEADER64`, fails as unrecognized; the parser does not
+  check every line, and ignores lines after a block ends, lines inside a block
+  that are not `Name value`, and fields it does not read (including another
+  block's field names). The lab output prints one dump
+  banner, one analysis line, one `Bugcheck code` and one `Arguments` line, one
+  `DUMP_HEADER64` and one `BITMAP_DUMP` block, and each block field once: a
+  second banner or analysis line fails as `dump kind inconsistent`, and a
+  repeated `.bugcheck` line, block or field within a block fails as
+  unrecognized output.
+  When both the `.bugcheck` line and `DUMP_HEADER64` are printed, they must
+  agree. The header stands in for `.bugcheck` only when neither the
+  `Bugcheck code` nor the `Arguments` line is printed; if either is printed but
+  the code and all four parameters do not parse, the output is unrecognized.
+- `cdb` warnings: output containing `dump file has been truncated` or
+  `partially corrupt` (any case) fails. These phrases come from known `cdb`
+  warnings (`WARNING: Dump file has been truncated.  Data may be missing.` and
+  `THIS DUMP FILE IS PARTIALLY CORRUPT.`); their exact wording in cdb
+  10.0.26100.6584 is not confirmed, so only the key phrases are matched. The
+  output also fails when the Debugger Extensions Gallery banner lists a
+  repository other than the local `LocalInstalled` and `UserExtensions`.
+- Size: a Complete dump must be at least as large as guest memory. A Bitmap
+  dump holds only the pages its bitmap marks, stored after `HeaderSize` bytes
+  of `DUMP_HEADER64` and bitmap (`HeaderSize` is the file offset of the first
+  page), so it must be at least `HeaderSize` plus its page count times 4 KiB
+  instead. The first lab dump (8,584,873,160 bytes) had 68 pages (272 KiB)
+  fewer than guest memory (8,584,425,472 bytes); its `HeaderSize` 0x44000
+  (272 KiB) and another 437 KiB after the page data made the file larger than
+  memory.
+- Coverage: a Bitmap dump's pages times 4 KiB must also be at least 99% of
+  guest memory, and fails when guest memory is unknown. The first lab dump's
+  0x1FFA7B pages were 68 pages (0.003%) short of guest memory and 1,413 pages
+  (0.067%) short of 8 GiB, which firmware and reserved ranges
+  explain; the 1% allowance leaves wide room for those ranges on other VMs
+  while failing a dump that leaves out a real share of memory.
 
 ### Kernel debugger over KDNET (optional)
 

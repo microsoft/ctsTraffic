@@ -1,0 +1,121 @@
+
+************* Preparing the environment for Debugger Extensions Gallery repositories **************
+   ExtensionRepository : Implicit
+   UseExperimentalFeatureForNugetShare : true
+   AllowNugetExeUpdate : true
+   NonInteractiveNuget : true
+   AllowNugetMSCredentialProviderInstall : true
+   AllowParallelInitializationOfLocalRepositories : true
+
+   EnableRedirectToV8JsProvider : false
+
+   -- Configuring repositories
+      ----> Repository : LocalInstalled, Enabled: true
+      ----> Repository : UserExtensions, Enabled: true
+
+>>>>>>>>>>>>> Preparing the environment for Debugger Extensions Gallery repositories completed, duration 0.046 seconds
+
+************* Waiting for Debugger Extensions Gallery to Initialize **************
+
+>>>>>>>>>>>>> Waiting for Debugger Extensions Gallery to Initialize completed, duration 0.172 seconds
+   ----> Repository : UserExtensions, Enabled: true, Packages count: 0
+   ----> Repository : LocalInstalled, Enabled: true, Packages count: 29
+
+Microsoft (R) Windows Debugger Version 10.0.26100.6584 AMD64
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+
+Loading Dump File [C:\ctsReliability\lab\bugcheck-20261208T073238Z-ctsRel-A\pilot-9b3a6cf552154531895da9fbac9bd817\MEMORY.DMP]
+Kernel Bitmap Dump File: Full address space is available
+
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+OK                                             C:\ctsReliability\lab\bugcheck-20261208T073238Z-ctsRel-A\empty-symbols
+Symbol search path is: C:\ctsReliability\lab\bugcheck-20261208T073238Z-ctsRel-A\empty-symbols
+Executable search path is: 
+Unable to load image \SystemRoot\system32\ntoskrnl.exe, Win32 error 0n2
+Windows 10 Kernel Version 26100 MP (4 procs) Free x64
+Product: WinNt, suite: TerminalServer SingleUserTS
+Edition build lab: 26100.1.amd64fre.ge_release.240331-1435
+Kernel base = 0xfffff802`cb800000 PsLoadedModuleList = 0xfffff802`cc6f5410
+Debug session time: Mon Dec  7 23:32:39.218 2026 (UTC - 8:00)
+System Uptime: 0 days 0:09:43.802
+Unable to load image \SystemRoot\system32\ntoskrnl.exe, Win32 error 0n2
+Loading Kernel Symbols
+...............................................................
+................................................................
+......................................
+Loading User Symbols
+.........
+Loading unloaded module list
+.........Unable to load image C:\Windows\SYSTEM32\ntdll.dll, Win32 error 0n2
+
+
+************* Symbol Loading Error Summary **************
+Module name            Error
+ntkrnlmp               The system cannot find the file specified
+ntdll                  The system cannot find the file specified
+
+You can troubleshoot most symbol related issues by turning on symbol loading diagnostics (!sym noisy) and repeating the command that caused symbols to be loaded.
+You should also verify that your symbol search path (.sympath) is correct.
+
++------------------------------------------------------------------------+
+| This target supports Hardware-enforced Stack Protection. A HW based    |
+| "Shadow Stack" may be available to assist in debugging and analysis.   |
+| See aka.ms/userhsp for more info.                                      |
+|                                                                        |
+| dps @ssp                                                               |
+|                                                                        |
++------------------------------------------------------------------------+
+
+For analysis of this file, run !analyze -v
+3: kd> cdb: Reading initial command '.bugcheck; .dumpdebug; q'
+Bugcheck code 000000D1
+Arguments ffffe08e`efbd95a0 00000000`00000002 00000000`00000000 fffff802`62401e35
+----- 64 bit Kernel Bitmap Dump Analysis - full address space is available
+
+DUMP_HEADER64:
+MajorVersion        0000000f
+MinorVersion        000065f4
+KdSecondaryVersion  00000002
+DirectoryTableBase  00000001`68a82000
+PfnDataBase         ffffcd80`00000000
+PsLoadedModuleList  fffff802`cc6f5410
+PsActiveProcessHead fffff802`cc705dc0
+MachineImageType    00008664
+NumberProcessors    00000004
+BugCheckCode        000000d1
+BugCheckParameter1  ffffe08e`efbd95a0
+BugCheckParameter2  00000000`00000002
+BugCheckParameter3  00000000`00000000
+BugCheckParameter4  fffff802`62401e35
+KdDebuggerDataBlock fffff802`cc601040
+SecondaryDataState  00000000
+ProductType         00000001
+SuiteMask           00000110
+Attributes          00020000
+
+BITMAP_DUMP:
+DumpOptions         00000000
+HeaderSize          44000
+BitmapSize          208000
+Pages               1ffa7b
+
+KiProcessorBlock at fffff802`cc7c8c80
+  4 KiProcessorBlock entries:
+  fffff802`5c975180 ffff9181`e125d180 ffff9181`e1350180 ffff9181`e139d180
+quit:
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\atlmfc.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\ObjectiveC.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\concurrency.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\cpp_rest.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Kernel.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\stl.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Data.Json.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Geolocation.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Sensors.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Media.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\windows.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\winrt.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Usb4Kd.natvis'

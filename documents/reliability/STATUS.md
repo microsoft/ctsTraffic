@@ -37,6 +37,14 @@ do not exist yet, so no acceptance (pass/fail) run is possible.
   endpoints, finished at 588 s of a 600 s cap; 27 artifacts hash-verified.
   Evidence: `C:\ctsReliability\runs\pilot-c4fb0ba9188e4e6989879636f3c34523`.
   Details: [readiness log](history/readiness-log-2026-11.md#second-finite-pilot-approval--2026-11-30).
+- Bugcheck capture test passed on the rerun (2026-12-09 UTC, `ctsRel-A`):
+  bugcheck 0xD1 with identical parameters in cdb `.bugcheck`, `DUMP_HEADER64`,
+  event 41 and event 1001; an 8,584,875,560-byte full-address-space Bitmap
+  MEMORY.DMP (`HeaderSize` 0x44000, 0x1FFA7B pages, 99.997% of guest memory);
+  guest and host copies share one SHA-256; no Defender detection. Evidence:
+  `C:\ctsReliability\lab\bugcheck-20261209T070656Z-ctsRel-A`. The first real
+  crash (2026-12-08) produced a complete dump that the old parser rejected;
+  the parser was rewritten from that output before the rerun.
 
 ## Recent work (2026-12-05, pushed as c07fa98 and 707f581)
 
@@ -165,7 +173,6 @@ Deferred, non-blocking follow-ups from review:
 - Work-rate tolerance and leak thresholds not set (need 3 pilot leak series).
 - Remote-control channel selection (PowerShell Direct vs WinRM) incomplete.
 - Tamper Protection keeps Defender `Blocked` in both guests (reported finding).
-- Real bugcheck and complete-dump recovery never exercised.
 
 ## Next steps
 

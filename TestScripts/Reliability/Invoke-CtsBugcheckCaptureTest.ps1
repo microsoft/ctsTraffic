@@ -6,7 +6,9 @@ Deliberate bugcheck and MEMORY.DMP capture test on one lab guest, using Sysinter
 Without -Apply this is read-only for both stages and returns Ready or Blocked with findings.
 -Stage Prepare -Apply stages the exe in a guest run folder and verifies the EULA by observation.
 -Stage Crash -Apply bugchecks the guest once, supervises reboot recovery with an overall deadline, reads the
-dump with cdb and checks bugcheck events and Defender state. Evidence goes to
+dump with cdb and checks bugcheck events and Defender state. It passes only for a dump that cdb reports as covering
+the full address space (a Bitmap or legacy Complete dump). Kernel, active and triage dumps, and cdb output that is not
+recognized, fail. Evidence goes to
 <labRoot>\lab\bugcheck-<yyyyMMddTHHmmssZ>-<vm>. Both -Apply stages are crash-capable: each needs separate
 user approval and is never retried automatically. Both plans block unless the VM's ctsReliability-clean
 checkpoint is recorded in the ownership journal and the live checkpoint still has the recorded Id.

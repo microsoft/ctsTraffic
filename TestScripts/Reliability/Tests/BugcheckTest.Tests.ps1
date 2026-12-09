@@ -28,32 +28,43 @@ BeforeAll {
     function New-Event1001([string]$Text = $script:Text1001, [string]$Time = $script:EventUtc) {
         New-BugcheckEventXml -Id 1001 -Time $Time -Data @{ param1 = $Text; param2 = 'C:\Windows\MEMORY.DMP'; param3 = 'id' }
     }
-    function New-DebuggerResult([uint64]$Code = 0xD1, [uint64[]]$Parameters = $script:PValues, [string]$Kind = 'Complete') {
-        [pscustomobject]@{ Kind = $Kind; Code = $Code; Parameters = $Parameters; Findings = @() }
+    # BitmapHeaderSize defaults to the real dump's 0x44000; pass $null for a result whose header size is unknown.
+    function New-DebuggerResult([uint64]$Code = 0xD1, [uint64[]]$Parameters = $script:PValues, [string]$Kind = 'Complete', $BitmapPages = $null, $BitmapHeaderSize = [uint64]0x44000) {
+        [pscustomobject]@{ Kind = $Kind; Code = $Code; Parameters = $Parameters; BitmapHeaderSize = $BitmapHeaderSize; BitmapPages = $BitmapPages; Findings = @() }
     }
 
-    # PROVISIONAL cdb fixture: shaped from the documented ".bugcheck; .dumpdebug" output. The banner and
-    # DumpType lines must be replaced with the real text captured by the first lab run.
-    function New-CdbOutput {
-        param([string]$Banner = 'Kernel Complete Dump File: Full address space is available', [string]$DumpType = '00000001',
-            [switch]$NoBugcheck, [switch]$NoDumpType)
-        $lines = @(
-            'Microsoft (R) Windows Debugger Version 10.0.26100.1 AMD64'
-            'Loading Dump File [C:\lab\MEMORY.DMP]'
-            $Banner
-            ''
-            '0: kd> .bugcheck; .dumpdebug; q'
-        )
-        if (-not $NoBugcheck) {
-            $lines += 'Bugcheck code 000000D1'
-            $lines += 'Arguments ffffd38b`5a3c1000 00000000`00000002 00000000`00000000 fffff800`1234abcd'
+    # Real cdb 10.0.26100.6584 output of ".bugcheck; .dumpdebug; q" and the guest's reboot-events-Server.json, captured
+    # byte-for-byte from the 2026-12-08 lab run on ctsRel-A (bugcheck 0xD1, full-address-space Bitmap MEMORY.DMP of
+    # 8,584,873,160 bytes, guest memory 8,584,425,472 bytes). Other dump shapes are derived from it with Edit-Cdb.
+    $fixtures = Join-Path $PSScriptRoot 'Fixtures'
+    # Normalized to LF so the Edit-Cdb search strings match however Git checked the fixture out; RealCdbCrlf keeps
+    # CRLF parser coverage independent of the checkout.
+    $script:RealCdb = [IO.File]::ReadAllText((Join-Path $fixtures 'cdb-output-20261208-ctsRel-A.txt')).Replace("`r`n", "`n")
+    $script:RealCdbCrlf = $script:RealCdb.Replace("`n", "`r`n")
+    $script:RealEvents = @(([IO.File]::ReadAllText((Join-Path $fixtures 'reboot-events-Server-20261208-ctsRel-A.json')) | ConvertFrom-Json).Events)
+    $script:RealPValues = [uint64[]]@([uint64]::Parse('ffffe08eefbd95a0', 'AllowHexSpecifier'), 2, 0, [uint64]::Parse('fffff80262401e35', 'AllowHexSpecifier'))
+    $script:RealTriggerUtc = '2026-12-08T07:32:39.0517175Z'
+    $script:RealPages = [uint64]0x1FFA7B
+    $script:RealDumpBytes = 8584873160
+    $script:RealMemoryBytes = 8584425472
+
+    # Derives a variant of the real cdb output. Replace is old/new pairs; Remove names DUMP_HEADER64 or BITMAP_DUMP blocks.
+    # Each edit must change the text, so a variant cannot silently stay the real output.
+    function Edit-Cdb {
+        param([string[]]$Replace = @(), [string[]]$Remove = @(), [switch]$NoBugcheck)
+        $text = $script:RealCdb
+        for ($i = 0; $i -lt $Replace.Count; $i += 2) {
+            if (-not $text.Contains($Replace[$i])) { throw "Edit-Cdb: '$($Replace[$i])' not in the real output" }
+            $text = $text.Replace($Replace[$i], $Replace[$i + 1])
         }
-        $lines += '----- 64 bit Kernel Full Dump Analysis'
-        $lines += 'DUMP_HEADER64:'
-        $lines += 'MajorVersion        0000000f'
-        if (-not $NoDumpType) { $lines += "DumpType            $DumpType" }
-        $lines += 'quit:'
-        $lines -join "`r`n"
+        $edits = @($Remove | Where-Object { $_ } | ForEach-Object { "(?ms)^$_`:\r?\n.*?\r?\n\r?\n" })
+        if ($NoBugcheck) { $edits += '(?m)^(?:Bugcheck code|Arguments) .*\n' }
+        foreach ($pattern in $edits) {
+            $edited = [regex]::Replace($text, $pattern, '')
+            if ($edited -ceq $text) { throw "Edit-Cdb: '$pattern' removed nothing" }
+            $text = $edited
+        }
+        $text
     }
 
     # Defender state as returned by the guest state script (round-tripped like remoting output).
@@ -154,32 +165,183 @@ Describe 'Bugcheck event parsing' {
     }
 }
 
-Describe 'Debugger output parser (PROVISIONAL cdb fixture)' {
-    It 'passes <Name>' -ForEach @(
-        @{ Name = 'a Complete full dump with DumpType 1'; Banner = 'Kernel Complete Dump File: Full address space is available'; DumpType = '00000001' }
-        @{ Name = 'a Bitmap full dump with DumpType 5'; Banner = 'Kernel Bitmap Dump File: Full address space is available'; DumpType = '0x5' }
+Describe 'Debugger output parser (real cdb 10.0.26100.6584 output, 2026-12-08 lab run)' {
+    It 'reads the real full-address-space Bitmap dump (<Endings> line endings) as complete with bugcheck 0xD1 and its four parameters' -ForEach @(
+        @{ Endings = 'LF' }
+        @{ Endings = 'CRLF' }
     ) {
-        InModuleScope CtsReliability -Parameters @{ T = (New-CdbOutput -Banner $Banner -DumpType $DumpType); Expected = $script:PValues } {
-            param($T, $Expected)
+        $text = if ($Endings -eq 'CRLF') { $script:RealCdbCrlf } else { $script:RealCdb }
+        $text.Contains("`r`n") | Should -Be ($Endings -eq 'CRLF')
+        InModuleScope CtsReliability -Parameters @{ T = $text; Expected = $script:RealPValues; Pages = $script:RealPages } {
+            param($T, $Expected, $Pages)
             $r = ConvertFrom-CtsBugcheckDebuggerOutput -Text $T
-            $r.Complete | Should -BeTrue
             @($r.Findings) | Should -BeNullOrEmpty
+            $r.Complete | Should -BeTrue
+            $r.Kind | Should -BeExactly 'Bitmap'
+            $r.Coverage | Should -BeExactly 'Full address space is available'
+            $r.Code | Should -Be ([uint64]0xD1)
+            @($r.Parameters) | Should -Be $Expected
+            $r.HeaderCode | Should -Be ([uint64]0xD1)
+            @($r.HeaderParameters) | Should -Be $Expected
+            $r.DumpOptions | Should -Be 0
+            $r.BitmapHeaderSize | Should -Be ([uint64]0x44000)
+            $r.BitmapPages | Should -Be $Pages
+        }
+    }
+
+    It 'passes <Name>' -ForEach @(
+        @{ Name = 'a legacy Complete dump (Complete banner, Full analysis line, DUMP_HEADER64, no BITMAP_DUMP)'; Kind = 'Complete'
+            Replace = @('Kernel Bitmap Dump File:', 'Kernel Complete Dump File:', '----- 64 bit Kernel Bitmap Dump Analysis - full address space is available', '----- 64 bit Kernel Full Dump Analysis')
+            Remove = @('BITMAP_DUMP')
+        }
+        @{ Name = 'a legacy Complete dump whose Full analysis line also states full address space'; Kind = 'Complete'
+            Replace = @('Kernel Bitmap Dump File:', 'Kernel Complete Dump File:', '64 bit Kernel Bitmap Dump Analysis', '64 bit Kernel Full Dump Analysis')
+            Remove = @('BITMAP_DUMP')
+        }
+        @{ Name = 'the real Bitmap dump without .bugcheck output, from DUMP_HEADER64 alone'; Kind = 'Bitmap'; NoBugcheck = $true }
+    ) {
+        $text = Edit-Cdb -Replace $Replace -Remove $Remove -NoBugcheck:([bool]$NoBugcheck)
+        InModuleScope CtsReliability -Parameters @{ T = $text; Expected = $script:RealPValues; K = $Kind } {
+            param($T, $Expected, $K)
+            $r = ConvertFrom-CtsBugcheckDebuggerOutput -Text $T
+            @($r.Findings) | Should -BeNullOrEmpty
+            $r.Complete | Should -BeTrue
+            $r.Kind | Should -BeExactly $K
             $r.Code | Should -Be ([uint64]0xD1)
             @($r.Parameters) | Should -Be $Expected
         }
     }
 
     It 'reports <Finding> for <Name>' -ForEach @(
-        @{ Name = 'a summary banner'; Banner = 'Kernel Summary Dump File: Only kernel address space is available'; DumpType = '00000001'; Finding = 'Failed: not a complete dump' }
-        @{ Name = 'a full banner with a summary DumpType'; Banner = 'Kernel Complete Dump File: Full address space is available'; DumpType = '00000002'; Finding = 'Failed: dump type inconsistent' }
-        @{ Name = 'a missing .bugcheck output'; NoBugcheck = $true; Finding = 'Failed: DumpReaderOutputUnrecognized' }
-        @{ Name = 'a missing .dumpdebug output'; NoDumpType = $true; Finding = 'Failed: DumpReaderOutputUnrecognized' }
+        @{ Name = 'a kernel-only Bitmap dump'; Finding = 'Failed: not a complete memory dump (Bitmap dump: Kernel address space is available)'
+            Replace = @('Dump File: Full address space', 'Dump File: Kernel address space', 'Analysis - full address space', 'Analysis - kernel address space')
+        }
+        @{ Name = 'a Summary dump'; Finding = 'Failed: not a complete memory dump (Summary dump: Only kernel address space is available)'
+            Replace = @('Kernel Bitmap Dump File: Full address space is available', 'Kernel Summary Dump File: Only kernel address space is available', '----- 64 bit Kernel Bitmap Dump Analysis - full address space is available', '----- 64 bit Kernel Summary Dump Analysis')
+        }
+        @{ Name = 'a Mini (triage) dump'; Finding = 'Failed: not a complete memory dump (Mini dump: Only registers and stack trace are available)'
+            Replace = @('Kernel Bitmap Dump File: Full address space is available', 'Mini Kernel Dump File: Only registers and stack trace are available', '----- 64 bit Kernel Bitmap Dump Analysis - full address space is available', '----- 64 bit Kernel Mini Dump Analysis')
+            Remove = @('BITMAP_DUMP')
+        }
+        @{ Name = 'a DUMP_HEADER64 code that differs from .bugcheck'; Finding = 'Failed: .bugcheck and DUMP_HEADER64 disagree'
+            Replace = @('BugCheckCode        000000d1', 'BugCheckCode        00000050')
+        }
+        @{ Name = 'a DUMP_HEADER64 parameter that differs from .bugcheck'; Finding = 'Failed: .bugcheck and DUMP_HEADER64 disagree'
+            Replace = @('BugCheckParameter2  00000000`00000002', 'BugCheckParameter2  00000000`00000003')
+        }
+        @{ Name = 'Bitmap DumpOptions 1'; Finding = 'Failed: bitmap dump options 0x1 are not a proven complete dump'
+            Replace = @('DumpOptions         00000000', 'DumpOptions         00000001')
+        }
+        @{ Name = 'Bitmap DumpOptions 0x80000000'; Finding = 'Failed: bitmap dump options 0x80000000 are not a proven complete dump'
+            Replace = @('DumpOptions         00000000', 'DumpOptions         80000000')
+        }
+        @{ Name = 'Bitmap Pages 0'; Finding = 'Failed: bitmap page count 0x0 is not a proven complete dump'
+            Replace = @('Pages               1ffa7b', 'Pages               0')
+        }
+        @{ Name = 'Bitmap Pages 00000000'; Finding = 'Failed: bitmap page count 0x0 is not a proven complete dump'
+            Replace = @('Pages               1ffa7b', 'Pages               00000000')
+        }
+        @{ Name = 'a legacy Complete banner with a Summary analysis line'; Finding = 'Failed: dump kind inconsistent'
+            Replace = @('Kernel Bitmap Dump File:', 'Kernel Complete Dump File:', '----- 64 bit Kernel Bitmap Dump Analysis - full address space is available', '----- 64 bit Kernel Summary Dump Analysis')
+            Remove = @('BITMAP_DUMP')
+        }
+        @{ Name = 'a legacy Complete banner with a Mini analysis line'; Finding = 'Failed: dump kind inconsistent'
+            Replace = @('Kernel Bitmap Dump File:', 'Kernel Complete Dump File:', '----- 64 bit Kernel Bitmap Dump Analysis - full address space is available', '----- 64 bit Kernel Mini Dump Analysis')
+            Remove = @('BITMAP_DUMP')
+        }
+        @{ Name = 'a legacy Complete banner with a Full analysis line stating kernel address space'; Finding = 'Failed: dump kind inconsistent'
+            Replace = @('Kernel Bitmap Dump File:', 'Kernel Complete Dump File:', '64 bit Kernel Bitmap Dump Analysis - full address space', '64 bit Kernel Full Dump Analysis - kernel address space')
+            Remove = @('BITMAP_DUMP')
+        }
+        @{ Name = 'a legacy Complete banner with no analysis line'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @('Kernel Bitmap Dump File:', 'Kernel Complete Dump File:', '----- 64 bit Kernel Bitmap Dump Analysis - full address space is available', '')
+            Remove = @('BITMAP_DUMP')
+        }
+        @{ Name = 'a BITMAP_DUMP DumpOptions repeated (1, then 0)'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @("DumpOptions         00000000`n", "DumpOptions         00000001`nDumpOptions         00000000`n")
+        }
+        @{ Name = 'a BITMAP_DUMP Pages repeated (1, then the real count)'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @("Pages               1ffa7b`n", "Pages               1`nPages               1ffa7b`n")
+        }
+        @{ Name = 'a DUMP_HEADER64 BugCheckCode repeated with the same value'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @("BugCheckCode        000000d1`n", "BugCheckCode        000000d1`nBugCheckCode        000000d1`n")
+        }
+        @{ Name = 'a second dump banner that agrees with the first'; Finding = 'Failed: dump kind inconsistent'
+            Replace = @("Kernel Bitmap Dump File: Full address space is available`n", "Kernel Bitmap Dump File: Full address space is available`nKernel Bitmap Dump File: Full address space is available`n")
+        }
+        @{ Name = 'a second dump banner stating a Summary dump'; Finding = 'Failed: dump kind inconsistent'
+            Replace = @("Kernel Bitmap Dump File: Full address space is available`n", "Kernel Bitmap Dump File: Full address space is available`nKernel Summary Dump File: Only kernel address space is available`n")
+        }
+        @{ Name = 'a second analysis line stating a Summary dump'; Finding = 'Failed: dump kind inconsistent'
+            Replace = @("----- 64 bit Kernel Bitmap Dump Analysis - full address space is available`n", "----- 64 bit Kernel Bitmap Dump Analysis - full address space is available`n----- 64 bit Kernel Summary Dump Analysis`n")
+        }
+        @{ Name = 'a second BITMAP_DUMP block after the first (DumpOptions 1, Pages 1)'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @("Pages               1ffa7b`n", "Pages               1ffa7b`n`nBITMAP_DUMP:`nDumpOptions         00000001`nPages               1`n")
+        }
+        @{ Name = 'an identical BITMAP_DUMP block before the first'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @("BITMAP_DUMP:`n", "BITMAP_DUMP:`nDumpOptions         00000000`nPages               1ffa7b`n`nBITMAP_DUMP:`n")
+        }
+        @{ Name = 'a second DUMP_HEADER64 block (BugCheckCode 0x50)'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @("Pages               1ffa7b`n", "Pages               1ffa7b`n`nDUMP_HEADER64:`nBugCheckCode        00000050`n")
+        }
+        @{ Name = 'a value-less Pages line followed by a valid one'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @("Pages               1ffa7b`n", "Pages`nPages               1ffa7b`n")
+        }
+        @{ Name = 'a repeated Bugcheck code line with the same value'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @("Bugcheck code 000000D1`n", "Bugcheck code 000000D1`nBugcheck code 000000D1`n")
+        }
+        @{ Name = 'a second Bugcheck code line with a different value'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @("Bugcheck code 000000D1`n", "Bugcheck code 000000D1`nBugcheck code 00000050`n")
+        }
+        @{ Name = 'a repeated Arguments line with the same values'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @('Arguments ffffe08e`efbd95a0 00000000`00000002 00000000`00000000 fffff802`62401e35', ('Arguments ffffe08e`efbd95a0 00000000`00000002 00000000`00000000 fffff802`62401e35' + "`n" + 'Arguments ffffe08e`efbd95a0 00000000`00000002 00000000`00000000 fffff802`62401e35'))
+        }
+        @{ Name = 'a malformed Arguments line followed by a valid one'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @('Arguments ffffe08e', ('Arguments 1 2' + "`n" + 'Arguments ffffe08e'))
+        }
+        @{ Name = 'a Bitmap dump without DUMP_HEADER64'; Finding = 'Failed: DumpReaderOutputUnrecognized'; Remove = @('DUMP_HEADER64') }
+        @{ Name = 'a Bitmap dump without BITMAP_DUMP'; Finding = 'Failed: DumpReaderOutputUnrecognized'; Remove = @('BITMAP_DUMP') }
+        @{ Name = 'a full Bitmap banner with a kernel-only analysis line'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @('Analysis - full address space', 'Analysis - kernel address space')
+        }
+        @{ Name = 'a legacy Complete banner with a BITMAP_DUMP block'; Finding = 'Failed: dump kind inconsistent'
+            Replace = @('Kernel Bitmap Dump File:', 'Kernel Complete Dump File:', '----- 64 bit Kernel Bitmap Dump Analysis - full address space is available', '----- 64 bit Kernel Full Dump Analysis')
+        }
+        @{ Name = 'no .bugcheck output and no DUMP_HEADER64'; Finding = 'Failed: DumpReaderOutputUnrecognized'; NoBugcheck = $true; Remove = @('DUMP_HEADER64') }
+        @{ Name = 'no dump banner'; Finding = 'Failed: DumpReaderOutputUnrecognized'; Replace = @('Kernel Bitmap Dump File: Full address space is available', '') }
+        # A printed .bugcheck line that does not parse must not fall back to DUMP_HEADER64 (which would read 0xD1 here).
+        @{ Name = 'Bugcheck code 00000050 with three Arguments values'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @('Bugcheck code 000000D1', 'Bugcheck code 00000050', 'Arguments ffffe08e`efbd95a0 00000000`00000002 00000000`00000000 fffff802`62401e35', 'Arguments ffffe08e`efbd95a0 00000000`00000002 00000000`00000000')
+        }
+        @{ Name = 'Bugcheck code 0xZZ'; Finding = 'Failed: DumpReaderOutputUnrecognized'; Replace = @('Bugcheck code 000000D1', 'Bugcheck code 0xZZ') }
+        @{ Name = 'three Arguments values'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @('Arguments ffffe08e`efbd95a0 00000000`00000002 00000000`00000000 fffff802`62401e35', 'Arguments ffffe08e`efbd95a0 00000000`00000002 00000000`00000000')
+        }
+        @{ Name = 'an Arguments line without a Bugcheck code line'; Finding = 'Failed: DumpReaderOutputUnrecognized'; Replace = @("Bugcheck code 000000D1`n", '') }
+        @{ Name = 'a Bugcheck code line without an Arguments line'; Finding = 'Failed: DumpReaderOutputUnrecognized'
+            Replace = @(('Arguments ffffe08e`efbd95a0 00000000`00000002 00000000`00000000 fffff802`62401e35' + "`n"), '')
+        }
+        @{ Name = 'a Bitmap dump without BITMAP_DUMP HeaderSize'; Finding = 'Failed: DumpReaderOutputUnrecognized'; Replace = @("HeaderSize          44000`n", '') }
+        @{ Name = 'a Bitmap dump with a non-hex HeaderSize'; Finding = 'Failed: DumpReaderOutputUnrecognized'; Replace = @('HeaderSize          44000', 'HeaderSize          zz') }
+        @{ Name = 'a cdb truncation warning'; Finding = 'Failed: cdb reports a truncated or corrupt dump'
+            Replace = @("Kernel Bitmap Dump File: Full address space is available`n", "Kernel Bitmap Dump File: Full address space is available`nWARNING: The dump file has been truncated.  Data may be missing.`n")
+        }
+        @{ Name = 'a cdb truncation warning in upper case'; Finding = 'Failed: cdb reports a truncated or corrupt dump'
+            Replace = @("Kernel Bitmap Dump File: Full address space is available`n", "Kernel Bitmap Dump File: Full address space is available`nWARNING: DUMP FILE HAS BEEN TRUNCATED`n")
+        }
+        @{ Name = 'a cdb partial corruption warning'; Finding = 'Failed: cdb reports a truncated or corrupt dump'
+            Replace = @("Kernel Bitmap Dump File: Full address space is available`n", "Kernel Bitmap Dump File: Full address space is available`nThis dump file is Partially Corrupt.`n")
+        }
+        # Same banner format as the real gallery lines (both blocks), with one non-local repository added.
+        @{ Name = 'a gallery banner listing a remote repository'; Finding = 'Failed: debugger extension repository RemoteGallery is not local'
+            Replace = @("      ----> Repository : UserExtensions, Enabled: true`n", "      ----> Repository : UserExtensions, Enabled: true`n      ----> Repository : RemoteGallery, Enabled: true`n")
+        }
+        @{ Name = 'a gallery initialization line listing a remote repository'; Finding = 'Failed: debugger extension repository RemoteGallery is not local'
+            Replace = @("   ----> Repository : LocalInstalled, Enabled: true, Packages count: 29`n", "   ----> Repository : LocalInstalled, Enabled: true, Packages count: 29`n   ----> Repository : RemoteGallery, Enabled: true, Packages count: 3`n")
+        }
     ) {
-        $arguments = @{}
-        if ($Banner) { $arguments.Banner = $Banner; $arguments.DumpType = $DumpType }
-        if ($NoBugcheck) { $arguments.NoBugcheck = $true }
-        if ($NoDumpType) { $arguments.NoDumpType = $true }
-        InModuleScope CtsReliability -Parameters @{ T = (New-CdbOutput @arguments); F = $Finding } {
+        $text = Edit-Cdb -Replace $Replace -Remove $Remove -NoBugcheck:([bool]$NoBugcheck)
+        InModuleScope CtsReliability -Parameters @{ T = $text; F = $Finding } {
             param($T, $F)
             $r = ConvertFrom-CtsBugcheckDebuggerOutput -Text $T
             $r.Complete | Should -BeFalse
@@ -277,6 +439,18 @@ Describe 'Dump and event cross-check' {
         InModuleScope CtsReliability -Parameters @{ D = (New-DebuggerResult -Code 0x50); X = $xml; T = $script:TriggerUtc } {
             param($D, $X, $T)
             @((Compare-CtsBugcheckEvidence -Debugger $D -EventXml $X -TriggerUtc $T).Findings) | Should -Be @('Failed: bugcheck code 0x50')
+        }
+    }
+
+    It 'finds no mismatch between the real 2026-12-08 cdb reading and its reboot-events-Server.json' {
+        InModuleScope CtsReliability -Parameters @{ C = $script:RealCdb; X = $script:RealEvents; T = $script:RealTriggerUtc } {
+            param($C, $X, $T)
+            $d = ConvertFrom-CtsBugcheckDebuggerOutput -Text $C
+            @($d.Findings) | Should -BeNullOrEmpty
+            $r = Compare-CtsBugcheckEvidence -Debugger $d -EventXml $X -TriggerUtc $T
+            @($r.Findings) | Should -BeNullOrEmpty
+            # The 41 and 1001 after the trigger; the earlier 41 (code 0, 2026-12-07) is not counted.
+            @($r.Events | ForEach-Object { "$($_.Id):$($_.Parseable)" }) | Should -Be @('1001:True', '41:True')
         }
     }
 }
@@ -1065,12 +1239,102 @@ Describe 'Crash stage' {
         @($r.failed) + @($r.unknown) | Should -Contain $Finding
     }
 
-    It 'accepts a Bitmap dump smaller than guest memory (a Complete one of that size fails above)' {
-        $script:NewDump.Bytes = 4GB - 1
-        $script:DebuggerRun = [pscustomobject]@{ TimedOut = $false; Parsed = (New-DebuggerResult -Kind 'Bitmap'); OutputPath = 'x' }
+    # 0x44000 bytes of header and bitmap are 0x44 pages, so 4 GiB / 4096 - 0x45 pages fill exactly 4 GiB - 4096 bytes.
+    It 'accepts a Bitmap dump smaller than guest memory that holds its header and pages (a Complete one of that size fails above)' {
+        $script:NewDump.Bytes = 4GB - 4096
+        $script:DebuggerRun = [pscustomobject]@{ TimedOut = $false; Parsed = (New-DebuggerResult -Kind 'Bitmap' -BitmapPages ([uint64](4GB / 4096 - 0x45))); OutputPath = 'x' }
         $r = Invoke-Crash
         @($r.failed) + @($r.unknown) | Should -BeNullOrEmpty
         $r.outcome | Should -Be 'Passed'
+    }
+
+    It 'passes the real 2026-12-08 run: parsed cdb output, an 8,584,873,160-byte dump of 0x1FFA7B pages, 8,584,425,472 bytes of memory and the real events' {
+        $script:BaseState = New-DefenderState -Mutate { param($s) $s.TotalMemoryBytes = 8584425472 }
+        $script:PostState = New-DefenderState -Mutate { param($s) $s.TotalMemoryBytes = 8584425472 }
+        $script:NewDump.Bytes = $script:RealDumpBytes
+        $script:NewDump.ModifiedUtc = '2026-12-08T07:34:49.4735067Z'
+        $script:PostTrigger = [pscustomobject]@{ triggerUtc = $script:RealTriggerUtc }
+        $script:EventXml = $script:RealEvents
+        $parsed = InModuleScope CtsReliability -Parameters @{ C = $script:RealCdb } { param($C) ConvertFrom-CtsBugcheckDebuggerOutput -Text $C }
+        $script:DebuggerRun = [pscustomobject]@{ TimedOut = $false; Parsed = $parsed; OutputPath = 'x' }
+        $r = Invoke-Crash
+        @($r.failed) + @($r.unknown) | Should -BeNullOrEmpty
+        $r.outcome | Should -Be 'Passed'
+        @($r.events.Findings) | Should -BeNullOrEmpty
+        @($r.events.Events | Where-Object Parseable).Count | Should -Be 2
+    }
+
+    # HeaderSize 0x44000 (278,528) + 0x1FFA7B pages * 4096 (8,584,146,944) = 8,584,425,472 bytes, the smallest dump that holds them.
+    It 'treats a Bitmap dump of <Bytes> bytes (HeaderSize <HeaderSizeText>, 0x1FFA7B pages, guest memory 8,584,425,472) as <Outcome>' -ForEach @(
+        @{ Bytes = 8584425471; HeaderSize = [uint64]0x44000; HeaderSizeText = '0x44000'; Outcome = 'Failed'; Failed = @('Failed: MEMORY.DMP smaller than its bitmap page count') }
+        @{ Bytes = 8584425472; HeaderSize = [uint64]0x44000; HeaderSizeText = '0x44000'; Outcome = 'Passed'; Failed = @() }
+        @{ Bytes = 8584146944; HeaderSize = [uint64]0x44000; HeaderSizeText = '0x44000'; Outcome = 'Failed'; Failed = @('Failed: MEMORY.DMP smaller than its bitmap page count') }
+        @{ Bytes = 8584873160; HeaderSize = $null; HeaderSizeText = 'unknown'; Outcome = 'Failed'; Failed = @('Failed: bitmap header size unknown, dump size not proven') }
+    ) {
+        $script:BaseState = New-DefenderState -Mutate { param($s) $s.TotalMemoryBytes = 8584425472 }
+        $script:PostState = New-DefenderState -Mutate { param($s) $s.TotalMemoryBytes = 8584425472 }
+        $script:NewDump.Bytes = $Bytes
+        $script:DebuggerRun = [pscustomobject]@{ TimedOut = $false; Parsed = (New-DebuggerResult -Kind 'Bitmap' -BitmapPages $script:RealPages -BitmapHeaderSize $HeaderSize); OutputPath = 'x' }
+        $r = Invoke-Crash
+        @($r.unknown) | Should -BeNullOrEmpty
+        @($r.failed) | Should -Be $Failed
+        $r.outcome | Should -Be $Outcome
+    }
+
+    # Guest memory 8,601,600,000 bytes = 2,100,000 pages, so 99% is exactly 2,079,000 pages.
+    It 'checks Bitmap page coverage against guest memory: <Case> is <Outcome>' -ForEach @(
+        @{ Case = 'exactly 99% (2,079,000 of 2,100,000 pages)'; Memory = 8601600000; Pages = 2079000; Bytes = 8601600000; Outcome = 'Passed'; Failed = @() }
+        @{ Case = 'one page under 99% (2,078,999 of 2,100,000 pages)'; Memory = 8601600000; Pages = 2078999; Bytes = 8601600000; Outcome = 'Failed'
+            Failed = @('Failed: bitmap page count 0x1FB917 covers less than 99% of guest memory')
+        }
+        @{ Case = 'Pages 1 with 8 GiB of guest memory'; Memory = 8GB; Pages = 1; Bytes = 8GB; Outcome = 'Failed'
+            Failed = @('Failed: bitmap page count 0x1 covers less than 99% of guest memory')
+        }
+        @{ Case = 'unknown (null) guest memory'; Memory = $null; Pages = 0x1FFA7B; Bytes = 8584873160; Outcome = 'Failed'
+            Failed = @('Failed: guest memory size unknown, bitmap coverage not proven')
+        }
+        @{ Case = 'zero guest memory'; Memory = 0; Pages = 0x1FFA7B; Bytes = 8584873160; Outcome = 'Failed'
+            Failed = @('Failed: guest memory size unknown, bitmap coverage not proven')
+        }
+    ) {
+        $script:BaseState = New-DefenderState -Mutate { param($s) $s.TotalMemoryBytes = $Memory }
+        $script:PostState = New-DefenderState -Mutate { param($s) $s.TotalMemoryBytes = $Memory }
+        $script:NewDump.Bytes = $Bytes
+        $script:DebuggerRun = [pscustomobject]@{ TimedOut = $false; Parsed = (New-DebuggerResult -Kind 'Bitmap' -BitmapPages ([uint64]$Pages)); OutputPath = 'x' }
+        $r = Invoke-Crash
+        @($r.unknown) | Should -BeNullOrEmpty
+        @($r.failed) | Should -Be $Failed
+        $r.outcome | Should -Be $Outcome
+    }
+
+    It 'passes the real cdb output (0x1FFA7B pages, 8,584,873,160-byte dump) against 8 GiB of guest memory' {
+        $script:BaseState = New-DefenderState -Mutate { param($s) $s.TotalMemoryBytes = 8GB }
+        $script:PostState = New-DefenderState -Mutate { param($s) $s.TotalMemoryBytes = 8GB }
+        $script:NewDump.Bytes = $script:RealDumpBytes
+        $script:NewDump.ModifiedUtc = '2026-12-08T07:34:49.4735067Z'
+        $script:PostTrigger = [pscustomobject]@{ triggerUtc = $script:RealTriggerUtc }
+        $script:EventXml = $script:RealEvents
+        $parsed = InModuleScope CtsReliability -Parameters @{ C = $script:RealCdb } { param($C) ConvertFrom-CtsBugcheckDebuggerOutput -Text $C }
+        $script:DebuggerRun = [pscustomobject]@{ TimedOut = $false; Parsed = $parsed; OutputPath = 'x' }
+        $r = Invoke-Crash
+        @($r.failed) + @($r.unknown) | Should -BeNullOrEmpty
+        $r.outcome | Should -Be 'Passed'
+    }
+
+    It 'fails the real run when the cdb output also reports a truncated dump' {
+        $script:BaseState = New-DefenderState -Mutate { param($s) $s.TotalMemoryBytes = 8584425472 }
+        $script:PostState = New-DefenderState -Mutate { param($s) $s.TotalMemoryBytes = 8584425472 }
+        $script:NewDump.Bytes = $script:RealDumpBytes
+        $script:NewDump.ModifiedUtc = '2026-12-08T07:34:49.4735067Z'
+        $script:PostTrigger = [pscustomobject]@{ triggerUtc = $script:RealTriggerUtc }
+        $script:EventXml = $script:RealEvents
+        $text = Edit-Cdb -Replace @("Kernel Bitmap Dump File: Full address space is available`n", "Kernel Bitmap Dump File: Full address space is available`nWARNING: The dump file has been truncated.  Data may be missing.`n")
+        $parsed = InModuleScope CtsReliability -Parameters @{ C = $text } { param($C) ConvertFrom-CtsBugcheckDebuggerOutput -Text $C }
+        $script:DebuggerRun = [pscustomobject]@{ TimedOut = $false; Parsed = $parsed; OutputPath = 'x' }
+        $r = Invoke-Crash
+        @($r.unknown) | Should -BeNullOrEmpty
+        @($r.failed) | Should -Be @('Failed: cdb reports a truncated or corrupt dump')
+        $r.outcome | Should -Be 'Failed'
     }
 
     It 'rechecks right before the trigger and stays Blocked without a marker when <Case>' -ForEach @(
