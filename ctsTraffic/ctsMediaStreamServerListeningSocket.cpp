@@ -18,6 +18,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // os headers
 #include <Windows.h>
 // ctl headers
+#include <ctFailfast.hpp>
 #include <ctThreadIocp_base.hpp>
 // project headers
 #include "ctsMediaStreamServerListeningSocket.h"
@@ -38,7 +39,7 @@ ctsMediaStreamServerListeningSocket::ctsMediaStreamServerListeningSocket(wil::un
     m_listeningSocket(std::move(listeningSocket)),
     m_listeningAddr(listeningAddr)
 {
-    FAIL_FAST_IF_MSG(
+    CTS_FAIL_FAST_IF_MSG(
         !!(g_configSettings->Options & ctsConfig::OptionType::HandleInlineIocp),
         "ctsMediaStream sockets must not have HANDLE_INLINE_IOCP set on its datagram sockets");
 }
@@ -148,7 +149,7 @@ void ctsMediaStreamServerListeningSocket::InitiateRecv() noexcept
                 L"MediaStream Server : WSARecvFrom failed (%d) %u times in a row trying to get another recv posted",
                 error, failureCounter);
 
-            FAIL_FAST_IF_MSG(
+            CTS_FAIL_FAST_IF_MSG(
                 0 == failureCounter % 10,
                 "ctsMediaStreamServer has failed to post another recv - it cannot accept any more client connections");
 

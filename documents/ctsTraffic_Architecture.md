@@ -28,9 +28,9 @@ pointers on the global settings object (`ctsConfig::ctsConfigSettings`,
 | `IoFunction`       | data transfer   | `ctsSendRecvIocp`, `ctsReadWriteIocp`, `ctsRioIocp`, `ctsMediaStreamClient`, `ctsMediaStreamServerIo` |
 | `ClosingFunction`  | teardown (opt.) | `ctsMediaStreamServerClose` |
 
-These are wired up in `ctsConfig.cpp` (~lines 544-742) based on parsed command
+These are wired up in `ctsConfig.cpp` (~lines 545-759) based on parsed command
 line options. On the server the create stage reuses the accept function
-(`ctsConfig.cpp:3396-3397`). Because the engine only calls through these
+(`ctsConfig.cpp:3404-3405`). Because the engine only calls through these
 pointers, the same state machine drives every IO model.
 
 ## 3. Component layers

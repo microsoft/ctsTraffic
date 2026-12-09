@@ -18,6 +18,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <utility>
 // os headers
 #include <Windows.h>
+// ctl headers
+#include <ctFailfast.hpp>
 // project headers
 #include "ctsConfig.h"
 #include "ctsSocket.h"
@@ -73,7 +75,7 @@ namespace ctsTraffic { namespace Rioiocp
             if (g_rioCompletionQueueSize < newCqUsed)
             {
                 // fail hard if we are already at the max CQ size and can't grow it for more IO
-                FAIL_FAST_IF_MSG(
+                CTS_FAIL_FAST_IF_MSG(
                     (RIO_MAX_CQ_SIZE == g_rioCompletionQueueSize) || (newCqUsed > RIO_MAX_CQ_SIZE),
                     "ctsRioIocp: attempting to grow the CQ beyond RIO_MAX_CQ_SIZE");
 
@@ -113,7 +115,7 @@ namespace ctsTraffic { namespace Rioiocp
         {
             const auto lock = wil::EnterCriticalSection(&g_queueLock);
 
-            FAIL_FAST_IF_MSG(
+            CTS_FAIL_FAST_IF_MSG(
                 g_rioCompletionQueueUsed < slots,
                 "ctsRioIocp::release_room_in_cq(%u): underflow - current rio_cq_used value (%u)",
                 slots, g_rioCompletionQueueUsed);
@@ -139,7 +141,7 @@ namespace ctsTraffic { namespace Rioiocp
             // We were notified there were completions, but we can't dequeue any IO
             // - something has gone horribly wrong - likely our CQ is corrupt
             // Will kill the test into the debugger to investigate
-            FAIL_FAST_IF_MSG(
+            CTS_FAIL_FAST_IF_MSG(
                 // ReSharper disable once CppRedundantParentheses
                 (0 == dequeResultCount) || (RIO_CORRUPT_CQ == dequeResultCount),
                 "ctRIODequeueCompletion on(%p) returned [%lu] : expected to have dequeued IO after being signaled",
@@ -151,7 +153,7 @@ namespace ctsTraffic { namespace Rioiocp
             // if notify fails, we can't reliably know when the next IO completes
             // - this will cause everything to come to a grinding halt
             // Will kill the test into the debugger to investigate
-            FAIL_FAST_IF_MSG(
+            CTS_FAIL_FAST_IF_MSG(
                 notifyResult != 0,
                 "RIONotify(%p) failed [%d]", g_rioCompletionQueue, notifyResult);
 
@@ -658,7 +660,7 @@ namespace ctsTraffic { namespace Rioiocp
         int32_t InitiateRequest() noexcept
         {
             const auto sharedSocket(m_weakSocket.lock());
-            FAIL_FAST_IF_MSG(
+            CTS_FAIL_FAST_IF_MSG(
                 !sharedSocket,
                 "RioSocketContext::execute_io (this == %p): the ctsSocket should always be valid - it's now null, get() should always return a valid ptr", this);
 
@@ -816,7 +818,7 @@ namespace ctsTraffic { namespace Rioiocp
                 //   Will kill the test into the debugger to investigate
                 //     - this is not recoverable other than closing every socket 
                 //       and making a new CQ
-                FAIL_FAST_IF_MSG(
+                CTS_FAIL_FAST_IF_MSG(
                     nullptr != pOverlapped,
                     "GetQueuedCompletionStatus(%p) dequeued a failed IO [%lu] - OVERLAPPED [%p]",
                     Rioiocp::g_rioNotifySettings.Iocp.IocpHandle, gle, pOverlapped);

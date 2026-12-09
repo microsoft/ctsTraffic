@@ -20,6 +20,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // os headers
 #include <Windows.h>
 // ctl headers
+#include <ctFailfast.hpp>
 #include <ctTimer.hpp>
 // project headers
 #include "ctsConfig.h"
@@ -95,7 +96,7 @@ public:
         // - returning non-const array references as Winsock APIs don't take const WSABUF*
         std::array<WSABUF, c_bufferArraySize>* operator->() noexcept
         {
-            FAIL_FAST_IF_MSG(
+            CTS_FAIL_FAST_IF_MSG(
                 nullptr == m_qpcAddress,
                 "Invalid ctsMediaStreamSendRequests::iterator being dereferenced (%p)", this);
 
@@ -107,7 +108,7 @@ public:
 
         std::array<WSABUF, c_bufferArraySize>& operator*() noexcept
         {
-            FAIL_FAST_IF_MSG(
+            CTS_FAIL_FAST_IF_MSG(
                 nullptr == m_qpcAddress,
                 "Invalid ctsMediaStreamSendRequests::iterator being dereferenced (%p)", this);
 
@@ -130,7 +131,7 @@ public:
 
         iterator& operator++() noexcept
         {
-            FAIL_FAST_IF_MSG(
+            CTS_FAIL_FAST_IF_MSG(
                 nullptr == m_qpcAddress,
                 "Invalid ctsMediaStreamSendRequests::iterator being dereferenced (%p)", this);
 
@@ -222,7 +223,7 @@ public:
         m_sequenceNumber(sequenceNumber),
         m_maxDatagramSize(ctsConfig::GetMediaStream().DatagramMaxSize)
     {
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             bytesToSend <= c_udpDatagramDataHeaderLength,
             "ctsMediaStreamSendRequests requires a buffer size to send larger than the ctsTraffic UDP header");
 
@@ -340,7 +341,7 @@ struct ctsMediaStreamMessage
             ctsStatistics::ConnectionIdLength,
             task.m_buffer + task.m_bufferOffset + c_udpDatagramProtocolHeaderFlagLength,
             ctsStatistics::ConnectionIdLength);
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             copyError != 0,
             "ctsMediaStreamMessage::GetConnectionIdFromTask : memcpy_s failed trying to copy the connection ID - target buffer (%p) ctsIOTask (%p) (error : %d)",
             connectionId, &task, copyError);
@@ -354,7 +355,7 @@ struct ctsMediaStreamMessage
                                         c_udpDatagramSequenceNumberLength,
                                         task.m_buffer + task.m_bufferOffset + c_udpDatagramProtocolHeaderFlagLength,
                                         c_udpDatagramSequenceNumberLength);
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             copyError != 0,
             "ctsMediaStreamMessage::GetSequenceNumberFromTask : memcpy_s failed trying to copy the sequence number - ctsIOTask (%p) (error : %d)",
             &task, copyError);
@@ -366,7 +367,7 @@ struct ctsMediaStreamMessage
     {
         int64_t returnValue;
         const auto copyError = memcpy_s(&returnValue, c_udpDatagramSequenceNumberLength, task.m_buffer + task.m_bufferOffset + c_udpDatagramProtocolHeaderFlagLength, c_udpDatagramSequenceNumberLength);
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             copyError != 0,
             "ctsMediaStreamMessage::GetSequenceNumberFromTask : memcpy_s failed trying to copy the sequence number - ctsIOTask (%p) (error : %d)",
             &task, copyError);
@@ -378,7 +379,7 @@ struct ctsMediaStreamMessage
     {
         int64_t returnValue;
         const auto copyError = memcpy_s(&returnValue, c_udpDatagramSequenceNumberLength, task.m_buffer + task.m_bufferOffset + c_udpDatagramProtocolHeaderFlagLength, c_udpDatagramSequenceNumberLength);
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             copyError != 0,
             "ctsMediaStreamMessage::GetSequenceNumberFromTask : memcpy_s failed trying to copy the sequence number - target buffer (%p) ctsIOTask (%p) (error : %d)",
             &returnValue, &task, copyError);
@@ -388,7 +389,7 @@ struct ctsMediaStreamMessage
 
     static ctsTask MakeConnectionIdTask(const ctsTask& rawTask, _In_reads_(ctsStatistics::ConnectionIdLength) const char* const connectionId) noexcept
     {
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             rawTask.m_bufferLength != ctsStatistics::ConnectionIdLength + c_udpDatagramProtocolHeaderFlagLength,
             "ctsMediaStreamMessage::GetConnectionIdFromTask : the buffer_length in the provided task (%u) is not the expected buffer length (%u)",
             rawTask.m_bufferLength, ctsStatistics::ConnectionIdLength + c_udpDatagramProtocolHeaderFlagLength);

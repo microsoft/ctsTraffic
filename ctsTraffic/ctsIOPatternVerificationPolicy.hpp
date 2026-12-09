@@ -16,7 +16,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // cpp headers
 #include <cstdint>
 // ctl headers
-#include <ctlFailfast.hpp>
+#include <ctFailfast.hpp>
 // project headers
 #include "ctsConfig.h"
 #include "ctsIOPatternBufferPolicy.hpp"

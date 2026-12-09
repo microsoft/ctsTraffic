@@ -15,6 +15,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <memory>
 // os headers
 #include <Windows.h>
+// ctl headers
+#include <ctFailfast.hpp>
 // project headers
 #include "ctsMediaStreamProtocol.hpp"
 #include "ctsMediaStreamClient.h"
@@ -297,7 +299,7 @@ namespace ctsTraffic
                     // decrement the IO count if failed and/or inlined-completed
                     const auto ioCount = sharedSocket->DecrementIo();
                     // IO count should never be zero: callers should be guaranteeing a ref-count before calling Impl
-                    FAIL_FAST_IF_MSG(
+                    CTS_FAIL_FAST_IF_MSG(
                         0 == ioCount,
                         "ctsMediaStreamClient : ctsSocket::io_count fell to zero while the Impl function was called (dt %p ctsTraffic::ctsSocket)",
                         sharedSocket.get());

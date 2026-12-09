@@ -23,6 +23,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // multimedia timer
 #include <mmsystem.h>
 // ctl headers
+#include <ctFailfast.hpp>
 #include <ctString.hpp>
 #include <ctNetAdapterAddresses.hpp>
 #include <ctTimer.hpp>
@@ -3589,7 +3590,7 @@ namespace ctsTraffic::ctsConfig
 	{
 		ctsConfigInitOnce();
 
-		FAIL_FAST_IF_MSG(g_breakOnError, "[ctsTraffic] >> exception - %hs\n", exceptionText);
+		CTS_FAIL_FAST_IF_MSG(g_breakOnError, "[ctsTraffic] >> exception - %hs\n", exceptionText);
 
 		try
 		{
@@ -4188,7 +4189,7 @@ namespace ctsTraffic::ctsConfig
 		}
 
 		const int64_t totalTime = stats.m_endTime.GetValue() - stats.m_startTime.GetValue();
-		FAIL_FAST_IF_MSG(
+		CTS_FAIL_FAST_IF_MSG(
 			totalTime < 0LL,
 			"end_time is less than start_time in this ctsTcpStatistics object (%p)", &stats);
 		const float currentTime = GetStatusTimeStamp();
@@ -4741,7 +4742,7 @@ namespace ctsTraffic::ctsConfig
 	{
 		ctsConfigInitOnce();
 
-		FAIL_FAST_IF_MSG(
+		CTS_FAIL_FAST_IF_MSG(
 			0 == g_mediaStreamSettings.BitsPerSecond,
 			"Internally requesting media stream settings when this was not specified by the user");
 

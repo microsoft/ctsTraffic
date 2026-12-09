@@ -19,6 +19,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <Windows.h>
 #include <intrin.h>
 // ctl headers
+#include <ctFailfast.hpp>
 #include <ctThreadIocp.hpp>
 #include <ctThreadIocp_shard.hpp>
 #include <ctCpuAffinity.hpp>
@@ -399,7 +400,7 @@ namespace ctsTraffic
                         [&waitingEndpoint](const std::unique_ptr<ctsMediaStreamServerListeningSocket>& listener) noexcept {
                             return listener->GetSocket() == waitingEndpoint->first;
                         });
-                    FAIL_FAST_IF_MSG(
+                    CTS_FAIL_FAST_IF_MSG(
                         foundSocket == g_listeningSockets.end(),
                         "Could not find the socket (%Iu) in the waiting_endpoint from our listening sockets (%p)\n",
                         waitingEndpoint->first, &g_listeningSockets);

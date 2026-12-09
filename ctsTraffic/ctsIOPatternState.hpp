@@ -16,7 +16,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // os headers
 #include <Windows.h>
 // ctl headers
-#include <ctlFailfast.hpp>
+#include <ctFailfast.hpp>
 // project headers
 #include "ctsIOTask.hpp"
 #include "ctsConfig.h"

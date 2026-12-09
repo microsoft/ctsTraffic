@@ -18,6 +18,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // os headers
 #include <Windows.h>
 // ctl headers
+#include <ctFailfast.hpp>
 #include <ctTimer.hpp>
 // project headers
 #include "ctsIOPattern.h"
@@ -145,7 +146,7 @@ ctsIoPatternError ctsIoPatternMediaStreamClient::CompleteTaskBackToPattern(const
     if (task.m_ioAction == ctsTaskAction::Abort)
     {
         // the stream should now be done
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             !m_finishedStream,
             "ctsIOPatternMediaStreamClient (dt %p ctsTraffic!ctsTraffic::ctsIOPatternMediaStreamClient) processed an Abort before the stream was finished", this);
         return ctsIoPatternError::SuccessfullyCompleted;

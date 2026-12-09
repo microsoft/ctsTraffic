@@ -17,7 +17,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // cpp headers
 #include <vector>
 // ctl headers
-#include <ctlFailfast.hpp>
+#include <ctFailfast.hpp>
 #include <ctTimer.hpp>
 // project headers
 #include "ctsMediaStreamProtocol.hpp"

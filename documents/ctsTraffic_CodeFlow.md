@@ -28,9 +28,9 @@ wmain(argc, argv)
 
 `ctsConfig::Startup` is where the "which IO model" decision is made: it assigns
 `CreateFunction`, `ConnectFunction`/`AcceptFunction`, `IoFunction`, and
-(optionally) `ClosingFunction` (`ctsConfig.cpp:544-742`). The server also copies
+(optionally) `ClosingFunction` (`ctsConfig.cpp:545-759`). The server also copies
 `AcceptFunction` into `CreateFunction` and nulls `ConnectFunction`
-(`ctsConfig.cpp:3396-3397`).
+(`ctsConfig.cpp:3404-3405`).
 
 ## 2. Broker: populating and refilling the pool (`ctsSocketBroker.cpp`)
 

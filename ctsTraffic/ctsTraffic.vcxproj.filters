@@ -226,7 +226,7 @@
     <ClInclude Include="..\ctl\ctEtwRecord.hpp">
       <Filter>ctl</Filter>
     </ClInclude>
-    <ClInclude Include="..\ctl\ctlFailfast.hpp">
+    <ClInclude Include="..\ctl\ctFailfast.hpp">
       <Filter>ctl</Filter>
     </ClInclude>
     <ClInclude Include="..\ctl\ctPerformanceCounter.hpp">

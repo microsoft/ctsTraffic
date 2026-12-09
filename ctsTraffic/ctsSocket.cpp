@@ -15,6 +15,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsSocket.h"
 // OS headers
 #include <Windows.h>
+// ctl headers
+#include <ctFailfast.hpp>
 // project headers
 #include "ctsConfig.h"
 #include "ctsSocketState.h"
@@ -73,7 +75,7 @@ namespace ctsTraffic
     {
         const auto lock = m_lock.lock();
 
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             !!m_socket,
             "ctsSocket::set_socket trying to set a SOCKET (%Iu) when it has already been set in this object (%Iu)",
             socket, m_socket.get());
@@ -141,7 +143,7 @@ namespace ctsTraffic
         DWORD recordedError = errorCode;
         {
             const auto lock = m_lock.lock();
-            FAIL_FAST_IF_MSG(
+            CTS_FAIL_FAST_IF_MSG(
                 m_ioCount != 0,
                 "ctsSocket::complete_state is called with outstanding IO (%ld)", m_ioCount);
 
@@ -300,7 +302,7 @@ namespace ctsTraffic
     // AcquireSocketLock() must have been called when calling this
     uint32_t ctsSocket::DecrementIo() noexcept
     {
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             m_ioCount == 0,
             "ctsSocket: io count fell below zero (%lu)\n", m_ioCount);
         --m_ioCount;
