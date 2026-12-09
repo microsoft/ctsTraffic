@@ -11,16 +11,23 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 */
 
-#define CTSTRAFFIC_UNIT_TESTS
+// CTSTRAFFIC_UNIT_TESTS is defined project-wide (vcxproj PreprocessorDefinitions) so every TU in this
+// DLL, including the legacy ctsIOPattern.cpp compiled into it, agrees on the simulated ctTimer clock.
 
 #include <sdkddkver.h>
 #include "CppUnitTest.h"
 
 #include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
 #include <ctString.hpp>
+#include <ctTimer.hpp>
+#include "ctsConfig.h"
 #include "ctsIOTask.hpp"
 #include "ctsStatistics.hpp"
+#include "ctsIOPattern.h"
 #include "ctsIOPatternRateLimitPolicy.hpp"
 // wil headers always included last
 #include <wil/stl.h>
@@ -28,11 +35,49 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
+namespace Microsoft::VisualStudio::CppUnitTestFramework
+{
+template <>
+std::wstring ToString<ctsTraffic::ctsTaskAction>(const ctsTraffic::ctsTaskAction& action)
+{
+    return ctsTraffic::ctsTask::PrintTaskAction(action);
+}
+
+template <>
+std::wstring ToString<ctsTraffic::ctsIoStatus>(const ctsTraffic::ctsIoStatus& status)
+{
+    switch (status)
+    {
+        case ctsTraffic::ctsIoStatus::ContinueIo:
+            return L"ContinueIo";
+        case ctsTraffic::ctsIoStatus::CompletedIo:
+            return L"CompletedIo";
+        case ctsTraffic::ctsIoStatus::FailedIo:
+            return L"FailedIo";
+    }
+    return L"Unknown_ctsIOStatus";
+}
+}
+
 // Bind the test's simulated clock to the unit-test hook read by ctl::ctTimer::snap_qpc_as_msec().
 int64_t& g_QpcTime = ctl::ctTimer::g_unitTestQpcTimeMs;
 
+// Nonzero base clock: a 0 clock degenerates the legacy statistics' SetConditionally(now, 0).
+constexpr int64_t c_testBaseTimeMs = 1000LL;
+// One buffer capacity for the whole DLL: legacy sizes its shared buffers once per process (INIT_ONCE,
+// first pattern wins), so this must never vary per test. Per-send lengths come from g_BufferSize.
+constexpr uint32_t c_maxTestBufferSize = 64UL * 1024UL;
+constexpr uint32_t c_minTestBufferSize = 1UL;
+
 static uint64_t g_TransferSize = 0ULL;
 static int64_t g_TcpBytesPerSecond = 0LL;
+static uint32_t g_BufferSize = 0UL;
+static bool g_IsListening = false;
+static ctsTraffic::ctsConfig::MediaStreamSettings g_MediaStreamSettings;
+// Fake-only knobs: count GetTcpBytesPerSecond() calls, and advance the simulated clock on each call so a
+// test can see whether the rate is sampled before or after the quantum start time.
+static uint32_t g_rateSampleCount = 0UL;
+static int64_t g_qpcAdvanceOnRateSample = 0LL;
 
 ///
 /// Fakes
@@ -42,7 +87,7 @@ namespace ctsTraffic::ctsConfig
 {
 ctsConfigSettings* g_configSettings;
 
-void PrintConnectionResults(const wil::network::socket_address&, const wil::network::socket_address&, uint32_t) noexcept
+void PrintConnectionResults(uint32_t) noexcept
 {
 }
 
@@ -70,8 +115,48 @@ void PrintException(const std::exception&) noexcept
 {
 }
 
-void PrintErrorInfo(_In_ PCWSTR) noexcept
+void PrintJitterUpdate(const JitterFrameEntry&, const JitterFrameEntry&) noexcept
 {
+}
+
+void PrintErrorInfo(_In_ _Printf_format_string_ PCWSTR, ...) noexcept
+{
+}
+
+void PrintTcpDetails(const wil::network::socket_address&, const wil::network::socket_address&, SOCKET, const ctsTcpStatistics&) noexcept
+{
+}
+
+bool IsListening() noexcept
+{
+    return g_IsListening;
+}
+
+const MediaStreamSettings& GetMediaStream() noexcept
+{
+    return g_MediaStreamSettings;
+}
+
+int64_t GetTcpBytesPerSecond() noexcept
+{
+    ++g_rateSampleCount;
+    g_QpcTime += g_qpcAdvanceOnRateSample;
+    return g_TcpBytesPerSecond;
+}
+
+uint32_t GetMaxBufferSize() noexcept
+{
+    return c_maxTestBufferSize;
+}
+
+uint32_t GetMinBufferSize() noexcept
+{
+    return c_minTestBufferSize;
+}
+
+uint32_t GetBufferSize() noexcept
+{
+    return g_BufferSize;
 }
 
 uint64_t GetTransferSize() noexcept
@@ -79,9 +164,9 @@ uint64_t GetTransferSize() noexcept
     return g_TransferSize;
 }
 
-int64_t GetTcpBytesPerSecond() noexcept
+float GetStatusTimeStamp() noexcept
 {
-    return g_TcpBytesPerSecond;
+    return static_cast<float>((ctl::ctTimer::snap_qpc_as_msec() - g_configSettings->StartTimeMilliseconds) / 1000.0);
 }
 
 bool ShutdownCalled() noexcept
@@ -93,6 +178,11 @@ uint32_t ConsoleVerbosity() noexcept
 {
     return 0;
 }
+
+TcpShutdownType GetShutdownType() noexcept
+{
+    return g_configSettings->TcpShutdown;
+}
 }
 
 ///
@@ -103,21 +193,300 @@ using namespace ctsTraffic;
 
 namespace ctsUnitTest
 {
+// Fresh settings and fake state for every test method: no test may depend on another's leftovers.
+static void ResetRateLimitTestState()
+{
+    delete ctsConfig::g_configSettings;
+    ctsConfig::g_configSettings = new ctsConfig::ctsConfigSettings;
+    ctsConfig::g_configSettings->Protocol = ctsConfig::ProtocolType::TCP;
+    ctsConfig::g_configSettings->TcpShutdown = ctsConfig::TcpShutdownType::GracefulShutdown;
+    ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Push;
+    ctsConfig::g_configSettings->TcpBytesPerSecondPeriod = 100LL;
+    ctsConfig::g_configSettings->PrePostRecvs = 1;
+    ctsConfig::g_configSettings->PrePostSends = 1;
+    ctsConfig::g_configSettings->BurstCount = std::nullopt;
+    ctsConfig::g_configSettings->BurstDelay = std::nullopt;
+    ctsConfig::g_configSettings->UseSharedBuffer = false;
+    ctsConfig::g_configSettings->ShouldVerifyBuffers = false;
+    ctsConfig::g_configSettings->SocketFlags = 0;
+
+    g_TcpBytesPerSecond = 0LL;
+    g_TransferSize = 0ULL;
+    g_BufferSize = 0UL;
+    g_IsListening = false;
+    g_rateSampleCount = 0UL;
+    g_qpcAdvanceOnRateSample = 0LL;
+    g_QpcTime = c_testBaseTimeMs;
+}
+
+TEST_MODULE_INITIALIZE(RateLimitModuleSetup)
+{
+    ResetRateLimitTestState();
+}
+
+TEST_MODULE_CLEANUP(RateLimitModuleCleanup)
+{
+    delete ctsConfig::g_configSettings;
+    ctsConfig::g_configSettings = nullptr;
+}
+
+// One send in a rate-limit script. Times are relative to the pattern/policy construction time.
+struct RateStep
+{
+    int64_t m_relativeTimeMs;
+    uint32_t m_length;
+    int64_t m_expectedOffsetMs;
+    std::optional<int64_t> m_setPeriodBefore{};
+    std::optional<int64_t> m_setRateBefore{};
+};
+
+struct RateScript
+{
+    int64_t m_bytesPerSecond;
+    int64_t m_periodMs;
+    std::vector<RateStep> m_steps;
+    int64_t m_qpcAdvanceOnRateSample{0};
+};
+
+static void ApplyStepConfig(const RateStep& step, int64_t ctorTimeMs)
+{
+    if (step.m_setPeriodBefore)
+    {
+        ctsConfig::g_configSettings->TcpBytesPerSecondPeriod = *step.m_setPeriodBefore;
+    }
+    if (step.m_setRateBefore)
+    {
+        g_TcpBytesPerSecond = *step.m_setRateBefore;
+    }
+    g_QpcTime = ctorTimeMs + step.m_relativeTimeMs;
+}
+
+// Runs the script through the unchanged legacy engine (ctsIoPattern, Push client) and returns the offsets.
+static std::vector<int64_t> RunLegacyScript(const RateScript& script)
+{
+    g_TcpBytesPerSecond = script.m_bytesPerSecond;
+    ctsConfig::g_configSettings->TcpBytesPerSecondPeriod = script.m_periodMs;
+    ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Push;
+    g_IsListening = false;
+    uint64_t totalBytes = 0;
+    for (const auto& step : script.m_steps)
+    {
+        totalBytes += step.m_length;
+    }
+    // more than the script needs so the last scripted send is never cut short by the remaining transfer
+    g_TransferSize = totalBytes + c_maxTestBufferSize;
+
+    g_QpcTime = c_testBaseTimeMs;
+    g_qpcAdvanceOnRateSample = script.m_qpcAdvanceOnRateSample;
+    const auto ctorTimeMs = g_QpcTime;
+    const auto samplesBefore = g_rateSampleCount;
+    const std::shared_ptr pattern(ctsIoPattern::MakeIoPattern());
+    g_qpcAdvanceOnRateSample = 0;
+    Assert::AreEqual(samplesBefore + 1, g_rateSampleCount, L"legacy samples the rate exactly once, in the ctor");
+
+    auto task = pattern->InitiateIo();
+    Assert::AreEqual(ctsTaskAction::Recv, task.m_ioAction);
+    Assert::AreEqual(ctsStatistics::ConnectionIdLength, task.m_bufferLength);
+    Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(task, ctsStatistics::ConnectionIdLength, 0));
+
+    std::vector<int64_t> offsets;
+    for (const auto& step : script.m_steps)
+    {
+        ApplyStepConfig(step, ctorTimeMs);
+        g_BufferSize = step.m_length;
+        task = pattern->InitiateIo();
+        Assert::AreEqual(ctsTaskAction::Send, task.m_ioAction, L"legacy script step must produce a payload Send");
+        Assert::AreEqual(step.m_length, task.m_bufferLength, L"legacy script step built an unexpected length");
+        offsets.push_back(task.m_timeOffsetMilliseconds);
+    }
+    return offsets;
+}
+
+// Runs the script through ctsIOPatternRateLimitPolicy<Throttle> built at the same simulated time and config.
+static std::vector<int64_t> RunPolicyScript(const RateScript& script)
+{
+    g_TcpBytesPerSecond = script.m_bytesPerSecond;
+    ctsConfig::g_configSettings->TcpBytesPerSecondPeriod = script.m_periodMs;
+
+    g_QpcTime = c_testBaseTimeMs;
+    g_qpcAdvanceOnRateSample = script.m_qpcAdvanceOnRateSample;
+    const auto ctorTimeMs = g_QpcTime;
+    const auto samplesBefore = g_rateSampleCount;
+    const auto policy = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
+    g_qpcAdvanceOnRateSample = 0;
+    Assert::AreEqual(samplesBefore + 1, g_rateSampleCount, L"policy samples the rate exactly once, in the ctor");
+
+    std::vector<int64_t> offsets;
+    for (const auto& step : script.m_steps)
+    {
+        ApplyStepConfig(step, ctorTimeMs);
+        ctsTask task;
+        task.m_ioAction = ctsTaskAction::Send;
+        task.m_bufferLength = step.m_length;
+        policy->update_time_offset(task, step.m_length);
+        offsets.push_back(task.m_timeOffsetMilliseconds);
+    }
+    return offsets;
+}
+
+static void AssertOffsets(const RateScript& script, const std::vector<int64_t>& actual, PCWSTR engine)
+{
+    Assert::AreEqual(script.m_steps.size(), actual.size());
+    for (size_t index = 0; index < actual.size(); ++index)
+    {
+        const auto message = wil::str_printf<std::wstring>(
+            L"%ws: step %zu (t=+%lld ms, %u bytes): expected offset %lld, got %lld",
+            engine, index, script.m_steps[index].m_relativeTimeMs, script.m_steps[index].m_length,
+            script.m_steps[index].m_expectedOffsetMs, actual[index]);
+        Logger::WriteMessage((message + L"\n").c_str());
+        Assert::AreEqual(script.m_steps[index].m_expectedOffsetMs, actual[index], message.c_str());
+    }
+}
+
+static void VerifyLegacy(const RateScript& script)
+{
+    AssertOffsets(script, RunLegacyScript(script), L"legacy");
+}
+
+// Differential: legacy and the policy must both equal the hard-coded legacy values (so the test is not
+// tautological), which also makes them equal to each other.
+static void VerifyDifferential(const RateScript& script)
+{
+    const auto legacy = RunLegacyScript(script);
+    const auto policy = RunPolicyScript(script);
+    AssertOffsets(script, legacy, L"legacy");
+    AssertOffsets(script, policy, L"policy");
+}
+
+static void VerifyPolicy(const RateScript& script)
+{
+    AssertOffsets(script, RunPolicyScript(script), L"policy");
+}
+
+// Scripts (rate 100 B/s and period 100 ms -> 10 bytes per quantum unless noted; times relative to ctor time).
+namespace RateScripts
+{
+    // 1: sends within the budget at one instant are not delayed
+    static RateScript WithinBudgetAtOneInstant()
+    {
+        return {100, 100, {{0, 2, 0}, {0, 3, 0}, {0, 4, 0}}};
+    }
+
+    // 2: fill a quantum exactly; the 11th send is delayed, then (Q-a) the next 9 go undelayed, the 21st is delayed again
+    static RateScript FillExactlyThenRestOfFutureQuantumReleased()
+    {
+        RateScript script{100, 100, {}};
+        for (uint32_t count = 0; count < 21; ++count)
+        {
+            const int64_t expected = count == 10 ? 100 : count == 20 ? 200 : 0;
+            script.m_steps.push_back({0, 1, expected});
+        }
+        return script;
+    }
+
+    // 3: strict '>' boundary: at exactly start+P the quantum does not roll over
+    static RateScript StrictBoundaryAtExactlyOnePeriod()
+    {
+        return {100, 100, {{0, 5, 0}, {100, 5, 0}, {100, 5, 0}, {100, 1, 0}}};
+    }
+
+    // 3 contrast: same lengths with the second send just before the boundary
+    static RateScript StrictBoundaryContrastJustBeforePeriod()
+    {
+        return {100, 100, {{0, 5, 0}, {99, 5, 0}, {100, 5, 0}, {100, 1, 0}}};
+    }
+
+    // 4: over-budget send at P-1, P, P+1 and 2.5P after a full quantum
+    static RateScript OverBudgetAfterFullQuantum(int64_t sendTimeMs, int64_t expectedOffsetMs)
+    {
+        return {100, 100, {{0, 10, 0}, {sendTimeMs, 1, expectedOffsetMs}}};
+    }
+
+    // 5: multi-quantum buffer: the remainder is carried forward
+    static RateScript MultiQuantumBufferCarriesRemainder()
+    {
+        return {100, 100, {{0, 35, 0}, {0, 1, 300}, {0, 1, 0}, {0, 1, 0}}};
+    }
+
+    // 6: idle gap: the grid adjust clamps to zero and erases the bytes just sent (Q-c); filling afterwards proves it
+    static RateScript IdleGapClampErasesBytes()
+    {
+        return {100, 100, {{0, 3, 0}, {1050, 4, 0}, {1051, 4, 0}, {1052, 4, 0}, {1052, 1, 0}, {1052, 1, 0}, {1052, 1, 48}}};
+    }
+
+    // 7: idle gap with a partial adjust (budget left after subtracting the skipped quanta)
+    static RateScript IdleGapPartialAdjust()
+    {
+        return {100, 100, {{0, 9, 0}, {150, 25, 0}, {151, 1, 149}}};
+    }
+
+    // 8: first send long after the ctor: quanta stay on the ctor-time grid
+    static RateScript FirstSendLongAfterCtorKeepsCtorGrid()
+    {
+        return {100, 100, {{250, 4, 0}, {260, 10, 0}, {270, 1, 30}}};
+    }
+
+    // 9: slow sender of a large buffer (10 B/s -> 1 byte per quantum, 100 B every 10 s): delay ignores elapsed time (Q-b)
+    static RateScript SlowSenderLargeBufferIgnoresElapsedTime()
+    {
+        return {10, 100, {{0, 100, 0}, {10000, 100, 9900}, {20000, 100, 9900}, {30000, 100, 9900}}};
+    }
+
+    // 10: low rate, long period (1 B/s, 1000 ms -> 1 byte per quantum)
+    static RateScript LowRateLongPeriod()
+    {
+        return {1, 1000, {{0, 1, 0}, {0, 1, 1000}, {500, 1, 1500}}};
+    }
+
+    // 12: the rate is sampled before the clock: sampling advances the clock 50 ms, so the quantum starts at +50
+    static RateScript RateSampledBeforeQuantumStart()
+    {
+        RateScript script{100, 100, {{50, 10, 0}, {60, 1, 90}}};
+        script.m_qpcAdvanceOnRateSample = 50;
+        return script;
+    }
+
+    // 13: the rate is sampled once at construction; changing it afterwards has no effect
+    static RateScript RateSampledOnceAtConstruction()
+    {
+        RateStep first{0, 10, 0};
+        first.m_setRateBefore = 1000;
+        return {100, 100, {first, {0, 1, 100}}};
+    }
+
+    // 14: the period is read live on every send
+    static RateScript PeriodReadOnEverySend()
+    {
+        RateStep second{50, 1, 150};
+        second.m_setPeriodBefore = 200;
+        return {100, 100, {{0, 10, 0}, second}};
+    }
+
+    // 15: negative rate -> negative budget -> not paced
+    static RateScript NegativeRateNotPaced()
+    {
+        return {-100, 100, {{0, 10, 0}, {0, 10, 0}, {0, 10, 0}, {50, 10, 0}, {150, 100, 0}}};
+    }
+
+    // 16: positive rate truncated to a zero budget (5 B/s * 100 ms / 1000 == 0) -> not paced
+    static RateScript TruncatedZeroBudgetNotPaced()
+    {
+        return {5, 100, {{0, 10, 0}, {0, 10, 0}, {0, 10, 0}, {50, 10, 0}, {150, 100, 0}}};
+    }
+
+    // 17: rate 0 -> not paced
+    static RateScript ZeroRateNotPaced()
+    {
+        return {0, 100, {{0, 10, 0}, {0, 10, 0}, {0, 10, 0}, {50, 10, 0}, {150, 100, 0}}};
+    }
+}
+
 TEST_CLASS(ctsIOPatternRateLimitPolicyUnitTest)
 {
 public:
-    TEST_CLASS_INITIALIZE(Setup)
+    TEST_METHOD_INITIALIZE(MethodSetup)
     {
-        ctsConfig::g_configSettings = new ctsConfig::ctsConfigSettings;
-        ctsConfig::g_configSettings->Protocol = ctsConfig::ProtocolType::TCP;
-        ctsConfig::g_configSettings->TcpShutdown = ctsConfig::TcpShutdownType::GracefulShutdown;
-
-        ctsConfig::g_configSettings->TcpBytesPerSecondPeriod = 100LL;
-    }
-
-    TEST_CLASS_CLEANUP(Cleanup)
-    {
-        delete ctsConfig::g_configSettings;
+        ResetRateLimitTestState();
     }
 
     TEST_METHOD(SendingDontThrottlePolicy)
@@ -184,7 +553,7 @@ public:
         g_QpcTime = 0LL;
         g_TcpBytesPerSecond = 10LL;
         // one byte every 100ms
-        constexpr int64_t TestBytes = 1;
+        constexpr uint32_t TestBytes = 1U;
 
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
@@ -209,26 +578,30 @@ public:
         g_QpcTime = 0LL;
         g_TcpBytesPerSecond = 100LL;
         // ten bytes every 100ms
-        constexpr int64_t TestBytes = 1;
+        constexpr uint32_t TestBytes = 1U;
         // should send 10 every 100ms
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
         ctsTask test_task;
         test_task.m_ioAction = ctsTaskAction::Send;
 
+        // legacy (Q-a): only the first send of each future quantum is delayed (by 100ms more each time);
+        // the remaining 9 sends of that quantum go out with no delay while the quantum start is in the future
         auto time_offset = 0LL;
         for (uint32_t counter = 0; counter < 200; ++counter)
         {
+            auto expected_offset = 0LL;
             if (counter > 0)
             {
                 if (0 == counter % 10)
                 {
                     time_offset += 100;
+                    expected_offset = time_offset;
                 }
             }
 
             test_timer->update_time_offset(test_task, TestBytes);
-            Assert::AreEqual(time_offset, test_task.m_timeOffsetMilliseconds);
+            Assert::AreEqual(expected_offset, test_task.m_timeOffsetMilliseconds);
         }
     }
 
@@ -238,7 +611,7 @@ public:
         g_QpcTime = 0LL;
         g_TcpBytesPerSecond = 10LL;
         // 100 bytes every 10 seconds
-        constexpr int64_t TestBytes = 100;
+        constexpr uint32_t TestBytes = 100U;
 
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
@@ -266,7 +639,7 @@ public:
         g_QpcTime = 0LL;
         g_TcpBytesPerSecond = 10LL;
         // one byte every 100ms
-        constexpr int64_t TestBytes = 1;
+        constexpr uint32_t TestBytes = 1U;
 
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
@@ -290,7 +663,7 @@ public:
         g_QpcTime = 0LL;
         g_TcpBytesPerSecond = 100LL;
         // ten bytes every 100ms
-        constexpr int64_t TestBytes = 1;
+        constexpr uint32_t TestBytes = 1U;
         // should send 10 every 100ms
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
@@ -317,7 +690,7 @@ public:
         g_QpcTime = 0LL;
         g_TcpBytesPerSecond = 10LL;
         // 100 bytes every 10 seconds
-        constexpr int64_t TestBytes = 100;
+        constexpr uint32_t TestBytes = 100U;
 
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
@@ -331,7 +704,9 @@ public:
                 g_QpcTime += 10000LL; // 10 seconds
             }
             test_timer->update_time_offset(test_task, TestBytes);
-            Assert::AreEqual(0LL, test_task.m_timeOffsetMilliseconds);
+            // legacy (Q-a): a 100-byte send against a 1-byte budget always adds 99 future quanta (9900ms),
+            // regardless of how much wall time has elapsed since the previous send
+            Assert::AreEqual(counter == 0 ? 0LL : 9900LL, test_task.m_timeOffsetMilliseconds);
         }
     }
 
@@ -344,7 +719,7 @@ public:
         g_QpcTime = 0LL;
         g_TcpBytesPerSecond = 10LL;
         // one byte every 100ms
-        constexpr int64_t TestBytes = 1;
+        constexpr uint32_t TestBytes = 1U;
 
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
@@ -368,7 +743,7 @@ public:
         g_QpcTime = 0LL;
         g_TcpBytesPerSecond = 100LL;
         // ten bytes every 100ms
-        constexpr int64_t TestBytes = 1;
+        constexpr uint32_t TestBytes = 1U;
         // should send 10 every 100ms
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
@@ -395,7 +770,7 @@ public:
         g_QpcTime = 0LL;
         g_TcpBytesPerSecond = 10LL;
         // 100 bytes every 10 seconds
-        constexpr int64_t TestBytes = 100;
+        constexpr uint32_t TestBytes = 100U;
 
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
@@ -409,7 +784,9 @@ public:
                 g_QpcTime += 11000; // 1 second after time expected
             }
             test_timer->update_time_offset(test_task, TestBytes);
-            Assert::AreEqual(0LL, test_task.m_timeOffsetMilliseconds);
+            // legacy (Q-a): a 100-byte send against a 1-byte budget always adds 99 future quanta (9900ms),
+            // regardless of how much wall time has elapsed since the previous send
+            Assert::AreEqual(counter == 0 ? 0LL : 9900LL, test_task.m_timeOffsetMilliseconds);
         }
     }
 
@@ -422,7 +799,7 @@ public:
         g_QpcTime = 0LL;
         g_TcpBytesPerSecond = 10LL;
         // one byte every 100ms
-        constexpr int64_t TestBytes = 1;
+        constexpr uint32_t TestBytes = 1U;
 
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
@@ -449,7 +826,7 @@ public:
         g_QpcTime = 0LL;
         g_TcpBytesPerSecond = 100LL;
         // ten bytes every 100ms
-        constexpr int64_t TestBytes = 1;
+        constexpr uint32_t TestBytes = 1U;
         // should send 10 every 100ms
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
@@ -457,18 +834,21 @@ public:
         test_task.m_ioAction = ctsTaskAction::Send;
 
         // fill the first 1 second (10 quantums)
+        // legacy (Q-a): only the first send of each future quantum is delayed; the rest of that quantum is released
         auto expected_time = 0LL;
         for (uint32_t counter = 0; counter < 100; ++counter)
         {
+            auto expected_offset = 0LL;
             if (0 == counter % 10)
             {
                 if (counter > 0)
                 {
                     expected_time += 100LL;
+                    expected_offset = expected_time;
                 }
             }
             test_timer->update_time_offset(test_task, TestBytes);
-            Assert::AreEqual(expected_time, test_task.m_timeOffsetMilliseconds);
+            Assert::AreEqual(expected_offset, test_task.m_timeOffsetMilliseconds);
         }
 
         for (uint32_t counter = 0; counter < 200; ++counter)
@@ -481,7 +861,8 @@ public:
                 }
             }
             test_timer->update_time_offset(test_task, TestBytes);
-            Assert::AreEqual(1000LL, test_task.m_timeOffsetMilliseconds);
+            // legacy (Q-a): the quantum start stays 1 second ahead; only its first send is delayed
+            Assert::AreEqual(0 == counter % 10 ? 1000LL : 0LL, test_task.m_timeOffsetMilliseconds);
         }
     }
 
@@ -491,7 +872,7 @@ public:
         g_QpcTime = 0LL;
         g_TcpBytesPerSecond = 10LL;
         // 100 bytes every 10 seconds
-        constexpr int64_t TestBytes = 100;
+        constexpr uint32_t TestBytes = 100U;
 
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
@@ -519,7 +900,7 @@ public:
         g_QpcTime = 0LL;
 
         g_TcpBytesPerSecond = 10LL;
-        constexpr int64_t TestBytes = 2;
+        constexpr uint32_t TestBytes = 2U;
         // 10 bytes per second, sending 2 bytes at a time, 
         // - should be evenly split 5 times per second (every 200ms)
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
@@ -553,7 +934,7 @@ public:
         g_QpcTime = 0LL;
 
         g_TcpBytesPerSecond = 100LL;
-        constexpr int64_t TestBytes = 2;
+        constexpr uint32_t TestBytes = 2U;
         // 100 bytes per second, sending 2 bytes at a time, 
         // - should send 5 2-byte sends every quantum
         // - followed by a time offset to the next 100ms offset
@@ -571,7 +952,7 @@ public:
         for (uint32_t counter = 0; counter < 5; ++counter)
         {
             Logger::WriteMessage(wil::str_printf<std::wstring>(
-                L"QpcTime %lld : sending %lld bytes : expect offset %lld\n",
+                L"QpcTime %lld : sending %u bytes : expect offset %lld\n",
                 g_QpcTime, TestBytes, 0LL).c_str());
             test_timer->update_time_offset(test_task, TestBytes);
             Assert::AreEqual(0LL, test_task.m_timeOffsetMilliseconds);
@@ -597,7 +978,7 @@ public:
             {
                 ++g_QpcTime;
                 Logger::WriteMessage(wil::str_printf<std::wstring>(
-                    L"QpcTime %lld : sending %lld bytes : expect offset %lld\n",
+                    L"QpcTime %lld : sending %u bytes : expect offset %lld\n",
                     g_QpcTime, TestBytes, 95LL).c_str());
                 test_timer->update_time_offset(test_task, TestBytes);
                 Assert::AreEqual(95LL, test_task.m_timeOffsetMilliseconds);
@@ -607,7 +988,7 @@ public:
                 // the 2nd send should offset by 96ms to start 1m into the next quantum
                 g_QpcTime += 96;
                 Logger::WriteMessage(wil::str_printf<std::wstring>(
-                    L"QpcTime %lld : sending %lld bytes : expect offset %lld\n",
+                    L"QpcTime %lld : sending %u bytes : expect offset %lld\n",
                     g_QpcTime, TestBytes, 0LL).c_str());
                 test_timer->update_time_offset(test_task, TestBytes);
                 Assert::AreEqual(0LL, test_task.m_timeOffsetMilliseconds);
@@ -616,7 +997,7 @@ public:
             {
                 ++g_QpcTime;
                 Logger::WriteMessage(wil::str_printf<std::wstring>(
-                    L"QpcTime %lld : sending %lld bytes : expect offset %lld\n",
+                    L"QpcTime %lld : sending %u bytes : expect offset %lld\n",
                     g_QpcTime, TestBytes, 0LL).c_str());
                 test_timer->update_time_offset(test_task, TestBytes);
                 Assert::AreEqual(0LL, test_task.m_timeOffsetMilliseconds);
@@ -630,9 +1011,8 @@ public:
         g_QpcTime = 0LL;
 
         g_TcpBytesPerSecond = 10LL;
-        constexpr auto TestBytes = 10LL;
-        // 10 bytes per second, sending 2 bytes at a time, 
-        // - should be evenly split 5 times per second (every 200ms)
+        constexpr uint32_t TestBytes = 10U;
+        // 10 bytes per second (1 byte per 100ms quantum), sending 10 bytes at a time
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
         ctsTask test_task;
@@ -671,9 +1051,8 @@ public:
         g_QpcTime = 0LL;
 
         g_TcpBytesPerSecond = 10LL;
-        constexpr auto TestBytes = 5LL;
-        // 10 bytes per second, sending 2 bytes at a time, 
-        // - should be evenly split 5 times per second (every 200ms)
+        constexpr uint32_t TestBytes = 5U;
+        // 10 bytes per second (1 byte per 100ms quantum), sending 5 bytes at a time
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
         ctsTask test_task;
@@ -721,9 +1100,8 @@ public:
         g_QpcTime = 0LL;
 
         g_TcpBytesPerSecond = 10LL;
-        constexpr auto TestBytes = 3LL;
-        // 10 bytes per second, sending 2 bytes at a time, 
-        // - should be evenly split 5 times per second (every 200ms)
+        constexpr uint32_t TestBytes = 3U;
+        // 10 bytes per second (1 byte per 100ms quantum), sending 3 bytes at a time
         const auto test_timer = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
 
         ctsTask test_task;
@@ -782,8 +1160,8 @@ public:
             wil::str_printf<std::wstring>(
                 L"QPC %lld  -  offset %lld\n",
                 g_QpcTime, test_task.m_timeOffsetMilliseconds).c_str());
-        Assert::AreEqual(0LL, test_task.m_timeOffsetMilliseconds);
-        // resets the quantum to time 2000
+        // legacy (Q-a): the over-budget path carries the quantum forward (no reset to now), so this is 200
+        Assert::AreEqual(200LL, test_task.m_timeOffsetMilliseconds);
 
         g_QpcTime = 2000;
         test_timer->update_time_offset(test_task, TestBytes);
@@ -791,8 +1169,389 @@ public:
             wil::str_printf<std::wstring>(
                 L"QPC %lld  -  offset %lld\n",
                 g_QpcTime, test_task.m_timeOffsetMilliseconds).c_str());
-        Assert::AreEqual(300LL, test_task.m_timeOffsetMilliseconds);
-        // still in the time period 2000 - next should be in 2300
+        Assert::AreEqual(200LL, test_task.m_timeOffsetMilliseconds);
+    }
+
+    ///
+    /// Differential: legacy engine vs the policy, both against hard-coded legacy values
+    ///
+    TEST_METHOD(Differential_WithinBudgetAtOneInstant)
+    {
+        VerifyDifferential(RateScripts::WithinBudgetAtOneInstant());
+    }
+
+    TEST_METHOD(Differential_FillExactlyThenRestOfFutureQuantumReleased)
+    {
+        VerifyDifferential(RateScripts::FillExactlyThenRestOfFutureQuantumReleased());
+    }
+
+    TEST_METHOD(Differential_StrictBoundaryAtExactlyOnePeriod)
+    {
+        VerifyDifferential(RateScripts::StrictBoundaryAtExactlyOnePeriod());
+    }
+
+    TEST_METHOD(Differential_StrictBoundaryContrastJustBeforePeriod)
+    {
+        VerifyDifferential(RateScripts::StrictBoundaryContrastJustBeforePeriod());
+    }
+
+    TEST_METHOD(Differential_OverBudgetAfterFullQuantum)
+    {
+        VerifyDifferential(RateScripts::OverBudgetAfterFullQuantum(99, 1));
+        ResetRateLimitTestState();
+        VerifyDifferential(RateScripts::OverBudgetAfterFullQuantum(100, 0));
+        ResetRateLimitTestState();
+        VerifyDifferential(RateScripts::OverBudgetAfterFullQuantum(101, 0));
+        ResetRateLimitTestState();
+        VerifyDifferential(RateScripts::OverBudgetAfterFullQuantum(250, 0));
+    }
+
+    TEST_METHOD(Differential_MultiQuantumBufferCarriesRemainder)
+    {
+        VerifyDifferential(RateScripts::MultiQuantumBufferCarriesRemainder());
+    }
+
+    TEST_METHOD(Differential_IdleGapClampErasesBytes)
+    {
+        VerifyDifferential(RateScripts::IdleGapClampErasesBytes());
+    }
+
+    TEST_METHOD(Differential_IdleGapPartialAdjust)
+    {
+        VerifyDifferential(RateScripts::IdleGapPartialAdjust());
+    }
+
+    TEST_METHOD(Differential_FirstSendLongAfterCtorKeepsCtorGrid)
+    {
+        VerifyDifferential(RateScripts::FirstSendLongAfterCtorKeepsCtorGrid());
+    }
+
+    TEST_METHOD(Differential_SlowSenderLargeBufferIgnoresElapsedTime)
+    {
+        VerifyDifferential(RateScripts::SlowSenderLargeBufferIgnoresElapsedTime());
+    }
+
+    TEST_METHOD(Differential_LowRateLongPeriod)
+    {
+        VerifyDifferential(RateScripts::LowRateLongPeriod());
+    }
+
+    TEST_METHOD(Differential_RateSampledBeforeQuantumStart)
+    {
+        VerifyDifferential(RateScripts::RateSampledBeforeQuantumStart());
+    }
+
+    TEST_METHOD(Differential_RateSampledOnceAtConstruction)
+    {
+        VerifyDifferential(RateScripts::RateSampledOnceAtConstruction());
+    }
+
+    TEST_METHOD(Differential_PeriodReadOnEverySend)
+    {
+        VerifyDifferential(RateScripts::PeriodReadOnEverySend());
+    }
+
+    ///
+    /// Policy-only cases
+    ///
+    // P1: the period is read live on every send (a cached period would give 50)
+    TEST_METHOD(Policy_PeriodReadOnEverySend)
+    {
+        VerifyPolicy(RateScripts::PeriodReadOnEverySend());
+    }
+
+    // P2: the rate is sampled before the clock (the clock-first order would give 40); sampled once
+    TEST_METHOD(Policy_RateSampledBeforeQuantumStart)
+    {
+        VerifyPolicy(RateScripts::RateSampledBeforeQuantumStart());
+        Assert::AreEqual(1UL, static_cast<unsigned long>(g_rateSampleCount));
+    }
+
+    // P5: a UINT32_MAX length (beyond legacy's buffer capacity, so policy-only) uses 64-bit arithmetic
+    // and carries the remainder forward like legacy
+    TEST_METHOD(Policy_MaxLengthCarriesRemainder)
+    {
+        RateScript script{100, 100, {{0, UINT32_MAX, 0}, {0, 1, 42949672900LL}, {0, 1, 0}}};
+        VerifyPolicy(script);
+    }
+
+    // P6: non-Send tasks keep a preset offset and do not consume budget
+    TEST_METHOD(Policy_NonSendTaskLeavesOffsetAndStateUntouched)
+    {
+        g_TcpBytesPerSecond = 100LL;
+        const auto policy = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>>();
+
+        for (const auto action : {ctsTaskAction::Recv, ctsTaskAction::None})
+        {
+            ctsTask task;
+            task.m_ioAction = action;
+            task.m_timeOffsetMilliseconds = 123LL;
+            policy->update_time_offset(task, 1000);
+            Assert::AreEqual(123LL, task.m_timeOffsetMilliseconds);
+        }
+
+        // a full quantum is still available: had the 1000-byte non-sends counted, this send would be delayed
+        ctsTask send;
+        send.m_ioAction = ctsTaskAction::Send;
+        policy->update_time_offset(send, 10);
+        Assert::AreEqual(0LL, send.m_timeOffsetMilliseconds);
+        policy->update_time_offset(send, 1);
+        Assert::AreEqual(100LL, send.m_timeOffsetMilliseconds);
+    }
+};
+
+///
+/// Legacy characterization: the unchanged legacy ctsIoPattern rate algorithm is the oracle.
+/// These must pass against legacy at all times; a failure means the test is wrong, not legacy.
+///
+TEST_CLASS(ctsIOPatternRateLimitLegacyUnitTest)
+{
+private:
+    // Creates a pattern for the current config and completes the connection-ID exchange.
+    static std::shared_ptr<ctsIoPattern> MakeConnectedPattern(ctsTaskAction expectedConnectionIdAction)
+    {
+        std::shared_ptr pattern(ctsIoPattern::MakeIoPattern());
+        const auto task = pattern->InitiateIo();
+        Assert::AreEqual(expectedConnectionIdAction, task.m_ioAction);
+        Assert::AreEqual(ctsStatistics::ConnectionIdLength, task.m_bufferLength);
+        // the connection ID is never paced
+        Assert::AreEqual(0LL, task.m_timeOffsetMilliseconds);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(task, ctsStatistics::ConnectionIdLength, 0));
+        return pattern;
+    }
+
+    static ctsTask InitiateAndCheck(const std::shared_ptr<ctsIoPattern>& pattern, ctsTaskAction action, uint32_t length, int64_t offset)
+    {
+        const auto task = pattern->InitiateIo();
+        Assert::AreEqual(action, task.m_ioAction);
+        Assert::AreEqual(length, task.m_bufferLength);
+        Assert::AreEqual(offset, task.m_timeOffsetMilliseconds);
+        return task;
+    }
+
+public:
+    TEST_METHOD_INITIALIZE(MethodSetup)
+    {
+        ResetRateLimitTestState();
+    }
+
+    TEST_METHOD(Legacy_WithinBudgetAtOneInstant)
+    {
+        VerifyLegacy(RateScripts::WithinBudgetAtOneInstant());
+    }
+
+    TEST_METHOD(Legacy_FillExactlyThenRestOfFutureQuantumReleased)
+    {
+        VerifyLegacy(RateScripts::FillExactlyThenRestOfFutureQuantumReleased());
+    }
+
+    TEST_METHOD(Legacy_StrictBoundaryAtExactlyOnePeriod)
+    {
+        VerifyLegacy(RateScripts::StrictBoundaryAtExactlyOnePeriod());
+    }
+
+    TEST_METHOD(Legacy_StrictBoundaryContrastJustBeforePeriod)
+    {
+        VerifyLegacy(RateScripts::StrictBoundaryContrastJustBeforePeriod());
+    }
+
+    TEST_METHOD(Legacy_OverBudgetAfterFullQuantum)
+    {
+        VerifyLegacy(RateScripts::OverBudgetAfterFullQuantum(99, 1));
+        ResetRateLimitTestState();
+        VerifyLegacy(RateScripts::OverBudgetAfterFullQuantum(100, 0));
+        ResetRateLimitTestState();
+        VerifyLegacy(RateScripts::OverBudgetAfterFullQuantum(101, 0));
+        ResetRateLimitTestState();
+        VerifyLegacy(RateScripts::OverBudgetAfterFullQuantum(250, 0));
+    }
+
+    TEST_METHOD(Legacy_MultiQuantumBufferCarriesRemainder)
+    {
+        VerifyLegacy(RateScripts::MultiQuantumBufferCarriesRemainder());
+    }
+
+    TEST_METHOD(Legacy_IdleGapClampErasesBytes)
+    {
+        VerifyLegacy(RateScripts::IdleGapClampErasesBytes());
+    }
+
+    TEST_METHOD(Legacy_IdleGapPartialAdjust)
+    {
+        VerifyLegacy(RateScripts::IdleGapPartialAdjust());
+    }
+
+    TEST_METHOD(Legacy_FirstSendLongAfterCtorKeepsCtorGrid)
+    {
+        VerifyLegacy(RateScripts::FirstSendLongAfterCtorKeepsCtorGrid());
+    }
+
+    TEST_METHOD(Legacy_SlowSenderLargeBufferIgnoresElapsedTime)
+    {
+        VerifyLegacy(RateScripts::SlowSenderLargeBufferIgnoresElapsedTime());
+    }
+
+    TEST_METHOD(Legacy_LowRateLongPeriod)
+    {
+        VerifyLegacy(RateScripts::LowRateLongPeriod());
+    }
+
+    // 11a: the server's connection-ID Send is not paced and consumes no budget
+    TEST_METHOD(Legacy_ConnectionIdSendNotPaced)
+    {
+        ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Pull;
+        g_IsListening = true;
+        g_TcpBytesPerSecond = 100LL;
+        g_TransferSize = 30ULL;
+        g_BufferSize = 10UL;
+
+        const auto pattern = MakeConnectedPattern(ctsTaskAction::Send);
+        // same offsets as with no connection-ID send at all
+        InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 0);
+        InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 100);
+        InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 200);
+    }
+
+    // 11b: receives interleaved with sends (Duplex client) are not paced and consume no budget
+    TEST_METHOD(Legacy_DuplexInterleavedRecvNotPaced)
+    {
+        ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Duplex;
+        ctsConfig::g_configSettings->PrePostRecvs = 1;
+        ctsConfig::g_configSettings->PrePostSends = 1; // ideal send backlog == c_maxTestBufferSize (>= 15 bytes)
+        g_IsListening = false;
+        g_TcpBytesPerSecond = 100LL;
+        g_TransferSize = 30ULL; // even: 15 bytes each way
+        g_BufferSize = 5UL;
+
+        const auto pattern = MakeConnectedPattern(ctsTaskAction::Recv);
+        const auto heldRecv = InitiateAndCheck(pattern, ctsTaskAction::Recv, 5, 0);
+        InitiateAndCheck(pattern, ctsTaskAction::Send, 5, 0);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(heldRecv, 5, 0));
+        InitiateAndCheck(pattern, ctsTaskAction::Recv, 5, 0);
+        // still under budget (10 bytes counted): had a recv consumed budget, this send would already be delayed
+        InitiateAndCheck(pattern, ctsTaskAction::Send, 5, 0);
+        InitiateAndCheck(pattern, ctsTaskAction::Send, 5, 100);
+    }
+
+    // 11c: the server's "DONE" completion Send is not paced, even with the budget exhausted
+    TEST_METHOD(Legacy_CompletionMessageSendNotPaced)
+    {
+        ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Pull;
+        g_IsListening = true;
+        g_TcpBytesPerSecond = 100LL;
+        g_TransferSize = 20ULL;
+        g_BufferSize = 10UL;
+
+        const auto pattern = MakeConnectedPattern(ctsTaskAction::Send);
+        const auto first = InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 0);
+        const auto second = InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 100);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(first, 10, 0));
+        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(second, 10, 0));
+
+        const auto done = InitiateAndCheck(pattern, ctsTaskAction::Send, c_completionMessageSize, 0);
+        // pended on the DONE send: no further task
+        Assert::AreEqual(ctsTaskAction::None, pattern->InitiateIo().m_ioAction);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(done, c_completionMessageSize, 0));
+        // then the FIN recv, not a payload Send
+        const auto fin = pattern->InitiateIo();
+        Assert::AreEqual(ctsTaskAction::Recv, fin.m_ioAction);
+        Assert::AreEqual(0LL, fin.m_timeOffsetMilliseconds);
+    }
+
+    TEST_METHOD(Legacy_RateSampledBeforeQuantumStart)
+    {
+        VerifyLegacy(RateScripts::RateSampledBeforeQuantumStart());
+        Assert::AreEqual(1UL, static_cast<unsigned long>(g_rateSampleCount));
+    }
+
+    TEST_METHOD(Legacy_RateSampledOnceAtConstruction)
+    {
+        VerifyLegacy(RateScripts::RateSampledOnceAtConstruction());
+    }
+
+    TEST_METHOD(Legacy_PeriodReadOnEverySend)
+    {
+        VerifyLegacy(RateScripts::PeriodReadOnEverySend());
+    }
+
+    TEST_METHOD(Legacy_NegativeRateNotPaced)
+    {
+        VerifyLegacy(RateScripts::NegativeRateNotPaced());
+    }
+
+    TEST_METHOD(Legacy_TruncatedZeroBudgetNotPaced)
+    {
+        VerifyLegacy(RateScripts::TruncatedZeroBudgetNotPaced());
+    }
+
+    TEST_METHOD(Legacy_ZeroRateNotPaced)
+    {
+        VerifyLegacy(RateScripts::ZeroRateNotPaced());
+    }
+};
+
+///
+/// Policy cases with a budget <= 0. Kept in their own class and category: the pre-parity draft policy
+/// divides by zero for a zero budget, so these are run separately: vstest.console /TestCaseFilter:"FullyQualifiedName~ZeroBudgetUnitTest"
+/// (the native adapter does not expose the TestCategory attribute to /TestCaseFilter; it still shows in Test Explorer).
+///
+TEST_CLASS(ctsIOPatternRateLimitZeroBudgetUnitTest)
+{
+public:
+    TEST_METHOD_INITIALIZE(MethodSetup)
+    {
+        ResetRateLimitTestState();
+    }
+
+    BEGIN_TEST_METHOD_ATTRIBUTE(Differential_NegativeRateNotPaced)
+        TEST_METHOD_ATTRIBUTE(L"TestCategory", L"RateLimitZeroBudget")
+    END_TEST_METHOD_ATTRIBUTE()
+    TEST_METHOD(Differential_NegativeRateNotPaced)
+    {
+        VerifyDifferential(RateScripts::NegativeRateNotPaced());
+    }
+
+    BEGIN_TEST_METHOD_ATTRIBUTE(Differential_TruncatedZeroBudgetNotPaced)
+        TEST_METHOD_ATTRIBUTE(L"TestCategory", L"RateLimitZeroBudget")
+    END_TEST_METHOD_ATTRIBUTE()
+    TEST_METHOD(Differential_TruncatedZeroBudgetNotPaced)
+    {
+        VerifyDifferential(RateScripts::TruncatedZeroBudgetNotPaced());
+    }
+
+    BEGIN_TEST_METHOD_ATTRIBUTE(Differential_ZeroRateNotPaced)
+        TEST_METHOD_ATTRIBUTE(L"TestCategory", L"RateLimitZeroBudget")
+    END_TEST_METHOD_ATTRIBUTE()
+    TEST_METHOD(Differential_ZeroRateNotPaced)
+    {
+        VerifyDifferential(RateScripts::ZeroRateNotPaced());
+    }
+
+    // P3: negative rate -> negative budget -> not paced
+    BEGIN_TEST_METHOD_ATTRIBUTE(Policy_NegativeRateNotPaced)
+        TEST_METHOD_ATTRIBUTE(L"TestCategory", L"RateLimitZeroBudget")
+    END_TEST_METHOD_ATTRIBUTE()
+    TEST_METHOD(Policy_NegativeRateNotPaced)
+    {
+        VerifyPolicy(RateScripts::NegativeRateNotPaced());
+    }
+
+    // P4: rate 5 B/s with P 100 (budget truncates to 0) -> not paced
+    BEGIN_TEST_METHOD_ATTRIBUTE(Policy_TruncatedZeroBudgetNotPaced)
+        TEST_METHOD_ATTRIBUTE(L"TestCategory", L"RateLimitZeroBudget")
+    END_TEST_METHOD_ATTRIBUTE()
+    TEST_METHOD(Policy_TruncatedZeroBudgetNotPaced)
+    {
+        VerifyPolicy(RateScripts::TruncatedZeroBudgetNotPaced());
+    }
+
+    // P4: rate 0 with the Throttle policy -> not paced
+    BEGIN_TEST_METHOD_ATTRIBUTE(Policy_ZeroRateNotPaced)
+        TEST_METHOD_ATTRIBUTE(L"TestCategory", L"RateLimitZeroBudget")
+    END_TEST_METHOD_ATTRIBUTE()
+    TEST_METHOD(Policy_ZeroRateNotPaced)
+    {
+        VerifyPolicy(RateScripts::ZeroRateNotPaced());
     }
 };
 }

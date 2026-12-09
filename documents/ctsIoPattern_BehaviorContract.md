@@ -1169,9 +1169,9 @@ Layer key:
 | Late completion after failure | Client `TestBaseClass_FailMultipleSends` (:453) | Late Recv error after CompletedTransfer (expect FAIL_FAST; document only) | CE |
 | PushPull segments | **none** | Segment flip by role; partial within a segment; `PushBytes ≠ PullBytes` | CE |
 | Duplex odd total | **none explicit** | Odd transfer rounds up and the halves balance | CE |
-| Rate limit (legacy) | **none** (all legacy fixtures set rate 0) | Quantum boundaries via `ctl::ctTimer::g_unitTestQpcTimeMs` (`ctTimer.hpp:51-58`) | CE |
+| Rate limit (legacy) | **none** in the legacy fixtures (all set rate 0). Added 2026-12-08: `ctsIOPatternRateLimitPolicyUnitTest` drives the unchanged legacy `ctsIOPattern.cpp` through `InitiateIo` under `ctl::ctTimer::g_unitTestQpcTimeMs` and compares it with the template policy on scripted cases, including quantum boundaries | Legacy: the RIO send-buffer exhaustion path (no RIO fakes). Template: pacing through the composed engine's `InitiateIo`/`CompleteIo` (batches 4-5) | CE |
 | Burst | **none** | Count/delay sequence; reset after delay | CE |
-| Draft rate policy | `ctsIOPatternRateLimitPolicyUnitTest.cpp` :123-727 | Equivalence with legacy | IP |
+| Draft rate policy | `ctsIOPatternRateLimitPolicyUnitTest.cpp` :123-727 (at `c0db247`; rewritten 2026-12-08 with differential tests against legacy) | — (closed 2026-12-08 for the scripted cases; see the Rate limit (legacy) row) | IP |
 | Draft protocol policy | `ctsIOPatternProtocolPolicyUnitTest.cpp` :431-1998 | Equivalence with legacy (codes, "DONE" content) | IP |
 | Buffer and RIO ownership | `ctsIOPatternBufferPolicyUnitTest.cpp` (29 tests, :1368-1668): lease and return for every role in all four compositions; exact, lowest-index-first recycling; RIO pool exhaustion and recovery; the RIO send-ID search wrapping from the last bitmap word to word 0; constant capacity; registration order; registration failure partway with fake `rioFunctions`, unwound in reverse order; every ID deregistered before its storage is freed; zero receive slots; zero allocations in acquire and return | Lease/return per outcome through `InitiateIo`/`CompleteIo`; FAIL_FAST checks (double return, unknown buffer, invalid shared buffers) are not unit-tested by design; Win32 size wrap (P12) | IP / CE |
 | Draft verification policy | `ctsIOPatternVerificationPolicyUnitTest.cpp` (12 tests, :257-426): match, corruption reported once, short receive, offset wrap at 0x10000, offset advance on corruption, zero bytes, send and untracked receive ignored, `ctsIoPatternVerifyNone`, buffer/verification legality, zero allocations on a match | Verification through `CompleteIo`; FAIL_FAST checks (offset mismatch, overflow) are not unit-tested by design | IP / CE |
@@ -1204,7 +1204,7 @@ Layer key:
 | UDP start state | Initialized, then connection-GUID states | MoreIo | — |
 | UDP completion | Sets CompletedTransfer; adds TooManyBytes | Returns success without a state change | — |
 | ISB, burst | Absent | In state/base | — |
-| Rate algorithm | Resets the quantum to now; computes a new start from bytes sent (`ctsIOPatternRateLimitPolicy.hpp:70-115`) | Carry-forward with quantum skipping (`ctsIOPattern.cpp:589-656`) | — |
+| Rate algorithm | Resets the quantum to now; computes a new start from bytes sent (`ctsIOPatternRateLimitPolicy.hpp:70-115`) | Carry-forward with quantum skipping (`ctsIOPattern.cpp:589-656`) | Resolved 2026-12-08 (Q1): the draft was rewritten to the legacy algorithm; it matches legacy on the scripted differential cases (see §10) |
 | Buffer policy | Batch 1 replaced the four empty specializations with `ctsIoPatternBufferPolicy<ReceiveStorage, Registration>` and added `ctsIOPatternVerificationPolicy.hpp` (§9.3-§9.4) | Full implementation | — |
 
 ---
@@ -1291,9 +1291,13 @@ Layer key:
 
 ## 14. Open decisions / product questions
 
-- **Q1.** Should the template reproduce the legacy rate algorithm exactly, or
-  adopt the draft's? The recommendation is exact legacy for the comparison
-  milestone.
+- **Q1. Decided 2026-12-08:** the template reproduces the legacy rate
+  algorithm exactly, including its quirks (signed rates, a budget of 0 or
+  less means unpaced). Legacy code is not modified; the rewritten
+  `ctsIOPatternRateLimitPolicy.hpp` is checked against it by differential
+  unit tests that compile the unchanged legacy `ctsIOPattern.cpp` as the
+  oracle (17 scripted cases; 64/64 tests pass in Debug and Release x64; see
+  §10).
 - **Q2.** Pacing with ReadWrite/RIO: reject at startup, implement, or keep
   silently ignoring it (legacy)?
 - **Q3. Decided 2026-12-06:** map internal errors (NoConnectionGuid,
@@ -1312,11 +1316,11 @@ Layer key:
     Pull or Duplex in the template: a separately tested correction, or a
     documented compatibility exception? Parity comparisons need not reproduce
     the stall either way.
-- **Q5.** After CompletedTransfer, should the template FAIL_FAST like legacy
-  on any further completion, or ignore it?
-- **Q6.** Role selection: compile-time specialization per role (draft), or
-  runtime (legacy)? Both are acceptable if behavior is identical, but the
-  factory must pick the role from `IsListening()` at construction.
+- **Q5. Decided 2026-12-08:** after CompletedTransfer, the template fails
+  fast like legacy on any further completion.
+- **Q6. Decided 2026-12-08:** role selection is compile-time specialization
+  per role (as the draft does). Behavior must match legacy, and the factory
+  picks the role from `IsListening()` at construction.
 - **Q7. Decided 2026-12-06:** UDP is excluded from the first milestone
   (legacy-only; template selection rejected). The common interface must still
   carry out-of-band callbacks, Abort and FatalAbort.
@@ -1346,7 +1350,8 @@ factory last; reordered 2026-12-06).
 
 - Before batch 1: Q3 and Q7 (both decided). Q4 needs only a scope decision
   before batch 1 (no unrelated legacy fixes in any policy batch).
-- Before batch 2 (Protocol and pacing): Q1, Q5 and Q6.
+- Before batch 2 (Protocol and pacing): Q1, Q5 and Q6 (all decided
+  2026-12-08).
 - Before batch 3 (Pattern policies): Q8 and Q4c.
 - Before batch 5 (interface, factory and option): Q2, and Q4a/Q4b before
   template delayed sends on SendRecv are accepted.

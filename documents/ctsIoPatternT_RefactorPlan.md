@@ -31,8 +31,16 @@ interface, socket change and factory last (batch 5); the traffic-direction
 policy is called the Pattern policy, after `-Pattern`. The solution-wide
 `FAIL_FAST_IF_MSG` rollout is done in four commits (`2ba69f3`, `9d3f7c5`,
 `bbf7685`, and the `ctl` commit that follows them; see "Subsequent product
-work and decisions"). Next: the user's answers to Q1, Q5 and Q6 before
-planning batch 2 (Protocol and pacing). The other open questions are decided before the batches that
+work and decisions"). Decided 2026-12-08: Q1 (exact legacy rate algorithm,
+with legacy code left untouched as the comparison baseline), Q5 (fail fast
+after CompletedTransfer, like legacy) and Q6 (compile-time role selection).
+Batch 2 has started. The commit that adds this text rewrites the rate-limit
+policy to the legacy algorithm. In `ctsIOPatternRateLimitPolicyUnitTest` it
+matches the unchanged legacy code on 17 scripted differential cases, and all 64
+tests pass in Debug and Release x64. These are scripted cases, not a general
+proof. Before the rewrite, 15 tests failed and 4 zero-budget tests crashed
+with a divide-by-zero. Next: the
+rest of batch 2 (Protocol policy alignment and burst). The other open questions are decided before the batches that
 depend on them (contract §14). The contract owns recovered legacy behavior and policy
 contracts; this document owns the proposed design,
 implementation sequence, coverage requirements, and future product work.
@@ -109,10 +117,12 @@ Important starting constraints:
 - The draft rate policy uses a different algorithm
   (`ctsIOPatternRateLimitPolicy.hpp:70-115`). Legacy checks each quantum
   before adding bytes, skips idle quanta and carries over-budget bytes forward
-  (`ctsIOPattern.cpp:589-675`). No draft implements burst.
+  (`ctsIOPattern.cpp:589-675`). No draft implements burst. *Resolved
+  2026-12-08 by Q1: the rate policy was rewritten to reproduce legacy; the
+  line citations here describe the draft at the pinned commit.*
 - None of these differences is an accepted behavior change merely because it
-  appears in a new header; see the contract's Q1 (open) and Q3 (decided:
-  map to existing external codes).
+  appears in a new header; see the contract's Q1 (decided: exact legacy) and
+  Q3 (decided: map to existing external codes).
 
 ## Proposed design
 

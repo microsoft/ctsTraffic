@@ -27,7 +27,7 @@ using ctsIOPatternRateLimitDontThrottle = struct ctsIOPatternRateLimitDontThrott
 template <typename Protocol>
 struct ctsIOPatternRateLimitPolicy
 {
-    void update_time_offset(ctsTask&, const int64_t& bufferSize) noexcept = delete;
+    void update_time_offset(ctsTask&, uint32_t bufferSize) noexcept = delete;
 };
 
 
@@ -38,7 +38,7 @@ template <>
 struct ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitDontThrottle>
 {
     // ReSharper disable once CppMemberFunctionMayBeStatic
-    void update_time_offset(ctsTask&, const int64_t&) const noexcept
+    void update_time_offset(ctsTask&, uint32_t) const noexcept
     {
         // no-op
     }
@@ -47,27 +47,23 @@ struct ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitDontThrottle>
 ///
 /// ctsIOPatternRateLimitThrottle
 ///
+/// Reproduces the legacy ctsIoPattern rate limiting (ctsIOPattern.cpp ctor and the
+/// RateLimit branch of CreateNewTask) exactly, including its quirks.
+///
 template <>
 struct ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>
 {
 private:
-    const uint64_t m_bytesSendingPerQuantum;
-    const int64_t m_quantumPeriodMs{ctsConfig::g_configSettings->TcpBytesPerSecondPeriod};
-    uint64_t m_bytesSentThisQuantum{0};
+    // Declaration order is load-bearing (matches legacy ctsIOPattern.h): the budget is
+    // computed (GetTcpBytesPerSecond() may sample a random value) before the clock is sampled.
+    // (bytes/sec) * (1 sec/1000 ms) * (x ms/Quantum) == (bytes/quantum)
+    const int64_t m_bytesSendingPerQuantum{
+        ctsConfig::GetTcpBytesPerSecond() * ctsConfig::g_configSettings->TcpBytesPerSecondPeriod / 1000LL};
+    int64_t m_bytesSendingThisQuantum{0};
     int64_t m_quantumStartTimeMs{ctl::ctTimer::snap_qpc_as_msec()};
 
 public:
-    ctsIOPatternRateLimitPolicy() noexcept :
-        m_bytesSendingPerQuantum(ctsConfig::GetTcpBytesPerSecond() * ctsConfig::g_configSettings->TcpBytesPerSecondPeriod / 1000LL)
-    {
-#ifdef CTSTRAFFIC_UNIT_TESTS
-        PRINT_DEBUG_INFO(
-            L"\t\tctsIOPatternRateLimitPolicy: BytesSendingPerQuantum - %llu, QuantumPeriodMs - %lld\n",
-            m_bytesSendingPerQuantum, m_quantumPeriodMs);
-#endif
-    }
-
-    void update_time_offset(ctsTask& task, uint64_t bufferSize) noexcept
+    void update_time_offset(ctsTask& task, uint32_t bufferSize) noexcept
     {
         if (task.m_ioAction != ctsTaskAction::Send)
         {
@@ -75,64 +71,58 @@ public:
         }
 
         task.m_timeOffsetMilliseconds = 0LL;
-        const auto currentTimeMs(ctl::ctTimer::snap_qpc_as_msec());
-
-        if (m_bytesSentThisQuantum < m_bytesSendingPerQuantum)
+        // a zero or negative budget means the send is not paced
+        if (m_bytesSendingPerQuantum > 0)
         {
-            if (currentTimeMs < m_quantumStartTimeMs + m_quantumPeriodMs)
+            const auto currentTimeMs(ctl::ctTimer::snap_qpc_as_msec());
+            // the period is read on every call, as legacy does
+            const int64_t quantumPeriodMs{ctsConfig::g_configSettings->TcpBytesPerSecondPeriod};
+            if (m_bytesSendingThisQuantum < m_bytesSendingPerQuantum)
             {
-                if (currentTimeMs > m_quantumStartTimeMs)
+                m_bytesSendingThisQuantum += bufferSize;
+
+                // only adjust the quantum start time if we skipped into a new quantum
+                // (meaning the previous quantum had not filled the max bytes for that quantum)
+                if (currentTimeMs > m_quantumStartTimeMs + quantumPeriodMs)
                 {
-                    // time is in the current quantum
-                    m_bytesSentThisQuantum += bufferSize;
-                }
-                else
-                {
-                    // time is still in a prior quantum
-                    task.m_timeOffsetMilliseconds = this->NewQuantumStartTime() - currentTimeMs;
-                    m_bytesSentThisQuantum += bufferSize;
+                    // move the quantum start time to the quantum we are actually in,
+                    // then reduce the bytes counted this quantum by the quantums skipped (not below zero)
+                    const auto quantumsSkippedSinceLastSend = (currentTimeMs - m_quantumStartTimeMs) / quantumPeriodMs;
+                    m_quantumStartTimeMs += quantumsSkippedSinceLastSend * quantumPeriodMs;
+
+                    const auto bytesToAdjust = m_bytesSendingPerQuantum * quantumsSkippedSinceLastSend;
+                    if (bytesToAdjust > m_bytesSendingThisQuantum)
+                    {
+                        m_bytesSendingThisQuantum = 0;
+                    }
+                    else
+                    {
+                        m_bytesSendingThisQuantum -= bytesToAdjust;
+                    }
                 }
             }
             else
             {
-                // time is already in a new quantum - start over
-                m_bytesSentThisQuantum = bufferSize;
-                m_quantumStartTimeMs += (currentTimeMs - m_quantumStartTimeMs);
+                // have sent at least a full quantum: see how many future quantums are already filled
+                const auto quantumAheadToSchedule = m_bytesSendingThisQuantum / m_bytesSendingPerQuantum;
+                const auto msForQuantumsToSkip = (quantumAheadToSchedule - 1) * quantumPeriodMs;
+
+                // carry forward the bytes beyond the filled quantums, then add the bytes about to be sent
+                m_bytesSendingThisQuantum -= m_bytesSendingPerQuantum * quantumAheadToSchedule;
+                m_bytesSendingThisQuantum += bufferSize;
+
+                // delay to the end of this quantum (only if still inside it), plus any quantums to skip
+                if (currentTimeMs < m_quantumStartTimeMs + quantumPeriodMs)
+                {
+                    task.m_timeOffsetMilliseconds = m_quantumStartTimeMs + quantumPeriodMs - currentTimeMs;
+                }
+                task.m_timeOffsetMilliseconds += msForQuantumsToSkip;
+                PRINT_DEBUG_INFO(L"\t\tctsIOPattern : delaying the next send due to RateLimit (%llu ms)\n", task.m_timeOffsetMilliseconds);
+
+                // move the quantum start time to the next quantum in which the IO will complete
+                m_quantumStartTimeMs += msForQuantumsToSkip + quantumPeriodMs;
             }
         }
-        else
-        {
-            // have already fulfilled the prior quantum
-            const auto new_quantum_start_time_ms = this->NewQuantumStartTime();
-
-            if (currentTimeMs < new_quantum_start_time_ms)
-            {
-                task.m_timeOffsetMilliseconds = new_quantum_start_time_ms - currentTimeMs;
-                m_bytesSentThisQuantum = bufferSize;
-                m_quantumStartTimeMs = new_quantum_start_time_ms;
-            }
-            else
-            {
-                m_bytesSentThisQuantum = bufferSize;
-                m_quantumStartTimeMs += (currentTimeMs - m_quantumStartTimeMs);
-            }
-        }
-#ifdef CTSTRAFFIC_UNIT_TESTS
-        PRINT_DEBUG_INFO(
-            L"\t\tctsIOPatternRateLimitPolicy\n"
-            L"\tcurrent_time_ms: %lld\n"
-            L"\tquantum_start_time_ms: %lld\n"
-            L"\tbytes_sent_this_quantum: %llu\n",
-            currentTimeMs,
-            m_quantumStartTimeMs,
-            m_bytesSentThisQuantum);
-#endif
-    }
-
-private:
-    [[nodiscard]] int64_t NewQuantumStartTime() const
-    {
-        return m_quantumStartTimeMs + static_cast<int64_t>(m_bytesSentThisQuantum / m_bytesSendingPerQuantum * m_quantumPeriodMs);
     }
 };
 }
