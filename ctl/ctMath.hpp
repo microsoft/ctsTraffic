@@ -16,6 +16,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <tuple>
 #include <numeric>
 #include <cmath>
+#include "ctFailfast.hpp"
 #include <wil/resource.h>
 
 namespace ctl
@@ -122,7 +123,7 @@ std::tuple<double, double, double> ctInterquartileRange(const BidirectionalItera
     const auto findMedian = [](const std::tuple<BidirectionalIterator, BidirectionalIterator>& split) -> double {
         const BidirectionalIterator& lhs = std::get<0>(split);
         const BidirectionalIterator& rhs = std::get<1>(split);
-        FAIL_FAST_IF_MSG(rhs < lhs, "ctInterquartileRange internal error - the rhs iterator is less than the lhs iterator");
+        CTS_FAIL_FAST_IF_MSG(rhs < lhs, "ctInterquartileRange internal error - the rhs iterator is less than the lhs iterator");
 
         double medianValue{};
         switch (rhs - lhs)

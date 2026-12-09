@@ -16,6 +16,7 @@
 #include <objbase.h>
 #include <oleauto.h>
 
+#include "ctFailfast.hpp"
 #include "ctWmiInstance.hpp"
 #include "ctWmiService.hpp"
 #include "ctWmiVariant.hpp"
@@ -448,7 +449,7 @@ namespace ctl
 		{
 			// the underlying IWbemClassObject is already refreshed
 			// accessor_objects will only ever have a singe instance
-			FAIL_FAST_IF_MSG(
+			CTS_FAIL_FAST_IF_MSG(
 				m_accessorObjects.size() != 1,
 				"ctPerformanceCounterDataAccessor<IWbemClassObject, IWbemClassObject>: for IWbemClassObject performance classes there can only ever have the single instance being tracked - instead has %Iu",
 				m_accessorObjects.size());
@@ -838,7 +839,7 @@ namespace ctl
 		template <typename V>
 		void add_filter(_In_ PCWSTR counterName, V propertyValue)
 		{
-			FAIL_FAST_IF_MSG(
+			CTS_FAIL_FAST_IF_MSG(
 				!m_dataStopped,
 				"ctPerformanceCounterCounter: must call stop_all_counters on the ctPerformanceCounter class containing this counter");
 			m_instanceFilter.emplace_back(counterName, std::move(ctWmiMakeVariant(propertyValue)));
@@ -850,7 +851,7 @@ namespace ctl
 		//
 		std::pair<iterator, iterator> reference_range(_In_opt_ PCWSTR instanceName = nullptr)
 		{
-			FAIL_FAST_IF_MSG(
+			CTS_FAIL_FAST_IF_MSG(
 				!m_dataStopped,
 				"ctPerformanceCounterCounter: must call stop_all_counters on the ctPerformanceCounter class containing this counter");
 
@@ -922,7 +923,7 @@ namespace ctl
 					return false;
 				}
 
-				FAIL_FAST_IF_MSG(
+				CTS_FAIL_FAST_IF_MSG(
 					value.vt != m_propertyValue.vt,
 					"VARIANT types do not match to make a comparison : Counter name '%ws', retrieved type '%u', expected type '%u'",
 					m_counterName.c_str(), value.vt, m_propertyValue.vt);
@@ -978,7 +979,7 @@ namespace ctl
 
 						case details::CallbackAction::Clear:
 						{
-							FAIL_FAST_IF_MSG(
+							CTS_FAIL_FAST_IF_MSG(
 								!m_dataStopped,
 								"ctPerformanceCounterCounter: must call stop_all_counters on the ctPerformanceCounter class containing this counter");
 

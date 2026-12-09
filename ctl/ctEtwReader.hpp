@@ -30,6 +30,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wmistr.h>
 
 #include "ctEtwRecord.hpp"
+#include "ctFailfast.hpp"
 
 #include "wil/resource.h"
 // clang-format on
@@ -364,7 +365,7 @@ ctEtwReader::WaitForTraceSessionToExit() const noexcept
 {
     if (m_threadHandle) {
         const DWORD dwWait = WaitForSingleObject(m_threadHandle, INFINITE);
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             dwWait != WAIT_OBJECT_0,
             "Failed waiting on ctEtwReader::StopSession thread to stop [%u - gle %u]",
             dwWait,
@@ -385,7 +386,7 @@ ctEtwReader::StopTraceSession() noexcept
         const auto error_code = ::ControlTrace(m_sessionHandle, nullptr, &tempProperties, EVENT_TRACE_CONTROL_STOP);
         // stops the session even when returned ERROR_MORE_DATA
         // - if this fails, there's nothing we can do to compensate
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             (error_code != ERROR_MORE_DATA) && (error_code != ERROR_SUCCESS),
             "ctEtwReader::StopSession - ControlTrace failed [%u] : cannot stop the trace session",
             error_code);
@@ -397,7 +398,7 @@ ctEtwReader::StopTraceSession() noexcept
         // ProcessTrace is still unblocked and returns success when
         //    ERROR_CTX_CLOSE_PENDING is returned
         const auto error_code = CloseTrace(m_traceHandle);
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             (ERROR_SUCCESS != error_code) && (ERROR_CTX_CLOSE_PENDING != error_code),
             "CloseTrace failed [%u] - thus will not unblock the APC thread processing events",
             error_code);
@@ -407,7 +408,7 @@ ctEtwReader::StopTraceSession() noexcept
     // the above call to CloseTrace should exit the thread
     if (m_threadHandle) {
         const auto error_code = WaitForSingleObject(m_threadHandle, INFINITE);
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             error_code != WAIT_OBJECT_0,
             "Failed waiting on ctEtwReader::StopSession thread to stop [%u - gle %u]",
             error_code,
@@ -423,7 +424,7 @@ ctEtwReader::StopTraceSession(_In_ PCWSTR szSessionName) noexcept
     EVENT_TRACE_PROPERTIES tempProperties{};
     tempProperties.Wnode.BufferSize = sizeof(EVENT_TRACE_PROPERTIES);
     const auto error_code = ControlTrace(NULL, szSessionName, &tempProperties, EVENT_TRACE_CONTROL_STOP);
-    FAIL_FAST_IF_MSG(
+    CTS_FAIL_FAST_IF_MSG(
         (error_code != ERROR_MORE_DATA) && (error_code != ERROR_SUCCESS),
         "ctEtwReader::StopSession - ControlTrace failed [%u] : cannot stop the trace session",
         error_code);
