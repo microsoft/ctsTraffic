@@ -536,6 +536,20 @@ namespace ctsTraffic::ctsConfig
 		return ConvertToIntegralSigned(inputString);
 	}
 
+	// true if lhs * rhs cannot be represented in an int64_t; exact for every input, including INT64_MIN
+	static bool Int64MultiplyOverflows(int64_t lhs, int64_t rhs) noexcept
+	{
+		if (lhs == 0 || rhs == 0)
+		{
+			return false;
+		}
+		if (lhs > 0)
+		{
+			return rhs > 0 ? lhs > INT64_MAX / rhs : rhs < INT64_MIN / lhs;
+		}
+		return rhs > 0 ? lhs < INT64_MIN / rhs : lhs < INT64_MAX / rhs;
+	}
+
 	template <>
 	uint64_t ConvertToIntegral<uint64_t>(const wstring& inputString)
 	{
@@ -1842,14 +1856,20 @@ namespace ctsTraffic::ctsConfig
 			const auto* const value = ParseArgument(*foundRateLimit, L"-RateLimit");
 			if (value[0] == L'[')
 			{
-				ReadRangeValues(value, g_rateLimitLow, g_rateLimitLow);
+				ReadRangeValues(value, g_rateLimitLow, g_rateLimitHigh);
 			}
 			else
 			{
-				// singe values are written to g_BufferSizeLow, with g_BufferSizeHigh left at zero
+				// single values are written to g_rateLimitLow, with g_rateLimitHigh left at zero
 				g_rateLimitLow = ConvertToIntegral<int64_t>(ParseArgument(*foundRateLimit, L"-RateLimit"));
 			}
 			if (0LL == g_rateLimitLow)
+			{
+				throw invalid_argument("-RateLimit");
+			}
+			// a range spanning zero would pace only the connections that pick a positive rate,
+			// while the RateLimit checks that require a positive low value would be skipped
+			if (g_rateLimitLow < 0LL && g_rateLimitHigh > 0LL)
 			{
 				throw invalid_argument("-RateLimit");
 			}
@@ -3314,6 +3334,13 @@ namespace ctsTraffic::ctsConfig
 		if (g_rateLimitLow > 0LL && g_configSettings->BurstDelay.has_value())
 		{
 			throw invalid_argument("-RateLimit and -BurstDelay cannot be used concurrently");
+		}
+
+		// every rate GetTcpBytesPerSecond() can return lies in [low, high], and each is multiplied by the period
+		if (Int64MultiplyOverflows(g_rateLimitLow, g_configSettings->TcpBytesPerSecondPeriod) ||
+			Int64MultiplyOverflows(g_rateLimitHigh, g_configSettings->TcpBytesPerSecondPeriod))
+		{
+			throw invalid_argument("RateLimit * RateLimitPeriod overflows a 64-bit integer");
 		}
 
 		const auto ratePerPeriod = g_rateLimitLow * g_configSettings->TcpBytesPerSecondPeriod / 1000LL;
