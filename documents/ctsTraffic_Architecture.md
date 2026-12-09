@@ -18,7 +18,7 @@ The core of ctsTraffic is a small, generic engine that is completely decoupled
 from the concrete networking APIs it drives. Behavior is selected at startup by
 populating five `std::function<void(std::weak_ptr<ctsSocket>)>` function
 pointers on the global settings object (`ctsConfig::ctsConfigSettings`,
-`ctsConfig.h:386-390`):
+`ctsConfig.h:391-395`):
 
 | Function pointer   | Stage           | Example implementations |
 | ------------------ | --------------- | ----------------------- |
@@ -78,7 +78,7 @@ The central singleton. Owns the global `g_configSettings` pointer and:
 Owns the population of connections and enforces the throttling policy.
 - Computes total work: for a server, `ServerExitLimit` connections with
   `AcceptLimit` pending; for a client, `Iterations * ConnectionLimit` with
-  `ConnectionLimit` pending (`ctsSocketBroker.cpp:33-63`).
+  `ConnectionLimit` pending (`ctsSocketBroker.cpp:35-65`).
 - Holds a `std::vector<shared_ptr<ctsSocketState>>` pool guarded by a
   `wil::critical_section`.
 - `Start()` seeds the pool up to the pending limit, respecting

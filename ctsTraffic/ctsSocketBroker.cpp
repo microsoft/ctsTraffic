@@ -18,6 +18,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <iterator>
 // os headers
 #include <Windows.h>
+// ctl headers
+#include <ctFailfast.hpp>
 // wil headers
 #include <wil/stl.h>
 #include <wil/resource.h>
@@ -113,7 +115,7 @@ void ctsSocketBroker::InitiatingIo() noexcept
 {
     const auto lock = m_lock.lock();
 
-    FAIL_FAST_IF_MSG(
+    CTS_FAIL_FAST_IF_MSG(
         m_pendingSockets == 0,
         "ctsSocketBroker::initiating_io - About to decrement pending_sockets, but pending_sockets == 0 (active_sockets == %u)",
         m_activeSockets);
@@ -134,7 +136,7 @@ void ctsSocketBroker::Closing(bool wasActive) noexcept
 
     if (wasActive)
     {
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             m_activeSockets == 0,
             "ctsSocketBroker::closing - About to decrement active_sockets, but active_sockets == 0 (pending_sockets == %u)",
             m_pendingSockets);
@@ -142,7 +144,7 @@ void ctsSocketBroker::Closing(bool wasActive) noexcept
     }
     else
     {
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             m_pendingSockets == 0,
             "ctsSocketBroker::closing - About to decrement pending_sockets, but pending_sockets == 0 (active_sockets == %u)",
             m_activeSockets);

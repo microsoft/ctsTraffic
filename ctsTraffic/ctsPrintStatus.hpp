@@ -17,6 +17,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <cwchar>
 // os headers
 #include <Windows.h>
+// ctl headers
+#include <ctFailfast.hpp>
 // project headers
 #include "ctsConfig.h"
 
@@ -167,13 +169,13 @@ namespace ctsTraffic
 		{
 			wchar_t conversionBuffer[ConversionBufferLength]{};
 
-			FAIL_FAST_IF_MSG(
+			CTS_FAIL_FAST_IF_MSG(
 				rightJustifiedOffset > c_outputBufferSize,
 				"ctsStatusInformation will only print up to %u columns - an offset of %u was given",
 				c_outputBufferSize, rightJustifiedOffset);
 			_Analysis_assume_(rightJustifiedOffset <= c_outputBufferSize);
 
-			FAIL_FAST_IF_MSG(
+			CTS_FAIL_FAST_IF_MSG(
 				maxLength > ConversionBufferLength - 1, // minus one for the null terminator
 				"ctsStatusInformation will only print converted strings up to %u characters long - the number '%u' was given",
 				ConversionBufferLength - 1, maxLength);

@@ -16,6 +16,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // os headers
 #include <Windows.h>
 // ctl headers
+#include <ctFailfast.hpp>
 #include <ctThreadIocp.hpp>
 // project headers
 #include "ctsSocket.h"
@@ -63,7 +64,7 @@ static void ctsConnectExIoCompletionCallback(
     if (NO_ERROR == gle)
     {
         const auto err = setsockopt(socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, nullptr, 0);
-        FAIL_FAST_IF_MSG(
+        CTS_FAIL_FAST_IF_MSG(
             err != 0,
             "setsockopt(SO_UPDATE_CONNECT_CONTEXT) failed [%d], connected socket [%lld]",
             WSAGetLastError(), static_cast<int64_t>(socketReference.GetSocket()));

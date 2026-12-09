@@ -19,6 +19,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // os headers
 #include <Windows.h>
 // ctl headers
+#include <ctFailfast.hpp>
 #include <ctThreadIocp.hpp>
 // project headers
 #include "ctsSocket.h"
@@ -384,7 +385,7 @@ namespace ctsTraffic
 				SO_UPDATE_ACCEPT_CONTEXT,
 				reinterpret_cast<const char*>(&listeningSocket),
 				sizeof listeningSocket);
-			FAIL_FAST_IF_MSG(
+			CTS_FAIL_FAST_IF_MSG(
 				err != 0,
 				"setsockopt(SO_UPDATE_ACCEPT_CONTEXT) failed [%d], accept socket [%zu], listen socket [%zu]",
 				WSAGetLastError(), m_acceptSocket.get(), listeningSocket);

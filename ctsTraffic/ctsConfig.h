@@ -24,6 +24,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // os headers
 #include <Windows.h>
 // ctl headers
+#include <ctFailfast.hpp>
 #include <ctCpuAffinity.hpp>
 #include <ctTimer.hpp>
 // wil headers always included last
@@ -296,23 +297,23 @@ namespace ctsTraffic
 
             uint64_t CalculateTransferSize()
             {
-                FAIL_FAST_IF_MSG(
+                CTS_FAIL_FAST_IF_MSG(
                     0LL == BitsPerSecond,
                     "BitsPerSecond cannot be set to zero");
-                FAIL_FAST_IF_MSG(
+                CTS_FAIL_FAST_IF_MSG(
                     0 == FramesPerSecond,
                     "FramesPerSecond cannot be set to zero");
-                FAIL_FAST_IF_MSG(
+                CTS_FAIL_FAST_IF_MSG(
                     0 == StreamLengthSeconds,
                     "StreamLengthSeconds cannot be set to zero");
-                FAIL_FAST_IF_MSG(
+                CTS_FAIL_FAST_IF_MSG(
                     BitsPerSecond % 8LL != 0LL,
                     "The BitsPerSecond value (%lld) must be evenly divisible by 8", BitsPerSecond);
 
                 // number of frames to keep buffered - only relevant on the client
                 if (!IsListening())
                 {
-                    FAIL_FAST_IF_MSG(
+                    CTS_FAIL_FAST_IF_MSG(
                         0 == BufferDepthSeconds,
                         "BufferDepthSeconds cannot be set to zero");
 
@@ -355,7 +356,7 @@ namespace ctsTraffic
                 StreamLengthFrames = totalStreamLengthFrames;
 
                 // guarantee frame alignment
-                FAIL_FAST_IF_MSG(
+                CTS_FAIL_FAST_IF_MSG(
                     static_cast<uint64_t>(FrameSizeBytes) * static_cast<uint64_t>(StreamLengthFrames) !=
                     totalStreamLengthBytes,
                     "FrameSizeBytes (%u) * StreamLengthFrames (%u) != TotalStreamLength (%llx)",

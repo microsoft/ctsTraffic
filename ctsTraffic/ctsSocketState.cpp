@@ -17,6 +17,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <memory>
 // os headers
 #include <Windows.h>
+// ctl headers
+#include <ctFailfast.hpp>
 // project headers
 #include "ctsSocket.h"
 #include "ctsSocketBroker.h"
@@ -53,7 +55,7 @@ ctsSocketState::~ctsSocketState() noexcept
 
 void ctsSocketState::Start() noexcept
 {
-    FAIL_FAST_IF_MSG(
+    CTS_FAIL_FAST_IF_MSG(
         m_state != InternalState::Creating,
         "ctsSocketState::start must only be called once at the initial state of the object (this == %p)", this);
     SubmitThreadpoolWork(m_threadPoolWorker.get());

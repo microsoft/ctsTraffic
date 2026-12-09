@@ -20,6 +20,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <Windows.h>
 #include <rpc.h>
 // ctl headers
+#include <ctFailfast.hpp>
 #include <ctTimer.hpp>
 // wil headers always included last
 #include <wil/resource.h>
@@ -51,14 +52,14 @@ namespace ctsTraffic {
 			{
 				THROW_WIN32_MSG(status, "UuidToStringA (ctsStatistics)");
 			}
-			FAIL_FAST_IF_MSG(
+			CTS_FAIL_FAST_IF_MSG(
 				// ReSharper disable once CppRedundantParentheses
 				strlen(reinterpret_cast<const char*>(connectionIdString.get())) != (ConnectionIdLength - 1),
 				"UuidToString returned a string not 36 characters long (%zu)",
 				strlen(reinterpret_cast<const char*>(connectionIdString.get())));
 
 			const auto copyError = ::memcpy_s(statisticsObject.m_connectionIdentifier, ConnectionIdLength, connectionIdString.get(), ConnectionIdLength);
-			FAIL_FAST_IF_MSG(
+			CTS_FAIL_FAST_IF_MSG(
 				copyError != 0,
 				"memcpy_s failed trying to copy a UUID string (%d)", copyError);
 
