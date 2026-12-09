@@ -39,12 +39,22 @@ policy to the legacy algorithm. In `ctsIOPatternRateLimitPolicyUnitTest` it
 matches the unchanged legacy code on 17 scripted differential cases, and all 64
 tests pass in Debug and Release x64. These are scripted cases, not a general
 proof. Before the rewrite, 15 tests failed and 4 zero-budget tests crashed
-with a divide-by-zero. Batch 2 slice 2a (the commit that adds this text) moves
+with a divide-by-zero. Batch 2 slice 2a (commit `8fc604a`) moved
 the Protocol policy's names that collide with legacy into
 `ctsTraffic::details::pattern` (no behavior change), so
 `ctsIOPatternProtocolPolicyUnitTest` now includes the policy and the legacy
-`ctsIOPatternState.hpp` and `ctsIOPattern.h` in one translation unit. Next: the
-rest of batch 2 (Protocol policy alignment and burst). The other open questions are decided before the batches that
+`ctsIOPatternState.hpp` and `ctsIOPattern.h` in one translation unit. Slice 2b
+(the commit that adds this text) adds the burst policy,
+`ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitBurst>`, which reproduces
+legacy `-BurstCount`/`-BurstDelay` pacing (U5, U6 in contract §14). It matches
+the unchanged legacy code on 6 scripted differential cases; a 7th differential
+case shows that legacy and the Throttle policy ignore burst settings when the
+rate is positive. The burst policy itself does not check the rate: choosing it
+only when the rate budget is 0 or less is left to the batch 5 factory, which
+is not yet tested. 82/82 tests in
+`ctsIOPatternRateLimitPolicyUnitTest` pass in Debug and Release x64. Decided
+2026-12-09: U1-U6 (contract §14). Next: the rest of batch 2 (Protocol policy
+alignment). The other open questions are decided before the batches that
 depend on them (contract §14). The contract owns recovered legacy behavior and policy
 contracts; this document owns the proposed design,
 implementation sequence, coverage requirements, and future product work.
@@ -125,7 +135,8 @@ Important starting constraints:
   before adding bytes, skips idle quanta and carries over-budget bytes forward
   (`ctsIOPattern.cpp:589-675`). No draft implements burst. *Resolved
   2026-12-08 by Q1: the rate policy was rewritten to reproduce legacy; the
-  line citations here describe the draft at the pinned commit.*
+  line citations here describe the draft at the pinned commit. Burst was
+  added in batch 2 as a legacy-exact pacing specialization (U5).*
 - None of these differences is an accepted behavior change merely because it
   appears in a new header; see the contract's Q1 (decided: exact legacy) and
   Q3 (decided: map to existing external codes).
@@ -200,6 +211,11 @@ Obligations recovered from legacy (contract §3, §6, §13):
   Rate parity across all TCP models needs decision Q2.
 - Burst is base-class logic today (`ctsIOPattern.cpp:221-222`, `:661`). The
   pacing policy row above owns it; it may be a separate burst policy type.
+  Batch 2 added it as `ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitBurst>`
+  (U6). The engine still decides which sends reach it: legacy paces only
+  payload sends, and skips pacing when the RIO send-ID pool is exhausted
+  (batch 4). The factory picks Throttle when the rate budget is positive,
+  otherwise Burst when `BurstCount` is set, otherwise no pacing (batch 5).
 - The template must not add new ways to return None while no IO is
   outstanding and the pattern is still running; legacy records that as a
   `MAXINT` connection error (contract P3). Legacy itself reaches that state

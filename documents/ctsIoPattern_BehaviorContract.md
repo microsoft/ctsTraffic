@@ -578,7 +578,8 @@ bypass `CreateNewTask`, so they are never paced. Receives are never paced.
      (ahead − 1) × period.
   4. Advance the start by `(ahead − 1) × period + period`.
 
-**Burst** (`:657-675`), used only when the rate is 0:
+**Burst** (`:657-675`), used only when the per-quantum rate budget is 0 or
+less (a negative rate also uses burst):
 
 - The count resets to `BurstCount` when it reaches 0, then is decremented.
 - The send that brings it to 0 carries `BurstDelay`. The following send is
@@ -1170,7 +1171,7 @@ Layer key:
 | PushPull segments | **none** | Segment flip by role; partial within a segment; `PushBytes ≠ PullBytes` | CE |
 | Duplex odd total | **none explicit** | Odd transfer rounds up and the halves balance | CE |
 | Rate limit (legacy) | **none** in the legacy fixtures (all set rate 0). Added 2026-12-08: `ctsIOPatternRateLimitPolicyUnitTest` drives the unchanged legacy `ctsIOPattern.cpp` through `InitiateIo` under `ctl::ctTimer::g_unitTestQpcTimeMs` and compares it with the template policy on scripted cases, including quantum boundaries | Legacy: the RIO send-buffer exhaustion path (no RIO fakes). Template: pacing through the composed engine's `InitiateIo`/`CompleteIo` (batches 4-5) | CE |
-| Burst | **none** | Count/delay sequence; reset after delay | CE |
+| Burst | Added 2026-12-09 (batch 2b): `ctsIOPatternRateLimitPolicyUnitTest` runs the unchanged legacy `ctsIOPattern.cpp` and the template burst policy on 6 scripted differential cases (counts 1-3, count re-armed from the live config, delay copied at construction, negative rate uses burst), 1 differential case comparing legacy with the Throttle policy (a positive rate ignores burst settings; the burst policy does not run in it), 2 policy-only cases (non-send tasks ignored; preset offset reset) and 2 legacy-only cases (Recv and control sends not counted) | Legacy: the RIO send-ID exhaustion skip (no RIO fakes). Template: which sends reach the policy, through the composed engine (batches 4-5) | IP, CE |
 | Draft rate policy | `ctsIOPatternRateLimitPolicyUnitTest.cpp` :123-727 (at `c0db247`; rewritten 2026-12-08 with differential tests against legacy) | — (closed 2026-12-08 for the scripted cases; see the Rate limit (legacy) row) | IP |
 | Draft protocol policy | `ctsIOPatternProtocolPolicyUnitTest.cpp` :431-1998 | Equivalence with legacy (codes, "DONE" content) | IP |
 | Buffer and RIO ownership | `ctsIOPatternBufferPolicyUnitTest.cpp` (29 tests, :1368-1668): lease and return for every role in all four compositions; exact, lowest-index-first recycling; RIO pool exhaustion and recovery; the RIO send-ID search wrapping from the last bitmap word to word 0; constant capacity; registration order; registration failure partway with fake `rioFunctions`, unwound in reverse order; every ID deregistered before its storage is freed; zero receive slots; zero allocations in acquire and return | Lease/return per outcome through `InitiateIo`/`CompleteIo`; FAIL_FAST checks (double return, unknown buffer, invalid shared buffers) are not unit-tested by design; Win32 size wrap (P12) | IP / CE |
@@ -1203,7 +1204,7 @@ Layer key:
 | Pended clearing | Cleared on any completion (:346) | Cleared only on the specific transitions | — |
 | UDP start state | Initialized, then connection-GUID states | MoreIo | — |
 | UDP completion | Sets CompletedTransfer; adds TooManyBytes | Returns success without a state change | — |
-| ISB, burst | Absent | In state/base | — |
+| ISB, burst | Absent | In state/base | Burst resolved 2026-12-09 (U5): `ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitBurst>` (working tree, batch 2b) matches legacy on the scripted differential cases (see §10). ISB is batch 3. |
 | Rate algorithm | Resets the quantum to now; computes a new start from bytes sent (`ctsIOPatternRateLimitPolicy.hpp:70-115`) | Carry-forward with quantum skipping (`ctsIOPattern.cpp:589-656`) | Resolved 2026-12-08 (Q1): the draft was rewritten to the legacy algorithm; it matches legacy on the scripted differential cases (see §10) |
 | Buffer policy | Batch 1 replaced the four empty specializations with `ctsIoPatternBufferPolicy<ReceiveStorage, Registration>` and added `ctsIOPatternVerificationPolicy.hpp` (§9.3-§9.4) | Full implementation | — |
 
@@ -1324,6 +1325,31 @@ Layer key:
 - **Q7. Decided 2026-12-06:** UDP is excluded from the first milestone
   (legacy-only; template selection rejected). The common interface must still
   carry out-of-band callbacks, Abort and FatalAbort.
+- **U1. Decided 2026-12-09:** the template Protocol policy uses the legacy
+  error codes directly (legacy values and text); it does not keep a richer
+  internal error enum mapped at the boundary. Refines Q3.
+- **U2. Decided 2026-12-09:** batch 2 removes the draft's UDP specialization
+  of the Protocol policy and its unit tests (Q7). Restoring a legacy-aligned
+  UDP specialization is tracked in the refactor plan's "Subsequent product
+  work and decisions" table.
+- **U3. Decided 2026-12-09:** completions that arrive after CompletedTransfer
+  are handled exactly as legacy handles them. Refines Q5: legacy fails fast
+  only where such a completion reaches `CompletedTask`; a failed control
+  completion or a failed payload Send after the transfer completes only
+  reaches `UpdateLastError`, which keeps the recorded result, and does not
+  fail fast.
+- **U4. Decided 2026-12-09:** the template draws the rate sample
+  (`GetTcpBytesPerSecond`) once per pattern even when it does not throttle,
+  as legacy does, so a rate range consumes the same random values. The burst
+  policy draws it (batch 2b); the no-pacing policy does not yet, and the
+  factory that chooses between them is batch 5.
+- **U5. Decided 2026-12-09:** burst pacing matches legacy now: the send that
+  brings the counter to 0 is itself delayed, so with BurstCount N the delayed
+  sends are N, 2N, 3N… A later template-only fix is tracked in the refactor
+  plan's "Subsequent product work and decisions" table.
+- **U6. Decided 2026-12-09:** burst stays under the
+  `ctsIOPatternRateLimitPolicy` template, as the
+  `ctsIOPatternRateLimitBurst` specialization.
 - **Q8.** Does the ISB notification need to trigger IO? Legacy does not.
   Changing it alters timing.
 - **Q9.** Should the IOCP executors stop allocating and freeing a
@@ -1351,7 +1377,7 @@ factory last; reordered 2026-12-06).
 - Before batch 1: Q3 and Q7 (both decided). Q4 needs only a scope decision
   before batch 1 (no unrelated legacy fixes in any policy batch).
 - Before batch 2 (Protocol and pacing): Q1, Q5 and Q6 (all decided
-  2026-12-08).
+  2026-12-08); U1-U6 (decided 2026-12-09).
 - Before batch 3 (Pattern policies): Q8 and Q4c.
 - Before batch 5 (interface, factory and option): Q2, and Q4a/Q4b before
   template delayed sends on SendRecv are accepted.

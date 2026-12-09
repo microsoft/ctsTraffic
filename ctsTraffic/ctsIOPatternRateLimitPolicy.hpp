@@ -23,6 +23,7 @@ namespace ctsTraffic
 {
 using ctsIOPatternRateLimitThrottle = struct ctsIOPatternRateLimitThrottle_t;
 using ctsIOPatternRateLimitDontThrottle = struct ctsIOPatternRateLimitDontThrottle_t;
+using ctsIOPatternRateLimitBurst = struct ctsIOPatternRateLimitBurst_t;
 
 template <typename Protocol>
 struct ctsIOPatternRateLimitPolicy
@@ -121,6 +122,52 @@ public:
 
                 // move the quantum start time to the next quantum in which the IO will complete
                 m_quantumStartTimeMs += msForQuantumsToSkip + quantumPeriodMs;
+            }
+        }
+    }
+};
+
+///
+/// ctsIOPatternRateLimitBurst
+///
+/// Reproduces the legacy ctsIoPattern BurstCount/BurstDelay pacing (ctsIOPattern.cpp ctor and the
+/// BurstCount branch of CreateNewTask) exactly: the send that brings the counter to 0 is itself
+/// delayed. Legacy takes this branch only when the rate budget is not positive; choosing this
+/// policy over Throttle is the caller's job. Callers must also not pass a send that legacy does not
+/// pace (control sends, or a send while the RIO send-ID pool is exhausted).
+///
+template <>
+struct ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitBurst>
+{
+private:
+    // legacy samples the rate budget for every pattern, which can consume a random value for a
+    // rate range, so the sample is drawn here too and discarded
+    [[maybe_unused]] const int64_t m_unusedBytesPerSecond{ctsConfig::GetTcpBytesPerSecond()};
+    // the count is re-armed from the live config; the delay is the copy taken at construction
+    std::optional<uint32_t> m_burstCount{ctsConfig::g_configSettings->BurstCount};
+    const std::optional<uint32_t> m_burstDelay{ctsConfig::g_configSettings->BurstDelay};
+
+public:
+    void update_time_offset(ctsTask& task, uint32_t) noexcept
+    {
+        if (task.m_ioAction != ctsTaskAction::Send)
+        {
+            return;
+        }
+
+        task.m_timeOffsetMilliseconds = 0LL;
+        if (m_burstCount.has_value())
+        {
+            if (m_burstCount.value() == 0)
+            {
+                m_burstCount = ctsConfig::g_configSettings->BurstCount;
+            }
+
+            m_burstCount = m_burstCount.value() - 1;
+            if (m_burstCount.value() == 0)
+            {
+                task.m_timeOffsetMilliseconds = m_burstDelay.value();
+                PRINT_DEBUG_INFO(L"\t\tctsIOPattern : delaying the next send due to BurstDelay (%llu ms)\n", task.m_timeOffsetMilliseconds);
             }
         }
     }
