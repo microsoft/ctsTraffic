@@ -21,6 +21,10 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctsTraffic
 {
+// Protocol vocabulary of the template policy. Kept out of namespace ctsTraffic because legacy
+// ctsIOPatternState.hpp and ctsIOPattern.h define the same names with different values.
+namespace details::pattern
+{
 enum class ctsIoPatternType : std::uint8_t
 {
     NoIo,
@@ -100,6 +104,7 @@ inline const wchar_t* ctsIoPatternBuildProtocolErrorString(uint32_t status) noex
                 "ctsIOPattern: internal inconsistency - expecting a protocol error ctsIOProtocolState (%u)", status);
     }
 }
+}
 
 
 using ctsIoPatternProtocolTcpClient = struct ctsIOPatternProtocolTcpClient_t;
@@ -134,7 +139,7 @@ private:
     // tracking the pattern state
     mutable InternalPatternState m_internalState = InternalPatternState::Initialized;
     // tracking the specific error for this connection
-    uint32_t m_lastError = c_statusUnsetErrorCode;
+    uint32_t m_lastError = details::pattern::c_statusUnsetErrorCode;
     // track if waiting for the prior state to complete
     mutable bool m_pendedState = false;
 
@@ -184,24 +189,24 @@ public:
                m_internalState == InternalPatternState::ErrorIoFailed;
     }
 
-    uint32_t UpdateProtocolError(ctsIoPatternError protocolError) noexcept
+    uint32_t UpdateProtocolError(details::pattern::ctsIoPatternError protocolError) noexcept
     {
         switch (protocolError)
         {
-            case ctsIoPatternError::NoConnectionGuid:
-                return UpdateLastError(c_statusErrorNoConnectionGuid);
+            case details::pattern::ctsIoPatternError::NoConnectionGuid:
+                return UpdateLastError(details::pattern::c_statusErrorNoConnectionGuid);
 
-            case ctsIoPatternError::CorruptedXfer:
-                return UpdateLastError(c_statusErrorDataDidNotMatchBitPattern);
+            case details::pattern::ctsIoPatternError::CorruptedXfer:
+                return UpdateLastError(details::pattern::c_statusErrorDataDidNotMatchBitPattern);
 
-            case ctsIoPatternError::TooFewBytes:
-                return UpdateLastError(c_statusErrorNotAllDataTransferred);
+            case details::pattern::ctsIoPatternError::TooFewBytes:
+                return UpdateLastError(details::pattern::c_statusErrorNotAllDataTransferred);
 
-            case ctsIoPatternError::TooManyBytes:
-                return UpdateLastError(c_statusErrorTooMuchDataTransferred);
+            case details::pattern::ctsIoPatternError::TooManyBytes:
+                return UpdateLastError(details::pattern::c_statusErrorTooMuchDataTransferred);
 
-            case ctsIoPatternError::ZeroByteXfer:
-                return UpdateLastError(c_statusErrorNoDataTransferred);
+            case details::pattern::ctsIoPatternError::ZeroByteXfer:
+                return UpdateLastError(details::pattern::c_statusErrorNoDataTransferred);
 
             default:
                 FAIL_FAST_MSG(
@@ -211,7 +216,7 @@ public:
 
     uint32_t UpdateLastError(uint32_t errorCode) noexcept
     {
-        if (m_lastError != c_statusUnsetErrorCode)
+        if (m_lastError != details::pattern::c_statusUnsetErrorCode)
         {
             // do nothing: already have the initial error for the connection
             // - this error just came after-the-fact
@@ -244,7 +249,7 @@ public:
     uint32_t GetLastError() const noexcept
     {
         // if still running, report no error has been seen
-        if (c_statusUnsetErrorCode == m_lastError)
+        if (details::pattern::c_statusUnsetErrorCode == m_lastError)
         {
             return NO_ERROR;
         }
@@ -257,7 +262,7 @@ public:
     // NotifyNextTask() : updates the state machine with what task is about to be processed
     // CompletedTask() : updates the state machine with the result of the processed task
 
-    ctsIoPatternType GetNextPatternType() const noexcept;
+    details::pattern::ctsIoPatternType GetNextPatternType() const noexcept;
     void NotifyNextTask(const ctsTask& nextTask) noexcept;
     void CompletedTask(const ctsTask& completedTask, uint32_t completedTransferredBytes) noexcept;
 
@@ -265,20 +270,20 @@ private:
     //
     // these private methods are specialized by the Protocol specified in the class template
     //
-    ctsIoPatternType GetNextPatternTypePerProtocol() const noexcept;
+    details::pattern::ctsIoPatternType GetNextPatternTypePerProtocol() const noexcept;
     void CompletedTaskPerProtocol(const ctsTask& completedTask, uint32_t completedTransferredBytes) noexcept;
     void UpdateErrorPerProtocol(DWORD errorCode) const noexcept;
 };
 
 template <typename Protocol>
-ctsIoPatternType ctsIoPatternProtocolPolicy<Protocol>::GetNextPatternType() const noexcept
+details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<Protocol>::GetNextPatternType() const noexcept
 {
     //
     // If already indicated the next state, wait for it to complete before giving another task
     //
     if (m_pendedState)
     {
-        return ctsIoPatternType::NoIo;
+        return details::pattern::ctsIoPatternType::NoIo;
     }
     //
     // All protocols respect max_transfer
@@ -287,19 +292,19 @@ ctsIoPatternType ctsIoPatternProtocolPolicy<Protocol>::GetNextPatternType() cons
     {
         if (m_confirmedBytes + m_inFlightBytes < m_maxTransfer)
         {
-            return ctsIoPatternType::MoreIo;
+            return details::pattern::ctsIoPatternType::MoreIo;
         }
-        return ctsIoPatternType::NoIo;
+        return details::pattern::ctsIoPatternType::NoIo;
     }
     //
     // If already failed, don't continue processing
     //
     if (InternalPatternState::ErrorIoFailed == m_internalState)
     {
-        return ctsIoPatternType::NoIo;
+        return details::pattern::ctsIoPatternType::NoIo;
     }
 
-    ctsIoPatternType nextType{};
+    details::pattern::ctsIoPatternType nextType{};
     switch (m_internalState)
     {
         case InternalPatternState::Initialized:
@@ -308,14 +313,14 @@ ctsIoPatternType ctsIoPatternProtocolPolicy<Protocol>::GetNextPatternType() cons
                 PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::GetNextPatternType : ServerSendConnectionGuid\n");
                 m_pendedState = true;
                 m_internalState = InternalPatternState::ServerSendConnectionGuid;
-                nextType = ctsIoPatternType::SendConnectionGuid;
+                nextType = details::pattern::ctsIoPatternType::SendConnectionGuid;
             }
             else
             {
                 PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::GetNextPatternType : RecvConnectionGuid\n");
                 m_pendedState = true;
                 m_internalState = InternalPatternState::ClientRecvConnectionGuid;
-                nextType = ctsIoPatternType::RecvConnectionGuid;
+                nextType = details::pattern::ctsIoPatternType::RecvConnectionGuid;
             }
             break;
 
@@ -323,7 +328,7 @@ ctsIoPatternType ctsIoPatternProtocolPolicy<Protocol>::GetNextPatternType() cons
         case InternalPatternState::ClientRecvConnectionGuid:
             PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::GetNextPatternType : MoreIo\n");
             m_internalState = InternalPatternState::MoreIo;
-            nextType = ctsIoPatternType::MoreIo;
+            nextType = details::pattern::ctsIoPatternType::MoreIo;
             break;
 
         default:
@@ -364,7 +369,7 @@ void ctsIoPatternProtocolPolicy<Protocol>::CompletedTask(const ctsTask& complete
             PRINT_DEBUG_INFO(
                 L"\t\tctsIOPatternState::completedTask : ErrorIoFailed (TooFewBytes) [transferred %u, Expected ConnectionID (%u)]\n",
                 completedTransferredBytes, ctsStatistics::ConnectionIdLength);
-            UpdateProtocolError(ctsIoPatternError::NoConnectionGuid);
+            UpdateProtocolError(details::pattern::ctsIoPatternError::NoConnectionGuid);
             return;
         }
     }
@@ -443,7 +448,7 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::UpdateErr
 }
 
 template <>
-inline ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolUdp>::GetNextPatternTypePerProtocol() const noexcept
+inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolUdp>::GetNextPatternTypePerProtocol() const noexcept
 {
     // if we get here, the state is either completed or failed
     CTS_FAIL_FAST_IF_MSG(
@@ -451,34 +456,34 @@ inline ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolUdp>::Get
         "ctsIOPatternState::get_next_task was called in an invalid state (%d) - should be completed: dt %p ctsTraffic!ctsTraffic::ctsIOPatternProtocolPolicy<ctsIOPatternProtocolUdp>",
         m_internalState, this);
 
-    return ctsIoPatternType::NoIo;
+    return details::pattern::ctsIoPatternType::NoIo;
 }
 
 template <>
-inline ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient>::GetNextPatternTypePerProtocol() const noexcept
+inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient>::GetNextPatternTypePerProtocol() const noexcept
 {
     switch (m_internalState)
     {
         case InternalPatternState::ClientRecvServerStatus:
             m_pendedState = true;
-            return ctsIoPatternType::RecvCompletion;
+            return details::pattern::ctsIoPatternType::RecvCompletion;
 
         case InternalPatternState::GracefulShutdown:
             m_pendedState = true;
-            return ctsIoPatternType::GracefulShutdown;
+            return details::pattern::ctsIoPatternType::GracefulShutdown;
 
         case InternalPatternState::HardShutdown:
             m_pendedState = true;
-            return ctsIoPatternType::HardShutdown;
+            return details::pattern::ctsIoPatternType::HardShutdown;
 
         case InternalPatternState::RequestFin:
             m_pendedState = true;
-            return ctsIoPatternType::RequestFin;
+            return details::pattern::ctsIoPatternType::RequestFin;
 
         case InternalPatternState::CompletedTransfer:
             [[fallthrough]];
         case InternalPatternState::ErrorIoFailed:
-            return ctsIoPatternType::NoIo;
+            return details::pattern::ctsIoPatternType::NoIo;
 
         default:
             FAIL_FAST_MSG(
@@ -488,22 +493,22 @@ inline ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient
 }
 
 template <>
-inline ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::GetNextPatternTypePerProtocol() const noexcept
+inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::GetNextPatternTypePerProtocol() const noexcept
 {
     switch (m_internalState)
     {
         case InternalPatternState::ServerSendFinalStatus:
             m_pendedState = true;
-            return ctsIoPatternType::SendCompletion;
+            return details::pattern::ctsIoPatternType::SendCompletion;
 
         case InternalPatternState::RequestFin:
             m_pendedState = true;
-            return ctsIoPatternType::RequestFin;
+            return details::pattern::ctsIoPatternType::RequestFin;
 
         case InternalPatternState::CompletedTransfer:
             [[fallthrough]];
         case InternalPatternState::ErrorIoFailed:
-            return ctsIoPatternType::NoIo;
+            return details::pattern::ctsIoPatternType::NoIo;
 
         default:
             FAIL_FAST_MSG(
@@ -535,7 +540,7 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolUdp>::CompletedTaskPe
         PRINT_DEBUG_INFO(
             L"\t\tctsIOPatternState::completedTask : ErrorIoFailed (TooManyBytes) [transferred %llu, expected transfer %llu]\n",
             m_confirmedBytes, m_maxTransfer);
-        UpdateProtocolError(ctsIoPatternError::TooManyBytes);
+        UpdateProtocolError(details::pattern::ctsIoPatternError::TooManyBytes);
     }
 }
 
@@ -556,11 +561,11 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient>::Completed
                 alreadyTransferred, m_maxTransfer);
             if (0 == alreadyTransferred)
             {
-                UpdateProtocolError(ctsIoPatternError::ZeroByteXfer);
+                UpdateProtocolError(details::pattern::ctsIoPatternError::ZeroByteXfer);
             }
             else
             {
-                UpdateProtocolError(ctsIoPatternError::TooFewBytes);
+                UpdateProtocolError(details::pattern::ctsIoPatternError::TooFewBytes);
             }
         }
     }
@@ -585,7 +590,7 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient>::Completed
                         PRINT_DEBUG_INFO(
                             L"\t\tctsIOPatternState::completedTask : ErrorIoFailed (Server didn't return a completion - returned %u bytes)\n",
                             completedTransferredBytes);
-                        UpdateProtocolError(ctsIoPatternError::TooFewBytes);
+                        UpdateProtocolError(details::pattern::ctsIoPatternError::TooFewBytes);
                     }
                     else
                     {
@@ -616,7 +621,7 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient>::Completed
                     if (completedTransferredBytes != 0)
                     {
                         PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::completedTask : ErrorIoFailed (TooManyBytes)\n");
-                        UpdateProtocolError(ctsIoPatternError::TooManyBytes);
+                        UpdateProtocolError(details::pattern::ctsIoPatternError::TooManyBytes);
                     }
                     else
                     {
@@ -638,7 +643,7 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient>::Completed
         PRINT_DEBUG_INFO(
             L"\t\tctsIOPatternState::completedTask : ErrorIoFailed (TooManyBytes) [transferred %llu, expected transfer %llu]\n",
             alreadyTransferred, m_maxTransfer);
-        UpdateProtocolError(ctsIoPatternError::TooManyBytes);
+        UpdateProtocolError(details::pattern::ctsIoPatternError::TooManyBytes);
     }
 }
 
@@ -659,11 +664,11 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::Completed
                 alreadyTransferred, m_maxTransfer);
             if (0 == alreadyTransferred)
             {
-                UpdateProtocolError(ctsIoPatternError::ZeroByteXfer);
+                UpdateProtocolError(details::pattern::ctsIoPatternError::ZeroByteXfer);
             }
             else
             {
-                UpdateProtocolError(ctsIoPatternError::TooFewBytes);
+                UpdateProtocolError(details::pattern::ctsIoPatternError::TooFewBytes);
             }
         }
     }
@@ -690,7 +695,7 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::Completed
                     if (completedTransferredBytes != 0)
                     {
                         PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::completedTask : ErrorIoFailed (TooManyBytes)\n");
-                        UpdateProtocolError(ctsIoPatternError::TooManyBytes);
+                        UpdateProtocolError(details::pattern::ctsIoPatternError::TooManyBytes);
                     }
                     else
                     {
@@ -712,7 +717,7 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::Completed
         PRINT_DEBUG_INFO(
             L"\t\tctsIOPatternState::completedTask : ErrorIoFailed (TooManyBytes) [transferred %llu, expected transfer %llu]\n",
             alreadyTransferred, m_maxTransfer);
-        UpdateProtocolError(ctsIoPatternError::TooManyBytes);
+        UpdateProtocolError(details::pattern::ctsIoPatternError::TooManyBytes);
     }
 }
 }

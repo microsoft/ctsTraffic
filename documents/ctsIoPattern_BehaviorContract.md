@@ -1190,7 +1190,7 @@ Layer key:
 
 | Area | Draft | Legacy | Evidence |
 | --- | --- | --- | --- |
-| Header coexistence | `ctsIOPatternT.h` redeclares `ctsIoStatus` and `ctsIoPattern` (:28, :35). The protocol policy redefines `ctsIoPatternType`/`ctsIoPatternError` (:22, :35) and the `c_status*` constants (:45-51). | Defined in `ctsIOPattern.h:41-51` and `ctsIOPatternState.hpp:27-48` | — |
+| Header coexistence | `ctsIOPatternT.h` redeclares `ctsIoStatus` and `ctsIoPattern` (:28, :35). The protocol policy's `ctsIoPatternType`/`ctsIoPatternError`, `c_status*` constants and error helpers are in `ctsTraffic::details::pattern` (batch 2), so its header now compiles with the legacy headers; `ctsIOPatternT.h` still uses those names unqualified (batch 4). | Defined in `ctsIOPattern.h:41-51` and `ctsIOPatternState.hpp:27-48` | — |
 | Compilation | `ctsIOPatternT.h` is included by no translation unit and listed only as ClInclude, so it is never compiled. It references `ctsIoPatternRateLimitPolicy` (:132; the actual name is `ctsIOPatternRateLimitPolicy`, header not included), `m_stats.current_bytes()` (:96; legacy has `GetBytesTransferred`, `ctsStatistics.hpp:276`), and `update_protocol_error`/`get_last_error` (:99, :117; the policy has `UpdateProtocolError`/`GetLastError`). `InitiateIo` is non-virtual and undefined (:63). | — | — |
 | Missing interface | No `PrintTcpInfo`, `SetParent`, `SetIdealSendBacklog`, `GetRioBufferIdCount`, `IsProtocolError`, factory or shared buffer | `ctsIOPattern.h:55-123` | — |
 | Lock | Private `wil::critical_section m_cs` (:126) | Socket lock only | — |

@@ -16,9 +16,13 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "CppUnitTest.h"
 
 #include <memory>
+#include <type_traits>
 
 #include "ctsStatistics.hpp"
 #include "ctsIOPatternProtocolPolicy.hpp"
+// legacy headers: the protocol policy must coexist with them in one TU
+#include "ctsIOPatternState.hpp"
+#include "ctsIOPattern.h"
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/network.h>
@@ -28,27 +32,27 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 namespace Microsoft::VisualStudio::CppUnitTestFramework
 {
 template <>
-inline std::wstring ToString<ctsTraffic::ctsIoPatternType>(const ctsTraffic::ctsIoPatternType& q)
+inline std::wstring ToString<ctsTraffic::details::pattern::ctsIoPatternType>(const ctsTraffic::details::pattern::ctsIoPatternType& q)
 {
     switch (q)
     {
-        case ctsTraffic::ctsIoPatternType::NoIo:
+        case ctsTraffic::details::pattern::ctsIoPatternType::NoIo:
             return L"NoIo";
-        case ctsTraffic::ctsIoPatternType::SendConnectionGuid:
+        case ctsTraffic::details::pattern::ctsIoPatternType::SendConnectionGuid:
             return L"SendConnectionGuid";
-        case ctsTraffic::ctsIoPatternType::RecvConnectionGuid:
+        case ctsTraffic::details::pattern::ctsIoPatternType::RecvConnectionGuid:
             return L"RecvConnectionGuid";
-        case ctsTraffic::ctsIoPatternType::MoreIo:
+        case ctsTraffic::details::pattern::ctsIoPatternType::MoreIo:
             return L"MoreIo";
-        case ctsTraffic::ctsIoPatternType::SendCompletion:
+        case ctsTraffic::details::pattern::ctsIoPatternType::SendCompletion:
             return L"SendCompletion";
-        case ctsTraffic::ctsIoPatternType::RecvCompletion:
+        case ctsTraffic::details::pattern::ctsIoPatternType::RecvCompletion:
             return L"RecvCompletion";
-        case ctsTraffic::ctsIoPatternType::GracefulShutdown:
+        case ctsTraffic::details::pattern::ctsIoPatternType::GracefulShutdown:
             return L"GracefulShutdown";
-        case ctsTraffic::ctsIoPatternType::HardShutdown:
+        case ctsTraffic::details::pattern::ctsIoPatternType::HardShutdown:
             return L"HardShutdown";
-        case ctsTraffic::ctsIoPatternType::RequestFin:
+        case ctsTraffic::details::pattern::ctsIoPatternType::RequestFin:
             return L"RequestFIN";
     }
 
@@ -56,21 +60,21 @@ inline std::wstring ToString<ctsTraffic::ctsIoPatternType>(const ctsTraffic::cts
 }
 
 template <>
-inline std::wstring ToString<ctsTraffic::ctsIoPatternError>(const ctsTraffic::ctsIoPatternError& q)
+inline std::wstring ToString<ctsTraffic::details::pattern::ctsIoPatternError>(const ctsTraffic::details::pattern::ctsIoPatternError& q)
 {
     switch (q)
     {
-        case ctsTraffic::ctsIoPatternError::NotProtocolError:
+        case ctsTraffic::details::pattern::ctsIoPatternError::NotProtocolError:
             return L"NotProtocolError";
-        case ctsTraffic::ctsIoPatternError::NoConnectionGuid:
+        case ctsTraffic::details::pattern::ctsIoPatternError::NoConnectionGuid:
             return L"NoConnectionGuid";
-        case ctsTraffic::ctsIoPatternError::ZeroByteXfer:
+        case ctsTraffic::details::pattern::ctsIoPatternError::ZeroByteXfer:
             return L"ZeroByteXfer";
-        case ctsTraffic::ctsIoPatternError::TooManyBytes:
+        case ctsTraffic::details::pattern::ctsIoPatternError::TooManyBytes:
             return L"TooManyBytes";
-        case ctsTraffic::ctsIoPatternError::TooFewBytes:
+        case ctsTraffic::details::pattern::ctsIoPatternError::TooFewBytes:
             return L"TooFewBytes";
-        case ctsTraffic::ctsIoPatternError::CorruptedXfer:
+        case ctsTraffic::details::pattern::ctsIoPatternError::CorruptedXfer:
             return L"CorruptedXfer";
     }
 
@@ -123,6 +127,11 @@ uint64_t GetTransferSize() noexcept
     return g_transferSize;
 }
 
+uint32_t GetMaxBufferSize() noexcept
+{
+    return 0;
+}
+
 bool ShutdownCalled() noexcept
 {
     return false;
@@ -147,6 +156,14 @@ using namespace ctsTraffic;
 
 namespace ctsUnitTest
 {
+// the policy's protocol names; these hide the legacy names of the same spelling brought in by
+// "using namespace ctsTraffic" (legacy ctsIOPatternState.hpp and ctsIOPattern.h)
+using ctsTraffic::details::pattern::ctsIoPatternType;
+using ctsTraffic::details::pattern::ctsIoPatternError;
+using ctsTraffic::details::pattern::ctsIoPatternStateCheckProtocolError;
+using ctsTraffic::details::pattern::c_statusErrorNotAllDataTransferred;
+using ctsTraffic::details::pattern::c_statusErrorTooMuchDataTransferred;
+
 TEST_CLASS(ctsIOPatternProtocolPolicyUnitTest)
 {
 private:
@@ -425,6 +442,26 @@ public:
     TEST_CLASS_CLEANUP(Cleanup)
     {
         delete ctsConfig::g_configSettings;
+    }
+
+    TEST_METHOD(LegacyIoPatternStateCoexistsWithProtocolPolicy)
+    {
+        static_assert(!std::is_same_v<ctsTraffic::ctsIoPatternType, ctsTraffic::details::pattern::ctsIoPatternType>);
+        static_assert(!std::is_same_v<ctsTraffic::ctsIoPatternError, ctsTraffic::details::pattern::ctsIoPatternError>);
+        static_assert(std::is_same_v<decltype(ctsTraffic::c_statusErrorNotAllDataTransferred), const int>);
+        static_assert(std::is_same_v<decltype(ctsTraffic::details::pattern::c_statusErrorNotAllDataTransferred), const uint32_t>);
+
+        ctsConfig::g_configSettings->TcpShutdown = ctsConfig::TcpShutdownType::GracefulShutdown;
+        g_isListening = false;
+        g_transferSize = 100;
+
+        ctsIoPatternState legacyState;
+        ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient> policy;
+        Assert::AreEqual(g_transferSize, legacyState.GetMaxTransfer());
+        Assert::AreEqual(g_transferSize, policy.GetMaxTransfer());
+
+        Assert::IsTrue(ctsTraffic::ctsIoPatternType::RecvConnectionId == legacyState.GetNextPatternType());
+        Assert::IsTrue(ctsTraffic::details::pattern::ctsIoPatternType::RecvConnectionGuid == policy.GetNextPatternType());
     }
 
 
