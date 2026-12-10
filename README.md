@@ -93,7 +93,7 @@ to the console (setting 0 turns off all output).
 ` Configured Settings`
  
         Protocol: TCP
-        Options: InlineIOCP
+        Options: KeepAlive (60000) InlineIOCP
         IO function: Iocp (WSASend/WSARecv using IOCP)
         IoPattern: Push \<TCP client send/server recv\>
         PrePostRecvs: 1
@@ -219,6 +219,24 @@ communicating the following aggregate information:
 This output serves to give the viewer a quick assessment of what is, and has,
 occurred across the TCP connections that were established. The output
 functions the same on both the client and the server.
+
+
+### TCP keep-alive ###
+
+TCP connections enable keep-alive by default on both the client and the
+server: after 60 seconds with no traffic, TCP sends keep-alive probes
+every second. A live peer answers them, so idle periods from
+**-RateLimit** or **-BurstDelay** are not affected. If the peer has
+vanished (for example its reset was lost), the connection fails after
+about 70 seconds instead of waiting forever.
+
+-   **-KeepAliveValue:####** sets the idle time in milliseconds.
+-   **-KeepAliveValue:off** (or **-KeepAliveValue:0**) disables keep-alive.
+-   **-Options:keepalive** uses the system default keep-alive timers
+    instead of the 60-second default. It cannot be combined with
+    **-KeepAliveValue:off** or **-KeepAliveValue:0**.
+
+Keep-alive does not apply to UDP.
 
 
 ### Options for controlling how long a test runs ###

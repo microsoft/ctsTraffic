@@ -77,6 +77,14 @@ namespace ctsTraffic
                     ctsConfig::PrintErrorIfFailed("WSAConnectByName", error);
                     THROW_WIN32(error);
                 }
+
+                // WSAConnectByName requires this for previously set socket options to apply to the connected socket
+                if (0 != setsockopt(socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, nullptr, 0))
+                {
+                    error = WSAGetLastError();
+                    ctsConfig::PrintErrorIfFailed("setsockopt(SO_UPDATE_CONNECT_CONTEXT)", error);
+                    THROW_WIN32(error);
+                }
                 PRINT_DEBUG_INFO(
                     L"\t\tWSAConnectByName completed successfully - localAddress (%ws), remoteAddress (%ws)\n",
                     localAddr.format_complete_address().c_str(), remoteAddr.format_complete_address().c_str());

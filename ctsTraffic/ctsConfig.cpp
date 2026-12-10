@@ -122,6 +122,7 @@ namespace ctsTraffic::ctsConfig
 
 	// default to 5 seconds
 	constexpr uint32_t c_defaultStatusUpdateFrequency = 5000;
+	constexpr uint32_t c_defaultTcpKeepAliveValue = 60000; // milliseconds
 	static shared_ptr<ctsStatusInformation> g_printStatusInformation;
 	static shared_ptr<ctsLogger> g_connectionLogger;
 	static shared_ptr<ctsLogger> g_statusLogger;
@@ -971,7 +972,9 @@ namespace ctsTraffic::ctsConfig
 
 	//////////////////////////////////////////////////////////////////////////////////////////
 	///
-	/// Parses the optional -KeepAliveValue:####
+	/// Parses the optional -KeepAliveValue:<####,off>
+	/// - must be called after ParseForOptions: -Options:keepalive (system default timers)
+	///   replaces the TCP default, and conflicts with 0/off
 	///
 	//////////////////////////////////////////////////////////////////////////////////////////
 	static void ParseForKeepAlive(vector<const wchar_t*>& args)
@@ -982,20 +985,24 @@ namespace ctsTraffic::ctsConfig
 			});
 		if (foundArgument != end(args))
 		{
-			if (ProtocolType::TCP == g_configSettings->Protocol)
-			{
-				g_configSettings->KeepAliveValue = ConvertToIntegral<uint32_t>(ParseArgument(*foundArgument, L"-keepalivevalue"));
-				if (0 == g_configSettings->KeepAliveValue)
-				{
-					throw invalid_argument("Invalid KeepAliveValue");
-				}
-			}
-			else
+			if (ProtocolType::TCP != g_configSettings->Protocol)
 			{
 				throw invalid_argument("-KeepAliveValue is only allowed with TCP sockets");
 			}
+
+			const auto* const value = ParseArgument(*foundArgument, L"-keepalivevalue");
+			const auto keepAliveValue = ctString::iordinal_equals(L"off", value) ? uint32_t{ 0 } : ConvertToIntegral<uint32_t>(value);
+			if (0 == keepAliveValue && (g_configSettings->Options & KeepAlive))
+			{
+				throw invalid_argument("-KeepAliveValue:off (or 0) conflicts with -Options:keepalive");
+			}
+			g_configSettings->KeepAliveValue = keepAliveValue;
 			// always remove the arg from our vector
 			args.erase(foundArgument);
+		}
+		else if (ProtocolType::TCP == g_configSettings->Protocol && !(g_configSettings->Options & KeepAlive))
+		{
+			g_configSettings->KeepAliveValue = c_defaultTcpKeepAliveValue;
 		}
 	}
 
@@ -3009,11 +3016,15 @@ namespace ctsTraffic::ctsConfig
 				L"   - iocp : leverages WSARecv/WSASend using IOCP for async completions\n"
 				L"   - RioIocp : registered i/o using an overlapped IOCP for completion notification\n"
 				L"   - ReadWriteFile : leverages ReadFile/WriteFile using IOCP for async completions\n"
-				L"-KeepAliveValue:####\n"
-				L"   - the # of milliseconds to set KeepAlive for TCP connections\n"
-				L"     <default> == not set\n"
-				L"     note : This setting is a more specific setting than -Options:keepalive\n"
-				L"            as -Options:keepalive will use the system default values for keep-alive timers\n"
+				L"-KeepAliveValue:<####,off>\n"
+				L"   - the # of milliseconds a TCP connection is idle before keep-alive probes are sent\n"
+				L"     (probes are then sent every 1 second); only for TCP\n"
+				L"     <default> == 60000 for TCP\n"
+				L"   - 0 or off : disables keep-alive\n"
+				L"     note : a live peer answers probes, so idle gaps from -RateLimit or -BurstDelay are not affected;\n"
+				L"            only an unresponsive peer is detected (after about this value plus 10 one-second probes)\n"
+				L"     note : -Options:keepalive without -KeepAliveValue uses the system default keep-alive timers\n"
+				L"            instead of this default; -KeepAliveValue:0 or off cannot be combined with -Options:keepalive\n"
 				L"-LocalPort:####\n"
 				L"   - the local port to bind to when initiating a connection\n"
 				L"     <default> == 0  (an ephemeral port will be chosen when making a connection)\n"
@@ -3037,8 +3048,8 @@ namespace ctsTraffic::ctsConfig
 				L"-Options:<keepalive,tcpfastpath>  [-Options:<...>] [-Options:<...>]\n"
 				L"   - additional socket options and IOCTLS available to be set on connected sockets\n"
 				L"     <default> == None\n"
-				L"   - keepalive : only for TCP sockets - enables default timeout Keep-Alive probes\n"
-				L"               : ctsTraffic servers have this enabled by default\n"
+				L"   - keepalive : only for TCP sockets - enables Keep-Alive probes with the system default timers\n"
+				L"               : instead of the -KeepAliveValue default; cannot be combined with -KeepAliveValue:0 or off\n"
 				L"   - tcpfastpath : a new option for Windows 8, only for TCP sockets over loopback\n"
 				L"                 : the firewall must be disabled for the option to take effect\n"
 				L"-PauseAtEnd:####\n"
@@ -3272,11 +3283,6 @@ namespace ctsTraffic::ctsConfig
 		// Next: gather the protocol and Pattern to be used
 		// - set the threadpool value after identifying the pattern
 		ParseForProtocol(args);
-		// default to keep-alive on TCP servers
-		if (ProtocolType::TCP == g_configSettings->Protocol && !g_configSettings->ListenAddresses.empty())
-		{
-			g_configSettings->Options |= KeepAlive;
-		}
 
 		ParseForIoPattern(args);
 		ParseForThreadpool(args);
@@ -5253,7 +5259,7 @@ namespace ctsTraffic::ctsConfig
 		settingString.append(L"\n");
 
 		settingString.append(L"\tOptions:");
-		if (NoOptionSet == g_configSettings->Options)
+		if (NoOptionSet == g_configSettings->Options && 0 == g_configSettings->KeepAliveValue)
 		{
 			settingString.append(L" None");
 		}
