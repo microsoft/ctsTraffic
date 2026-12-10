@@ -53,12 +53,21 @@ rate is positive. The burst policy itself does not check the rate: choosing it
 only when the rate budget is 0 or less is left to the batch 5 factory, which
 is not yet tested. 82/82 tests in
 `ctsIOPatternRateLimitPolicyUnitTest` pass in Debug and Release x64. Slice 2c
-(the commit that adds this text) removes the draft's UDP specialization of
+(commit `8475e78`) removed the draft's UDP specialization of
 `ctsIoPatternProtocolPolicy` and its 22 UDP unit tests (U2; restoring it is
-tracked in "Subsequent product work and decisions"). The 49 remaining tests in
-`ctsIOPatternProtocolPolicyUnitTest` pass in Debug and Release x64. Decided
-2026-12-09: U1-U6 (contract §14). Next: the rest of batch 2 (Protocol policy
-alignment). The other open questions are decided before the batches that
+tracked in "Subsequent product work and decisions"). Slice 2d (the commit that
+adds this text) makes the Protocol policy report the legacy error contract
+directly (U1): it includes `ctsIOPattern.h` and uses the legacy
+`ctsIoPatternError` and MAXINT-based codes; `GetLastError` is `MAXINT` while
+running and 0 on success; `CompletedTask` returns the legacy result; a short
+connection ID and a 0-byte payload report TooFewBytes, as legacy does.
+`ctsIOPatternProtocolPolicyUnitTest` now also compiles the unchanged legacy
+`ctsIOPattern.cpp` and adds 19 tests; the policy matches legacy on 17 scripted
+differential cases (all but D11 and the D9 routing test), and D11 and
+`D9_FailedCompletedTaskSkipsBufferVerification` check only the test
+driver's routing (contract §10). 68/68 tests pass in Debug and Release x64.
+Decided 2026-12-09: U1-U6 (contract §14). Next: the rest of batch 2 (TCP
+state-transition alignment, slice 2e). The other open questions are decided before the batches that
 depend on them (contract §14). The contract owns recovered legacy behavior and policy
 contracts; this document owns the proposed design,
 implementation sequence, coverage requirements, and future product work.
@@ -93,8 +102,12 @@ Important starting constraints:
   `ctsIoStatus` (`:28`, `:35`). The new protocol header overlapped names from the legacy
   state/header, including enums and error constants; batch 2 moves those names into
   `ctsTraffic::details::pattern`, so the protocol header and the legacy headers now
-  compile together. `ctsIOPatternT.h` still uses the moved names unqualified
-  (for example `ctsIoPatternError::TooFewBytes`); batch 4 qualifies them.
+  compile together. `ctsIOPatternT.h` still uses the moved names unqualified;
+  batch 4 qualifies them. Since slice 2d the protocol header includes legacy
+  `ctsIOPattern.h` (U1), so `ctsIOPatternT.h`, which includes the protocol
+  header, gets legacy `ctsIoStatus` and `ctsIoPattern` and its own definitions
+  of them (`ctsIOPatternT.h:28-35`) would be redefinitions; batch 4 renames or
+  removes them in the new header (legacy stays unchanged).
 - `ctsIOPatternT.h` is not compiled by any project, so its defects are
   latent: `InitiateIo` is declared but not defined (`:63`); it uses a
   nonexistent `current_bytes` (`:96`) and snake_case members (`:99`, `:117`);
@@ -133,7 +146,10 @@ Important starting constraints:
   (legacy `ctsIOPatternState.hpp:108-114`); the pended flag is cleared in
   different places (`:346`); server reset tolerance differs (`:422-440` versus
   legacy `ctsIOPatternState.hpp:276-283`); and it adds ZeroByteXfer and
-  NoConnectionGuid concepts (`:365`, `:557`, `:660`).
+  NoConnectionGuid concepts (`:365`, `:557`, `:660`). *The error values, the
+  running-versus-succeeded distinction and the ZeroByteXfer/NoConnectionGuid
+  concepts were resolved 2026-12-09 in slice 2d (U1: legacy codes directly);
+  the remaining items are slice 2e.*
 - The draft rate policy uses a different algorithm
   (`ctsIOPatternRateLimitPolicy.hpp:70-115`). Legacy checks each quantum
   before adding bytes, skips idle quanta and carries over-budget bytes forward
@@ -143,7 +159,8 @@ Important starting constraints:
   added in batch 2 as a legacy-exact pacing specialization (U5).*
 - None of these differences is an accepted behavior change merely because it
   appears in a new header; see the contract's Q1 (decided: exact legacy) and
-  Q3 (decided: map to existing external codes).
+  Q3 (decided: map to existing external codes; refined by U1: the policy uses
+  the legacy codes directly).
 
 ## Proposed design
 
@@ -357,7 +374,7 @@ traffic, or mutate shared machines.
 | 1 | Finish and unit-test the Buffer and Verification policies in/alongside `ctsIOPatternBufferPolicy.hpp`: shared/private payload storage, control storage reserved at construction, role-carrying leases and recycling, RIO registrations and capacity (including the borrowed connection-ID storage), and real versus no-op verification. Build against the written policy call contract; no engine or product wiring. | Deterministic Buffer/Verification tests cover ownership, recycling, exhaustion, RIO registration/deregistration order and partial-construction failure; every production-supported combination compiles. |
 | 2 | Align and complete the Protocol and pacing policies using the existing protocol/rate test projects; add burst; preserve legacy error/timing contracts. Move the Protocol policy's names that collide with legacy into `ctsTraffic::details::pattern` and qualify its tests. | State transitions and pacing boundaries are covered, including cancellation/late completion and quantum edge cases. Any deliberate divergence is separated from the refactor and explicitly decided. |
 | 3 | Add the Pattern policies (named after `-Pattern`): Push, Pull, PushPull and Duplex, with ISB-driven and fixed concurrency. P4 handling (Q4c) is decided first. | Pattern policy tests cover role reversal, segment boundaries, Duplex budgets and odd totals, slots/backlog, no-task periods and resumption. |
-| 4 | Compose the task lifecycle in `ctsIOPatternT.h` from the real policies: remove the draft's private critical section and rely on the caller's socket lock, and fix the draft's latent defects, including qualifying its uses of the Protocol names that batch 2 moved into `ctsTraffic::details::pattern`. Extract the INIT_ONCE shared-buffer accessor that legacy and the engine both use, with the shared-size and RIO send-pool formulas and their unit tests; legacy behavior unchanged (deferred from batch 1). Test the engine standalone with scripted initiate/complete sequences; it is not yet reachable from the product. | Composed-engine tests cover the lifecycle, error ordering, exactly-once lease return and statistics for every supported TCP composition; legacy remains the only product path. |
+| 4 | Compose the task lifecycle in `ctsIOPatternT.h` from the real policies: remove the draft's private critical section and rely on the caller's socket lock, and fix the draft's latent defects, including qualifying its uses of the Protocol names that batch 2 moved into `ctsTraffic::details::pattern` and removing its `ctsIoStatus`/`ctsIoPattern` definitions (`ctsIOPatternT.h:28-35`), which collide with legacy `ctsIOPattern.h` now that the protocol header includes it (slice 2d). Extract the INIT_ONCE shared-buffer accessor that legacy and the engine both use, with the shared-size and RIO send-pool formulas and their unit tests; legacy behavior unchanged (deferred from batch 1). Test the engine standalone with scripted initiate/complete sequences; it is not yet reachable from the product. | Composed-engine tests cover the lifecycle, error ordering, exactly-once lease return and statistics for every supported TCP composition; legacy remains the only product path. |
 | 5 | Stitch into the product: extract the common interface and one shared `ctsIoStatus`, make legacy `ctsIoPattern` and `ctsIoPatternT` implement it (including `PrintTcpInfo`, `SetParent`, `SetIdealSendBacklog`, `GetRioBufferIdCount`, `IsProtocolError`), give `ctsTask` typed buffer accessors (`const char* SendBuffer() const` and `char* RecvBuffer()`, each failing fast on a mismatched `m_ioAction`, over the single existing buffer pointer, so the one const cast lives in `ctsTask` and new code sees const send buffers; executors still pass a non-const `WSABUF.buf` to Winsock), hold it in `ctsSocket`, and add `-PatternEngine` parsing, validation, help/settings and factory dispatch in `ctsConfig.{h,cpp}` and the factory. Template rate/burst delayed sends on SendRecv stay rejected until the P1/P1b executor prerequisite is resolved (Q4a, Q4b); Q2 is decided first. | Both header families coexist in one translation unit; all existing suites pass with legacy as default; a complete template TCP connection works through the production interface; unsupported combinations reject. Once authorized, run a bounded mixed-engine loopback smoke test in both peer directions; without it, live interoperability remains unverified. |
 | 6 | Automate the bounded comparison matrix, run authorized correctness/performance validation, and update architecture/code-flow/usage documentation. | The acceptance criteria below are demonstrated with identified binaries, configurations, commands, results, and remaining limitations. |
 
@@ -473,4 +490,5 @@ execution for new coverage rather than equating a CI build with passing tests.
 | Default switch and removal | Decide only after comparison evidence, UDP coverage, and a separately agreed rollout/rollback plan. |
 | Restore UDP to the template Protocol policy | **Decided 2026-12-09 (U2):** batch 2 removes the draft's UDP specialization of `ctsIoPatternProtocolPolicy` and its unit tests, because the first milestone is TCP-only and that draft was not aligned with legacy. Add UDP back later as part of the UDP migration row above: a legacy-aligned UDP Protocol specialization, with unit tests that compare it against compiled legacy as the TCP tests do. |
 | `-BurstCount`/`-BurstDelay` one-send offset (existing legacy behavior) | **Decided 2026-12-09 (U5, option A):** legacy counts down from BurstCount and delays the send that brings the counter to 0 (`ctsTraffic\ctsIOPattern.cpp:657-674`), so with BurstCount N the delayed sends are N, 2N, 3N… The first burst therefore has N-1 sends, and with N = 1 even the first send waits. The help text (`ctsTraffic\ctsConfig.cpp:2944-2952`) describes N sends and then a delay. Batch 2 makes the template's burst behavior match legacy so tests can compare the two. Afterwards, a separate commit fixes the offset in the template only, so the delayed sends are N+1, 2N+1…; it records the intentional difference in contract §11 and changes the matching tests to expect it. Legacy stays unchanged. The same change corrects the help text, which also says the delay follows "completing" the sends, while both engines start it when the send is requested; the help text is shared, so it should state legacy's behavior as well as the template's. |
+| Restore the template's own protocol error codes | **Decided 2026-12-09:** batch 2 (slice 2d, U1) removes the draft's error vocabulary so the template reports exactly what legacy reports. It uses legacy `ctsIoPatternError`, the legacy MAXINT-based codes and legacy `BuildProtocolErrorString`/`IsProtocolError` from `ctsTraffic\ctsIOPattern.h`. A short connection ID and a 0-byte transfer both become TooFewBytes (`NotAllDataTransferred`), as in legacy. After the template has been tested against legacy (the batch 4 engine-level differential), migrate the template back to all the `ctsTraffic::details::pattern::ctsIoPatternError` values: `NotProtocolError`, `NoConnectionGuid`, `ZeroByteXfer`, `TooManyBytes`, `TooFewBytes` and `CorruptedXfer` (`ctsTraffic\ctsIOPatternProtocolPolicy.hpp:41-49` at `8475e78`). Also restore their status codes, including the distinct no-connection-ID and no-data codes, and the template's own error-text and classification helpers (`:51-57`, `:59`, `:83` at `8475e78`). That step also removes the template's dependency on the legacy header. It is an intentional behavior difference, so it needs a contract §11 entry and updates to the tests that expect TooFewBytes. Before restoring, decide how the template's code values relate to legacy's for anything that reads them: the draft codes were MAXUINT-based, while legacy `IsProtocolError` accepts only MAXINT-3 to MAXINT-1. Legacy stays unchanged. |
 | `-RateLimit:[low,high]` range is broken (existing legacy bug) | **Done 2026-12-08 (commit `7804dc5`).** `ParseForRateLimit` calls `ReadRangeValues(value, g_rateLimitLow, g_rateLimitLow)` (`ctsTraffic\ctsConfig.cpp:1845` at `e31b57c`, before the fix), so the high value overwrites the low one and `g_rateLimitHigh` stays 0. The effects: every connection runs at the high value instead of a random rate in the range (`GetTcpBytesPerSecond`, about `:4714`); the range check `high < low` in `ReadRangeValues` compares the variable with itself, so an inverted range is accepted; and the settings printout reports a single rate (about `:5390`). The fix passes `g_rateLimitHigh` as the second output; `TestScripts\ctsTraffic_RateLimitConfigTest.ps1` runs `ctsTraffic.exe` once per case (24 cases) to check the accepted and rejected forms. It changes the rate that legacy uses for range inputs, so it is a separate, independently reviewed commit. It is not part of a policy batch; legacy and the template read the same config, so the fix doesn't affect their comparison. The fix also rejects a range whose low value is negative and whose high value is positive (only some connections would be paced while the checks that need a positive low value are skipped), and rejects any configured rate whose product with `-RateLimitPeriod` would overflow a 64-bit integer. A range entirely at or below zero and single negative values are still accepted. Remaining known issue (not fixed; `ctsTraffic\ctsIOPattern.cpp` is outside this change): the legacy pacing code multiplies by the number of skipped quanta (`quantumsSkippedSinceLastSend * TcpBytesPerSecondPeriod` and `m_bytesSendingPerQuantum * quantumsSkippedSinceLastSend`, about `:611-616`) without an overflow check, and the template rate policy reproduces the same multiplies (`ctsIOPatternRateLimitPolicy.hpp`, about `:91-94`). A near-limit rate can therefore overflow at run time in both engines alike, which doesn't affect comparing them. For example, `-RateLimit:92233720368547758` with the default 100 ms period overflows after 1,001 skipped quanta (about 100 seconds without a send). |
