@@ -13,6 +13,9 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 #pragma once
 
+// cpp headers
+#include <cstring>
+#include <type_traits>
 // ctl headers
 #include <ctFailfast.hpp>
 // project headers
@@ -48,6 +51,9 @@ using ctsIoPatternProtocolTcpServer = struct ctsIOPatternProtocolTcpServer_t;
 template <typename Protocol>
 class ctsIoPatternProtocolPolicy
 {
+    static_assert(std::is_same_v<Protocol, ctsIoPatternProtocolTcpClient> || std::is_same_v<Protocol, ctsIoPatternProtocolTcpServer>,
+        "ctsIoPatternProtocolPolicy supports only ctsIoPatternProtocolTcpClient and ctsIoPatternProtocolTcpServer");
+
 private:
     enum class InternalPatternState : std::uint8_t
     {
@@ -73,7 +79,7 @@ private:
     // tracking the pattern state
     mutable InternalPatternState m_internalState = InternalPatternState::Initialized;
     // tracking the specific error for this connection
-    uint32_t m_lastError = c_statusIoRunning;
+    mutable uint32_t m_lastError = c_statusIoRunning;
     // track if waiting for the prior state to complete
     mutable bool m_pendedState = false;
 
@@ -125,7 +131,9 @@ public:
 
     // Records the first error with the legacy rule (ctsIOPattern.h UpdateLastError): only while running
     // (c_statusIoRunning); 0 is stored immediately unless the protocol has failed; a non-zero error is
-    // stored only if the protocol treats it as a failure.
+    // stored only if the protocol treats it as a failure; the protocol may instead record success when the
+    // error ends the connection.
+    // The one exception is UpdateLastPatternError(CorruptedBytes), which always replaces the recorded value (U8).
     uint32_t UpdateLastError(DWORD errorCode) noexcept
     {
         if (c_statusIoRunning == m_lastError)
@@ -148,19 +156,30 @@ public:
     }
 
     // Maps a CompletedTask result to the legacy status codes (ctsIOPattern.h UpdateLastPatternError)
+    // A pattern failure always ends the transfer, even if a caller already recorded success.
     void UpdateLastPatternError(ctsIoPatternError patternError) noexcept
     {
         switch (patternError)
         {
             case ctsIoPatternError::CorruptedBytes:
-                UpdateLastError(c_statusErrorDataDidNotMatchBitPattern);
+                // corrupted data is the worst possible failure (U8): it always fails the connection
+                // immediately and takes precedence over any recorded success or earlier error.
+                // Legacy ignores it once any result is recorded.
+                PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::UpdateLastPatternError : ErrorIoFailed (CorruptedBytes)\n");
+                m_internalState = InternalPatternState::ErrorIoFailed;
+                m_pendedState = false;
+                m_lastError = c_statusErrorDataDidNotMatchBitPattern;
                 break;
 
             case ctsIoPatternError::TooFewBytes:
+                PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::UpdateLastPatternError : ErrorIoFailed (TooFewBytes)\n");
+                m_internalState = InternalPatternState::ErrorIoFailed;
                 UpdateLastError(c_statusErrorNotAllDataTransferred);
                 break;
 
             case ctsIoPatternError::TooManyBytes:
+                PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::UpdateLastPatternError : ErrorIoFailed (TooManyBytes)\n");
+                m_internalState = InternalPatternState::ErrorIoFailed;
                 UpdateLastError(c_statusErrorTooMuchDataTransferred);
                 break;
 
@@ -175,7 +194,8 @@ public:
         }
     }
 
-    // c_statusIoRunning while running, 0 on success, otherwise the first error
+    // c_statusIoRunning while running, 0 on success, otherwise the first error,
+    // except that data corruption (CorruptedBytes, U8) always replaces whatever was recorded
     uint32_t GetLastError() const noexcept
     {
         return m_lastError;
@@ -234,7 +254,8 @@ details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<Protocol>::GetNext
     switch (m_internalState)
     {
         case InternalPatternState::Initialized:
-            if (ctsConfig::IsListening())
+            // the role is fixed at compile time by the Protocol tag (Q6)
+            if constexpr (std::is_same_v<Protocol, ctsIoPatternProtocolTcpServer>)
             {
                 PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::GetNextPatternType : ServerSendConnectionGuid\n");
                 m_pendedState = true;
@@ -356,6 +377,8 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::UpdateErr
             // must update pended since the IO is no longer pended, 
             // - but the class doesn't realize this since we are not moving to a failed internal state
             m_pendedState = false;
+            // the transfer succeeded: record it now, so the caller has no IO left to complete
+            m_lastError = NO_ERROR;
         }
         else
         {
@@ -462,6 +485,12 @@ inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClien
                         PRINT_DEBUG_INFO(
                             L"\t\tctsIOPatternState::completedTask : ErrorIoFailed (Server didn't return a completion - returned %u bytes)\n",
                             completedTransferredBytes);
+                        return ctsIoPatternError::TooFewBytes;
+                    }
+                    else if (memcmp(completedTask.m_buffer, c_completionMessage, c_completionMessageSize) != 0)
+                    {
+                        PRINT_DEBUG_INFO(
+                            L"\t\tctsIOPatternState::completedTask : ErrorIoFailed (Server didn't return a correct completion message - expected DONE)\n");
                         return ctsIoPatternError::TooFewBytes;
                     }
                     else

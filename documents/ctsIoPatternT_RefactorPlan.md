@@ -55,8 +55,8 @@ is not yet tested. 82/82 tests in
 `ctsIOPatternRateLimitPolicyUnitTest` pass in Debug and Release x64. Slice 2c
 (commit `8475e78`) removed the draft's UDP specialization of
 `ctsIoPatternProtocolPolicy` and its 22 UDP unit tests (U2; restoring it is
-tracked in "Subsequent product work and decisions"). Slice 2d (the commit that
-adds this text) makes the Protocol policy report the legacy error contract
+tracked in "Subsequent product work and decisions"). Slice 2d (commit
+`89603a9`) made the Protocol policy report the legacy error contract
 directly (U1): it includes `ctsIOPattern.h` and uses the legacy
 `ctsIoPatternError` and MAXINT-based codes; `GetLastError` is `MAXINT` while
 running and 0 on success; `CompletedTask` returns the legacy result; a short
@@ -66,8 +66,24 @@ connection ID and a 0-byte payload report TooFewBytes, as legacy does.
 differential cases (all but D11 and the D9 routing test), and D11 and
 `D9_FailedCompletedTaskSkipsBufferVerification` check only the test
 driver's routing (contract §10). 68/68 tests pass in Debug and Release x64.
-Decided 2026-12-09: U1-U6 (contract §14). Next: the rest of batch 2 (TCP
-state-transition alignment, slice 2e). The other open questions are decided before the batches that
+Slice 2e (the commit that adds this text) fixes the TCP state transitions
+where their observable behavior differed from legacy `ctsIoPatternState`,
+keeping the draft's design otherwise (U7): the client checks the "DONE"
+content as well as its length; on the server, a reset, abort or timeout while
+waiting for the FIN ends the connection and records success, so the caller
+does not also complete the FIN request; a failing `CompletedTask` result
+always ends the transfer, even after success was recorded; the TCP tag fixes
+the role at compile time (Q6); a `static_assert` limits the policy to the
+TCP tags; and data corruption always fails the connection (U8):
+`UpdateLastPatternError(CorruptedBytes)` ends the transfer in any state and
+records the corruption code, replacing any earlier success or error. Late
+completions match legacy exactly (U3), so no extra fail-fast guard was added,
+except after CorruptedBytes in CompletedTransfer: a later completion then
+returns ErrorIoFailed where legacy fails fast (U8). Batch 2e adds 33 tests. The policy matches legacy on 27
+scripted differential cases (all but the two compile-time role tests and the four policy-only U8 CorruptedBytes tests); 101/101 tests in
+`ctsIOPatternProtocolPolicyUnitTest` pass in Debug and Release x64. This
+completes batch 2. Decided 2026-12-09: U1-U8 and T5b (contract §14). Next: stage K (default TCP keep-alive; see "Subsequent product work and decisions"), then batch 3
+(Pattern policies). The other open questions are decided before the batches that
 depend on them (contract §14). The contract owns recovered legacy behavior and policy
 contracts; this document owns the proposed design,
 implementation sequence, coverage requirements, and future product work.
@@ -149,7 +165,9 @@ Important starting constraints:
   NoConnectionGuid concepts (`:365`, `:557`, `:660`). *The error values, the
   running-versus-succeeded distinction and the ZeroByteXfer/NoConnectionGuid
   concepts were resolved 2026-12-09 in slice 2d (U1: legacy codes directly);
-  the remaining items are slice 2e.*
+  the "DONE" check and the server reset outcome in slice 2e. Pended clearing
+  was not observable and keeps the draft's placement (U7).
+  UDP was removed in slice 2c (U2).*
 - The draft rate policy uses a different algorithm
   (`ctsIOPatternRateLimitPolicy.hpp:70-115`). Legacy checks each quantum
   before adding bytes, skips idle quanta and carries over-budget bytes forward
@@ -372,11 +390,54 @@ traffic, or mutate shared machines.
 | Order | Change and primary files | Exit condition |
 | --- | --- | --- |
 | 1 | Finish and unit-test the Buffer and Verification policies in/alongside `ctsIOPatternBufferPolicy.hpp`: shared/private payload storage, control storage reserved at construction, role-carrying leases and recycling, RIO registrations and capacity (including the borrowed connection-ID storage), and real versus no-op verification. Build against the written policy call contract; no engine or product wiring. | Deterministic Buffer/Verification tests cover ownership, recycling, exhaustion, RIO registration/deregistration order and partial-construction failure; every production-supported combination compiles. |
-| 2 | Align and complete the Protocol and pacing policies using the existing protocol/rate test projects; add burst; preserve legacy error/timing contracts. Move the Protocol policy's names that collide with legacy into `ctsTraffic::details::pattern` and qualify its tests. | State transitions and pacing boundaries are covered, including cancellation/late completion and quantum edge cases. Any deliberate divergence is separated from the refactor and explicitly decided. |
+| 2 | Align and complete the Protocol and pacing policies using the existing protocol/rate test projects; add burst; preserve legacy error/timing contracts. Move the Protocol policy's names that collide with legacy into `ctsTraffic::details::pattern` and qualify its tests. | State transitions and pacing boundaries are covered, including cancellation/late completion and quantum edge cases. Any deliberate divergence is separated from the refactor and explicitly decided. **Done 2026-12-09 (slices 2a-2e); deferred items are listed below this table.** |
 | 3 | Add the Pattern policies (named after `-Pattern`): Push, Pull, PushPull and Duplex, with ISB-driven and fixed concurrency. P4 handling (Q4c) is decided first. | Pattern policy tests cover role reversal, segment boundaries, Duplex budgets and odd totals, slots/backlog, no-task periods and resumption. |
 | 4 | Compose the task lifecycle in `ctsIOPatternT.h` from the real policies: remove the draft's private critical section and rely on the caller's socket lock, and fix the draft's latent defects, including qualifying its uses of the Protocol names that batch 2 moved into `ctsTraffic::details::pattern` and removing its `ctsIoStatus`/`ctsIoPattern` definitions (`ctsIOPatternT.h:28-35`), which collide with legacy `ctsIOPattern.h` now that the protocol header includes it (slice 2d). Extract the INIT_ONCE shared-buffer accessor that legacy and the engine both use, with the shared-size and RIO send-pool formulas and their unit tests; legacy behavior unchanged (deferred from batch 1). Test the engine standalone with scripted initiate/complete sequences; it is not yet reachable from the product. | Composed-engine tests cover the lifecycle, error ordering, exactly-once lease return and statistics for every supported TCP composition; legacy remains the only product path. |
 | 5 | Stitch into the product: extract the common interface and one shared `ctsIoStatus`, make legacy `ctsIoPattern` and `ctsIoPatternT` implement it (including `PrintTcpInfo`, `SetParent`, `SetIdealSendBacklog`, `GetRioBufferIdCount`, `IsProtocolError`), give `ctsTask` typed buffer accessors (`const char* SendBuffer() const` and `char* RecvBuffer()`, each failing fast on a mismatched `m_ioAction`, over the single existing buffer pointer, so the one const cast lives in `ctsTask` and new code sees const send buffers; executors still pass a non-const `WSABUF.buf` to Winsock), hold it in `ctsSocket`, and add `-PatternEngine` parsing, validation, help/settings and factory dispatch in `ctsConfig.{h,cpp}` and the factory. Template rate/burst delayed sends on SendRecv stay rejected until the P1/P1b executor prerequisite is resolved (Q4a, Q4b); Q2 is decided first. | Both header families coexist in one translation unit; all existing suites pass with legacy as default; a complete template TCP connection works through the production interface; unsupported combinations reject. Once authorized, run a bounded mixed-engine loopback smoke test in both peer directions; without it, live interoperability remains unverified. |
 | 6 | Automate the bounded comparison matrix, run authorized correctness/performance validation, and update architecture/code-flow/usage documentation. | The acceptance criteria below are demonstrated with identified binaries, configurations, commands, results, and remaining limitations. |
+
+Deferred from batch 2 (recorded when row 2 closed, 2026-12-09):
+
+- Batch 4: qualify `ctsIOPatternT.h`'s uses of the names moved into
+  `ctsTraffic::details::pattern` and remove its colliding `ctsIoStatus` and
+  `ctsIoPattern` definitions (row 4). Burst caller obligations: only payload
+  sends reach the pacing policy, never Recv or control sends, and a send
+  skipped because the RIO send IDs are exhausted is not counted. The temporary
+  completion driver in `ctsIOPatternProtocolPolicyUnitTest` is replaced by the
+  composed engine's `CompleteIo`, with the engine-level differential. The
+  engine must not call the Protocol policy's `CompletedTask` for a failed
+  completion once `UpdateLastError` returns a value other than running
+  (legacy `ctsIOPattern.cpp:453-458` at `89603a9`); after a tolerated server
+  reset in RequestFin the policy is already completed, and a further
+  `CompletedTask` would fail fast where legacy completes normally. Batch 4
+  tests this, or `CompletedTask` tolerates that call. Before the engine posts
+  the 4-byte completion-status Recv, it guarantees a buffer of at least 4
+  bytes at offset 0 (the "DONE" `memcmp` relies on it), or the policy adds a
+  fail-fast check. Data corruption must always fail the connection (U8): the
+  engine reports a TCP buffer-verification failure so that it always ends the
+  transfer and surfaces `c_statusErrorDataDidNotMatchBitPattern`, whatever
+  success or error was recorded before (for example through the Protocol
+  policy's `UpdateLastPatternError(CorruptedBytes)`); the temporary test
+  driver (`DispatchCompletion`) and `D9_FailedCompletedTaskSkipsBufferVerification`
+  change with it, since they report corruption through `UpdateLastError` as
+  legacy does (BH2E-12). Optionally, the engine asserts or traces when
+  CorruptedBytes arrives after the policy has completed (SDL2E-4); legacy reports it with
+  `UpdateLastError(c_statusErrorDataDidNotMatchBitPattern)`
+  (`ctsIOPattern.cpp:486-489` at `89603a9`), which does nothing once any
+  result is recorded. Legacy `PrintStatistics` (`ctsIOPattern.h:446-452` at
+  `89603a9`) calls `UpdateLastPatternError(TooFewBytes)` after completion when
+  the last error is 0 and no bytes moved; legacy's last error stays 0 there.
+  Batch 4 decides whether the template mirrors that call, because in the
+  template it would now move CompletedTransfer to ErrorIoFailed (V2E-6).
+- Batch 5: the factory picks the Protocol role tag from
+  `ctsConfig::IsListening()` at construction (Q6), picks Throttle when the rate
+  budget is positive and burst otherwise, and keeps legacy's random-sample
+  consumption (U4).
+- Batch 3: ISB (legacy `ctsIOPatternState.hpp` ideal send backlog) belongs to
+  the Pattern policy.
+- Not unit-tested (no death-test harness): the legacy and template fail-fast
+  paths, including a late Recv completion after the transfer completed
+  (contract §10, §12).
 
 ## Test and comparison strategy
 
@@ -487,6 +548,7 @@ execution for new coverage rather than equating a CI build with passing tests.
 | RIO send-ID lookup | `ReturnSendId` binary-searches the sorted RIO send pool on every RIO send return. Consider carrying the pool index in the task, or a pre-sized hash map. Measure first (contract §14 Q10). |
 | `FAIL_FAST_IF_MSG` on hot paths, solution-wide | In this WIL version, `FAIL_FAST_IF_MSG` tests its condition inside a non-inlined call. Every passing check therefore costs a call that evaluates the message arguments and blocks optimization; `FAIL_FAST_MSG` and `FAIL_FAST_IF` do not. Batch 1 adds an inline replacement macro and uses it in the buffer policy. The Release x64 disassembly of the test DLL confirms the gain: `FailFast_IfMsg` calls fell from 784 to 0, each passing check is now a compare and branch, and `.text` shrank by 944 bytes (static evidence; no runtime benchmark was run). **Done 2026-12-08:** the macro is `CTS_FAIL_FAST_IF_MSG` in `ctl\ctFailfast.hpp`. At `RESULT_DIAGNOSTICS_LEVEL_FAIL_FAST >= 5` (Debug) it forwards to WIL, so Debug keeps the condition text; Release uses the inline form. 83 sites were converted (72 in `ctsTraffic`, 11 in `ctl`). `ctThreadIocp` has no fail-fast checks, and the SendRecv/ReadWrite IOCP functors use only `FAIL_FAST_MSG`, so none of them needed a change; `ctsRioIocp.cpp` did. By decision, the 5 conditional `THROW_*_MSG` uses (4 `THROW_HR_IF_MSG`, 1 `THROW_IF_WIN32_BOOL_FALSE_MSG`; all cold) are unchanged. Release x64 `FailFast_IfMsg` call sites across `ctsTraffic.exe`, `ctsPerf.exe` and the 17 MSTest DLLs: 262 at `4fa7a1c`, then 129, 69, 23 and 0 after the four commits in turn; total `.text` is 3,744 bytes smaller (static evidence; no runtime benchmark). Each check stays; only its form changes. |
 | `ctPerformanceCounterDataAccessor` move assignment (ctsPerf only) | The move-assignment operator in `ctl\ctPerformanceCounter.hpp` (about lines 343-353) overwrites `m_accessorObjects` without first releasing the pointers it holds. For the `IWbemHiPerfEnum`/`IWbemObjectAccess` specialization, whose `clear()` calls `Release()` on each object, that would leak references if a populated accessor were ever move-assigned into. Unverified: no caller has been checked for such an assignment. Outside the refactor; confirm reachability before deciding on a fix. |
+| Default TCP keep-alive (stage K, existing legacy behavior) | **Decided 2026-12-09:** a separate stage, independent of the policy batches, scheduled after the 2e commit and before slice 3ab. Today keep-alive is off unless `-Options:keepalive` (system default timers) or `-KeepAliveValue:<ms>` is given (`ctsTraffic\ctsConfig.cpp:902`, `:976-992`, `:5061-5097` at `89603a9`); with neither, a TCP connection whose only outstanding IO is a Recv waits forever if the peer's RST is lost (TCP never retransmits an RST). This is the leading explanation for the rarely reported Duplex "hang" (no `-RateLimit` or burst; not reproduced). Keep-alive probes are answered by any live peer, so idle periods from `-RateLimit` or burst never end a healthy connection; only an unresponsive peer is detected. Change: default `KeepAliveValue` to 60000 ms for TCP on both client and server (the existing code sets a 1-second probe interval, so a dead peer is detected after about 60 s plus the system's probe count); keep `-Options:keepalive` meaning system defaults; add an explicit way to turn keep-alive off: both `-KeepAliveValue:0` and `-KeepAliveValue:off` (decided 2026-12-09, consistent with the existing options; `:0` is rejected today); accepted server sockets already get the setting, because both accept paths call `SetPreBindOptions` on the accepted socket, which applies keep-alive (`ctsSimpleAccept.cpp:220`, `ctsAcceptEx.cpp:299-301`, `ctsConfig.cpp:4949` at `89603a9`), so tests confirm the new default reaches them; update the help text and settings printout. Process: forge plans, rubber-duck reviews, tester writes tests first, full review. Applies to both engines alike, so it doesn't affect their comparison. |
 | Default switch and removal | Decide only after comparison evidence, UDP coverage, and a separately agreed rollout/rollback plan. |
 | Restore UDP to the template Protocol policy | **Decided 2026-12-09 (U2):** batch 2 removes the draft's UDP specialization of `ctsIoPatternProtocolPolicy` and its unit tests, because the first milestone is TCP-only and that draft was not aligned with legacy. Add UDP back later as part of the UDP migration row above: a legacy-aligned UDP Protocol specialization, with unit tests that compare it against compiled legacy as the TCP tests do. |
 | `-BurstCount`/`-BurstDelay` one-send offset (existing legacy behavior) | **Decided 2026-12-09 (U5, option A):** legacy counts down from BurstCount and delays the send that brings the counter to 0 (`ctsTraffic\ctsIOPattern.cpp:657-674`), so with BurstCount N the delayed sends are N, 2N, 3N… The first burst therefore has N-1 sends, and with N = 1 even the first send waits. The help text (`ctsTraffic\ctsConfig.cpp:2944-2952`) describes N sends and then a delay. Batch 2 makes the template's burst behavior match legacy so tests can compare the two. Afterwards, a separate commit fixes the offset in the template only, so the delayed sends are N+1, 2N+1…; it records the intentional difference in contract §11 and changes the matching tests to expect it. Legacy stays unchanged. The same change corrects the help text, which also says the delay follows "completing" the sends, while both engines start it when the send is requested; the help text is shared, so it should state legacy's behavior as well as the template's. |

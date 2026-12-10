@@ -216,6 +216,14 @@ constexpr uint32_t c_lastErrorTooFew = static_cast<uint32_t>(c_statusErrorNotAll
 constexpr uint32_t c_lastErrorTooMany = static_cast<uint32_t>(c_statusErrorTooMuchDataTransferred);
 constexpr uint32_t c_lastErrorCorrupted = static_cast<uint32_t>(c_statusErrorDataDidNotMatchBitPattern);
 
+// Rebuild with CTS_PT_LEGACY_ORACLE_ONLY defined (for example "set CL=/DCTS_PT_LEGACY_ORACLE_ONLY") to run only the
+// legacy halves of the LockstepDifferential and StateLockstep tests. Only the 2e T-tests are meant for that mode.
+#ifdef CTS_PT_LEGACY_ORACLE_ONLY
+constexpr bool c_checkPolicy = false;
+#else
+constexpr bool c_checkPolicy = true;
+#endif
+
 // Fresh config and fake state for every test method, as in the rate test DLL: no test depends on another's leftovers.
 static void ResetProtocolTestState()
 {
@@ -344,6 +352,45 @@ struct RecordingPolicy
     }
 };
 
+// Wraps the real policy for DispatchCompletion (2e T5-T10). It only guards against a CompletedTask after completion,
+// which legacy S fail-fasts on after CompletedTransfer (S:414, S:487); which calls the driver makes is not asserted
+// (U7: observed behavior only). The policy's API cannot tell CompletedTransfer from ErrorIoFailed (IsCompleted,
+// GetNextPatternType and GetLastError can match for both), so the guard is conservative: it also fails a
+// CompletedTask after ErrorIoFailed, which legacy S answers without fail-fast (S:299-302). The scenarios that use the
+// spy never reach CompletedTask after either.
+template <typename Role>
+struct SpyPolicy
+{
+    ctsIoPatternProtocolPolicy<Role>& m_policy;
+
+    explicit SpyPolicy(ctsIoPatternProtocolPolicy<Role>& policy) noexcept :
+        m_policy(policy)
+    {
+    }
+
+    [[nodiscard]] bool IsCompleted() const noexcept
+    {
+        return m_policy.IsCompleted();
+    }
+
+    ctsIoPatternError CompletedTask(const ctsTask& task, uint32_t bytes)
+    {
+        // fail the test here rather than let the policy fail fast and end the run
+        Assert::IsFalse(m_policy.IsCompleted(), L"CompletedTask reached after the policy had completed");
+        return m_policy.CompletedTask(task, bytes);
+    }
+
+    uint32_t UpdateLastError(DWORD error)
+    {
+        return m_policy.UpdateLastError(error);
+    }
+
+    void UpdateLastPatternError(ctsIoPatternError patternError) noexcept
+    {
+        m_policy.UpdateLastPatternError(patternError);
+    }
+};
+
 //
 // Lockstep differential: the real legacy engine (oracle b: MakeIoPattern/InitiateIo/CompleteIo) and the policy
 // driven through DispatchCompletion get the same tasks, statuses and byte counts. The legacy engine builds each
@@ -360,34 +407,58 @@ public:
     }
 
     // posts the next task on both sides; the policy must ask for the expected protocol step
-    ctsTask Post(ctsIoPatternType expectedPolicyType, ctsTaskAction expectedAction)
+    ctsTask Post([[maybe_unused]] ctsIoPatternType expectedPolicyType, ctsTaskAction expectedAction)
     {
         const ctsTask task = m_legacy->InitiateIo();
-        Assert::AreEqual(expectedPolicyType, m_policy->GetNextPatternType());
         Assert::IsTrue(expectedAction == task.m_ioAction, L"legacy built an unexpected task action");
-        m_policy->NotifyNextTask(task);
+        if constexpr (c_checkPolicy)
+        {
+            Assert::AreEqual(expectedPolicyType, m_policy->GetNextPatternType());
+            m_policy->NotifyNextTask(task);
+        }
         return task;
     }
 
     void Complete(const ctsTask& task, uint32_t status, uint32_t bytes, bool bufferMatches = true)
     {
-        if (ctsTaskAction::Recv == task.m_ioAction && ctsTask::BufferType::Dynamic == task.m_bufferType)
-        {
-            // what the peer would have sent: the shared pattern at the task's expected offset
-            memcpy_s(task.m_buffer, task.m_bufferLength, ctsIoPattern::AccessSharedBuffer() + task.m_expectedPatternOffset, bytes);
-            if (!bufferMatches)
-            {
-                task.m_buffer[0] = static_cast<char>(~task.m_buffer[0]);
-            }
-        }
+        FillPeerData(task, bytes, bufferMatches);
         m_legacy->CompleteIo(task, bytes, status);
-        DispatchCompletion(*m_policy, task, status, bytes, bufferMatches);
+        if constexpr (c_checkPolicy)
+        {
+            DispatchCompletion(*m_policy, task, status, bytes, bufferMatches);
+        }
+    }
+
+    // as Complete, but the policy is driven through a SpyPolicy, which fails the test if the driver calls CompletedTask
+    // after the policy completed (a fail-fast in legacy S); the spy records nothing
+    SpyPolicy<Role> CompleteAndRecord(const ctsTask& task, uint32_t status, uint32_t bytes)
+    {
+        FillPeerData(task, bytes, true);
+        m_legacy->CompleteIo(task, bytes, status);
+        SpyPolicy<Role> spy(*m_policy);
+        if constexpr (c_checkPolicy)
+        {
+            DispatchCompletion(spy, task, status, bytes, true);
+        }
+        return spy;
     }
 
     void AssertLastError(uint32_t expected, const wchar_t* step) const
     {
         Assert::AreEqual(expected, m_legacy->GetLastPatternError(), step);
-        Assert::AreEqual(expected, m_policy->GetLastError(), step);
+        if constexpr (c_checkPolicy)
+        {
+            Assert::AreEqual(expected, m_policy->GetLastError(), step);
+        }
+    }
+
+    // policy half only: legacy ctsIoPattern shows completion only through its last error (AssertLastError)
+    void AssertPolicyCompleted(bool expected, const wchar_t* step) const
+    {
+        if constexpr (c_checkPolicy)
+        {
+            Assert::AreEqual(expected, m_policy->IsCompleted(), step);
+        }
     }
 
     [[nodiscard]] ctsIoPattern& Legacy() const noexcept
@@ -401,6 +472,19 @@ public:
     }
 
 private:
+    // what the peer would have sent: the shared pattern at the task's expected offset
+    static void FillPeerData(const ctsTask& task, uint32_t bytes, bool bufferMatches)
+    {
+        if (ctsTaskAction::Recv == task.m_ioAction && ctsTask::BufferType::Dynamic == task.m_bufferType)
+        {
+            memcpy_s(task.m_buffer, task.m_bufferLength, ctsIoPattern::AccessSharedBuffer() + task.m_expectedPatternOffset, bytes);
+            if (!bufferMatches)
+            {
+                task.m_buffer[0] = static_cast<char>(~task.m_buffer[0]);
+            }
+        }
+    }
+
     std::shared_ptr<ctsIoPattern> m_legacy;
     std::unique_ptr<ctsIoPatternProtocolPolicy<Role>> m_policy;
 };
@@ -501,6 +585,519 @@ void AssertCompletedTaskMatchesLegacyState(const std::vector<CompletionStep>& st
         Assert::AreEqual(step.m_expected, legacyState.CompletedTask(task, step.m_completedBytes), L"legacy S");
         Assert::AreEqual(step.m_expected, policy.CompletedTask(task, step.m_completedBytes), L"policy");
     }
+}
+
+static ctsTraffic::ctsIoPatternType ToLegacyPatternType(ctsIoPatternType type)
+{
+    switch (type)
+    {
+        case ctsIoPatternType::NoIo:
+            return ctsTraffic::ctsIoPatternType::NoIo;
+        case ctsIoPatternType::SendConnectionGuid:
+            return ctsTraffic::ctsIoPatternType::SendConnectionId;
+        case ctsIoPatternType::RecvConnectionGuid:
+            return ctsTraffic::ctsIoPatternType::RecvConnectionId;
+        case ctsIoPatternType::MoreIo:
+            return ctsTraffic::ctsIoPatternType::MoreIo;
+        case ctsIoPatternType::SendCompletion:
+            return ctsTraffic::ctsIoPatternType::SendCompletion;
+        case ctsIoPatternType::RecvCompletion:
+            return ctsTraffic::ctsIoPatternType::RecvCompletion;
+        case ctsIoPatternType::GracefulShutdown:
+            return ctsTraffic::ctsIoPatternType::GracefulShutdown;
+        case ctsIoPatternType::HardShutdown:
+            return ctsTraffic::ctsIoPatternType::HardShutdown;
+        case ctsIoPatternType::RequestFin:
+            return ctsTraffic::ctsIoPatternType::RequestFin;
+    }
+    Assert::Fail(L"Unknown ctsIoPatternType");
+}
+
+//
+// Oracle (a) lockstep (2e): header-only legacy ctsIoPatternState and the policy get the same calls. Each step asserts
+// the hard-coded expectation on legacy S first, then on the policy (skipped with CTS_PT_LEGACY_ORACLE_ONLY).
+// Construct after the configuration is set: both read it at construction (and S reads IsListening per call).
+//
+template <typename Role>
+class StateLockstep
+{
+public:
+    void Next(ctsIoPatternType expected, const wchar_t* step)
+    {
+        Assert::IsTrue(ToLegacyPatternType(expected) == m_legacy.GetNextPatternType(), step);
+        if constexpr (c_checkPolicy)
+        {
+            Assert::AreEqual(expected, m_policy.GetNextPatternType(), step);
+        }
+    }
+
+    // NotifyNextTask on both; the task's buffer is the 4-byte message buffer ("DONE" unless SetMessage changed it)
+    ctsTask Post(ctsTaskAction action, bool trackIo, uint32_t length)
+    {
+        ctsTask task;
+        task.m_ioAction = action;
+        task.m_trackIo = trackIo;
+        task.m_bufferLength = length;
+        task.m_buffer = m_message;
+        m_legacy.NotifyNextTask(task);
+        if constexpr (c_checkPolicy)
+        {
+            m_policy.NotifyNextTask(task);
+        }
+        return task;
+    }
+
+    void SetMessage(const char* message) noexcept
+    {
+        memcpy_s(m_message, c_completionMessageSize, message, c_completionMessageSize);
+    }
+
+    void Complete(const ctsTask& task, uint32_t bytes, ctsIoPatternError expected, const wchar_t* step)
+    {
+        Assert::AreEqual(expected, m_legacy.CompletedTask(task, bytes), step);
+        if constexpr (c_checkPolicy)
+        {
+            Assert::AreEqual(expected, m_policy.CompletedTask(task, bytes), step);
+        }
+    }
+
+    // a failed IO that fails the pattern while the last error is running: legacy UpdateLastError passes it to
+    // S.UpdateError (Eh:346-348) and stores it because S reports ErrorIoFailed (Eh:358-361). A tolerated server reset
+    // in RequestFin is not covered here (T5 checks it against the legacy engine)
+    void Fail(DWORD error, const wchar_t* step)
+    {
+        Assert::AreEqual(ctsIoPatternError::ErrorIoFailed, m_legacy.UpdateError(error), step);
+        if constexpr (c_checkPolicy)
+        {
+            Assert::AreEqual(static_cast<uint32_t>(error), m_policy.UpdateLastError(error), step);
+        }
+    }
+
+    // UpdateLastError(0) while running: S.UpdateError(0) changes nothing (S:274-292); the last error becomes 0 (Eh:349-354)
+    void RecordSuccessWhileRunning()
+    {
+        Assert::AreEqual(ctsIoPatternError::NoError, m_legacy.UpdateError(NO_ERROR), L"legacy S UpdateError(0)");
+        if constexpr (c_checkPolicy)
+        {
+            Assert::AreEqual(0u, m_policy.UpdateLastError(NO_ERROR), L"policy UpdateLastError(0)");
+        }
+    }
+
+    void AssertCompleted(bool expected, const wchar_t* step) const
+    {
+        Assert::AreEqual(expected, m_legacy.IsCompleted(), step);
+        if constexpr (c_checkPolicy)
+        {
+            Assert::AreEqual(expected, m_policy.IsCompleted(), step);
+        }
+    }
+
+private:
+    char m_message[c_completionMessageSize + 1] = "DONE";
+    ctsIoPatternState m_legacy;
+    ctsIoPatternProtocolPolicy<Role> m_policy;
+};
+
+// oracle (a): connection ID (16 bytes) then one 100-byte payload; the next step is the completion message
+template <typename Role>
+void StateThroughPayload(StateLockstep<Role>& state, bool server)
+{
+    state.Next(server ? ctsIoPatternType::SendConnectionGuid : ctsIoPatternType::RecvConnectionGuid, L"connection ID");
+    auto task = state.Post(server ? ctsTaskAction::Send : ctsTaskAction::Recv, false, ctsStatistics::ConnectionIdLength);
+    state.Complete(task, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError, L"connection ID");
+    state.Next(ctsIoPatternType::MoreIo, L"payload");
+    task = state.Post(ctsTaskAction::Recv, true, 100);
+    state.Complete(task, 100, ctsIoPatternError::NoError, L"payload");
+}
+
+// oracle (a), server with a 100-byte transfer: returns the posted FIN Recv (S:393-397, S:231-234)
+static ctsTask StateServerToRequestFin(StateLockstep<ctsIoPatternProtocolTcpServer>& state)
+{
+    StateThroughPayload(state, true);
+    state.Next(ctsIoPatternType::SendCompletion, L"completion message");
+    const auto message = state.Post(ctsTaskAction::Send, false, c_completionMessageSize);
+    state.Complete(message, c_completionMessageSize, ctsIoPatternError::NoError, L"completion message");
+    state.Next(ctsIoPatternType::RequestFin, L"FIN Recv");
+    return state.Post(ctsTaskAction::Recv, false, c_completionMessageSize);
+}
+
+// oracle (a), graceful client with a 100-byte transfer: returns the posted FIN Recv (S:448-466)
+static ctsTask StateClientToRequestFin(StateLockstep<ctsIoPatternProtocolTcpClient>& state)
+{
+    StateThroughPayload(state, false);
+    state.Next(ctsIoPatternType::RecvCompletion, L"completion message");
+    const auto message = state.Post(ctsTaskAction::Recv, false, c_completionMessageSize);
+    state.Complete(message, c_completionMessageSize, ctsIoPatternError::NoError, L"completion message");
+    state.Next(ctsIoPatternType::GracefulShutdown, L"graceful shutdown");
+    const auto shutdown = state.Post(ctsTaskAction::GracefulShutdown, false, 0);
+    state.Complete(shutdown, 0, ctsIoPatternError::NoError, L"graceful shutdown");
+    state.Next(ctsIoPatternType::RequestFin, L"FIN Recv");
+    return state.Post(ctsTaskAction::Recv, false, c_completionMessageSize);
+}
+
+// oracle (b), Push server with a 100-byte transfer: returns the posted completion message Send (E:289-300)
+static ctsTask LockstepServerToSendCompletion(LockstepDifferential<ctsIoPatternProtocolTcpServer>& lockstep)
+{
+    CompleteConnectionId(lockstep);
+    const auto payload = lockstep.Post(ctsIoPatternType::MoreIo, ctsTaskAction::Recv);
+    lockstep.Complete(payload, NO_ERROR, 100);
+    return lockstep.Post(ctsIoPatternType::SendCompletion, ctsTaskAction::Send);
+}
+
+// oracle (b), Push server with a 100-byte transfer: returns the posted FIN Recv (E:331-342)
+static ctsTask LockstepServerToRequestFin(LockstepDifferential<ctsIoPatternProtocolTcpServer>& lockstep)
+{
+    const auto message = LockstepServerToSendCompletion(lockstep);
+    lockstep.Complete(message, NO_ERROR, c_completionMessageSize);
+    lockstep.AssertLastError(c_lastErrorRunning, L"before the FIN Recv");
+    return lockstep.Post(ctsIoPatternType::RequestFin, ctsTaskAction::Recv);
+}
+
+// oracle (b), graceful client with a 100-byte transfer (Pull: Recv payload; Push: Send payload): returns the posted
+// completion message Recv (E:302-313)
+static ctsTask LockstepClientToRecvCompletion(LockstepDifferential<ctsIoPatternProtocolTcpClient>& lockstep, ctsTaskAction payloadAction)
+{
+    CompleteConnectionId(lockstep);
+    const auto payload = lockstep.Post(ctsIoPatternType::MoreIo, payloadAction);
+    lockstep.Complete(payload, NO_ERROR, 100);
+    return lockstep.Post(ctsIoPatternType::RecvCompletion, ctsTaskAction::Recv);
+}
+
+// oracle (b), graceful client with a 100-byte transfer: returns the posted FIN Recv
+static ctsTask LockstepClientToRequestFin(LockstepDifferential<ctsIoPatternProtocolTcpClient>& lockstep, ctsTaskAction payloadAction)
+{
+    const auto message = LockstepClientToRecvCompletion(lockstep, payloadAction);
+    lockstep.Complete(message, NO_ERROR, c_completionMessageSize);
+    const auto shutdown = lockstep.Post(ctsIoPatternType::GracefulShutdown, ctsTaskAction::GracefulShutdown);
+    lockstep.Complete(shutdown, NO_ERROR, 0);
+    lockstep.AssertLastError(c_lastErrorRunning, L"before the FIN Recv");
+    return lockstep.Post(ctsIoPatternType::RequestFin, ctsTaskAction::Recv);
+}
+
+// T3/T4: the client's completion message Recv completes with `bytes` bytes holding `message`; S:432-446 fail both
+static void AssertClientCompletionMessageFails(const char* message, uint32_t bytes)
+{
+    ResetProtocolTestState();
+    ConfigureLockstep(false, ctsConfig::IoPatternType::Pull, 100, 100);
+    {
+        StateLockstep<ctsIoPatternProtocolTcpClient> state;
+        StateThroughPayload(state, false);
+        state.Next(ctsIoPatternType::RecvCompletion, L"completion message");
+        const auto task = state.Post(ctsTaskAction::Recv, false, c_completionMessageSize);
+        state.SetMessage(message);
+        state.Complete(task, bytes, ctsIoPatternError::TooFewBytes, L"oracle (a): completion message");
+        state.AssertCompleted(true, L"oracle (a): completed after the bad message");
+        state.Next(ctsIoPatternType::NoIo, L"oracle (a): no IO after the bad message");
+    }
+
+    LockstepDifferential<ctsIoPatternProtocolTcpClient> lockstep;
+    const auto task = LockstepClientToRecvCompletion(lockstep, ctsTaskAction::Recv);
+    // the peer's bytes land in the legacy engine's completion buffer, which the policy's task copy also points to
+    memcpy_s(task.m_buffer, task.m_bufferLength, message, c_completionMessageSize);
+    lockstep.Complete(task, NO_ERROR, bytes);
+    lockstep.AssertLastError(c_lastErrorTooFew, L"oracle (b): after the bad completion message");
+    lockstep.AssertPolicyCompleted(true, L"oracle (b): completed after the bad message");
+}
+
+// T5: the server's FIN Recv fails with a tolerated status. Observed legacy outcome of CompleteIo (U7): the transfer
+// completes with last error 0 and no fail-fast (S:279-285 tolerate it, E:462-467 -> S:408-410 complete it, E:528-531)
+static void AssertServerResetOnTheFinRecvCompletes(DWORD status)
+{
+    ResetProtocolTestState();
+    ConfigureLockstep(true, ctsConfig::IoPatternType::Push, 100, 100);
+    LockstepDifferential<ctsIoPatternProtocolTcpServer> lockstep;
+    const auto fin = LockstepServerToRequestFin(lockstep);
+    // the spy turns a CompletedTask after completion (a fail-fast in legacy S:414) into a test failure
+    [[maybe_unused]] const auto spy = lockstep.CompleteAndRecord(fin, status, 0);
+    lockstep.AssertLastError(0, L"after the reset FIN Recv");
+    lockstep.AssertPolicyCompleted(true, L"completed after the reset FIN Recv");
+    Assert::IsTrue(ctsTaskAction::None == lockstep.Legacy().InitiateIo().m_ioAction, L"legacy: no IO after the reset FIN Recv");
+    if constexpr (c_checkPolicy)
+    {
+        Assert::AreEqual(ctsIoPatternType::NoIo, lockstep.Policy().GetNextPatternType(), L"no IO after the reset FIN Recv");
+    }
+}
+
+// T12/T13: the server's completion message Send completes with `bytes` bytes; S:393-397 does not check the count
+static void AssertServerCompletionMessageSendAdvances(uint32_t bytes)
+{
+    ResetProtocolTestState();
+    ConfigureLockstep(true, ctsConfig::IoPatternType::Push, 100, 100);
+    {
+        StateLockstep<ctsIoPatternProtocolTcpServer> state;
+        StateThroughPayload(state, true);
+        state.Next(ctsIoPatternType::SendCompletion, L"oracle (a): completion message");
+        const auto message = state.Post(ctsTaskAction::Send, false, c_completionMessageSize);
+        state.Complete(message, bytes, ctsIoPatternError::NoError, L"oracle (a): completion message Send");
+        state.AssertCompleted(false, L"oracle (a): not completed after the completion message");
+        state.Next(ctsIoPatternType::RequestFin, L"oracle (a): FIN Recv follows");
+        const auto fin = state.Post(ctsTaskAction::Recv, false, c_completionMessageSize);
+        state.Complete(fin, 0, ctsIoPatternError::SuccessfullyCompleted, L"oracle (a): FIN");
+    }
+
+    LockstepDifferential<ctsIoPatternProtocolTcpServer> lockstep;
+    const auto message = LockstepServerToSendCompletion(lockstep);
+    lockstep.Complete(message, NO_ERROR, bytes);
+    lockstep.AssertLastError(c_lastErrorRunning, L"oracle (b): after the completion message Send");
+    const auto fin = lockstep.Post(ctsIoPatternType::RequestFin, ctsTaskAction::Recv);
+    lockstep.Complete(fin, NO_ERROR, 0);
+    lockstep.AssertLastError(0, L"oracle (b): after the FIN");
+}
+
+// T7: the IO each step asks for (200-byte transfer, two overlapping 100-byte payload IOs), with NoIo whenever a control
+// step is in flight (S:173-178) or the whole transfer is posted (S:206-210)
+template <typename Role>
+void RunIoSequence(bool server, bool hard)
+{
+    StateLockstep<Role> state;
+    state.Next(server ? ctsIoPatternType::SendConnectionGuid : ctsIoPatternType::RecvConnectionGuid, L"connection ID");
+    const auto id = state.Post(server ? ctsTaskAction::Send : ctsTaskAction::Recv, false, ctsStatistics::ConnectionIdLength);
+    state.Next(ctsIoPatternType::NoIo, L"connection ID in flight");
+    state.Complete(id, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError, L"connection ID");
+    state.Next(ctsIoPatternType::MoreIo, L"first payload");
+    const auto first = state.Post(ctsTaskAction::Recv, true, 100);
+    state.Next(ctsIoPatternType::MoreIo, L"second payload");
+    const auto second = state.Post(ctsTaskAction::Recv, true, 100);
+    state.Next(ctsIoPatternType::NoIo, L"whole transfer in flight");
+    state.Complete(first, 100, ctsIoPatternError::NoError, L"first payload");
+    state.Next(ctsIoPatternType::NoIo, L"second payload still in flight");
+    state.Complete(second, 100, ctsIoPatternError::NoError, L"second payload");
+
+    if (server)
+    {
+        state.Next(ctsIoPatternType::SendCompletion, L"completion message");
+        const auto message = state.Post(ctsTaskAction::Send, false, c_completionMessageSize);
+        state.Next(ctsIoPatternType::NoIo, L"completion message in flight");
+        state.Complete(message, c_completionMessageSize, ctsIoPatternError::NoError, L"completion message");
+    }
+    else
+    {
+        state.Next(ctsIoPatternType::RecvCompletion, L"completion message");
+        const auto message = state.Post(ctsTaskAction::Recv, false, c_completionMessageSize);
+        state.Next(ctsIoPatternType::NoIo, L"completion message in flight");
+        state.Complete(message, c_completionMessageSize, ctsIoPatternError::NoError, L"completion message");
+        if (hard)
+        {
+            state.Next(ctsIoPatternType::HardShutdown, L"hard shutdown");
+            const auto shutdown = state.Post(ctsTaskAction::HardShutdown, false, 0);
+            state.Next(ctsIoPatternType::NoIo, L"hard shutdown in flight");
+            state.Complete(shutdown, 0, ctsIoPatternError::SuccessfullyCompleted, L"hard shutdown");
+            state.AssertCompleted(true, L"completed");
+            state.Next(ctsIoPatternType::NoIo, L"no IO after completion");
+            return;
+        }
+        state.Next(ctsIoPatternType::GracefulShutdown, L"graceful shutdown");
+        const auto shutdown = state.Post(ctsTaskAction::GracefulShutdown, false, 0);
+        state.Next(ctsIoPatternType::NoIo, L"graceful shutdown in flight");
+        state.Complete(shutdown, 0, ctsIoPatternError::NoError, L"graceful shutdown");
+    }
+
+    state.Next(ctsIoPatternType::RequestFin, L"FIN Recv");
+    const auto fin = state.Post(ctsTaskAction::Recv, false, c_completionMessageSize);
+    state.Next(ctsIoPatternType::NoIo, L"FIN Recv in flight");
+    state.AssertCompleted(false, L"not completed before the FIN");
+    state.Complete(fin, 0, ctsIoPatternError::SuccessfullyCompleted, L"FIN");
+    state.AssertCompleted(true, L"completed");
+    state.Next(ctsIoPatternType::NoIo, L"no IO after completion");
+}
+
+// T10: a tracked payload IO is canceled mid-MoreIo; it fails the pattern (S:286-289, E:453-458) without CompletedTask
+static void AssertCanceledPayloadFails(ctsConfig::IoPatternType ioPattern, ctsTaskAction payloadAction)
+{
+    ResetProtocolTestState();
+    ConfigureLockstep(false, ioPattern, 200, 100);
+    {
+        StateLockstep<ctsIoPatternProtocolTcpClient> state;
+        state.Next(ctsIoPatternType::RecvConnectionGuid, L"oracle (a): connection ID");
+        const auto id = state.Post(ctsTaskAction::Recv, false, ctsStatistics::ConnectionIdLength);
+        state.Complete(id, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError, L"oracle (a): connection ID");
+        state.Next(ctsIoPatternType::MoreIo, L"oracle (a): payload");
+        [[maybe_unused]] const auto payload = state.Post(payloadAction, true, 100);
+        state.Fail(ERROR_OPERATION_ABORTED, L"oracle (a): canceled payload");
+        state.AssertCompleted(true, L"oracle (a): completed after the cancel");
+        state.Next(ctsIoPatternType::NoIo, L"oracle (a): no IO after the cancel");
+    }
+
+    LockstepDifferential<ctsIoPatternProtocolTcpClient> lockstep;
+    CompleteConnectionId(lockstep);
+    const auto payload = lockstep.Post(ctsIoPatternType::MoreIo, payloadAction);
+    [[maybe_unused]] const auto spy = lockstep.CompleteAndRecord(payload, ERROR_OPERATION_ABORTED, 0);
+    lockstep.AssertLastError(ERROR_OPERATION_ABORTED, L"oracle (b): after the cancel");
+    lockstep.AssertPolicyCompleted(true, L"oracle (b): completed");
+}
+
+// T14: after UpdateLastError(0) while running, a failing CompletedTask still fails the state machine itself
+// (S:317 for the connection ID, S:369 for a 0-byte payload)
+template <typename Role>
+void AssertFailedCompletedTaskFailsAfterSuccessWasRecorded(bool server, bool shortConnectionId)
+{
+    ResetProtocolTestState();
+    ConfigureLockstep(server, ctsConfig::IoPatternType::Push, 200, 100);
+    StateLockstep<Role> state;
+    state.Next(server ? ctsIoPatternType::SendConnectionGuid : ctsIoPatternType::RecvConnectionGuid, L"connection ID");
+    auto task = state.Post(server ? ctsTaskAction::Send : ctsTaskAction::Recv, false, ctsStatistics::ConnectionIdLength);
+    if (shortConnectionId)
+    {
+        state.RecordSuccessWhileRunning();
+        state.Complete(task, 1, ctsIoPatternError::TooFewBytes, L"short connection ID");
+    }
+    else
+    {
+        state.Complete(task, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError, L"connection ID");
+        state.Next(ctsIoPatternType::MoreIo, L"payload");
+        task = state.Post(ctsTaskAction::Recv, true, 100);
+        state.RecordSuccessWhileRunning();
+        state.Complete(task, 0, ctsIoPatternError::TooFewBytes, L"0-byte payload");
+    }
+    state.AssertCompleted(true, L"failed by CompletedTask");
+    state.Next(ctsIoPatternType::NoIo, L"no IO after the failure");
+}
+
+// T14: the same for TooManyBytes: after UpdateLastError(0) while running, 1 byte on the FIN Recv still fails the
+// state machine (S:401-405 server, S:470-474 client)
+template <typename Role>
+void AssertBytesOnTheFinFailAfterSuccessWasRecorded()
+{
+    constexpr bool server = std::is_same_v<Role, ctsIoPatternProtocolTcpServer>;
+    ResetProtocolTestState();
+    ConfigureLockstep(server, ctsConfig::IoPatternType::Push, 100, 100);
+    StateLockstep<Role> state;
+    ctsTask fin;
+    if constexpr (server)
+    {
+        fin = StateServerToRequestFin(state);
+    }
+    else
+    {
+        fin = StateClientToRequestFin(state);
+    }
+    state.RecordSuccessWhileRunning();
+    state.Complete(fin, 1, ctsIoPatternError::TooManyBytes, L"1 byte on the FIN Recv");
+    state.AssertCompleted(true, L"failed by CompletedTask");
+    state.Next(ctsIoPatternType::NoIo, L"no IO after the failure");
+}
+
+// U8 tests are POLICY ONLY: an intended difference from legacy, which ignores CorruptedBytes once any result is
+// recorded (Eh:346 via Eh:371-372). Drives the policy alone with the legacy protocol sequence.
+template <typename Role>
+class PolicyOnlySequence
+{
+public:
+    ctsTask Post(ctsIoPatternType expected, ctsTaskAction action, bool trackIo, uint32_t length, const wchar_t* step)
+    {
+        Assert::AreEqual(expected, m_policy.GetNextPatternType(), step);
+        ctsTask task;
+        task.m_ioAction = action;
+        task.m_trackIo = trackIo;
+        task.m_bufferLength = length;
+        task.m_buffer = m_message;
+        m_policy.NotifyNextTask(task);
+        return task;
+    }
+
+    void Complete(const ctsTask& task, uint32_t bytes, ctsIoPatternError expected, const wchar_t* step)
+    {
+        Assert::AreEqual(expected, m_policy.CompletedTask(task, bytes), step);
+    }
+
+    [[nodiscard]] ctsIoPatternProtocolPolicy<Role>& Policy() noexcept
+    {
+        return m_policy;
+    }
+
+private:
+    char m_message[c_completionMessageSize + 1] = "DONE";
+    ctsIoPatternProtocolPolicy<Role> m_policy;
+};
+
+// where U8 reports CorruptedBytes: (a) running mid-transfer, (b) after UpdateLastError(0) while running, (c) after an
+// earlier error (a reset, or a TooFewBytes CompletedTask), (d) after a graceful CompletedTransfer
+enum class CorruptionPoint
+{
+    Running,
+    AfterRecordedSuccess,
+    AfterReset,
+    AfterTooFewBytes,
+    AfterCompletedTransfer
+};
+
+// U8 (policy only): CorruptedBytes always fails the connection with c_statusErrorDataDidNotMatchBitPattern
+template <typename Role>
+void AssertCorruptedBytesAlwaysFails(CorruptionPoint point)
+{
+    constexpr bool server = std::is_same_v<Role, ctsIoPatternProtocolTcpServer>;
+    ResetProtocolTestState();
+    ConfigureLockstep(server, ctsConfig::IoPatternType::Push, 200, 100);
+    PolicyOnlySequence<Role> sequence;
+    auto& policy = sequence.Policy();
+
+    const auto id = sequence.Post(
+        server ? ctsIoPatternType::SendConnectionGuid : ctsIoPatternType::RecvConnectionGuid,
+        server ? ctsTaskAction::Send : ctsTaskAction::Recv, false, ctsStatistics::ConnectionIdLength, L"connection ID");
+    sequence.Complete(id, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError, L"connection ID");
+    const auto first = sequence.Post(ctsIoPatternType::MoreIo, ctsTaskAction::Recv, true, 100, L"first payload");
+
+    switch (point)
+    {
+        case CorruptionPoint::Running:
+            sequence.Complete(first, 100, ctsIoPatternError::NoError, L"first payload");
+            Assert::AreEqual(c_lastErrorRunning, policy.GetLastError(), L"running before the corruption");
+            Assert::IsFalse(policy.IsCompleted(), L"not completed before the corruption");
+            break;
+
+        case CorruptionPoint::AfterRecordedSuccess:
+            sequence.Complete(first, 100, ctsIoPatternError::NoError, L"first payload");
+            Assert::AreEqual(0u, policy.UpdateLastError(NO_ERROR), L"success recorded while running");
+            break;
+
+        case CorruptionPoint::AfterReset:
+            Assert::AreEqual(static_cast<uint32_t>(WSAECONNRESET), policy.UpdateLastError(WSAECONNRESET), L"reset on the payload");
+            Assert::IsTrue(policy.IsCompleted(), L"failed by the reset");
+            break;
+
+        case CorruptionPoint::AfterTooFewBytes:
+            sequence.Complete(first, 0, ctsIoPatternError::TooFewBytes, L"0-byte payload");
+            Assert::AreEqual(c_lastErrorTooFew, policy.GetLastError(), L"TooFewBytes recorded");
+            break;
+
+        case CorruptionPoint::AfterCompletedTransfer:
+        {
+            sequence.Complete(first, 100, ctsIoPatternError::NoError, L"first payload");
+            const auto second = sequence.Post(ctsIoPatternType::MoreIo, ctsTaskAction::Recv, true, 100, L"second payload");
+            sequence.Complete(second, 100, ctsIoPatternError::NoError, L"second payload");
+            if constexpr (server)
+            {
+                const auto message = sequence.Post(ctsIoPatternType::SendCompletion, ctsTaskAction::Send, false, c_completionMessageSize, L"completion message");
+                sequence.Complete(message, c_completionMessageSize, ctsIoPatternError::NoError, L"completion message");
+            }
+            else
+            {
+                const auto message = sequence.Post(ctsIoPatternType::RecvCompletion, ctsTaskAction::Recv, false, c_completionMessageSize, L"completion message");
+                sequence.Complete(message, c_completionMessageSize, ctsIoPatternError::NoError, L"completion message");
+                const auto shutdown = sequence.Post(ctsIoPatternType::GracefulShutdown, ctsTaskAction::GracefulShutdown, false, 0, L"graceful shutdown");
+                sequence.Complete(shutdown, 0, ctsIoPatternError::NoError, L"graceful shutdown");
+            }
+            const auto fin = sequence.Post(ctsIoPatternType::RequestFin, ctsTaskAction::Recv, false, c_completionMessageSize, L"FIN Recv");
+            sequence.Complete(fin, 0, ctsIoPatternError::SuccessfullyCompleted, L"FIN");
+            Assert::IsTrue(policy.IsCompleted(), L"completed before the corruption");
+            Assert::AreEqual(0u, policy.GetLastError(), L"success before the corruption");
+            break;
+        }
+    }
+
+    policy.UpdateLastPatternError(ctsIoPatternError::CorruptedBytes);
+    Assert::IsTrue(policy.IsCompleted(), L"completed after CorruptedBytes");
+    Assert::AreEqual(ctsIoPatternType::NoIo, policy.GetNextPatternType(), L"no IO after CorruptedBytes");
+    Assert::AreEqual(c_lastErrorCorrupted, policy.GetLastError(), L"last error after CorruptedBytes");
+
+    // the corruption code is final: later results must not replace it
+    Assert::AreEqual(c_lastErrorCorrupted, policy.UpdateLastError(NO_ERROR), L"UpdateLastError(0) after CorruptedBytes");
+    Assert::AreEqual(c_lastErrorCorrupted, policy.UpdateLastError(WSAECONNRESET), L"UpdateLastError(reset) after CorruptedBytes");
+    policy.UpdateLastPatternError(ctsIoPatternError::TooFewBytes);
+    policy.UpdateLastPatternError(ctsIoPatternError::SuccessfullyCompleted);
+    Assert::IsTrue(policy.IsCompleted(), L"still completed after later results");
+    Assert::AreEqual(ctsIoPatternType::NoIo, policy.GetNextPatternType(), L"still no IO after later results");
+    Assert::AreEqual(c_lastErrorCorrupted, policy.GetLastError(), L"corruption code kept after later results");
 }
 
 TEST_CLASS(ctsIOPatternProtocolPolicyUnitTest)
@@ -632,6 +1229,8 @@ private:
         ctsTask testTask;
         testTask.m_ioAction = ctsTaskAction::Recv;
         testTask.m_trackIo = false;
+        // the server's completion message: legacy checks its content, not just its length (S:440-446)
+        memcpy_s(statusBuffer, sizeof(*statusBuffer), c_completionMessage, c_completionMessageSize);
         testTask.m_buffer = reinterpret_cast<char*>(statusBuffer);
         testTask.m_bufferLength = 4;
 
@@ -1075,6 +1674,466 @@ public:
         lockstep.Complete(send, WSAECONNABORTED, 0);
         lockstep.AssertLastError(WSAECONNABORTED, L"after the failed Send");
         Assert::IsTrue(lockstep.Policy().IsCompleted());
+    }
+
+    //
+    // 2e T-tests (plan section 2e). Expectations are hard-coded from legacy and checked against legacy S (oracle a,
+    // StateLockstep) and/or the legacy engine (oracle b, LockstepDifferential) before the policy. U7: only observable
+    // outcomes are asserted (IO types, bytes, last error, IsCompleted, no fail-fast).
+    //
+
+    // T3: S:440-446 compares the completion message's content
+    TEST_METHOD(T3_ClientCompletionMessageWithWrongContentFails)
+    {
+        AssertClientCompletionMessageFails("DONX", c_completionMessageSize);
+    }
+
+    // T4: S:432-438 checks the completion message's length before its content
+    TEST_METHOD(T4_ClientCompletionMessageWithWrongLengthFails)
+    {
+        AssertClientCompletionMessageFails("DONE", 3);
+        AssertClientCompletionMessageFails("DONE", 5);
+    }
+
+    // T5: a tolerated reset on the server's FIN Recv completes the transfer with last error 0
+    TEST_METHOD(T5_ServerConnResetOnTheFinRecvCompletesWithSuccess)
+    {
+        AssertServerResetOnTheFinRecvCompletes(WSAECONNRESET);
+    }
+
+    TEST_METHOD(T5_ServerConnAbortedOnTheFinRecvCompletesWithSuccess)
+    {
+        AssertServerResetOnTheFinRecvCompletes(WSAECONNABORTED);
+    }
+
+    TEST_METHOD(T5_ServerTimedOutOnTheFinRecvCompletesWithSuccess)
+    {
+        AssertServerResetOnTheFinRecvCompletes(WSAETIMEDOUT);
+    }
+
+    // T5c: only those three statuses, and only on the server (S:279-285); anything else fails (S:287-289)
+    TEST_METHOD(T5c_ServerNetResetOnTheFinRecvFails)
+    {
+        ConfigureLockstep(true, ctsConfig::IoPatternType::Push, 100, 100);
+        {
+            StateLockstep<ctsIoPatternProtocolTcpServer> state;
+            [[maybe_unused]] const auto fin = StateServerToRequestFin(state);
+            state.Fail(WSAENETRESET, L"oracle (a): WSAENETRESET on the FIN Recv");
+            state.AssertCompleted(true, L"oracle (a): completed");
+            state.Next(ctsIoPatternType::NoIo, L"oracle (a): no IO after the failure");
+        }
+
+        LockstepDifferential<ctsIoPatternProtocolTcpServer> lockstep;
+        const auto fin = LockstepServerToRequestFin(lockstep);
+        [[maybe_unused]] const auto spy = lockstep.CompleteAndRecord(fin, WSAENETRESET, 0);
+        lockstep.AssertLastError(WSAENETRESET, L"oracle (b): after WSAENETRESET on the FIN Recv");
+        lockstep.AssertPolicyCompleted(true, L"oracle (b): completed");
+    }
+
+    TEST_METHOD(T5c_ClientConnResetOnTheFinRecvFails)
+    {
+        ConfigureLockstep(false, ctsConfig::IoPatternType::Pull, 100, 100);
+        {
+            StateLockstep<ctsIoPatternProtocolTcpClient> state;
+            [[maybe_unused]] const auto fin = StateClientToRequestFin(state);
+            state.Fail(WSAECONNRESET, L"oracle (a): WSAECONNRESET on the client's FIN Recv");
+            state.AssertCompleted(true, L"oracle (a): completed");
+            state.Next(ctsIoPatternType::NoIo, L"oracle (a): no IO after the failure");
+        }
+
+        LockstepDifferential<ctsIoPatternProtocolTcpClient> lockstep;
+        const auto fin = LockstepClientToRequestFin(lockstep, ctsTaskAction::Recv);
+        [[maybe_unused]] const auto spy = lockstep.CompleteAndRecord(fin, WSAECONNRESET, 0);
+        lockstep.AssertLastError(WSAECONNRESET, L"oracle (b): after WSAECONNRESET on the client's FIN Recv");
+        lockstep.AssertPolicyCompleted(true, L"oracle (b): completed");
+    }
+
+    // T6: the server tolerates a reset only in RequestFin (S:281): a reset on a payload Recv fails (S:287-289)
+    TEST_METHOD(T6_ServerConnResetOnAPayloadRecvFails)
+    {
+        ConfigureLockstep(true, ctsConfig::IoPatternType::Push, 200, 100);
+        {
+            StateLockstep<ctsIoPatternProtocolTcpServer> state;
+            state.Next(ctsIoPatternType::SendConnectionGuid, L"oracle (a): connection ID");
+            const auto id = state.Post(ctsTaskAction::Send, false, ctsStatistics::ConnectionIdLength);
+            state.Complete(id, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError, L"oracle (a): connection ID");
+            state.Next(ctsIoPatternType::MoreIo, L"oracle (a): payload");
+            [[maybe_unused]] const auto payload = state.Post(ctsTaskAction::Recv, true, 100);
+            state.Fail(WSAECONNRESET, L"oracle (a): reset on the payload Recv");
+            state.AssertCompleted(true, L"oracle (a): completed");
+        }
+
+        LockstepDifferential<ctsIoPatternProtocolTcpServer> lockstep;
+        CompleteConnectionId(lockstep);
+        const auto payload = lockstep.Post(ctsIoPatternType::MoreIo, ctsTaskAction::Recv);
+        [[maybe_unused]] const auto spy = lockstep.CompleteAndRecord(payload, WSAECONNRESET, 0);
+        lockstep.AssertLastError(WSAECONNRESET, L"oracle (b): after the reset payload Recv");
+        lockstep.AssertPolicyCompleted(true, L"oracle (b): completed");
+    }
+
+    // T6: ... and a reset on the completion message Send fails (S:287-289; E:431-433 records it)
+    TEST_METHOD(T6_ServerConnResetOnTheCompletionMessageSendFails)
+    {
+        ConfigureLockstep(true, ctsConfig::IoPatternType::Push, 100, 100);
+        {
+            StateLockstep<ctsIoPatternProtocolTcpServer> state;
+            StateThroughPayload(state, true);
+            state.Next(ctsIoPatternType::SendCompletion, L"oracle (a): completion message");
+            [[maybe_unused]] const auto message = state.Post(ctsTaskAction::Send, false, c_completionMessageSize);
+            state.Fail(WSAECONNRESET, L"oracle (a): reset on the completion message Send");
+            state.AssertCompleted(true, L"oracle (a): completed");
+            state.Next(ctsIoPatternType::NoIo, L"oracle (a): no FIN Recv after the failure");
+        }
+
+        LockstepDifferential<ctsIoPatternProtocolTcpServer> lockstep;
+        const auto message = LockstepServerToSendCompletion(lockstep);
+        [[maybe_unused]] const auto spy = lockstep.CompleteAndRecord(message, WSAECONNRESET, 0);
+        lockstep.AssertLastError(WSAECONNRESET, L"oracle (b): after the reset completion message Send");
+        lockstep.AssertPolicyCompleted(true, L"oracle (b): completed");
+    }
+
+    // T7: the IO each role asks for, step by step, including NoIo while a control step or the full transfer is in
+    // flight (S:173-178, S:206-210); the test posts two overlapping 100-byte payload IOs itself (StateLockstep drives S
+    // and the policy directly, so PrePostRecvs, reset to 1, does not apply)
+    TEST_METHOD(T7_ClientGracefulAsksForTheLegacyIoSequence)
+    {
+        ConfigureLockstep(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        RunIoSequence<ctsIoPatternProtocolTcpClient>(false, false);
+    }
+
+    TEST_METHOD(T7_ClientHardAsksForTheLegacyIoSequence)
+    {
+        ConfigureLockstep(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        ctsConfig::g_configSettings->TcpShutdown = ctsConfig::TcpShutdownType::HardShutdown;
+        RunIoSequence<ctsIoPatternProtocolTcpClient>(false, true);
+    }
+
+    TEST_METHOD(T7_ServerAsksForTheLegacyIoSequence)
+    {
+        ConfigureLockstep(true, ctsConfig::IoPatternType::Push, 200, 100);
+        RunIoSequence<ctsIoPatternProtocolTcpServer>(true, false);
+    }
+
+    // T7: the same sequence against the legacy engine for a Push client (payload Sends)
+    TEST_METHOD(T7_PushClientMatchesTheLegacyEngine)
+    {
+        ConfigureLockstep(false, ctsConfig::IoPatternType::Push, 100, 100);
+        LockstepDifferential<ctsIoPatternProtocolTcpClient> lockstep;
+        const auto fin = LockstepClientToRequestFin(lockstep, ctsTaskAction::Send);
+        lockstep.Complete(fin, NO_ERROR, 0);
+        lockstep.AssertLastError(0, L"after the FIN");
+        lockstep.AssertPolicyCompleted(true, L"completed");
+    }
+
+    // T8 (Q6): the role comes from the template tag, not from ctsConfig::IsListening() at run time. Policy only:
+    // legacy has no compile-time role, and the expectations are the legacy server/client sequences (S:183-195, S:279-285)
+    TEST_METHOD(T8_ServerPolicyIsAServerWhateverIsListeningSays)
+    {
+        ConfigureLockstep(false, ctsConfig::IoPatternType::Push, 100, 100);
+        ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer> policy;
+        char message[] = "DONE";
+        ctsTask task;
+        task.m_buffer = message;
+
+        Assert::AreEqual(ctsIoPatternType::SendConnectionGuid, policy.GetNextPatternType());
+        task.m_ioAction = ctsTaskAction::Send;
+        task.m_trackIo = false;
+        task.m_bufferLength = ctsStatistics::ConnectionIdLength;
+        policy.NotifyNextTask(task);
+        Assert::AreEqual(ctsIoPatternError::NoError, policy.CompletedTask(task, ctsStatistics::ConnectionIdLength));
+
+        Assert::AreEqual(ctsIoPatternType::MoreIo, policy.GetNextPatternType());
+        task.m_ioAction = ctsTaskAction::Recv;
+        task.m_trackIo = true;
+        task.m_bufferLength = 100;
+        policy.NotifyNextTask(task);
+        Assert::AreEqual(ctsIoPatternError::NoError, policy.CompletedTask(task, 100));
+
+        Assert::AreEqual(ctsIoPatternType::SendCompletion, policy.GetNextPatternType());
+        task.m_ioAction = ctsTaskAction::Send;
+        task.m_trackIo = false;
+        task.m_bufferLength = c_completionMessageSize;
+        policy.NotifyNextTask(task);
+        Assert::AreEqual(ctsIoPatternError::NoError, policy.CompletedTask(task, c_completionMessageSize));
+
+        Assert::AreEqual(ctsIoPatternType::RequestFin, policy.GetNextPatternType());
+        task.m_ioAction = ctsTaskAction::Recv;
+        task.m_bufferType = ctsTask::BufferType::Static;
+        policy.NotifyNextTask(task);
+        // a reset on the FIN Recv is the server's tolerated case: completed with last error 0
+        SpyPolicy<ctsIoPatternProtocolTcpServer> spy(policy);
+        DispatchCompletion(spy, task, WSAECONNRESET, 0, true);
+        Assert::IsTrue(policy.IsCompleted());
+        Assert::AreEqual(0u, policy.GetLastError());
+    }
+
+    TEST_METHOD(T8_ClientPolicyIsAClientWhateverIsListeningSays)
+    {
+        ConfigureLockstep(true, ctsConfig::IoPatternType::Pull, 100, 100);
+        ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient> policy;
+        char message[] = "DONE";
+        ctsTask task;
+        task.m_buffer = message;
+
+        Assert::AreEqual(ctsIoPatternType::RecvConnectionGuid, policy.GetNextPatternType());
+        task.m_ioAction = ctsTaskAction::Recv;
+        task.m_trackIo = false;
+        task.m_bufferLength = ctsStatistics::ConnectionIdLength;
+        policy.NotifyNextTask(task);
+        Assert::AreEqual(ctsIoPatternError::NoError, policy.CompletedTask(task, ctsStatistics::ConnectionIdLength));
+
+        Assert::AreEqual(ctsIoPatternType::MoreIo, policy.GetNextPatternType());
+        task.m_trackIo = true;
+        task.m_bufferLength = 100;
+        policy.NotifyNextTask(task);
+        Assert::AreEqual(ctsIoPatternError::NoError, policy.CompletedTask(task, 100));
+
+        Assert::AreEqual(ctsIoPatternType::RecvCompletion, policy.GetNextPatternType());
+        task.m_trackIo = false;
+        task.m_bufferLength = c_completionMessageSize;
+        policy.NotifyNextTask(task);
+        Assert::AreEqual(ctsIoPatternError::NoError, policy.CompletedTask(task, c_completionMessageSize));
+
+        Assert::AreEqual(ctsIoPatternType::GracefulShutdown, policy.GetNextPatternType());
+        task.m_ioAction = ctsTaskAction::GracefulShutdown;
+        task.m_bufferLength = 0;
+        policy.NotifyNextTask(task);
+        Assert::AreEqual(ctsIoPatternError::NoError, policy.CompletedTask(task, 0));
+
+        Assert::AreEqual(ctsIoPatternType::RequestFin, policy.GetNextPatternType());
+        task.m_ioAction = ctsTaskAction::Recv;
+        task.m_bufferLength = c_completionMessageSize;
+        policy.NotifyNextTask(task);
+        // a client does not tolerate a reset on its FIN Recv
+        Assert::AreEqual(static_cast<uint32_t>(WSAECONNRESET), policy.UpdateLastError(WSAECONNRESET));
+        Assert::IsTrue(policy.IsCompleted());
+    }
+
+    // T9: the first error is kept (Eh:346-363): later errors and a later success do not replace it
+    TEST_METHOD(T9_FirstIoErrorIsKept)
+    {
+        ConfigureLockstep(false, ctsConfig::IoPatternType::Push, 200, 100);
+        {
+            ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient> policy;
+            Assert::AreEqual(static_cast<uint32_t>(WSAECONNRESET), policy.UpdateLastError(WSAECONNRESET));
+            Assert::AreEqual(static_cast<uint32_t>(WSAECONNRESET), policy.UpdateLastError(WSAECONNABORTED));
+            Assert::AreEqual(static_cast<uint32_t>(WSAECONNRESET), policy.UpdateLastError(NO_ERROR));
+            Assert::AreEqual(static_cast<uint32_t>(WSAECONNRESET), policy.GetLastError());
+        }
+
+        // oracle (b): two payload Sends in flight; both fail
+        ctsConfig::g_configSettings->PrePostSends = 2;
+        LockstepDifferential<ctsIoPatternProtocolTcpClient> lockstep;
+        CompleteConnectionId(lockstep);
+        const auto first = lockstep.Post(ctsIoPatternType::MoreIo, ctsTaskAction::Send);
+        const auto second = lockstep.Post(ctsIoPatternType::MoreIo, ctsTaskAction::Send);
+        [[maybe_unused]] const auto firstSpy = lockstep.CompleteAndRecord(first, WSAECONNRESET, 0);
+        lockstep.AssertLastError(WSAECONNRESET, L"after the first failed Send");
+        [[maybe_unused]] const auto secondSpy = lockstep.CompleteAndRecord(second, WSAECONNABORTED, 0);
+        lockstep.AssertLastError(WSAECONNRESET, L"after the second failed Send");
+        lockstep.AssertPolicyCompleted(true, L"completed");
+    }
+
+    // T9b (U3): failed completions that arrive after a successful transfer change nothing (Eh:346: the last error is
+    // no longer running) and do not fail fast; the completion message (E:425-433) and a payload Send (E:441-458)
+    TEST_METHOD(T9b_LateFailedCompletionsAfterSuccessChangeNothing)
+    {
+        ConfigureLockstep(false, ctsConfig::IoPatternType::Push, 100, 100);
+        LockstepDifferential<ctsIoPatternProtocolTcpClient> lockstep;
+        CompleteConnectionId(lockstep);
+        const auto payload = lockstep.Post(ctsIoPatternType::MoreIo, ctsTaskAction::Send);
+        lockstep.Complete(payload, NO_ERROR, 100);
+        const auto message = lockstep.Post(ctsIoPatternType::RecvCompletion, ctsTaskAction::Recv);
+        lockstep.Complete(message, NO_ERROR, c_completionMessageSize);
+        const auto shutdown = lockstep.Post(ctsIoPatternType::GracefulShutdown, ctsTaskAction::GracefulShutdown);
+        lockstep.Complete(shutdown, NO_ERROR, 0);
+        const auto fin = lockstep.Post(ctsIoPatternType::RequestFin, ctsTaskAction::Recv);
+        lockstep.Complete(fin, NO_ERROR, 0);
+        lockstep.AssertLastError(0, L"after the FIN");
+
+        [[maybe_unused]] const auto messageSpy = lockstep.CompleteAndRecord(message, WSAECONNRESET, 0);
+        lockstep.AssertLastError(0, L"after a late failed completion message Recv");
+        [[maybe_unused]] const auto payloadSpy = lockstep.CompleteAndRecord(payload, WSAECONNABORTED, 0);
+        lockstep.AssertLastError(0, L"after a late failed payload Send");
+        lockstep.AssertPolicyCompleted(true, L"still completed");
+    }
+
+    // T10: a canceled payload IO fails the transfer with ERROR_OPERATION_ABORTED (S:287-289, Eh:358-361)
+    TEST_METHOD(T10_CanceledPayloadRecvFails)
+    {
+        AssertCanceledPayloadFails(ctsConfig::IoPatternType::Pull, ctsTaskAction::Recv);
+    }
+
+    TEST_METHOD(T10_CanceledPayloadSendFails)
+    {
+        AssertCanceledPayloadFails(ctsConfig::IoPatternType::Push, ctsTaskAction::Send);
+    }
+
+    // T11: server protocol errors (the client ones are D3/D4/D7): a short connection ID (S:310-318)
+    TEST_METHOD(T11_ServerShortConnectionIdFails)
+    {
+        ConfigureLockstep(true, ctsConfig::IoPatternType::Push, 100, 100);
+        {
+            StateLockstep<ctsIoPatternProtocolTcpServer> state;
+            state.Next(ctsIoPatternType::SendConnectionGuid, L"oracle (a): connection ID");
+            const auto id = state.Post(ctsTaskAction::Send, false, ctsStatistics::ConnectionIdLength);
+            state.Complete(id, 5, ctsIoPatternError::TooFewBytes, L"oracle (a): short connection ID");
+            state.AssertCompleted(true, L"oracle (a): completed");
+            state.Next(ctsIoPatternType::NoIo, L"oracle (a): no IO after the failure");
+        }
+
+        LockstepDifferential<ctsIoPatternProtocolTcpServer> lockstep;
+        const auto id = lockstep.Post(ctsIoPatternType::SendConnectionGuid, ctsTaskAction::Send);
+        lockstep.Complete(id, NO_ERROR, 5);
+        lockstep.AssertLastError(c_lastErrorTooFew, L"oracle (b): after the short connection ID");
+        lockstep.AssertPolicyCompleted(true, L"oracle (b): completed");
+    }
+
+    // T11: a 0-byte server payload Recv before the end (S:359-370)
+    TEST_METHOD(T11_ServerZeroBytePayloadFails)
+    {
+        ConfigureLockstep(true, ctsConfig::IoPatternType::Push, 200, 100);
+        {
+            StateLockstep<ctsIoPatternProtocolTcpServer> state;
+            state.Next(ctsIoPatternType::SendConnectionGuid, L"oracle (a): connection ID");
+            const auto id = state.Post(ctsTaskAction::Send, false, ctsStatistics::ConnectionIdLength);
+            state.Complete(id, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError, L"oracle (a): connection ID");
+            state.Next(ctsIoPatternType::MoreIo, L"oracle (a): payload");
+            const auto payload = state.Post(ctsTaskAction::Recv, true, 100);
+            state.Complete(payload, 0, ctsIoPatternError::TooFewBytes, L"oracle (a): 0-byte payload");
+            state.AssertCompleted(true, L"oracle (a): completed");
+        }
+
+        LockstepDifferential<ctsIoPatternProtocolTcpServer> lockstep;
+        CompleteConnectionId(lockstep);
+        const auto payload = lockstep.Post(ctsIoPatternType::MoreIo, ctsTaskAction::Recv);
+        lockstep.Complete(payload, NO_ERROR, 0);
+        lockstep.AssertLastError(c_lastErrorTooFew, L"oracle (b): after the 0-byte payload");
+        lockstep.AssertPolicyCompleted(true, L"oracle (b): completed");
+    }
+
+    // T11: bytes on the server's FIN Recv (S:401-405)
+    TEST_METHOD(T11_ServerBytesOnTheFinRecvFail)
+    {
+        ConfigureLockstep(true, ctsConfig::IoPatternType::Push, 100, 100);
+        {
+            StateLockstep<ctsIoPatternProtocolTcpServer> state;
+            const auto fin = StateServerToRequestFin(state);
+            state.Complete(fin, 1, ctsIoPatternError::TooManyBytes, L"oracle (a): 1 byte on the FIN Recv");
+            state.AssertCompleted(true, L"oracle (a): completed");
+        }
+
+        LockstepDifferential<ctsIoPatternProtocolTcpServer> lockstep;
+        const auto fin = LockstepServerToRequestFin(lockstep);
+        lockstep.Complete(fin, NO_ERROR, 1);
+        lockstep.AssertLastError(c_lastErrorTooMany, L"oracle (b): after bytes on the FIN Recv");
+        lockstep.AssertPolicyCompleted(true, L"oracle (b): completed");
+    }
+
+    // T11: more payload than the transfer, both roles (S:492-501); oracle (a) only, the engine never posts past the end
+    TEST_METHOD(T11_TooManyPayloadBytesFail)
+    {
+        ConfigureLockstep(true, ctsConfig::IoPatternType::Push, 100, 100);
+        {
+            StateLockstep<ctsIoPatternProtocolTcpServer> state;
+            state.Next(ctsIoPatternType::SendConnectionGuid, L"server connection ID");
+            const auto id = state.Post(ctsTaskAction::Send, false, ctsStatistics::ConnectionIdLength);
+            state.Complete(id, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError, L"server connection ID");
+            state.Next(ctsIoPatternType::MoreIo, L"server payload");
+            const auto payload = state.Post(ctsTaskAction::Recv, true, 150);
+            state.Complete(payload, 150, ctsIoPatternError::TooManyBytes, L"server: 150 of 100 bytes");
+            state.AssertCompleted(true, L"server completed");
+        }
+
+        ConfigureLockstep(false, ctsConfig::IoPatternType::Pull, 100, 100);
+        StateLockstep<ctsIoPatternProtocolTcpClient> state;
+        state.Next(ctsIoPatternType::RecvConnectionGuid, L"client connection ID");
+        const auto id = state.Post(ctsTaskAction::Recv, false, ctsStatistics::ConnectionIdLength);
+        state.Complete(id, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError, L"client connection ID");
+        state.Next(ctsIoPatternType::MoreIo, L"client payload");
+        const auto payload = state.Post(ctsTaskAction::Recv, true, 150);
+        state.Complete(payload, 150, ctsIoPatternError::TooManyBytes, L"client: 150 of 100 bytes");
+        state.AssertCompleted(true, L"client completed");
+    }
+
+    // T11: CompletedTask after a protocol failure reports ErrorIoFailed (S:297-301)
+    TEST_METHOD(T11_CompletedTaskAfterAFailureReportsErrorIoFailed)
+    {
+        ConfigureLockstep(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        StateLockstep<ctsIoPatternProtocolTcpClient> state;
+        state.Next(ctsIoPatternType::RecvConnectionGuid, L"connection ID");
+        const auto id = state.Post(ctsTaskAction::Recv, false, ctsStatistics::ConnectionIdLength);
+        state.Complete(id, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError, L"connection ID");
+        state.Next(ctsIoPatternType::MoreIo, L"first payload");
+        const auto first = state.Post(ctsTaskAction::Recv, true, 100);
+        state.Next(ctsIoPatternType::MoreIo, L"second payload");
+        const auto second = state.Post(ctsTaskAction::Recv, true, 100);
+        state.Complete(first, 0, ctsIoPatternError::TooFewBytes, L"0-byte first payload");
+        state.Complete(second, 100, ctsIoPatternError::ErrorIoFailed, L"second payload after the failure");
+        state.AssertCompleted(true, L"completed");
+    }
+
+    // T12/T13: the server's completion message Send is not length-checked (S:393-397): any count moves to RequestFin
+    TEST_METHOD(T12_ServerCompletionMessageSendOfZeroBytesAdvances)
+    {
+        AssertServerCompletionMessageSendAdvances(0);
+    }
+
+    TEST_METHOD(T13_ServerCompletionMessageSendOfAnyLengthAdvances)
+    {
+        AssertServerCompletionMessageSendAdvances(1);
+        AssertServerCompletionMessageSendAdvances(3);
+        AssertServerCompletionMessageSendAdvances(c_completionMessageSize);
+    }
+
+    // T14: a failing CompletedTask completes the transfer even after UpdateLastError(0) while running
+    TEST_METHOD(T14_ClientFailedCompletedTaskCompletesAfterARecordedSuccess)
+    {
+        AssertFailedCompletedTaskFailsAfterSuccessWasRecorded<ctsIoPatternProtocolTcpClient>(false, true);
+        AssertFailedCompletedTaskFailsAfterSuccessWasRecorded<ctsIoPatternProtocolTcpClient>(false, false);
+    }
+
+    TEST_METHOD(T14_ServerFailedCompletedTaskCompletesAfterARecordedSuccess)
+    {
+        AssertFailedCompletedTaskFailsAfterSuccessWasRecorded<ctsIoPatternProtocolTcpServer>(true, true);
+        AssertFailedCompletedTaskFailsAfterSuccessWasRecorded<ctsIoPatternProtocolTcpServer>(true, false);
+    }
+
+    // T14: bytes on the FIN Recv (TooManyBytes) complete the transfer even after UpdateLastError(0) while running
+    TEST_METHOD(T14_BytesOnTheFinRecvCompleteAfterARecordedSuccess)
+    {
+        AssertBytesOnTheFinFailAfterSuccessWasRecorded<ctsIoPatternProtocolTcpClient>();
+        AssertBytesOnTheFinFailAfterSuccessWasRecorded<ctsIoPatternProtocolTcpServer>();
+    }
+
+    //
+    // U8 tests: POLICY ONLY (an intended difference from legacy). CorruptedBytes always fails the connection with
+    // c_statusErrorDataDidNotMatchBitPattern, overriding a recorded success or an earlier error, in every state.
+    //
+    TEST_METHOD(U8_CorruptedBytesWhileRunningFails)
+    {
+        AssertCorruptedBytesAlwaysFails<ctsIoPatternProtocolTcpClient>(CorruptionPoint::Running);
+        AssertCorruptedBytesAlwaysFails<ctsIoPatternProtocolTcpServer>(CorruptionPoint::Running);
+    }
+
+    TEST_METHOD(U8_CorruptedBytesOverridesARecordedSuccess)
+    {
+        AssertCorruptedBytesAlwaysFails<ctsIoPatternProtocolTcpClient>(CorruptionPoint::AfterRecordedSuccess);
+        AssertCorruptedBytesAlwaysFails<ctsIoPatternProtocolTcpServer>(CorruptionPoint::AfterRecordedSuccess);
+    }
+
+    TEST_METHOD(U8_CorruptedBytesOverridesAnEarlierError)
+    {
+        AssertCorruptedBytesAlwaysFails<ctsIoPatternProtocolTcpClient>(CorruptionPoint::AfterReset);
+        AssertCorruptedBytesAlwaysFails<ctsIoPatternProtocolTcpServer>(CorruptionPoint::AfterReset);
+        AssertCorruptedBytesAlwaysFails<ctsIoPatternProtocolTcpClient>(CorruptionPoint::AfterTooFewBytes);
+        AssertCorruptedBytesAlwaysFails<ctsIoPatternProtocolTcpServer>(CorruptionPoint::AfterTooFewBytes);
+    }
+
+    TEST_METHOD(U8_CorruptedBytesAfterCompletedTransferFails)
+    {
+        AssertCorruptedBytesAlwaysFails<ctsIoPatternProtocolTcpClient>(CorruptionPoint::AfterCompletedTransfer);
+        AssertCorruptedBytesAlwaysFails<ctsIoPatternProtocolTcpServer>(CorruptionPoint::AfterCompletedTransfer);
     }
 
 
@@ -1645,12 +2704,15 @@ public:
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
 
         // Request FIN task - but that fails with WSAECONNRESET - which is OK if the client wanted to RST instead of FIN
-        [[maybe_unused]] const ctsTask finTask = RequestFin(testPattern);
-        // the policy treats the reset as completion (2e aligns this with legacy); not failed, so the last error stays running
-        Assert::AreEqual(c_lastErrorRunning, testPattern->UpdateLastError(WSAECONNRESET));
+        ctsTask finTask = RequestFin(testPattern);
+        finTask.m_bufferType = ctsTask::BufferType::Static; // the engine's FIN Recv (E:331-342)
+        // observed legacy outcome of CompleteIo for a tolerated reset on the server's FIN Recv (U7): the transfer completes
+        // with last error 0 and no fail-fast (S:279-285, E:462-467 -> S:408-410, E:528-531). Driven through the engine
+        // mirror; the spy fails the test instead of a fail-fast if CompletedTask comes after completion.
+        SpyPolicy<ctsIoPatternProtocolTcpServer> spy(*testPattern);
+        DispatchCompletion(spy, finTask, WSAECONNRESET, 0, true);
         Assert::IsTrue(testPattern->IsCompleted());
-        // completion tail, as the engine does (E:528-531)
-        Assert::AreEqual(m_zero, testPattern->UpdateLastError(NO_ERROR));
+        Assert::AreEqual(m_zero, testPattern->GetLastError());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
         VerifyNoMoreIo(testPattern);
     }
@@ -1674,12 +2736,15 @@ public:
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
 
         // Request FIN task - but that fails with WSAECONNABORTED - which is OK if the client wanted to RST instead of FIN
-        [[maybe_unused]] const ctsTask finTask = RequestFin(testPattern);
-        // the policy treats the reset as completion (2e aligns this with legacy); not failed, so the last error stays running
-        Assert::AreEqual(c_lastErrorRunning, testPattern->UpdateLastError(WSAECONNABORTED));
+        ctsTask finTask = RequestFin(testPattern);
+        finTask.m_bufferType = ctsTask::BufferType::Static; // the engine's FIN Recv (E:331-342)
+        // observed legacy outcome of CompleteIo for a tolerated reset on the server's FIN Recv (U7): the transfer completes
+        // with last error 0 and no fail-fast (S:279-285, E:462-467 -> S:408-410, E:528-531). Driven through the engine
+        // mirror; the spy fails the test instead of a fail-fast if CompletedTask comes after completion.
+        SpyPolicy<ctsIoPatternProtocolTcpServer> spy(*testPattern);
+        DispatchCompletion(spy, finTask, WSAECONNABORTED, 0, true);
         Assert::IsTrue(testPattern->IsCompleted());
-        // completion tail, as the engine does (E:528-531)
-        Assert::AreEqual(m_zero, testPattern->UpdateLastError(NO_ERROR));
+        Assert::AreEqual(m_zero, testPattern->GetLastError());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
         VerifyNoMoreIo(testPattern);
     }
@@ -1703,12 +2768,15 @@ public:
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
 
         // Request FIN task - but that fails with WSAETIMEDOUT - which is OK if the client wanted to RST instead of FIN
-        [[maybe_unused]] const ctsTask finTask = RequestFin(testPattern);
-        // the policy treats the reset as completion (2e aligns this with legacy); not failed, so the last error stays running
-        Assert::AreEqual(c_lastErrorRunning, testPattern->UpdateLastError(WSAETIMEDOUT));
+        ctsTask finTask = RequestFin(testPattern);
+        finTask.m_bufferType = ctsTask::BufferType::Static; // the engine's FIN Recv (E:331-342)
+        // observed legacy outcome of CompleteIo for a tolerated reset on the server's FIN Recv (U7): the transfer completes
+        // with last error 0 and no fail-fast (S:279-285, E:462-467 -> S:408-410, E:528-531). Driven through the engine
+        // mirror; the spy fails the test instead of a fail-fast if CompletedTask comes after completion.
+        SpyPolicy<ctsIoPatternProtocolTcpServer> spy(*testPattern);
+        DispatchCompletion(spy, finTask, WSAETIMEDOUT, 0, true);
         Assert::IsTrue(testPattern->IsCompleted());
-        // completion tail, as the engine does (E:528-531)
-        Assert::AreEqual(m_zero, testPattern->UpdateLastError(NO_ERROR));
+        Assert::AreEqual(m_zero, testPattern->GetLastError());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
         VerifyNoMoreIo(testPattern);
     }

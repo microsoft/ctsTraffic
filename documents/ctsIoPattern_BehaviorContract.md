@@ -1174,13 +1174,13 @@ Layer key:
 | Partial completions | Server/Client `*_SmallRecvs`; Duplex `PartialRecv_RepostsRemainder` (:592), `RecvLast_PartialThenComplete` (:943) | Partial **send** leaves residue in the send backlog (P4) | CE |
 | ISB mode | Client `PushClient_*ISB*` (:1038-1290); Duplex `IsbMode_DynamicBacklogGatesSends` (:1477) | ISB change with no completion pending (no resumption) | CE |
 | Concurrency and order | Duplex `MultipleConcurrentSends_*` (:1401-1535); State `*OverlappingMultipleIo` (:1057, :1182) | — | CE |
-| Late completion after failure | Client `TestBaseClass_FailMultipleSends` (:453) | Late Recv error after CompletedTransfer (expect FAIL_FAST; document only) | CE |
+| Late completion after failure | Client `TestBaseClass_FailMultipleSends` (:453). Template (batch 2d-2e): the protocol policy test driver routes a failed late control completion or payload Send to `UpdateLastError` only, as legacy does (U3), and a late Recv to `CompletedTask` (routing only) | Late Recv after CompletedTransfer, legacy and template (both FAIL_FAST; not unit-testable without a death-test harness; document only) | CE |
 | PushPull segments | **none** | Segment flip by role; partial within a segment; `PushBytes ≠ PullBytes` | CE |
 | Duplex odd total | **none explicit** | Odd transfer rounds up and the halves balance | CE |
 | Rate limit (legacy) | **none** in the legacy fixtures (all set rate 0). Added 2026-12-08: `ctsIOPatternRateLimitPolicyUnitTest` drives the unchanged legacy `ctsIOPattern.cpp` through `InitiateIo` under `ctl::ctTimer::g_unitTestQpcTimeMs` and compares it with the template policy on scripted cases, including quantum boundaries | Legacy: the RIO send-buffer exhaustion path (no RIO fakes). Template: pacing through the composed engine's `InitiateIo`/`CompleteIo` (batches 4-5) | CE |
 | Burst | Added 2026-12-09 (batch 2b): `ctsIOPatternRateLimitPolicyUnitTest` runs the unchanged legacy `ctsIOPattern.cpp` and the template burst policy on 6 scripted differential cases (counts 1-3, count re-armed from the live config, delay copied at construction, negative rate uses burst), 1 differential case comparing legacy with the Throttle policy (a positive rate ignores burst settings; the burst policy does not run in it), 2 policy-only cases (non-send tasks ignored; preset offset reset) and 2 legacy-only cases (Recv and control sends not counted) | Legacy: the RIO send-ID exhaustion skip (no RIO fakes). Template: which sends reach the policy, through the composed engine (batches 4-5) | IP, CE |
 | Draft rate policy | `ctsIOPatternRateLimitPolicyUnitTest.cpp` :123-727 (at `c0db247`; rewritten 2026-12-08 with differential tests against legacy) | — (closed 2026-12-08 for the scripted cases; see the Rate limit (legacy) row) | IP |
-| Draft protocol policy | `ctsIOPatternProtocolPolicyUnitTest.cpp` :431-1998 (at `c0db247`; the 22 UDP tests were removed 2026-12-09 in batch 2c, U2). Added 2026-12-09 (batch 2d): the project also compiles the unchanged legacy `ctsIOPattern.cpp`, and 19 tests (D1-D13) check the last-error contract. All but D11 and the D9 routing test compare the policy with legacy on 17 scripted differential cases: D7 against header-only `ctsIoPatternState`, the rest against the legacy engine's `CompleteIo`, with the policy driven by a temporary test driver that mirrors `CompleteIo` until batch 4. D11 checks only the driver's routing (legacy fails fast; Q5). In D6's second test the success-does-not-overwrite check is policy-only (the legacy setters are protected). D9 checks only that a corrupted 0-byte Recv ends with TooFewBytes (`MAXINT-1`): `CompletedTask` records the first error before the verification step, so whether verification is skipped (E:476-480) cannot change the last error on either side and D9 does not show it. `D9_FailedCompletedTaskSkipsBufferVerification` shows the skip through the driver's routing instead: with a recording fake whose `CompletedTask` returns TooFewBytes, the corruption code is never reported, and with NoError it is | "DONE" content; server reset in RequestFin; pended clearing (batch 2e) | IP |
+| Draft protocol policy | `ctsIOPatternProtocolPolicyUnitTest.cpp` :431-1998 (at `c0db247`; the 22 UDP tests were removed 2026-12-09 in batch 2c, U2). Added 2026-12-09 (batch 2d): the project also compiles the unchanged legacy `ctsIOPattern.cpp`, and 19 tests (D1-D13) check the last-error contract. All but D11 and the D9 routing test compare the policy with legacy on 17 scripted differential cases: D7 against header-only `ctsIoPatternState`, the rest against the legacy engine's `CompleteIo`, with the policy driven by a temporary test driver that mirrors `CompleteIo` until batch 4. D11 checks only the driver's routing (legacy fails fast; Q5). In D6's second test the success-does-not-overwrite check is policy-only (the legacy setters are protected). D9 checks only that a corrupted 0-byte Recv ends with TooFewBytes (`MAXINT-1`): `CompletedTask` records the first error before the verification step, so whether verification is skipped (E:476-480) cannot change the last error on either side and D9 does not show it. `D9_FailedCompletedTaskSkipsBufferVerification` shows the skip through the driver's routing instead: with a recording fake whose `CompletedTask` returns TooFewBytes, the corruption code is never reported, and with NoError it is. Added 2026-12-09 (batch 2e): 33 tests for the TCP state transitions (client "DONE" length and content, server reset/abort/timeout in RequestFin, non-tolerated statuses, completion-message sends of any length, cancellation, failing `CompletedTask` after success was latched, bytes on the FIN after a recorded success, and four policy-only U8 tests that CorruptedBytes always fails the connection); the policy matches legacy on 27 scripted differential cases (all but the two compile-time role tests and the four U8 tests, which check the policy only); 101/101 tests pass in Debug and Release x64 | Fail-fast paths (no death-test harness; see the Late completion row and §12); engine-level ordering until the batch 4 engine differential | IP |
 | Buffer and RIO ownership | `ctsIOPatternBufferPolicyUnitTest.cpp` (29 tests, :1368-1668): lease and return for every role in all four compositions; exact, lowest-index-first recycling; RIO pool exhaustion and recovery; the RIO send-ID search wrapping from the last bitmap word to word 0; constant capacity; registration order; registration failure partway with fake `rioFunctions`, unwound in reverse order; every ID deregistered before its storage is freed; zero receive slots; zero allocations in acquire and return | Lease/return per outcome through `InitiateIo`/`CompleteIo`; FAIL_FAST checks (double return, unknown buffer, invalid shared buffers) are not unit-tested by design; Win32 size wrap (P12) | IP / CE |
 | Draft verification policy | `ctsIOPatternVerificationPolicyUnitTest.cpp` (12 tests, :257-426): match, corruption reported once, short receive, offset wrap at 0x10000, offset advance on corruption, zero bytes, send and untracked receive ignored, `ctsIoPatternVerifyNone`, buffer/verification legality, zero allocations on a match | Verification through `CompleteIo`; FAIL_FAST checks (offset mismatch, overflow) are not unit-tested by design | IP / CE |
 | Statistics boundaries | `ctsStatisticsUnitTest` `Default` (:120) only | Start at the first initiate; end at the first control step; zero-byte success reporting (P5) | CE |
@@ -1206,9 +1206,12 @@ Layer key:
 | Running versus success | `GetLastError()` returns 0 while unset (:242-250) | `MAXINT` = running | Resolved 2026-12-09 (batch 2d, U1): `MAXINT` while running, 0 on success (see §7, §10) |
 | ID failure | NoConnectionGuid (:365) | TooFewBytes / `NotAllDataTransferred` | Resolved 2026-12-09 (batch 2d, U1): TooFewBytes / `NotAllDataTransferred` |
 | TCP zero-byte with total 0 | ZeroByteXfer (:557, :660) | TooFewBytes | Resolved 2026-12-09 (batch 2d, U1): TooFewBytes |
-| Client "DONE" check | Length only; no content comparison | `memcmp` with "DONE" (`ctsIOPatternState.hpp:438`) | — |
-| Server reset in RequestFin | Sets CompletedTransfer inside `UpdateErrorPerProtocol` (:422-440) | NoError, then `CompletedTask` | — |
-| Pended clearing | Cleared on any completion (:346) | Cleared only on the specific transitions | — |
+| Client "DONE" check | Length only; no content comparison | `memcmp` with "DONE" (`ctsIOPatternState.hpp:440` at `89603a9`) | Resolved 2026-12-09 (batch 2e): the policy checks the length, then the content, with legacy `c_completionMessage`; both failures report TooFewBytes (see §10) |
+| Server reset in RequestFin | Sets CompletedTransfer inside `UpdateErrorPerProtocol` (:422-440 at `c0db247`) | NoError, then `CompletedTask` | Resolved 2026-12-09 (batch 2e, U7): the draft's transition is kept and the policy also records success (last error 0) at the reset, so the engine does not call `CompletedTask` for the FIN request (`ctsIOPattern.cpp:453-458` at `89603a9`). The observed outcome matches legacy: completed, last error 0, no further IO, no fail-fast. A failed FIN request cannot report bytes (T5b, decided 2026-12-09; §14): a FIN is by definition a successful zero-byte recv, and a reset, abort or timeout is a failed recv that reports 0 bytes, so legacy's nonzero-bytes TooManyBytes branch is unreachable on this path |
+| Pended clearing | Cleared on any completion (:346 at `c0db247`) | Cleared only on the specific transitions | Not a behavior difference (2026-12-09, U7): legacy sets the flag only in states whose completion either transitions or ends the transfer, and a completed or failed state returns NoIo whichever way the flag is set, so the issued IO is the same. The draft's placement is kept |
+| Role selection | `GetNextPatternType` read `ctsConfig::IsListening()` at runtime | Reads `ctsConfig::IsListening()` at runtime (`ctsIOPatternState.hpp:184`, `:279`, `:382` at `89603a9`) | Decided Q6, implemented 2026-12-09 (batch 2e): the TCP tag fixes the role at compile time, including the first task; a `static_assert` rejects other tags. Same IO as legacy once the batch 5 factory picks the tag from `IsListening()` at construction |
+| Failing `CompletedTask` result | The state became failed only through `UpdateLastError`, which does nothing once the last error is no longer `MAXINT` | Every failing return sets ErrorIoFailed directly (`ctsIOPatternState.hpp:317`, `:369`, `:404`, `:437`, `:445`, `:473`, `:501` at `89603a9`) | Resolved 2026-12-09 (batch 2e, U7): a failing `CompletedTask` result always ends the transfer: `UpdateLastPatternError`, which `CompletedTask` calls with every result, sets the failed state for TooFewBytes, TooManyBytes or CorruptedBytes (including a failed connection ID) before recording the error. For TooFewBytes and TooManyBytes, after a caller has already recorded success (`UpdateLastError(0)` while running, which legacy allows) the policy reports completed and issues no more IO, as legacy does (see §10). CorruptedBytes is a deliberate difference (next row) |
+| CorruptedBytes | Recorded through `UpdateLastError`, so ignored once success or an error is recorded | `UpdateLastPatternError(CorruptedBytes)` calls `UpdateLastError(c_statusErrorDataDidNotMatchBitPattern)` (`ctsIOPattern.h:371-372` at `89603a9`), which changes nothing unless the last error is still running (`:344-347`) | Accepted difference, decided 2026-12-09 (U8): CorruptedBytes always fails the connection immediately and takes precedence over every other result: in any state the policy moves to ErrorIoFailed, clears the pended flag, and records `c_statusErrorDataDidNotMatchBitPattern`, replacing a recorded success or any earlier error. As a consequence, after CorruptedBytes in CompletedTransfer a later completion returns ErrorIoFailed, where legacy fails fast on the invalid state (`ctsIOPatternState.hpp:414`, `:487` at `89603a9`); no milestone 1 code produces this. The engine's TCP buffer-verification path is batch 4 (refactor plan, Deferred from batch 2) |
 | UDP start state | Initialized, then connection-GUID states | MoreIo | Removed from the template in batch 2c; not in milestone 1 (Q7, U2). |
 | UDP completion | Sets CompletedTransfer; adds TooManyBytes | Returns success without a state change | Removed from the template in batch 2c; not in milestone 1 (Q7, U2). |
 | ISB, burst | Absent | In state/base | Burst resolved 2026-12-09 (U5): `ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitBurst>` (batch 2b, commit `c91e526`) matches legacy on the scripted differential cases (see §10). ISB is batch 3. |
@@ -1244,9 +1247,20 @@ Layer key:
 12. Statistics start at the first initiate and end at the first control step.
 13. Error codes and text at the boundary are identical to legacy.
 
+Coverage limits (recorded 2026-12-09 at the close of batch 2): the fail-fast
+checks in legacy `ctsIoPatternState` (invalid state in `GetNextPatternType`
+and in the server and client `CompletedTask` switches, `ctsIOPatternState.hpp:242`,
+`:414`, `:487` at `89603a9`) and their template equivalents, including a late
+Recv completion after CompletedTransfer (Q5, U3), are not unit-tested: the
+test projects have no isolated-subprocess or death-test harness. Only the
+routing that reaches them is tested.
+
 ---
 
 ## 13. Pre-existing legacy issues (not to be fixed in the refactor without a decision)
+
+Batch 2 (2026-12-09) left P1 and P1b unchanged; template rate and burst
+delayed sends on SendRecv remain rejected until they are resolved (Q4a, Q4b).
 
 - **P1.** The `SetTimer` single slot can be overwritten. Scenario: rate limit
   with `PrePostSends ≥ 2`, or ISB mode, or Duplex, or variable buffer sizes.
@@ -1362,6 +1376,30 @@ Layer key:
 - **U6. Decided 2026-12-09:** burst stays under the
   `ctsIOPatternRateLimitPolicy` template, as the
   `ctsIOPatternRateLimitBurst` specialization.
+- **U7. Decided 2026-12-09:** the template policies must match legacy's
+  observed behavior, not its implementation. Observed behavior is which IO
+  tasks are issued and when, the bytes, the last error and status values,
+  completion (`IsCompleted`), and fail-fast. Internal state names and where
+  flags are set are not observed. The draft's design is the baseline: a
+  change is made only where a test scenario shows an observable difference
+  from legacy, and is expressed in terms of the policy's own contract
+  (tracking when more IO is needed, tracking failures, handling the end of
+  the connection), not by copying legacy's code.
+- **T5b. Decided 2026-12-09:** a failed FIN request cannot report bytes. A
+  FIN is by definition a successful zero-byte recv, and a reset, abort or
+  timeout is a failed recv that reports 0 bytes, so no test or API change
+  covers a failed FIN completion with bytes (see §11, Server reset in
+  RequestFin).
+- **U8. Decided 2026-12-09:** corrupted data always ends the connection with
+  an immediate failure. The template Protocol policy's
+  `UpdateLastPatternError(CorruptedBytes)` moves to ErrorIoFailed in any
+  state, clears the pended flag, and records
+  `c_statusErrorDataDidNotMatchBitPattern`. It takes precedence over every
+  other result: it replaces a recorded success or any earlier error. This
+  deliberately differs from legacy, which ignores the corruption once any
+  result is recorded (§11, CorruptedBytes). Batch 4 routes the engine's
+  buffer-verification failure so that it always surfaces this code,
+  whatever was recorded before.
 - **Q8.** Does the ISB notification need to trigger IO? Legacy does not.
   Changing it alters timing.
 - **Q9.** Should the IOCP executors stop allocating and freeing a
@@ -1389,7 +1427,7 @@ factory last; reordered 2026-12-06).
 - Before batch 1: Q3 and Q7 (both decided). Q4 needs only a scope decision
   before batch 1 (no unrelated legacy fixes in any policy batch).
 - Before batch 2 (Protocol and pacing): Q1, Q5 and Q6 (all decided
-  2026-12-08); U1-U6 (decided 2026-12-09).
+  2026-12-08); U1-U8 and T5b (decided 2026-12-09).
 - Before batch 3 (Pattern policies): Q8 and Q4c.
 - Before batch 5 (interface, factory and option): Q2, and Q4a/Q4b before
   template delayed sends on SendRecv are accepted.
