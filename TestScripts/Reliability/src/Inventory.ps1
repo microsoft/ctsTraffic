@@ -188,7 +188,8 @@ $script:CtsDeviceInventoryScript = {
         $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
         $appVerifier = @(Get-ChildItem -LiteralPath $ifeo -ErrorAction SilentlyContinue | ForEach-Object {
                 $p = Get-ItemProperty -LiteralPath $_.PSPath
-                $names = $p.PSObject.Properties.Name
+                # Get-ItemProperty returns nothing for a subkey with no values.
+                $names = if ($null -ne $p) { @($p.PSObject.Properties.Name) } else { @() }
                 $globalFlag = if ($names -contains 'GlobalFlag') { [int64]$p.GlobalFlag } else { 0 }
                 if (($names -contains 'VerifierDlls') -or ($names -contains 'VerifierFlags') -or ($globalFlag -band 0x100)) {
                     [ordered]@{
@@ -291,13 +292,19 @@ $script:CtsDeviceInventoryScript = {
         @(Get-ChildItem -LiteralPath $dir -File -Recurse | Sort-Object FullName | ForEach-Object { FileInfo $_.FullName })
     }
 
-    $sections.debuggers = Section 'cdb.exe/ntsd.exe/appverif.exe search (install path to be confirmed by pilot)' {
+    $sections.debuggers = Section 'cdb.exe/ntsd.exe/appverif.exe search (Program Files\Debugging Tools for Windows*, Windows Kits, C:\Debuggers, System32)' {
+        # Includes the roots DebuggerCache.ps1 provisions to; the MSI installs to "Debugging Tools for Windows (<arch>)".
+        $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
         $roots = @(
-            (Join-Path ${env:ProgramFiles} 'Debugging Tools for Windows'),
-            (Join-Path ${env:ProgramFiles} 'Windows Kits\10\Debuggers'),
-            'C:\Debuggers',
-            (Join-Path $env:SystemRoot 'System32')
-        ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+            @(Get-ChildItem -LiteralPath ${env:ProgramFiles} -Directory -Filter 'Debugging Tools for Windows*' -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { $_.FullName }) +
+            @(
+                (Join-Path ${env:ProgramFiles} 'Windows Kits\10\Debuggers'),
+                'C:\Debuggers',
+                "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\$arch",
+                (Join-Path ${env:ProgramFiles} 'Debuggers'),
+                (Join-Path $env:SystemRoot 'System32')
+            )
+        ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique
         $found = foreach ($name in 'cdb.exe', 'ntsd.exe', 'appverif.exe') {
             $hit = $null
             foreach ($r in $roots) {

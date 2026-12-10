@@ -201,6 +201,98 @@ Describe 'Inventory windowsUpdate section (mocked registry and service)' {
     }
 }
 
+Describe 'Inventory verifier section (mocked IFEO registry and verifier.exe)' {
+    BeforeAll {
+        # Runs only the Section and RegValues helpers and the verifier section under StrictMode, as the module
+        # does. The IFEO enumeration, the registry reads and verifier.exe are mocked in the test scope.
+        $ast = (Get-CtsDeviceInventoryScript).Ast
+        $fnText = foreach ($name in 'Section', 'RegValues') {
+            $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }.GetNewClosure(), $true).Extent.Text
+        }
+        $v = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$sections.verifier' }, $true))
+        $v.Count | Should -Be 1
+        $script:InvVerifier = [scriptblock]::Create(
+            "Set-StrictMode -Version Latest`n`$ErrorActionPreference = 'Stop'`n$($fnText -join "`n")`n`$sections = [ordered]@{}`n$($v[0].Extent.Text)`n`$sections.verifier")
+        $script:InvIfeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+    }
+
+    BeforeEach {
+        # Subkey name -> values; $null means the subkey has no values, so Get-ItemProperty returns nothing.
+        $script:InvIfeoKeys = [ordered]@{
+            'empty.exe'    = $null
+            'verified.exe' = [ordered]@{ VerifierDlls = 'afd.sys'; GlobalFlag = 0x100 }
+        }
+        $script:InvIfeoThrow = $null
+        Mock Get-ChildItem {
+            foreach ($k in $script:InvIfeoKeys.Keys) { [pscustomobject]@{ PSPath = "IFEO::$k"; PSChildName = $k } }
+        } -ParameterFilter { $LiteralPath -eq $script:InvIfeo }
+        Mock Get-ItemProperty {
+            $k = ([string]$LiteralPath) -replace '^IFEO::', ''
+            if (-not $script:InvIfeoKeys.Contains($k)) { throw "unexpected registry read: $LiteralPath" }
+            if ($k -eq $script:InvIfeoThrow) { throw "simulated registry read failure: $k" }
+            $values = $script:InvIfeoKeys[$k]
+            if ($null -ne $values) {
+                $o = [ordered]@{ PSPath = [string]$LiteralPath; PSChildName = $k }
+                foreach ($name in $values.Keys) { $o[$name] = $values[$name] }
+                [pscustomobject]$o
+            }
+        }
+        Mock Test-Path { $false } -ParameterFilter { $LiteralPath -like 'HKLM:\SYSTEM\*' }
+        Mock verifier.exe { $global:LASTEXITCODE = 0; 'simulated verifier output' }
+    }
+
+    It 'treats an IFEO subkey with no values as having no verifier settings and keeps the section ok' {
+        $s = & $script:InvVerifier
+        $s.status | Should -Be 'ok' -Because $s.reason
+        @($s.data.applicationVerifierImages | ForEach-Object { $_.image }) | Should -Be @('verified.exe')
+        $s.data.applicationVerifierImages[0].verifierDlls | Should -Be 'afd.sys'
+        Should -Invoke Get-ItemProperty -Times 2 -Exactly -ParameterFilter { $LiteralPath -like 'IFEO::*' }
+    }
+
+    # Control: passes before and after the value-less subkey fix, so its fixture has no value-less subkey.
+    It 'control: still marks the section unavailable when an IFEO registry read fails' {
+        $script:InvIfeoKeys = [ordered]@{ 'verified.exe' = [ordered]@{ VerifierDlls = 'afd.sys' } }
+        $script:InvIfeoThrow = 'verified.exe'
+        $s = & $script:InvVerifier
+        $s.status | Should -Be 'unavailable'
+        $s.reason | Should -Match 'simulated registry read failure: verified\.exe'
+        $s.data | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Inventory debuggers section (scratch ProgramFiles)' {
+    BeforeAll {
+        # Runs only the Section and FileInfo helpers and the debuggers section, with $env:ProgramFiles pointed
+        # at a scratch tree holding the debugger MSI's install folder.
+        $ast = (Get-CtsDeviceInventoryScript).Ast
+        $fnText = foreach ($name in 'Section', 'FileInfo') {
+            $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }.GetNewClosure(), $true).Extent.Text
+        }
+        $d = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$sections.debuggers' }, $true))
+        $d.Count | Should -Be 1
+        $script:InvDebuggers = [scriptblock]::Create(
+            "Set-StrictMode -Version Latest`n`$ErrorActionPreference = 'Stop'`n$($fnText -join "`n")`n`$sections = [ordered]@{}`n$($d[0].Extent.Text)`n`$sections.debuggers")
+        $script:InvProgramFiles = Join-Path $TestDrive 'ProgramFiles'
+        $script:InvCdb = Join-Path $script:InvProgramFiles 'Debugging Tools for Windows (x64)\cdb.exe'
+        $null = New-Item -ItemType Directory -Path (Split-Path $script:InvCdb) -Force
+        Set-Content -LiteralPath $script:InvCdb -Value 'not a real cdb' -Encoding Ascii
+    }
+
+    BeforeEach { $script:InvSavedProgramFiles = $env:ProgramFiles }
+    AfterEach { $env:ProgramFiles = $script:InvSavedProgramFiles }
+
+    It 'finds cdb.exe under Program Files\Debugging Tools for Windows (x64)' {
+        $env:ProgramFiles = $script:InvProgramFiles
+        $s = & $script:InvDebuggers
+        $s.status | Should -Be 'ok' -Because $s.reason
+        $cdb = @($s.data | Where-Object { $_.path -like '*cdb.exe' })
+        $cdb.Count | Should -Be 1
+        $cdb[0].present | Should -BeTrue
+        $cdb[0].path | Should -Be $script:InvCdb
+        $cdb[0].sha256 | Should -Be (Get-FileHash -LiteralPath $script:InvCdb -Algorithm SHA256).Hash
+    }
+}
+
 Describe 'Get-CtsHyperVInventory (mocked Hyper-V)' {
     It 'returns unavailable with the reason when Hyper-V access is denied' {
         Mock -ModuleName CtsReliability Get-VMHost { throw 'You do not have the required permission to complete this task.' }
