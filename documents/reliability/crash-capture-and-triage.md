@@ -106,6 +106,21 @@ Detection and collection:
   explain; the 1% allowance leaves wide room for those ranges on other VMs
   while failing a dump that leaves out a real share of memory.
 
+**Known limitations (open, not blocking):**
+
+- A `HeaderSize` of 0 or a very small value is accepted.
+- Only the two `cdb` warning phrases above are matched, and their wording is
+  unconfirmed; another truncation or corruption warning would pass.
+- The gallery check passes when the banner is absent or printed in another
+  format.
+- Lines after the end of a block, fields from other blocks and lines that are
+  not `Name value` pairs are ignored rather than rejected.
+- The Complete-dump size check treats unknown guest memory as 0.
+- `cdb`'s online extension repository and network symbol lookup are not
+  disabled on the host; disabling them (`ExtensionRepository=Disable`,
+  `-netsyms no`) changes host configuration and needs operator approval.
+- The 99% coverage allowance is based on a single lab dump.
+
 ### Kernel debugger over KDNET (optional)
 
 | Consideration | Guidance |

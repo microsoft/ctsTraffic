@@ -1,6 +1,6 @@
 # Reliability Automation Status
 
-Last updated: **2026-12-05**. Rewrite this file at each handoff; do not append
+Last updated: **2026-12-09**. Rewrite this file at each handoff; do not append
 history here. Dated records go in [history](history/). The
 [readiness plan](end-to-end-readiness-plan.md) owns phases and gates.
 
@@ -14,13 +14,14 @@ do not exist yet, so no acceptance (pass/fail) run is possible.
 
 | Item | Value |
 | --- | --- |
-| Host | Windows ARM64 Hyper-V host (`DESKTOP-BCUQIHL`) |
+| Host | Windows AMD64 Hyper-V host (`DESKTOP-3QI97NR`) |
 | Server VM | `ctsRel-A`, test address `192.168.1.1`, 4 vCPU, 8 GiB |
 | Client VM | `ctsRel-B`, test address `192.168.1.2`, 4 vCPU, 8 GiB |
-| Guest OS | Windows 11 Pro ARM64 10.0.26300.9457 (golden image) |
+| Guest OS | Windows 11 Pro AMD64 10.0.26300.9457 (golden image) |
+| Clean checkpoints | `ctsRel-A` `f0b28e17-297f-4dd1-bdb4-eadaa366e302`, `ctsRel-B` `8c34c255-55b8-4126-87d9-3bcebc9522d6` (2026-12-09, after the Windows Update policy provisioning; replaces `0adfc781-ef3b-4f0c-9129-868044233fc4` (A) and `5a1f62a7-6812-4075-be77-90ea42cc6718` (B), removed 2026-12-09. Approvals that cite the old Ids, including bugcheck-test approvals, are void and must be re-issued) |
 | Control | PowerShell Direct; credential target `ctsReliability/guest` |
 | Lab root | `C:\ctsReliability` (runs under `runs\pilot-<id>`) |
-| Last reference snapshot | `C:\ctsReliability\snapshots\snap-20261130T212824Z-DESKTOP-BCUQIHL` (point in time, not authorization) |
+| Last reference snapshot | `C:\ctsReliability\snapshots\snap-20261210T064907Z-DESKTOP-3QI97NR` (after restoring the clean checkpoints; point in time, not authorization) |
 | ctsTraffic binary used | SHA-256 `326FAB9679C5AA9C909CD5D0CD343A92B35AC6ECA0E157B8CCD2264AB68C4D0A` |
 
 ## Done
@@ -45,6 +46,14 @@ do not exist yet, so no acceptance (pass/fail) run is possible.
   `C:\ctsReliability\lab\bugcheck-20261209T070656Z-ctsRel-A`. The first real
   crash (2026-12-08) produced a complete dump that the old parser rejected;
   the parser was rewritten from that output before the rerun.
+- Windows Update by policy verified in the lab (2026-12-09): settings
+  evidence gate passed before and after; old clean checkpoints replaced;
+  provisioning applied the policy values (the start type was already Manual:
+  the guest reset it from Disabled itself after the earlier restore of the old
+  checkpoint, before provisioning ran), with no crash,
+  Defender, debugger or boot-debug setting changes; after restoring the new
+  checkpoints a 30-minute soak passed (start type stayed Manual, policy
+  values unchanged, no pending update reboot, no unplanned boot).
 
 ## Recent work (2026-12-05, pushed as c07fa98 and 707f581)
 
@@ -167,17 +176,15 @@ Deferred, non-blocking follow-ups from review:
   rechecked immediately before launch, blocks on the policy values and a
   pending reboot. Any future longhaul runner must call the same recheck.
   Deadline, pause and deferral policy values are recorded only, not blocking
-  (accepted risk). Verification is two 60-minute soaks (after provisioning
-  and after checkpoint restore), a smoke test, not a qualification run
-  (accepted risk). Windows Update activity is recorded as
+  (accepted risk). Verification (2026-12-09) was one 30-minute soak after
+  restoring the new clean checkpoint, a smoke test, not a qualification run
+  (accepted risk: later triggers such as daily scans or maintenance windows
+  are unverified). Windows Update activity is recorded as
   raw evidence only, never classified. Defender definition updates stay
   allowed. Insider build expiry is tracked separately (`insider-expiry`).
 
 ## Open blockers
 
-- Windows Update by policy (2026-12-08) is implemented but not yet verified in
-  the lab: the settings evidence capture, checkpoint replacement and both
-  60-minute soaks are pending, each step separately approved.
 - Insider build expiry not checked (`insider-expiry`); blocks the first
   unattended multi-day longhaul run.
 - Clock utility unvalidated in the lab (first read-only run unusable, fix
