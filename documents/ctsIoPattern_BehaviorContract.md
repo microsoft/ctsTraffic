@@ -381,11 +381,12 @@ Behavior to preserve:
 - The PushPull starting direction by role.
 
 The legacy send-backlog decrement by completed bytes (P4) can produce a None
-with zero outstanding IO while running (above). Before enabling any affected
-Pattern (Push, Pull, Duplex) in the template, the user chooses either a
-separately tested correction or a documented compatibility exception (Q4c).
-Legacy/template parity comparisons need not reproduce the stall; the legacy
-failure is characterized separately.
+with zero outstanding IO while running (above). **Decided 2026-12-10 (Q4c):**
+the template Pattern policy corrects it: a completed send reduces the send
+backlog by the task's issued length, not by the completed bytes. This is a
+separately tested, intentional difference from legacy (§11); legacy stays
+unchanged. Legacy/template parity comparisons need not reproduce the stall;
+the legacy failure is characterized separately.
 
 ---
 
@@ -628,9 +629,10 @@ less (a negative rate also uses burst):
 The pacing policy is a pure function of time, length and its own state. It
 returns a delay for payload sends only. Both rate and burst move into it.
 
-The engine must still emit `m_timeOffsetMilliseconds`. Whether ReadWrite and
-RIO should honor the delay or be rejected is a product decision (Q2). The
-refactor must not silently change it.
+The engine must still emit `m_timeOffsetMilliseconds`. **Decided 2026-12-10
+(Q2):** the ReadWrite and RIO executors implement the delay, as a separately
+tested executor change before batch 5 that applies to both engines (the
+refactor plan's stage E).
 
 ---
 
@@ -1054,8 +1056,8 @@ Error rules:
   `CompleteIo` exactly once. That includes success, error, abort and the inline
   failure paths (`CompleteIo(task, 0, error)`).
 - §9.7 step 2 returns the lease even after the pattern has failed.
-- Known executor gaps (P1, P1b) are legacy defects. Template delayed sends on
-  SendRecv stay rejected until those are resolved (Q4a, Q4b; §12 item 1).
+- Known executor gaps (P1, P1b) are legacy defects. Stage E repairs them
+  before batch 5 (Q4a, Q4b, decided 2026-12-10; §12 item 1).
 - **Retention.**
   - `ctsSocket` is the only long-lived owner of the pattern
     (`ctsSocket.h:195`).
@@ -1131,7 +1133,7 @@ Error rules:
   the weak parent, as legacy `AcquireIoPatternLock` does
   (`ctsIOPattern.cpp:777-787`). It returns without touching state if the parent
   has expired.
-- `SetIdealSendBacklog` stores the value and triggers no IO (§14 Q8 stays open).
+- `SetIdealSendBacklog` stores the value and triggers no IO (§14 Q8, decided 2026-12-10: keep this).
 
 ### 9.12 Sequences
 
@@ -1214,7 +1216,8 @@ Layer key:
 | CorruptedBytes | Recorded through `UpdateLastError`, so ignored once success or an error is recorded | `UpdateLastPatternError(CorruptedBytes)` calls `UpdateLastError(c_statusErrorDataDidNotMatchBitPattern)` (`ctsIOPattern.h:371-372` at `89603a9`), which changes nothing unless the last error is still running (`:344-347`) | Accepted difference, decided 2026-12-09 (U8): CorruptedBytes always fails the connection immediately and takes precedence over every other result: in any state the policy moves to ErrorIoFailed, clears the pended flag, and records `c_statusErrorDataDidNotMatchBitPattern`, replacing a recorded success or any earlier error. As a consequence, after CorruptedBytes in CompletedTransfer a later completion returns ErrorIoFailed, where legacy fails fast on the invalid state (`ctsIOPatternState.hpp:414`, `:487` at `89603a9`); no milestone 1 code produces this. The engine's TCP buffer-verification path is batch 4 (refactor plan, Deferred from batch 2) |
 | UDP start state | Initialized, then connection-GUID states | MoreIo | Removed from the template in batch 2c; not in milestone 1 (Q7, U2). |
 | UDP completion | Sets CompletedTransfer; adds TooManyBytes | Returns success without a state change | Removed from the template in batch 2c; not in milestone 1 (Q7, U2). |
-| ISB, burst | Absent | In state/base | Burst resolved 2026-12-09 (U5): `ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitBurst>` (batch 2b, commit `c91e526`) matches legacy on the scripted differential cases (see §10). ISB is batch 3. |
+| ISB, burst | Absent | In state/base | Burst resolved 2026-12-09 (U5): `ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitBurst>` (batch 2b, commit `c91e526`) matches legacy on the scripted differential cases (see §10). ISB is batch 3; an ISB update triggers no IO, as in legacy (Q8, decided 2026-12-10). |
+| Send backlog on partial send (P4) | Not yet implemented (batch 3) | Push/Pull/Duplex reduce the backlog by completed bytes (`ctsIOPattern.cpp:831`, `:884`, `:1074`), which can stall with no IO outstanding (P3, §3) | Intentional difference, decided 2026-12-10 (Q4c): the template reduces the backlog by the task's issued length; covered by batch 3 tests. Parity comparisons exclude partial-send scenarios |
 | Rate algorithm | Resets the quantum to now; computes a new start from bytes sent (`ctsIOPatternRateLimitPolicy.hpp:70-115`) | Carry-forward with quantum skipping (`ctsIOPattern.cpp:589-656`) | Resolved 2026-12-08 (Q1): the draft was rewritten to the legacy algorithm; it matches legacy on the scripted differential cases (see §10) |
 | Buffer policy | Batch 1 replaced the four empty specializations with `ctsIoPatternBufferPolicy<ReceiveStorage, Registration>` and added `ctsIOPatternVerificationPolicy.hpp` (§9.3-§9.4) | Full implementation | — |
 
@@ -1227,13 +1230,12 @@ Layer key:
    the IO executor returns every task through `CompleteIo`. The SendRecv
    executor does not when `SetTimer` throws (P1b), and can lose a delayed task
    when the single timer slot is overwritten (P1). Repairing the executor is
-   **out of the policy batches**; it is a separate prerequisite before template delayed
-   sends (rate or burst on SendRecv) are enabled (Q4a, Q4b).
+   **out of the policy batches**; it is done in stage E, a separate tested
+   commit before batch 5 (Q4a, Q4b, decided 2026-12-10).
 2. The template does not add new ways to return `None` with 0 outstanding IO
    while running (P3 must not get worse). Legacy itself reaches that state
-   through P4 (§3); whether the template corrects P4 or documents a
-   compatibility exception is decided before the affected Pattern modes are
-   enabled (Q4c). Parity comparisons need not reproduce the stall.
+   through P4 (§3); the template corrects P4 (Q4c, decided 2026-12-10).
+   Parity comparisons need not reproduce the stall.
 3. First error wins. A zero error never overwrites a failure.
 4. Server tolerates reset, abort and timeout only in RequestFin.
 5. The client rejects a "DONE" with the wrong length or content.
@@ -1259,8 +1261,10 @@ routing that reaches them is tested.
 
 ## 13. Pre-existing legacy issues (not to be fixed in the refactor without a decision)
 
-Batch 2 (2026-12-09) left P1 and P1b unchanged; template rate and burst
-delayed sends on SendRecv remain rejected until they are resolved (Q4a, Q4b).
+Batch 2 (2026-12-09) left P1 and P1b unchanged. Decided 2026-12-10: stage E
+repairs P1 and P1b in the shared SendRecv executor and implements pacing in
+the ReadWrite and RIO executors (P2), before batch 5, so these fixes also
+change legacy behavior (Q2, Q4a, Q4b). The template corrects P4 (Q4c).
 
 - **P1.** The `SetTimer` single slot can be overwritten. Scenario: rate limit
   with `PrePostSends ≥ 2`, or ISB mode, or Duplex, or variable buffer sizes.
@@ -1320,25 +1324,26 @@ delayed sends on SendRecv remain rejected until they are resolved (Q4a, Q4b).
   unit tests that compile the unchanged legacy `ctsIOPattern.cpp` as the
   oracle (17 scripted cases; 64/64 tests pass in Debug and Release x64; see
   §10).
-- **Q2.** Pacing with ReadWrite/RIO: reject at startup, implement, or keep
-  silently ignoring it (legacy)?
+- **Q2. Decided 2026-12-10:** implement pacing in the ReadWrite and RIO
+  executors (P2). The executors are shared, so legacy gains the pacing too.
+  This is stage E in the refactor plan, a separately tested change before
+  batch 5; rate/burst parity then covers all three TCP IO models.
 - **Q3. Decided 2026-12-06:** map internal errors (NoConnectionGuid,
   ZeroByteXfer and the draft MAXUINT values) to the existing legacy codes and
   text at the engine boundary; no new external codes. Refined 2026-12-09 by
   U1: there is no boundary mapping; the policy uses the legacy codes directly.
 - **Q4.** Legacy defects, as separate decision items:
-  - **Q4a (P1, timer-slot overwrite).** The SendRecv executor is shared by
-    both engines. Repairing it is out of the policy batches and is a prerequisite before
-    template delayed sends (rate or burst on SendRecv) are enabled; until
-    then those template combinations are rejected. Decide when and how to
-    repair it, given that the repair also changes legacy behavior.
-  - **Q4b (P1b, `SetTimer` exception leak).** Same placement and
-    prerequisite as Q4a, decided separately: the repair returns the task
-    through `CompleteIo`.
-  - **Q4c (P3/P4, backlog reduced by completed bytes).** Before enabling Push,
-    Pull or Duplex in the template: a separately tested correction, or a
-    documented compatibility exception? Parity comparisons need not reproduce
-    the stall either way.
+  - **Q4a (P1, timer-slot overwrite). Decided 2026-12-10:** repair it in the
+    shared SendRecv executor in stage E, a separately tested commit before
+    batch 5. The repair also changes legacy behavior (a lost delayed task
+    no longer hangs the connection).
+  - **Q4b (P1b, `SetTimer` exception leak). Decided 2026-12-10:** repaired
+    with Q4a in stage E; the repair returns the task through `CompleteIo`.
+  - **Q4c (P3/P4, backlog reduced by completed bytes). Decided 2026-12-10:**
+    the template Pattern policy corrects it: a completed send reduces the
+    send backlog by the task's issued length. Separately tested, and recorded
+    as an intentional difference in §11; legacy is unchanged. Parity
+    comparisons need not reproduce the stall.
 - **Q5. Decided 2026-12-08:** after CompletedTransfer, the template fails
   fast like legacy on any further completion.
 - **Q6. Decided 2026-12-08:** role selection is compile-time specialization
@@ -1400,8 +1405,8 @@ delayed sends on SendRecv remain rejected until they are resolved (Q4a, Q4b).
   result is recorded (§11, CorruptedBytes). Batch 4 routes the engine's
   buffer-verification failure so that it always surfaces this code,
   whatever was recorded before.
-- **Q8.** Does the ISB notification need to trigger IO? Legacy does not.
-  Changing it alters timing.
+- **Q8. Decided 2026-12-10:** no. As in legacy, an ISB notification only
+  updates the stored value and does not trigger IO.
 - **Q9.** Should the IOCP executors stop allocating and freeing a
   `ctThreadIocpCallbackInfo` (OVERLAPPED plus `std::function`) for every IO
   (§9.9)? Options include reusing the OVERLAPPED of an IO that just completed
@@ -1428,7 +1433,7 @@ factory last; reordered 2026-12-06).
   before batch 1 (no unrelated legacy fixes in any policy batch).
 - Before batch 2 (Protocol and pacing): Q1, Q5 and Q6 (all decided
   2026-12-08); U1-U8 and T5b (decided 2026-12-09).
-- Before batch 3 (Pattern policies): Q8 and Q4c.
-- Before batch 5 (interface, factory and option): Q2, and Q4a/Q4b before
-  template delayed sends on SendRecv are accepted.
+- Before batch 3 (Pattern policies): Q8 and Q4c (decided 2026-12-10).
+- Before batch 5 (interface, factory and option): Q2, Q4a and Q4b (all
+  decided 2026-12-10; stage E implements them before batch 5).
 - After batch 6 (with measurements): Q9 and Q10.
