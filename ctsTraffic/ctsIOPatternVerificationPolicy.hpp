@@ -25,7 +25,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wil/result.h>
 
 //
-// Verification policies for ctsIoPatternT (see ctsIoPattern_BehaviorContract.md section 9.4)
+// Verification policies for ctsIoPatternTcp (see ctsIoPattern_BehaviorContract.md section 9.4)
 // - neither allocates nor owns storage; VerifyData borrows the process-wide send pattern
 //
 namespace ctsTraffic
@@ -60,6 +60,7 @@ public:
 
     // the send-pattern offset the next received byte must match;
     // the engine stamps it into m_expectedPatternOffset of every payload receive (ctsIOPattern.cpp:714)
+    // post-parity PP11: one running offset allows only one receive in flight (ctsConfig rejects more)
     [[nodiscard]] uint32_t ExpectedReceiveOffset() const noexcept
     {
         return m_receiveOffset;

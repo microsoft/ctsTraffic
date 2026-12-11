@@ -463,7 +463,7 @@
     <ClInclude Include="ctsIOPatternProtocolPolicy.hpp" />
     <ClInclude Include="ctsIOPatternRateLimitPolicy.hpp" />
     <ClInclude Include="ctsIOPatternState.hpp" />
-    <ClInclude Include="ctsIOPatternT.h" />
+    <ClInclude Include="ctsIOPatternTcp.h" />
     <ClInclude Include="ctsIOPatternVerificationPolicy.hpp" />
     <ClInclude Include="ctsIOTask.hpp" />
     <ClInclude Include="ctsLogger.hpp" />

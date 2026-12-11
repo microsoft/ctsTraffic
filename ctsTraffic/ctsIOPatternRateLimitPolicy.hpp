@@ -50,6 +50,7 @@ struct ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitDontThrottle>
 ///
 /// Reproduces the legacy ctsIoPattern rate limiting (ctsIOPattern.cpp ctor and the
 /// RateLimit branch of CreateNewTask) exactly, including its quirks.
+/// post-parity PP14: the exact legacy algorithm was chosen for parity (Q1)
 ///
 template <>
 struct ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>

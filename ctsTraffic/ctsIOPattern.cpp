@@ -14,6 +14,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 // parent header
 #include "ctsIOPattern.h"
+#include "ctsIOPatternBufferPolicy.hpp"
 // cpp headers
 #include <vector>
 // ctl headers
@@ -34,6 +35,7 @@ namespace ctsTraffic
 	using namespace std;
 
 	constexpr uint32_t c_bufferPatternSize = 0xffff + 0x1; // fill from 0x0000 to 0xffff
+	static_assert(c_bufferPatternSize == ctsIoPatternSharedBuffers::c_patternOffsetLimit);
 	static unsigned char g_bufferPattern[c_bufferPatternSize * 2]; // * 2 as unsigned short values are twice as large as unsigned char
 
 	// SharedBuffer is a larger buffer with many copies of BufferPattern in it. This is what the various IO patterns
@@ -47,7 +49,6 @@ namespace ctsTraffic
 	static char* g_senderSharedBuffer = nullptr;
 	static uint32_t g_maximumBufferSize = 0;
 
-	constexpr auto c_maxSupportedBytesInFlight = 0x1000000ul;
 	static uint32_t g_maxNumberOfRioSendBuffers = 0;
 
 	static BOOL CALLBACK InitOnceIoPatternCallback(PINIT_ONCE, PVOID, PVOID*) noexcept // NOLINT(bugprone-exception-escape)
@@ -58,8 +59,8 @@ namespace ctsTraffic
 			*reinterpret_cast<unsigned short*>(&g_bufferPattern[fillSlot * 2]) = static_cast<unsigned short>(fillSlot);
 		}
 
-		g_maximumBufferSize = c_bufferPatternSize + ctsConfig::GetMaxBufferSize();
-		g_maxNumberOfRioSendBuffers = c_maxSupportedBytesInFlight / ctsConfig::GetMinBufferSize() + 1;
+		g_maximumBufferSize = ctsIoPatternSharedBufferSize(ctsConfig::GetMaxBufferSize());
+		g_maxNumberOfRioSendBuffers = ctsIoPatternRioSendIdCount(ctsConfig::GetMinBufferSize());
 
 		g_receiverSharedBuffer = static_cast<char*>(VirtualAlloc(nullptr, g_maximumBufferSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
 		CTS_FAIL_FAST_IF_MSG(!g_receiverSharedBuffer, "VirtualAlloc alloc failed: %lu", GetLastError());
@@ -129,6 +130,19 @@ namespace ctsTraffic
 		// this init-once call is no-fail
 		InitOnceExecuteOnce(&g_ctsIoPatternInitializer, InitOnceIoPatternCallback, nullptr, nullptr);
 		return g_senderSharedBuffer;
+	}
+
+	ctsIoPatternSharedBuffers ctsIoPatternAccessSharedBuffers() noexcept
+	{
+		// this init-once call is no-fail
+		InitOnceExecuteOnce(&g_ctsIoPatternInitializer, InitOnceIoPatternCallback, nullptr, nullptr);
+		ctsIoPatternSharedBuffers shared;
+		shared.m_sendBuffer = g_senderSharedBuffer;
+		shared.m_receiveBuffer = g_receiverSharedBuffer;
+		shared.m_sharedBufferSize = g_maximumBufferSize;
+		shared.m_maxBufferSize = g_maximumBufferSize - c_bufferPatternSize; // GetMaxBufferSize() sampled at initialization
+		shared.m_rioSendIdCount = g_maxNumberOfRioSendBuffers;
+		return shared;
 	}
 
 	void ctsIoPattern::CreateRecvBuffers()

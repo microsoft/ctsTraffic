@@ -1,0 +1,506 @@
+/*
+
+Copyright (c) Microsoft Corporation
+All rights reserved.
+
+Licensed under the Apache License, Version 2.0 (the ""License""); you may not use this file except in compliance with the License. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+THIS CODE IS PROVIDED ON AN  *AS IS* BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING WITHOUT LIMITATION ANY IMPLIED WARRANTIES OR CONDITIONS OF TITLE, FITNESS FOR A PARTICULAR PURPOSE, MERCHANTABLITY OR NON-INFRINGEMENT.
+
+See the Apache Version 2.0 License for specific language governing permissions and limitations under the License.
+
+*/
+
+#pragma once
+
+// cpp headers
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <type_traits>
+// os headers
+#include <Windows.h>
+// ctl headers
+#include <ctFailfast.hpp>
+#include <ctTimer.hpp>
+// project headers
+#include "ctsConfig.h"
+#include "ctsIOPattern.h"
+#include "ctsIOPatternBufferPolicy.hpp"
+#include "ctsIOPatternPatternPolicy.hpp"
+#include "ctsIOPatternProtocolPolicy.hpp"
+#include "ctsIOPatternRateLimitPolicy.hpp"
+#include "ctsIOPatternVerificationPolicy.hpp"
+#include "ctsIOTask.hpp"
+#include "ctsStatistics.hpp"
+// wil headers always included last
+#include <wil/network.h>
+
+//
+// The policy-composed TCP IO pattern (see ctsIoPattern_BehaviorContract.md section 9)
+// - composes the Protocol, Pattern, Buffer, Verification and rate-limit (pacing) policies
+// - every public method requires the caller to hold the parent socket's lock (section 9.11)
+// - not yet reachable from the product: legacy ctsIoPattern is the only product path
+// - "post-parity PPn" comments mark code that exists only for parity with legacy; each may be
+//   removed or simplified once parity is proven (ctsIoPatternT_RefactorPlan.md, post-parity cleanup)
+//
+namespace ctsTraffic
+{
+template <
+    typename Stats,
+    typename ProtocolTag,
+    typename PatternTag,
+    typename BufferPolicy,
+    typename Verification,
+    typename RateLimitTag,
+    // test seam: lets tests inject a protocol double to reach states the real protocol cannot
+    // (post-parity PP15: test scaffolding; keep while tests use it)
+    typename ProtocolPolicy = ctsIoPatternProtocolPolicy<ProtocolTag>>
+class ctsIoPatternTcp
+{
+    static_assert(
+        ctsIoPatternIsValidBufferVerification<BufferPolicy, Verification>,
+        "a shared receive buffer cannot be verified (ctsIOPattern.cpp:226-228)");
+
+    static constexpr bool c_listening = std::is_same_v<ProtocolTag, ctsIoPatternProtocolTcpServer>;
+
+public:
+    // may throw std::bad_alloc, and under RIO wil::ResultException (Buffer policy)
+    explicit ctsIoPatternTcp(const ctsIoPatternSharedBuffers& shared);
+    ~ctsIoPatternTcp() noexcept;
+
+    ctsIoPatternTcp(const ctsIoPatternTcp&) = delete;
+    ctsIoPatternTcp& operator=(const ctsIoPatternTcp&) = delete;
+    ctsIoPatternTcp(ctsIoPatternTcp&&) = delete;
+    ctsIoPatternTcp& operator=(ctsIoPatternTcp&&) = delete;
+
+    // returns the next task; an empty task (ctsTaskAction::None) when no IO is wanted now
+    [[nodiscard]] ctsTask InitiateIo() noexcept;
+
+    // task: the task returned by InitiateIo (or a copy); every task must be completed exactly once
+    ctsIoStatus CompleteIo(const ctsTask& task, uint32_t completedBytes, uint32_t statusCode) noexcept;
+
+    [[nodiscard]] uint32_t GetLastPatternError() const noexcept;
+
+    // stores the new value only: it never initiates IO (Q8)
+    void SetIdealSendBacklog(uint32_t newIsb) noexcept;
+
+    // 0 under heap buffers; constant for the object's life under RIO
+    // post-parity PP3: size_t only because legacy returns size_t
+    [[nodiscard]] size_t GetRioBufferIdCount() const noexcept;
+
+    // post-parity PP1: legacy uses the parent only to take the socket lock; this engine never locks
+    void SetParent(const std::shared_ptr<ctsSocket>& parentSocket) noexcept;
+
+    // post-parity PP2: no TCP pattern uses the callback (UDP MediaStream only); kept for the common interface (batch 5)
+    void RegisterCallback(std::function<void(const ctsTask&)> callback);
+
+    // unlike legacy, a zero-byte success is not rewritten to TooFewBytes: legacy's rewrite never takes
+    // effect (P5) and mirroring it would change the protocol state (V2E-6)
+    void PrintStatistics(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr) noexcept;
+
+    void PrintTcpInfo(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr, SOCKET socket) noexcept;
+
+    // post-parity PP15: test visibility only
+    [[nodiscard]] const Stats& Statistics() const noexcept;
+    [[nodiscard]] const ProtocolPolicy& Protocol() const noexcept;
+
+private:
+    // the order of these members is load-bearing (contract section 9.2):
+    // - the Protocol samples GetTransferSize() before the pacing policy samples GetTcpBytesPerSecond() (U4)
+    //   (post-parity PP4: that sampling order only keeps the lockstep differential deterministic)
+    // - the Pattern needs the Protocol's total; the Buffer needs the Pattern's receive-slot count
+    //   and borrows the connection ID from the statistics
+    std::weak_ptr<ctsSocket> m_parentSocket; // post-parity PP1
+    std::function<void(const ctsTask&)> m_callback; // post-parity PP2
+    Stats m_stats;
+    bool m_started = false; // post-parity PP10
+    ProtocolPolicy m_protocol;
+    ctsIoPatternPatternPolicy<PatternTag, ProtocolTag> m_pattern;
+    BufferPolicy m_buffer;
+    Verification m_verification;
+    ctsIOPatternRateLimitPolicy<RateLimitTag> m_pacing;
+
+    static Verification MakeVerification(const ctsIoPatternSharedBuffers& shared) noexcept;
+
+    void StartStatistics() noexcept;
+    void EndStatistics() noexcept;
+
+    // legacy CreateNewTask (ctsIOPattern.cpp:550-723) with the Pattern policy's request
+    ctsTask NextPayloadTask() noexcept;
+
+    // legacy CompleteIo for Send, Recv and the shutdown actions (ctsIOPattern.cpp:409-500)
+    void CompleteTransfer(const ctsTask& task, uint32_t completedBytes, uint32_t statusCode) noexcept;
+
+    [[nodiscard]] ctsIoStatus CurrentStatus() const noexcept;
+};
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::ctsIoPatternTcp(
+    const ctsIoPatternSharedBuffers& shared) :
+    m_pattern{m_protocol.GetMaxTransfer()},
+    m_buffer{shared, m_pattern.ReceiveSlotCount(), m_stats.m_connectionIdentifier},
+    m_verification{MakeVerification(shared)}
+{
+    // Duplex may round an odd total up (ctsIOPattern.cpp:1004-1009)
+    m_protocol.SetMaxTransfer(m_pattern.TotalTransfer());
+    // servers generate the unique connection ID after the policies sampled their settings,
+    // as legacy (ctsIOPattern.h:423-427); the Buffer policy only borrows its address
+    // post-parity PP6: the position only matters for the lockstep differential
+    if constexpr (c_listening)
+    {
+        ctsStatistics::GenerateConnectionId(m_stats);
+    }
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::~ctsIoPatternTcp() noexcept
+{
+    // guarantee the statistics were ended at least once (ctsIOPattern.h:431-435)
+    // post-parity PP10: one of several redundant EndStatistics calls kept from legacy
+    EndStatistics();
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::InitiateIo() noexcept
+{
+    // statistics start tracking at the first IO request
+    StartStatistics();
+
+    ctsTask task;
+    switch (m_protocol.GetNextPatternType())
+    {
+        case details::pattern::ctsIoPatternType::MoreIo:
+            task = NextPayloadTask();
+            break;
+
+        case details::pattern::ctsIoPatternType::NoIo:
+            break;
+
+        case details::pattern::ctsIoPatternType::SendConnectionGuid:
+            task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::ConnectionId, ctsTaskAction::Send);
+            break;
+
+        case details::pattern::ctsIoPatternType::RecvConnectionGuid:
+            task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::ConnectionId, ctsTaskAction::Recv);
+            break;
+
+        case details::pattern::ctsIoPatternType::SendCompletion:
+            // end statistics as early as possible after the payload IO finished
+            EndStatistics();
+            task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::CompletionMessage, ctsTaskAction::Send);
+            break;
+
+        case details::pattern::ctsIoPatternType::RecvCompletion:
+            EndStatistics();
+            task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::CompletionMessage, ctsTaskAction::Recv);
+            // the protocol compares the first 4 received bytes with "DONE" from the start of the buffer
+            CTS_FAIL_FAST_IF_MSG(
+                task.m_bufferLength < 4 || task.m_bufferOffset != 0,
+                "ctsIoPatternTcp::InitiateIo: completion receive (length %u, offset %u) cannot hold \"DONE\"",
+                task.m_bufferLength, task.m_bufferOffset);
+            break;
+
+        case details::pattern::ctsIoPatternType::GracefulShutdown:
+            EndStatistics();
+            task.m_ioAction = ctsTaskAction::GracefulShutdown;
+            break;
+
+        case details::pattern::ctsIoPatternType::HardShutdown:
+            EndStatistics();
+            task.m_ioAction = ctsTaskAction::HardShutdown;
+            break;
+
+        case details::pattern::ctsIoPatternType::RequestFin:
+            // one final receive for the zero-byte FIN
+            EndStatistics();
+            task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::FinReceive, ctsTaskAction::Recv);
+            break;
+
+        default: // NOLINT(clang-diagnostic-covered-switch-default)
+            FAIL_FAST_MSG("ctsIoPatternTcp::InitiateIo: invalid pattern type (this %p)", this);
+    }
+
+    m_protocol.NotifyNextTask(task);
+    return task;
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::CompleteIo(
+    const ctsTask& task, uint32_t completedBytes, uint32_t statusCode) noexcept
+{
+    // the state the task was issued in decides whether it is returned to the Pattern policy (L3)
+    // post-parity PP7: legacy queries the protocol state; the task's buffer type carries the same information
+    const bool wasMoreIo = m_protocol.IsCurrentStateMoreIo();
+
+    // every lease is returned on every outcome; a task without a buffer is a no-op
+    m_buffer.ReturnBuffer(task);
+
+    switch (task.m_ioAction)
+    {
+        case ctsTaskAction::None:
+            break;
+
+        case ctsTaskAction::FatalAbort:
+            PRINT_DEBUG_INFO(L"\t\tctsIoPatternTcp : completing a FatalAbort (statusCode %u)\n", statusCode);
+            m_protocol.UpdateLastError(c_statusErrorNotAllDataTransferred);
+            break;
+
+        case ctsTaskAction::Abort:
+            PRINT_DEBUG_INFO(L"\t\tctsIoPatternTcp : completing an Abort (statusCode %u)\n", statusCode);
+            break;
+
+        case ctsTaskAction::GracefulShutdown:
+            [[fallthrough]];
+        case ctsTaskAction::HardShutdown:
+            [[fallthrough]];
+        case ctsTaskAction::Recv:
+            [[fallthrough]];
+        case ctsTaskAction::Send:
+            CompleteTransfer(task, completedBytes, statusCode);
+            break;
+    }
+
+    if (task.m_ioAction != ctsTaskAction::None && NO_ERROR == statusCode)
+    {
+        // the process-wide counters include control bytes, as legacy (P8)
+        // post-parity PP9: user-visible (status output); changing it needs its own decision
+        if (ctsTaskAction::Send == task.m_ioAction)
+        {
+            ctsConfig::g_configSettings->TcpStatusDetails.m_bytesSent.Add(completedBytes);
+        }
+        else if (ctsTaskAction::Recv == task.m_ioAction)
+        {
+            ctsConfig::g_configSettings->TcpStatusDetails.m_bytesRecv.Add(completedBytes);
+        }
+
+        // only tasks issued from the Pattern policy go back to it (ctsIOPattern.cpp:516-519)
+        if (wasMoreIo)
+        {
+            if (ctsTaskAction::Send == task.m_ioAction)
+            {
+                m_stats.m_bytesSent.Add(completedBytes);
+            }
+            else if (ctsTaskAction::Recv == task.m_ioAction)
+            {
+                m_stats.m_bytesRecv.Add(completedBytes);
+            }
+            m_pattern.Completed(task, completedBytes);
+        }
+    }
+
+    // record success only after every other failure point was checked
+    if (m_protocol.IsCompleted())
+    {
+        m_protocol.UpdateLastError(NO_ERROR);
+        EndStatistics();
+    }
+
+    return CurrentStatus();
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+uint32_t ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::GetLastPatternError() const noexcept
+{
+    return m_protocol.GetLastError();
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::SetIdealSendBacklog(uint32_t newIsb) noexcept
+{
+    m_pattern.SetIdealSendBacklog(newIsb);
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+size_t ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::GetRioBufferIdCount() const noexcept
+{
+    return m_buffer.Capacity();
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::SetParent(
+    const std::shared_ptr<ctsSocket>& parentSocket) noexcept
+{
+    m_parentSocket = parentSocket;
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::RegisterCallback(
+    std::function<void(const ctsTask&)> callback)
+{
+    m_callback = std::move(callback);
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::PrintStatistics(
+    const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr) noexcept
+{
+    ctsConfig::PrintConnectionResults(localAddr, remoteAddr, GetLastPatternError(), m_stats);
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::PrintTcpInfo(
+    const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr, SOCKET socket) noexcept
+{
+    // guarantee the statistics were ended
+    EndStatistics();
+    ctsConfig::PrintTcpDetails(localAddr, remoteAddr, socket, m_stats);
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+const Stats& ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::Statistics() const noexcept
+{
+    return m_stats;
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+const ProtocolPolicy& ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::Protocol() const noexcept
+{
+    return m_protocol;
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+Verification ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::MakeVerification(
+    const ctsIoPatternSharedBuffers& shared) noexcept
+{
+    if constexpr (Verification::c_verifiesData)
+    {
+        return Verification{shared};
+    }
+    else
+    {
+        return Verification{};
+    }
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::StartStatistics() noexcept
+{
+    // post-parity PP10: m_started duplicates the SetConditionally guard
+    if (!m_started)
+    {
+        m_stats.m_startTime.SetConditionally(ctl::ctTimer::snap_qpc_as_msec(), 0LL);
+        m_started = true;
+    }
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::EndStatistics() noexcept
+{
+    m_stats.m_endTime.SetConditionally(ctl::ctTimer::snap_qpc_as_msec(), 0LL);
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::NextPayloadTask() noexcept
+{
+    const std::optional<ctsIoPatternRequest> request = m_pattern.NextRequest();
+    if (!request)
+    {
+        return {};
+    }
+
+    // the buffer size is sampled before any resource check, as legacy
+    // post-parity PP5: that order only keeps the lockstep differential deterministic
+    const uint64_t remainingTransfer = m_protocol.GetRemainingTransfer();
+    const uint64_t nextBufferSize = ctsConfig::GetBufferSize();
+    uint64_t length = (std::min)(remainingTransfer, nextBufferSize);
+    if (request->m_maxTransfer > 0 && request->m_maxTransfer < length)
+    {
+        length = request->m_maxTransfer;
+    }
+    CTS_FAIL_FAST_IF_MSG(
+        length > MAXDWORD,
+        "ctsIoPatternTcp internal error: next buffer size (%llu) is greater than MAXDWORD (%u)",
+        length, MAXDWORD);
+    const auto verifiedLength = static_cast<uint32_t>(length);
+
+    // nullopt only when every RIO send ID is leased: no IO now, and nothing else changes
+    std::optional<ctsTask> acquired = m_buffer.AcquireDataBuffer(request->m_action, verifiedLength);
+    if (!acquired)
+    {
+        return {};
+    }
+
+    ctsTask task = *acquired;
+    task.m_trackIo = true;
+    if (ctsTaskAction::Recv == task.m_ioAction)
+    {
+        // post-parity PP11: stamping one running offset limits verification to one receive in flight
+        task.m_expectedPatternOffset = m_verification.ExpectedReceiveOffset();
+    }
+    else
+    {
+        m_pacing.update_time_offset(task, verifiedLength);
+    }
+
+    m_pattern.NotifyIssued(task);
+    return task;
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::CompleteTransfer(
+    const ctsTask& task, uint32_t completedBytes, uint32_t statusCode) noexcept
+{
+    if (ctsTask::BufferType::TcpConnectionId == task.m_bufferType ||
+        ctsTask::BufferType::CompletionMessage == task.m_bufferType)
+    {
+        // control framing: the protocol advances only on success, and it is never verified
+        if (statusCode != NO_ERROR)
+        {
+            m_protocol.UpdateLastError(statusCode);
+        }
+        else
+        {
+            m_protocol.CompletedTask(task, completedBytes);
+        }
+        return;
+    }
+
+    if (statusCode != NO_ERROR)
+    {
+        // an extra receive canceled after the transfer completed is not a failure
+        // post-parity PP8: as legacy, CompletedTask below still runs for it
+        if (ctsTaskAction::Recv == task.m_ioAction && m_protocol.IsCompleted())
+        {
+            PRINT_DEBUG_INFO(L"\t\tctsIoPatternTcp : Recv failed after the pattern completed (error %u)\n", statusCode);
+        }
+        else if (m_protocol.UpdateLastError(statusCode) != c_statusIoRunning)
+        {
+            PRINT_DEBUG_INFO(L"\t\tctsIoPatternTcp : IO failed before the pattern completed (error %u)\n", statusCode);
+            return;
+        }
+    }
+
+    const ctsIoPatternError patternStatus = m_protocol.CompletedTask(task, completedBytes);
+    if constexpr (Verification::c_verifiesData)
+    {
+        if (ctsTaskAction::Recv == task.m_ioAction &&
+            task.m_trackIo &&
+            (ctsIoPatternError::SuccessfullyCompleted == patternStatus || ctsIoPatternError::NoError == patternStatus))
+        {
+            if (!m_verification.Verify(task, completedBytes))
+            {
+                // corruption always fails the connection, even after a recorded success (U8)
+                m_protocol.UpdateLastPatternError(ctsIoPatternError::CorruptedBytes);
+            }
+        }
+    }
+}
+
+template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
+ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::CurrentStatus() const noexcept
+{
+    const uint32_t lastError = m_protocol.GetLastError();
+    if (c_statusIoRunning == lastError)
+    {
+        return ctsIoStatus::ContinueIo;
+    }
+    if (NO_ERROR == lastError)
+    {
+        return ctsIoStatus::CompletedIo;
+    }
+    return ctsIoStatus::FailedIo;
+}
+} // namespace ctsTraffic

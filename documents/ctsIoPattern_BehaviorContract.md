@@ -808,7 +808,7 @@ Where this section narrows them, the narrowing applies only to the engine.
 ### 9.2 Member order (construction and destruction)
 
 The final template is
-`ctsIoPatternT<Stats, Protocol, Pattern, Buffer, Verification, Pacing>`.
+`ctsIoPatternTcp<Stats, Protocol, Pattern, Buffer, Verification, Pacing>`.
 
 | Member (declaration order) | Notes |
 | --- | --- |
@@ -852,8 +852,10 @@ Rules:
 - the RIO send-ID pool size, `0x1000000 / GetMinBufferSize() + 1` (`:61`).
 
 The policies never allocate, free or write these buffers. The process-wide
-INIT_ONCE owns them (`:44-90`). [batch 4: a single shared accessor that legacy and
-the engine both use]
+INIT_ONCE owns them (`:44-90`). Done in batch 3+4 (row S): legacy and the engine
+share that INIT_ONCE. `ctsIoPatternAccessSharedBuffers()` (`ctsIOPattern.cpp`) returns
+the descriptor, and `ctsIoPatternSharedBufferSize` and `ctsIoPatternRioSendIdCount`
+(`ctsIOPatternBufferPolicy.hpp`) hold the two size formulas that the INIT_ONCE uses.
 
 **Receive-slot count.** This is the payload receive-slot count of the selected
 Pattern, exactly as legacy:
@@ -1200,10 +1202,10 @@ Layer key:
 
 | Area | Draft | Legacy | Evidence |
 | --- | --- | --- | --- |
-| Header coexistence | `ctsIOPatternT.h` redeclares `ctsIoStatus` and `ctsIoPattern` (:28, :35). The protocol policy's `ctsIoPatternType` is in `ctsTraffic::details::pattern` (batch 2a), and since batch 2d the policy includes `ctsIOPattern.h` and uses the legacy `ctsIoPatternError`, `c_status*` constants and error text (U1), so its header compiles with the legacy headers; `ctsIOPatternT.h` includes the policy header, so its own `ctsIoStatus`/`ctsIoPattern` (:28, :35) now collide with the legacy ones (batch 4 removes them); `ctsIOPatternT.h` still uses those names unqualified (batch 4). | Defined in `ctsIOPattern.h:41-51` and `ctsIOPatternState.hpp:27-48` | — |
-| Compilation | `ctsIOPatternT.h` is included by no translation unit and listed only as ClInclude, so it is never compiled. It references `ctsIoPatternRateLimitPolicy` (:132; the actual name is `ctsIOPatternRateLimitPolicy`, header not included), `m_stats.current_bytes()` (:96; legacy has `GetBytesTransferred`, `ctsStatistics.hpp:276`), and `update_protocol_error`/`get_last_error` (:99, :117; the policy has `GetLastError`, and since batch 2d `UpdateLastPatternError` instead of `UpdateProtocolError`). `InitiateIo` is non-virtual and undefined (:63). | — | — |
-| Missing interface | No `PrintTcpInfo`, `SetParent`, `SetIdealSendBacklog`, `GetRioBufferIdCount`, `IsProtocolError`, factory or shared buffer | `ctsIOPattern.h:55-123` | — |
-| Lock | Private `wil::critical_section m_cs` (:126) | Socket lock only | — |
+| Header coexistence | Resolved (batch 3+4): `ctsIOPatternTcp.h` was rewritten; it defines no `ctsIoStatus` or `ctsIoPattern`, uses the legacy `ctsIoStatus` and `c_status*` from `ctsIOPattern.h`, and the Pattern tags are named `ctsIoPatternPattern{Push,Pull,PushPull,Duplex}` because legacy owns `ctsIoPatternPush` and the others. | Defined in `ctsIOPattern.h:41-51` and `ctsIOPatternState.hpp:27-48` | Compiled together with the legacy headers in the batch 3+4 test projects |
+| Compilation | Resolved (batch 3+4): the engine `ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>` composes the real policies; the last parameter defaults to `ctsIoPatternProtocolPolicy<ProtocolTag>` and exists so tests can inject a protocol double. Only the engine test project compiles it; no product translation unit includes it until batch 5. | — | — |
+| Missing interface | Batch 3+4 adds `PrintTcpInfo`, `SetParent`, `SetIdealSendBacklog`, `GetRioBufferIdCount` and the shared-buffer accessor `ctsIoPatternAccessSharedBuffers()` (row S, backed by the legacy `INIT_ONCE`); `IsProtocolError`, the common interface and the factory are batch 5 | `ctsIOPattern.h:55-123` | — |
+| Lock | Resolved (batch 3+4): the private critical section was removed; every engine method requires the caller to hold the socket lock (§9.11) | Socket lock only | — |
 | Error values | MAXUINT-based; six codes including NoConnectionGuid and NoData (:45-51) | MAXINT-based; three codes | Resolved 2026-12-09 (batch 2d, U1): the policy uses the legacy enum, codes and text directly; matches legacy on 17 scripted differential cases (D1-D13 except D11 and the D9 routing test; see §10) |
 | Running versus success | `GetLastError()` returns 0 while unset (:242-250) | `MAXINT` = running | Resolved 2026-12-09 (batch 2d, U1): `MAXINT` while running, 0 on success (see §7, §10) |
 | ID failure | NoConnectionGuid (:365) | TooFewBytes / `NotAllDataTransferred` | Resolved 2026-12-09 (batch 2d, U1): TooFewBytes / `NotAllDataTransferred` |
@@ -1216,9 +1218,11 @@ Layer key:
 | CorruptedBytes | Recorded through `UpdateLastError`, so ignored once success or an error is recorded | `UpdateLastPatternError(CorruptedBytes)` calls `UpdateLastError(c_statusErrorDataDidNotMatchBitPattern)` (`ctsIOPattern.h:371-372` at `89603a9`), which changes nothing unless the last error is still running (`:344-347`) | Accepted difference, decided 2026-12-09 (U8): CorruptedBytes always fails the connection immediately and takes precedence over every other result: in any state the policy moves to ErrorIoFailed, clears the pended flag, and records `c_statusErrorDataDidNotMatchBitPattern`, replacing a recorded success or any earlier error. As a consequence, after CorruptedBytes in CompletedTransfer a later completion returns ErrorIoFailed, where legacy fails fast on the invalid state (`ctsIOPatternState.hpp:414`, `:487` at `89603a9`); no milestone 1 code produces this. The engine's TCP buffer-verification path is batch 4 (refactor plan, Deferred from batch 2) |
 | UDP start state | Initialized, then connection-GUID states | MoreIo | Removed from the template in batch 2c; not in milestone 1 (Q7, U2). |
 | UDP completion | Sets CompletedTransfer; adds TooManyBytes | Returns success without a state change | Removed from the template in batch 2c; not in milestone 1 (Q7, U2). |
-| ISB, burst | Absent | In state/base | Burst resolved 2026-12-09 (U5): `ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitBurst>` (batch 2b, commit `c91e526`) matches legacy on the scripted differential cases (see §10). ISB is batch 3; an ISB update triggers no IO, as in legacy (Q8, decided 2026-12-10). |
-| Send backlog on partial send (P4) | Not yet implemented (batch 3) | Push/Pull/Duplex reduce the backlog by completed bytes (`ctsIOPattern.cpp:831`, `:884`, `:1074`), which can stall with no IO outstanding (P3, §3) | Intentional difference, decided 2026-12-10 (Q4c): the template reduces the backlog by the task's issued length; covered by batch 3 tests. Parity comparisons exclude partial-send scenarios |
+| ISB, burst | Absent | In state/base | Burst resolved 2026-12-09 (U5): `ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitBurst>` (batch 2b, commit `c91e526`) matches legacy on the scripted differential cases (see §10). ISB is implemented in the Pattern policy (batch 3+4) with the legacy initial value and the strict `ISB > backlog` test; an update triggers no IO (Q8, decided 2026-12-10). |
+| Send backlog on partial send (P4) | Implemented (batch 3+4) | Push/Pull/Duplex reduce the backlog by completed bytes (`ctsIOPattern.cpp:831`, `:884`, `:1074`), which can stall with no IO outstanding (P3, §3) | Intentional difference, decided 2026-12-10 (Q4c): the template reduces the backlog by the task's issued length; batch 3+4 tests show the template keeps issuing where legacy stalls. Parity comparisons exclude partial-send scenarios |
 | Rate algorithm | Resets the quantum to now; computes a new start from bytes sent (`ctsIOPatternRateLimitPolicy.hpp:70-115`) | Carry-forward with quantum skipping (`ctsIOPattern.cpp:589-656`) | Resolved 2026-12-08 (Q1): the draft was rewritten to the legacy algorithm; it matches legacy on the scripted differential cases (see §10) |
+| Zero-byte success in `PrintStatistics` (V2E-6) | Batch 3+4: no rewrite; the engine only prints | Calls `UpdateLastPatternError(TooFewBytes)` when the last error is 0 and no bytes moved (`ctsIOPattern.h`, `ctsIoPatternStatistics::PrintStatistics`), which never changes the reported result because `UpdateLastError` ignores calls once the last error is no longer running (P5) | Decided in batch 3+4 (U7): omitted. Mirroring it would move the template's protocol to ErrorIoFailed (its last error stays 0), a state change legacy never makes, and would alter routing of later completions. Tests show printing leaves the protocol state and later completion results unchanged |
+| RIO send-ID exhaustion | Batch 3+4: returns an empty task (`m_trackIo` false) and changes nothing else; PushPull keeps its pending IO | `CreateTrackedTask` returns a `None` task with `m_trackIo` true (`ctsIOPattern.cpp` `CreateNewTask`); PushPull has already cleared `m_ioNeeded` | Intentional (batch 3+4). Both engines issue no IO. Unreachable for PushPull, which has one IO in flight and at least one send ID |
 | Buffer policy | Batch 1 replaced the four empty specializations with `ctsIoPatternBufferPolicy<ReceiveStorage, Registration>` and added `ctsIOPatternVerificationPolicy.hpp` (§9.3-§9.4) | Full implementation | — |
 
 ---

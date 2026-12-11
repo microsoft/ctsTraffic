@@ -129,6 +129,14 @@ public:
                m_internalState == InternalPatternState::ErrorIoFailed;
     }
 
+    // true while payload IO is being scheduled (legacy ctsIoPatternState::IsCurrentStateMoreIo);
+    // the engine captures it before a completion changes the state (contract section 1, L3)
+    // post-parity PP7: removable if the engine uses the task's buffer type instead
+    bool IsCurrentStateMoreIo() const noexcept
+    {
+        return m_internalState == InternalPatternState::MoreIo;
+    }
+
     // Records the first error with the legacy rule (ctsIOPattern.h UpdateLastError): only while running
     // (c_statusIoRunning); 0 is stored immediately unless the protocol has failed; a non-zero error is
     // stored only if the protocol treats it as a failure; the protocol may instead record success when the

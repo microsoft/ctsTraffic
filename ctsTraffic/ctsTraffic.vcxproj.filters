@@ -163,7 +163,7 @@
     <ClInclude Include="resource.h">
       <Filter>Resource Files</Filter>
     </ClInclude>
-    <ClInclude Include="ctsIOPatternT.h">
+    <ClInclude Include="ctsIOPatternTcp.h">
       <Filter>FutureIOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsMediaStreamProtocol.hpp">
