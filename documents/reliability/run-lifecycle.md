@@ -83,23 +83,10 @@ with missing or changed required configuration.
    scenario's named [verifier profile](verifier-profiles.md), capture the
    exact resulting settings, and reboot/wait for a healthy guest when
    required. Never enable a verifier implicitly.
-6. **Align guest clocks with the host.** Add a setup script that plans by
-   default and, when explicitly applied, sets the UTC clock of every
-   participating test VM to the host's current UTC time. Target only the
-   declared lab VMs, not unrelated VMs on the host. Run after setup reboots
-   and before workload baselines. Record host and guest times and offsets
-   before and after each change, including measurement timing and uncertainty;
-   verify each guest remains within the approved clock tolerance immediately
-   before execution. An unavailable guest, failed or uncertain correction, or
-   an offset outside tolerance blocks the workload. Do not silently change the
-   host clock, guest time zone, or time-service policy. Account for Windows
-   Time and Hyper-V time synchronization overwriting a correction. Record the
-   host's time source and health; matching the host does not establish
-   external accuracy.
-7. **Capture pre-run evidence.** Save baseline health, verifier state,
+6. **Capture pre-run evidence.** Save baseline health, verifier state,
    relevant performance counters, process/pool observations, and event-log
    position. Validate the planned ctsTraffic role/configuration on all nodes.
-8. **Gate execution.** Require every guest reachable, correct NIC/IP mapping,
+7. **Gate execution.** Require every guest reachable, correct NIC/IP mapping,
    expected link connectivity, correct tool/config versions, sufficient free
    resources, and no pending reboot or unexplained health issue. Abort setup
    rather than starting a partial multi-VM run. Before each campaign, select a
@@ -110,7 +97,7 @@ with missing or changed required configuration.
    signals and thresholds are TBD; this gate cannot be automated until they
    are defined. For G1B, require the approved pool-tag snapshot tool before any
    workload, including characterization pilots.
-9. **Prepare control-path churn (when in scope).** Before any test changes,
+8. **Prepare control-path churn (when in scope).** Before any test changes,
    capture and retain the baseline IP address, route, and neighbor state for
    each affected test interface/address, along with enough system state to
    restore the declared configuration. Identify the separate management
@@ -122,9 +109,14 @@ with missing or changed required configuration.
 
 ## Phase 2 — Execution
 
-1. Start listeners and supporting monitors, then start client workloads using
-   an agreed coordinated start barrier. Record actual start times and clock
-   offsets.
+1. Prepare listeners and supporting monitors without releasing workload
+   traffic. After preparation and approvals, run the read-only
+   [clock sample check](deliverables/clock-alignment.md#validation-only-workflow)
+   on every declared guest at the coordinated start barrier. Start the
+   workload, including characterization or warm-up, only on the command's
+   current `Ready`. If launch is delayed, rerun with a new evidence path.
+   Record actual start times, time source, guest-to-host offsets, and
+   uncertainty. Do not set clocks as part of the run.
 2. Execute for the scenario's declared duration or completion condition.
    Preserve the exact command line/configuration, per-process exit code, and
    per-process standard output and standard error files. Record the executable

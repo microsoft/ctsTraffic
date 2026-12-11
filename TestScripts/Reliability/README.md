@@ -20,7 +20,7 @@ service, or interface filters; the guest configurator detects legacy filters.
 | `Get-CtsWindowsIso.ps1 [-Source <url-or-path>] [-ExpectedSha256 <hash>] [-Apply]` | Plan or cache the Windows ISO under `C:\ctsReliability\iso`, verifying its SHA-256. A cached ISO is reused and only replaced with `-Refresh` | No |
 | `New-CtsGoldenImage.ps1 [-IsoPath <iso>] [-Apply]` | Plan or build the read-only golden VHDX, from the cached ISO by default | For `-Apply` |
 | `Invoke-CtsLabProvision.ps1 [-Apply]` | Plan or create switches, VMs and disks, configure guests, install the debugger, restart each guest once (a guest restart that must produce a new boot, never a hard reset), verify, then take and record the clean checkpoint. A VM whose recorded clean checkpoint exists is only verified, read-only; an unrecorded checkpoint with that name blocks the plan | For `-Apply` |
-| `Set-CtsGuestClock.ps1 -ToleranceMilliseconds <ms> [-PlanPath <json>] [-Apply -ApprovedPlanSha256 <hash> -EvidencePath <json>] [-PreTrafficCheck]` | Plan all declared guest UTC alignment; apply only against a reviewed, hash-pinned plan, or perform a read-only pre-traffic check | Hyper-V Administrators (all modes) |
+| `Set-CtsGuestClock.ps1 -PreTrafficCheck -ToleranceMilliseconds <ms> -EvidencePath <new-json>` | Validate all declared guest clocks before traffic without setting them; legacy plan and approved apply modes are separate | Hyper-V Administrators (all modes) |
 | `Set-CtsTestNetwork.ps1 -AddressFamily IPv4\|IPv6 [-PlanPath <json>] [-Apply -ApprovedPlanSha256 <hash> -EvidencePath <jsonl>] [-Verify -EvidencePath <json>]` | Plan one family's test-NIC addresses and the external-isolation check; apply only a reviewed, hash-pinned plan (guests only, never the host), or verify read-only before and after each run | Hyper-V Administrators (all modes) |
 | `New-CtsSystemSnapshot.ps1 [-HostOnly]` | Capture a read-only host and guest snapshot. By procedure (the script does not check), capture the reference and every later snapshot from an elevated session over the same guest channel, so Defender exclusions are readable in both | Yes, by procedure |
 | `Invoke-CtsBugcheckCaptureTest.ps1 -VMName <vm> -NotMyFaultPath <exe> -Stage Prepare\|Crash [-Apply]` | Plan, or with `-Apply` run, the deliberate bugcheck and MEMORY.DMP capture test on one guest with NotMyFault `crash 0x01`. `Prepare` stages the exe and verifies its EULA; `Crash` bugchecks the guest once, supervises recovery with a deadline, reads the dump with the host `cdb` and checks the bugcheck events and Defender. Both `-Apply` stages can crash the guest: each needs separate approval and is never retried, and both plans block unless the VM's `ctsReliability-clean` checkpoint is recorded in the ownership journal and the live checkpoint still has the recorded Id. The exe must be Sysinternals-signed AMD64 and sit next to (or one folder below) a `metadata.json` with `exeName`, `exeSha256` and `peMachine`. Evidence goes to `<labRoot>\lab\bugcheck-<time>-<vm>`; an unresolved attempt blocks the next one until `-PreviousAttemptReviewed <folder>` | Yes |
@@ -45,14 +45,12 @@ in `C:\ctsReliability\lab.local.json`, outside it.
 .\TestScripts\Reliability\Invoke-CtsLabProvision.ps1 -Apply
 ```
 
-Clock alignment is a separate, operator-approved step after guest setup and
-reboots: plan, review and approve the plan's SHA-256 and tolerance, apply,
-then run the read-only `-PreTrafficCheck` immediately before traffic. It never
-changes host time, guest time zones, Windows Time configuration or Hyper-V
-time synchronization; provisioning sets the guests to use only the Hyper-V
-time provider, and the clock steps block on any other guest time source. The code has not been exercised against lab VMs. See
-[guest clock alignment](../../documents/reliability/deliverables/clock-alignment.md)
-for the requirements and the exact commands.
+Provisioning configures Hyper-V-only time once. Immediately before execution,
+run the [read-only clock gate](../../documents/reliability/deliverables/clock-alignment.md#validation-only-workflow)
+with the approved tolerance and a new evidence path, omitting the plan and
+approval hash. Only `Ready` permits traffic. The gate uses the existing lab
+operation lock, not legacy apply claims. Do not rerun apply or alter its
+claims as part of validation.
 
 Test-network setup is another operator-approved step: plan one family,
 approve the plan's SHA-256, apply, then `-Verify` before and after each run.

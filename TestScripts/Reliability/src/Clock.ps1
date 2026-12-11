@@ -1032,33 +1032,105 @@ function Open-CtsApprovedClockTargets {
         [Parameter(Mandatory)]$Definition,
         [ValidateRange(1, 600)][int]$TimeoutSeconds = 60
     )
+    Open-CtsClockTargets -Approved $Approved -Definition $Definition -TimeoutSeconds $TimeoutSeconds
+}
+
+function Get-CtsClockValidationTargets {
+    param([Parameter(Mandatory)]$Definition, [Parameter(Mandatory)]$Topology)
+
+    $journal = Get-CtsOwnershipJournal -Definition $Definition
+    if ($journal.labId -isnot [string] -or
+        ($journal.schemaVersion -isnot [int] -and $journal.schemaVersion -isnot [long]) -or
+        $journal.schemaVersion -ne 1 -or @($Topology.Vms).Count -ne $Definition.vm.count) {
+        throw 'Cannot validate VM ownership for the declared lab topology.'
+    }
+    $records = @($journal.resources)
+    $ids = [Collections.Generic.HashSet[guid]]::new()
+    foreach ($vm in $Topology.Vms) {
+        $matches = @($records | Where-Object { $_ -and $_.kind -eq 'VM' -and $_.name -eq $vm.Name })
+        $id = [guid]::Empty
+        if ($matches.Count -ne 1 -or $matches[0].kind -isnot [string] -or
+            $matches[0].name -isnot [string] -or $matches[0].id -isnot [string] -or
+            -not [guid]::TryParse($matches[0].id, [ref]$id) -or $id -eq [guid]::Empty -or -not $ids.Add($id)) {
+            throw "Expected one unique provisioning journal VM ID for '$($vm.Name)'."
+        }
+        $live = Get-CtsClockHyperVTarget -Vm $vm -ExpectedVmName $vm.Name
+        if ([guid]$live.id -ne $id -or -not $live.timeSyncEnabled) {
+            throw "Hyper-V VM identity or enabled Time Synchronization does not match the requirements for '$($vm.Name)'."
+        }
+        [pscustomobject]@{ Vm = $vm; Live = $live; Id = $id }
+    }
+}
+
+function Open-CtsClockTargets {
+    param(
+        $Approved,
+        [Parameter(Mandatory)]$Definition,
+        [ValidateRange(1, 600)][int]$TimeoutSeconds = 60
+    )
     $hostIdentity = Get-CtsClockHostIdentity
-    Assert-CtsClockHostPolicy -Current $hostIdentity -Approved $Approved.Plan.host
+    if ($Approved) { Assert-CtsClockHostPolicy -Current $hostIdentity -Approved $Approved.Plan.host }
     $hostHealth = Get-CtsClockHostHealth
-    if ($hostHealth.source -cne $Approved.Plan.hostTimeHealth.source) {
+    if ($Approved -and $hostHealth.source -cne $Approved.Plan.hostTimeHealth.source) {
         throw 'Current host time source differs from the approved plan.'
     }
+    $topology = if ($Approved) { $Approved.Topology } else {
+        Get-CtsLabTopology -Definition $Definition -VmCount $Definition.vm.count
+    }
+    $validationTargets = @(if (-not $Approved) {
+        # Materialize the entire ownership preflight before retrieving credentials or opening a session.
+        Get-CtsClockValidationTargets -Definition $Definition -Topology $topology
+    })
     $credential = Get-CtsStoredCredential -Target $Definition.guest.credentialTarget
     $opened = [System.Collections.Generic.List[object]]::new()
     try {
-        foreach ($vm in $Approved.Topology.Vms) {
-            $approvedTarget = @($Approved.Plan.targets | Where-Object vmName -CEQ $vm.Name)[0]
-            $live = Get-CtsClockHyperVTarget -Vm $vm -ExpectedVmName $vm.Name
-            if ($live.id -cne $approvedTarget.vmId -or $live.timeSyncEnabled -ne [bool]$approvedTarget.hyperVTimeSyncEnabled) {
-                throw "Hyper-V VM identity or time-synchronization policy changed for '$($vm.Name)'."
+        for ($i = 0; $i -lt $topology.Vms.Count; $i++) {
+            $vm = $topology.Vms[$i]
+            $baseline = if ($Approved) { @($Approved.Plan.targets | Where-Object vmName -CEQ $vm.Name)[0] }
+            if ($Approved) {
+                $live = Get-CtsClockHyperVTarget -Vm $vm -ExpectedVmName $vm.Name
+                if ($live.id -cne $baseline.vmId -or $live.timeSyncEnabled -ne [bool]$baseline.hyperVTimeSyncEnabled) {
+                    throw "Hyper-V VM identity or time-synchronization policy changed for '$($vm.Name)'."
+                }
+                $guestSession = New-CtsGuestSession -VMName $live.name -Channel Direct -Credential $credential
+            } else {
+                $target = $validationTargets[$i]
+                $live = $target.Live
+                $session = New-PSSession -VMId $target.Id -Credential $credential -ErrorAction Stop
+                $guestSession = [pscustomobject]@{ VMName = $vm.Name; Target = $vm.Name; Channel = 'Direct'; Session = $session; LogPath = '' }
             }
-            $guestSession = New-CtsGuestSession -VMName $live.name -Channel Direct -Credential $credential
-            $item = [pscustomobject]@{ Vm = $vm; Live = $live; Approved = $approvedTarget; Session = $guestSession }
+            $item = [pscustomobject]@{ Vm = $vm; Live = $live; Approved = $baseline; Session = $guestSession }
             $opened.Add($item)
+            $expectedGuid = if ($baseline) { $baseline.guestMachineGuid }
             $observation = Get-CtsClockObservation -GuestSession $guestSession -ExpectedComputerName $vm.ComputerName `
-                -ExpectedMachineGuid $approvedTarget.guestMachineGuid -TimeoutSeconds $TimeoutSeconds -VerifyTimeSourceRuntime
-            Assert-CtsClockGuestPolicy -State $observation.guestState -ApprovedTarget $approvedTarget
+                -ExpectedMachineGuid $expectedGuid -TimeoutSeconds $TimeoutSeconds -VerifyTimeSourceRuntime
+            $state = $observation.guestState
+            if (-not $baseline) {
+                if (-not $state.machineGuid -or -not $state.timeZoneId) {
+                    throw "Guest machine identity or time zone is unavailable for '$($vm.Name)'."
+                }
+                # The setup observation pins guest identity and time zone only for this check.
+                $baseline = [pscustomobject]@{
+                    vmName = $vm.Name
+                    guestComputerName = $vm.ComputerName
+                    guestMachineGuid = $state.machineGuid
+                    timeZoneId = $state.timeZoneId
+                    windowsTimeState = 'Running'
+                    windowsTimeStartMode = 'Auto'
+                }
+                $item.Approved = $baseline
+            }
+            Assert-CtsClockGuestPolicy -State $state -ApprovedTarget $baseline
             $runtime = Get-CtsTsProp $observation 'timeSourceRuntime'
-            Assert-CtsClockGuestTimeSource -State $observation.guestState -VmName $vm.Name -RequireRuntime `
+            Assert-CtsClockGuestTimeSource -State $state -VmName $vm.Name -RequireRuntime `
                 -Runtime $(if ($runtime) { $runtime.result } else { $null })
             $item | Add-Member -NotePropertyName Observation -NotePropertyValue $observation -Force
         }
-        if ($opened.Count -ne $Approved.Topology.Vms.Count) { throw 'Not every approved guest was reached.' }
+        if ($Approved) {
+            if ($opened.Count -ne $Approved.Topology.Vms.Count) { throw 'Not every approved guest was reached.' }
+        } elseif ($opened.Count -ne $Definition.vm.count) {
+            throw 'Not every declared guest was reached.'
+        }
         Assert-CtsClockHostPolicy -Current (Get-CtsClockHostIdentity) -Approved $hostIdentity
         $finalHostHealth = Get-CtsClockHostHealth
         if ($finalHostHealth.source -cne $hostHealth.source) { throw 'Host time source changed while validating guests.' }
@@ -1076,13 +1148,21 @@ function Write-CtsClockEvidence {
     param(
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)]$Evidence,
-        [switch]$Create
+        [switch]$Create,
+        $ValidationDefinition
     )
     $ErrorActionPreference = 'Stop'
-    $fullPath = Resolve-CtsClockPath -Path $Path
+    $fullPath = if ($ValidationDefinition) {
+        Assert-CtsClockValidationEvidencePath -Path $Path -Definition $ValidationDefinition
+    } else { Resolve-CtsClockPath -Path $Path }
     $directory = Split-Path -Parent $fullPath
     if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-        $null = New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop
+        if ($ValidationDefinition) {
+            $null = [IO.Directory]::CreateDirectory($directory)
+            $null = Assert-CtsClockValidationEvidencePath -Path $fullPath -Definition $ValidationDefinition
+        } else {
+            $null = New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop
+        }
     }
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $Evidence -Depth 14))
     if ($Create) {
@@ -1095,12 +1175,18 @@ function Write-CtsClockEvidence {
         return
     }
     $temporary = "$fullPath.$([guid]::NewGuid().ToString('N')).writing"
+    if ($ValidationDefinition) {
+        $null = Assert-CtsClockValidationEvidencePath -Path $temporary -Definition $ValidationDefinition
+    }
     $stream = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
     try {
         $stream.Write($bytes, 0, $bytes.Length)
         $stream.Flush($true)
     } finally {
         $stream.Dispose()
+    }
+    if ($ValidationDefinition) {
+        $null = Assert-CtsClockValidationEvidencePath -Path $fullPath -Definition $ValidationDefinition
     }
     if ([IO.File]::Exists($fullPath)) {
         # PowerShell converts $null to an empty string for a [string] argument; NullString passes a real null (no backup).
@@ -1110,10 +1196,162 @@ function Write-CtsClockEvidence {
     }
 }
 
+function Resolve-CtsClockValidationLocalPath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $provider = $null
+    $drive = $null
+    $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    if ($provider.Name -ne 'FileSystem' -or $resolved -notmatch '^[A-Za-z]:\\' -or
+        $resolved.Substring(2) -match '[:*?"<>|\x00-\x1f]') {
+        throw 'Planless clock paths must resolve to literal paths on a local drive.'
+    }
+    $fullPath = [IO.Path]::GetFullPath($resolved)
+    $root = [IO.Path]::GetPathRoot($fullPath)
+    $ambiguous = $resolved.Substring(3).Split('\') | Where-Object { $_ -notin '.', '..' -and $_ -match '[. ]$' }
+    if ([IO.DriveInfo]::new($root).DriveType -notin @([IO.DriveType]::Fixed, [IO.DriveType]::Removable) -or $ambiguous -or
+        $fullPath.Substring($root.Length) -match '(?:^|\\)(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])(?: *\.|\\|$)') {
+        throw 'Planless clock paths must use unambiguous names on a local drive.'
+    }
+    return $fullPath
+}
+
+function Get-CtsClockValidationPathItem {
+    param([string]$Path, [switch]$Directory)
+
+    try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return }
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Planless clock path '$Path' cannot traverse a reparse point."
+    }
+    if ($Directory -and -not $item.PSIsContainer) { throw "Planless clock path '$Path' is not a directory." }
+    if (-not $Directory -and $item.PSIsContainer) { throw "Planless clock file path '$Path' is a directory." }
+    return $item
+}
+
+function Get-CtsClockValidationPathIdentity {
+    param([Parameter(Mandatory)][string]$Path, [switch]$Directory)
+
+    $root = [IO.Path]::GetPathRoot($Path)
+    $components = @($Path.Substring($root.Length).Split('\') | Where-Object { $_ })
+    $current = $root
+    $existing = $null
+    $suffix = @()
+    for ($i = 0; $i -le $components.Count; $i++) {
+        if ($i -gt 0) { $current = [IO.Path]::Combine($current, $components[$i - 1]) }
+        $isDirectory = $Directory -or $i -lt $components.Count
+        if (-not (Get-CtsClockValidationPathItem -Path $current -Directory:$isDirectory)) {
+            if ($i -eq 0) { throw "Cannot inspect planless clock path root '$root'." }
+            $suffix = @($components[($i - 1)..($components.Count - 1)])
+            # A missing short name cannot be normalized and may resolve after directory creation.
+            if ($suffix -match '^[^.\\]{1,6}~[0-9]+(?:\.[^.\\]{1,3})?$') {
+                throw "Cannot resolve a missing short name in planless clock path '$Path'."
+            }
+            break
+        }
+        $existing = $current
+    }
+
+    try {
+        if (-not ('CtsReliability.ClockPathIdentity' -as [type])) {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace CtsReliability {
+    public static class ClockPathIdentity {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileInformation {
+            public uint Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime, AccessTime, WriteTime;
+            public uint VolumeSerial, SizeHigh, SizeLow, LinkCount, FileIndexHigh, FileIndexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInformation information);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder path, uint length, uint flags);
+
+        public static string Read(string path, bool requireSingleLink) {
+            // Metadata only; include directories and do not follow a final reparse point.
+            using (SafeFileHandle file = CreateFile(path, 0, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+                if (file.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                FileInformation info;
+                if (!GetFileInformationByHandle(file, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if ((info.Attributes & 0x400) != 0) throw new InvalidOperationException("The path is a reparse point.");
+                if (requireSingleLink && info.LinkCount != 1)
+                    throw new InvalidOperationException("Existing evidence must have exactly one filesystem link.");
+
+                var name = new StringBuilder(512);
+                // VOLUME_NAME_GUID with FILE_NAME_NORMALIZED avoids comparing drive-letter or short-name aliases.
+                uint length = GetFinalPathNameByHandle(file, name, (uint)name.Capacity, 1);
+                if (length == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (length >= name.Capacity && length <= 32768) {
+                    name = new StringBuilder((int)length);
+                    length = GetFinalPathNameByHandle(file, name, (uint)name.Capacity, 1);
+                    if (length == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+                if (length >= name.Capacity) throw new InvalidOperationException("The normalized path is too long.");
+                return name.ToString();
+            }
+        }
+    }
+}
+'@
+        }
+        $identity = [CtsReliability.ClockPathIdentity]::Read($existing, (-not $Directory -and $suffix.Count -eq 0))
+        if ($identity -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\') {
+            throw 'Windows did not return a normalized path with a volume identity.'
+        }
+    }
+    catch { throw "Cannot establish planless clock filesystem identity for '$Path': $($_.Exception.Message)" }
+    $identity = $identity.TrimEnd('\')
+    if ($suffix.Count) { return "$identity\$($suffix -join '\')" }
+    return $identity
+}
+
+function Assert-CtsClockValidationEvidencePath {
+    param([string]$Path, $Definition)
+    if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+        throw 'Planless clock evidence requires FullLanguage mode to establish local filesystem identity.'
+    }
+    $fullPath = Resolve-CtsClockValidationLocalPath -Path $Path
+    $labPaths = Get-CtsLabPaths -Definition $Definition
+    $clockDirectory = Resolve-CtsClockValidationLocalPath -Path (Join-Path $Definition.labRoot 'clock-alignment')
+    $labDirectory = Resolve-CtsClockValidationLocalPath -Path $labPaths.LabDir
+    $identity = Get-CtsClockValidationPathIdentity -Path $fullPath
+    $comparison = [StringComparison]::OrdinalIgnoreCase
+    foreach ($stateDirectory in $clockDirectory, $labDirectory) {
+        $reserved = Get-CtsClockValidationPathIdentity -Path $stateDirectory -Directory
+        if ($identity.Equals($reserved, $comparison) -or $identity.StartsWith("$reserved\", $comparison) -or
+            $reserved.StartsWith("$identity\", $comparison)) {
+            throw "Pre-traffic evidence must be outside reserved clock and provisioning state ('$stateDirectory')."
+        }
+    }
+    $null = Get-CtsClockValidationPathItem -Path (Join-Path $clockDirectory 'claims') -Directory
+    $null = Get-CtsClockValidationPathItem -Path (Join-Path $clockDirectory 'operation.lock')
+    $null = Get-CtsClockValidationPathItem -Path $labPaths.Journal
+    $null = Get-CtsClockValidationPathItem -Path "$($labPaths.Journal).tmp"
+    return $fullPath
+}
+
 function Enter-CtsClockOperation {
-    param([Parameter(Mandatory)][string]$LabRoot)
+    param([Parameter(Mandatory)][string]$LabRoot, [switch]$Validation)
     $directory = Join-Path $LabRoot 'clock-alignment'
-    if (-not (Test-Path -LiteralPath $directory)) { $null = New-Item -ItemType Directory -Path $directory -Force }
+    if ($Validation) {
+        $directory = Resolve-CtsClockValidationLocalPath -Path $directory
+        $null = [IO.Directory]::CreateDirectory($directory)
+    } elseif (-not (Test-Path -LiteralPath $directory)) {
+        $null = New-Item -ItemType Directory -Path $directory -Force
+    }
     try {
         return [IO.File]::Open((Join-Path $directory 'operation.lock'), [IO.FileMode]::OpenOrCreate,
             [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
@@ -1394,7 +1632,7 @@ function Get-CtsClockPreTrafficSample {
         $sample
     }
     $samples = @($samples)
-    if ($samples.Count -ne $Targets.Count) { throw 'Not every approved guest returned a pre-traffic sample.' }
+    if ($samples.Count -ne $Targets.Count) { throw 'Not every declared guest returned a pre-traffic sample.' }
     for ($i = 0; $i -lt $Targets.Count; $i++) {
         $Targets[$i] | Add-Member -NotePropertyName SetupObservation -NotePropertyValue $Targets[$i].Observation -Force
         $Targets[$i] | Add-Member -NotePropertyName Observation -NotePropertyValue $samples[$i] -Force
@@ -1502,23 +1740,33 @@ function Test-CtsGuestClock {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$Definition,
-        [Parameter(Mandatory)][string]$PlanPath,
-        [Parameter(Mandatory)][string]$ApprovedPlanSha256,
+        [string]$PlanPath,
+        [string]$ApprovedPlanSha256,
         [Parameter(Mandatory)][ValidateRange(1, 300000)][int]$ToleranceMilliseconds,
         [Parameter(Mandatory)][string]$EvidencePath,
         [ValidateRange(1, 600)][int]$TimeoutSeconds = 60
     )
     $ErrorActionPreference = 'Stop'
-    $approved = Read-CtsApprovedClockPlan -PlanPath $PlanPath -ApprovedPlanSha256 $ApprovedPlanSha256 `
-        -ToleranceMilliseconds $ToleranceMilliseconds -Definition $Definition
+    $approved = $null
+    $evidencePathOptions = @{}
+    if ($PSBoundParameters.ContainsKey('PlanPath') -or $PSBoundParameters.ContainsKey('ApprovedPlanSha256')) {
+        if (-not $PlanPath -or -not $ApprovedPlanSha256) {
+            throw 'Legacy -PreTrafficCheck requires both -PlanPath and -ApprovedPlanSha256; omit both for validation only.'
+        }
+        $approved = Read-CtsApprovedClockPlan -PlanPath $PlanPath -ApprovedPlanSha256 $ApprovedPlanSha256 `
+            -ToleranceMilliseconds $ToleranceMilliseconds -Definition $Definition
+    } else {
+        $EvidencePath = Assert-CtsClockValidationEvidencePath -Path $EvidencePath -Definition $Definition
+        $evidencePathOptions.ValidationDefinition = $Definition
+    }
     $evidence = [ordered]@{
         schema = 'ctsReliability.clockAlignmentEvidence/1'
-        operation = 'preTrafficCheck'
+        operation = if ($approved) { 'preTrafficCheck' } else { 'validatePreTraffic' }
         createdUtc = [DateTimeOffset]::UtcNow.ToString('o')
-        planSha256 = $approved.Hash
+        planSha256 = if ($approved) { $approved.Hash } else { $null }
         toleranceMilliseconds = $ToleranceMilliseconds
-        hostIdentity = $approved.Plan.host
-        hostTimeHealth = $approved.Plan.hostTimeHealth
+        hostIdentity = if ($approved) { $approved.Plan.host } else { $null }
+        hostTimeHealth = if ($approved) { $approved.Plan.hostTimeHealth } else { $null }
         status = 'Checking'
         freshnessPolicy = [ordered]@{
             maxSampleAgeMilliseconds = $script:CtsClockPreTrafficMaxSampleAgeMilliseconds
@@ -1532,19 +1780,23 @@ function Test-CtsGuestClock {
         freshness = $null
         targets = @()
     }
-    Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence -Create
+    Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence -Create @evidencePathOptions
     $context = $null
     $measurementFreshness = $null
     $operationLock = $null
     $failure = $null
     $cleanupFailures = [System.Collections.Generic.List[string]]::new()
     try {
-        $operationLock = Enter-CtsClockOperation -LabRoot $Definition.labRoot
-        Assert-CtsClockNoUnresolvedClaim -LabRoot $Definition.labRoot
-        $matchingClaims = @(Get-CtsClockClaims -LabRoot $Definition.labRoot |
-            Where-Object { $_.planSha256 -ceq $approved.Hash -and $_.status -ceq 'Ready' })
-        if ($matchingClaims.Count -ne 1) { throw 'A completed stability-checked apply for this approved plan is required.' }
-        $context = Open-CtsApprovedClockTargets -Approved $approved -Definition $Definition -TimeoutSeconds $TimeoutSeconds
+        $operationLock = Enter-CtsClockOperation -LabRoot $Definition.labRoot -Validation:(-not $approved)
+        if ($approved) {
+            Assert-CtsClockNoUnresolvedClaim -LabRoot $Definition.labRoot
+            $matchingClaims = @(Get-CtsClockClaims -LabRoot $Definition.labRoot |
+                Where-Object { $_.planSha256 -ceq $approved.Hash -and $_.status -ceq 'Ready' })
+            if ($matchingClaims.Count -ne 1) { throw 'A completed stability-checked apply for this approved plan is required.' }
+            $context = Open-CtsApprovedClockTargets -Approved $approved -Definition $Definition -TimeoutSeconds $TimeoutSeconds
+        } else {
+            $context = Open-CtsClockTargets -Definition $Definition -TimeoutSeconds $TimeoutSeconds
+        }
         $evidence.hostIdentity = $context.HostIdentity
         $evidence.hostTimeHealth = $context.HostHealth
         Get-CtsClockPreTrafficSample -Targets $context.Targets -TimeoutSeconds $TimeoutSeconds
@@ -1574,7 +1826,7 @@ function Test-CtsGuestClock {
                 driftBudget = $null
             }
         }
-        Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence
+        Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence @evidencePathOptions
     }
     catch {
         $failure = $_.Exception.Message
@@ -1593,10 +1845,12 @@ function Test-CtsGuestClock {
                 }
             }
         }
-        if ($operationLock) {
+        # Preserve the legacy decision order; validation-only keeps the lock through its final check.
+        if ($operationLock -and ($approved -or $failure -or $cleanupFailures.Count -gt 0)) {
             try { $operationLock.Dispose() } catch {
                 $cleanupFailures.Add("Could not release the lab operation lock: $($_.Exception.Message)")
             }
+            $operationLock = $null
         }
     }
 
@@ -1607,7 +1861,7 @@ function Test-CtsGuestClock {
     if ($failure) {
         $evidence.status = 'Blocked'
         $evidence.failure = $failure
-        try { Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence } catch {
+        try { Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence @evidencePathOptions } catch {
             $evidence.failure += " Evidence write failed: $($_.Exception.Message)"
         }
         return $evidence
@@ -1616,7 +1870,7 @@ function Test-CtsGuestClock {
     try {
         $null = Set-CtsClockReadinessFromFreshness -Evidence $evidence -Targets $context.Targets `
             -MeasurementFreshness $measurementFreshness -ToleranceMilliseconds $ToleranceMilliseconds
-        Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence
+        Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence @evidencePathOptions
         if ($evidence.status -eq 'Ready') {
             # Re-evaluate freshness and the drift budget after the Ready write; either can expire during it.
             $finalReadiness = Set-CtsClockReadinessFromFreshness -Evidence $evidence -Targets $context.Targets `
@@ -1624,7 +1878,7 @@ function Test-CtsGuestClock {
             if (-not $finalReadiness.passed -or $evidence.status -ne 'Ready') {
                 $evidence.status = 'Blocked'
                 $evidence.failure = "Final readiness check failed after evidence persistence: $($finalReadiness.reason)"
-                try { Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence } catch {
+                try { Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence @evidencePathOptions } catch {
                     $evidence.failure += " Blocked evidence replacement failed: $($_.Exception.Message)"
                 }
             }
@@ -1633,8 +1887,20 @@ function Test-CtsGuestClock {
     catch {
         $evidence.status = 'Blocked'
         $evidence.failure = $_.Exception.Message
-        try { Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence } catch {
+        try { Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence @evidencePathOptions } catch {
             $evidence.failure += " Blocked evidence replacement failed: $($_.Exception.Message)"
+        }
+    }
+    finally {
+        if ($operationLock) {
+            try { $operationLock.Dispose() } catch {
+                $releaseFailure = "Could not release the lab operation lock: $($_.Exception.Message)"
+                $evidence.failure = if ($evidence.Contains('failure')) { "$($evidence.failure) $releaseFailure" } else { $releaseFailure }
+                $evidence.status = 'Blocked'
+                try { Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence @evidencePathOptions } catch {
+                    $evidence.failure += " Blocked evidence replacement failed: $($_.Exception.Message)"
+                }
+            }
         }
     }
     return $evidence

@@ -86,9 +86,8 @@ Deferred, non-blocking follow-ups from review:
   (`Clock.ps1` tolerance check, about line 594).
 - The short drift-budget test needs the decision in under 1000 ms; watch for
   flakiness on a slow host.
-- Clock sessions open by VM name; open by VM ID and assert the planned ID, as
-  the test-network code does (security review SEC2-F1, Low; guest identity
-  checks already reject a substituted guest).
+- Legacy approved-plan clock sessions still open by VM name. VM-ID binding
+  for that legacy path remains deferred.
 
 ## Recent work (2026-12-06, pushed as e58ae76)
 
@@ -143,16 +142,9 @@ Deferred, non-blocking follow-ups from review:
   Changed commands need fresh approval; earlier approvals are historical.
 - Clock evidence is the guest's own report, not an attestation; accepted for
   operator-controlled lab guests (security review SEC-1, 2026-12-05).
-- Clock tolerance: 100 ms (chosen 2026-12-05; not yet used in the lab).
-- Pre-traffic clock check: 500 ppm drift budget charged against tolerance;
-  guest clock steps between sample and decision are accepted only if the guests
-  use no external time source.
-- Guest time (2026-12-05): keep Hyper-V Time Synchronization enabled; guests use
-  only the Hyper-V time provider (NTP client off), set by provisioning and
-  applied to the existing guests as a separately approved lab step. W32Time is
-  Automatic and Running. The clean checkpoints from 2026-11-25 are replaced
-  after that step, and `clock-plan-20261205.json` is retired. Whether to keep
-  the 100 ms tolerance is decided after the first post-fix measurement.
+- Guest time (2026-12-10): use the [validation-only workflow](deliverables/clock-alignment.md#validation-only-workflow):
+  configure Hyper-V-only time once during provisioning, then do a read-only
+  100 ms sample check before execution. No per-run clock setting.
 - Provisioning reboots each guest once, unconditionally, after the full setup
   phase (covers CrashControl, page file and time settings).
 - Host: the tooling never changes host configuration other than VMs and Hyper-V
@@ -187,9 +179,12 @@ Deferred, non-blocking follow-ups from review:
 
 - Insider build expiry not checked (`insider-expiry`); blocks the first
   unattended multi-day longhaul run.
-- Clock utility unvalidated in the lab (first read-only run unusable, fix
-  reviewed); the 5000 ms decision-age limit is provisional until set from lab
-  measurements.
+- The validation-only clock command is implemented but not validated live.
+  The legacy apply returned `Unknown` after writing both guest clocks. Later
+  plan-only samples fit 100 ms but did not resolve it. Per the [2026-12-10
+  decision](deliverables/clock-alignment.md#validation-only-workflow), leave
+  the claim unchanged for audit: it still blocks legacy operations, but is
+  not a prerequisite for validation-only checks.
 - IPv4/IPv6 isolation cannot reach `Ready` until the L0 no-route capture.
 - G1B scenario validator reports 10 blockers (execution unsupported, five
   calibration thresholds missing, four unresolved requirements).
@@ -220,10 +215,8 @@ Deferred, non-blocking follow-ups from review:
       `NoAutoUpdate=1` and `DODownloadMode=99` policy values.
    4. M3: replace the clean checkpoints. M4: retire
       `clock-plan-20261205.json`.
-   5. R3 (L0b burst benchmark) and R4 (read-only clock plan twice).
-3. Decide the tolerance (C1) from R4, then clock L2 (separate approval): apply
-   clock alignment and the pre-traffic check; set the decision-age limit from
-   the recorded timing.
+3. Validate the read-only clock gate before traffic. Leave the historical
+   claim untouched; do not rerun the legacy clock apply.
 4. IPv4/IPv6 lab operations L1-L6, each approved separately.
 5. Build the general G1B runner, close the scenario contract, then readiness
    plan Phases 6–7 and the second-operator walkthrough.

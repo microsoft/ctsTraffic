@@ -199,6 +199,40 @@ Describe 'Set-CtsGuestClock.ps1' {
         Should -Invoke Set-CtsGuestClock -Times 0
     }
 
+    It 'routes a pre-traffic check without approval inputs to the read-only check' {
+        Mock Set-CtsGuestClock { throw 'must not apply' }
+        Mock Test-CtsGuestClock { [pscustomobject]@{ status = 'Ready'; operation = 'preTrafficCheck' } }
+        $requestedEvidencePath = Join-Path $TestDrive 'clean-clock-evidence.json'
+
+        $out = Invoke-Entry 'Set-CtsGuestClock.ps1' @{
+            PreTrafficCheck = $true; ToleranceMilliseconds = 100; EvidencePath = $requestedEvidencePath
+        }
+
+        $out.status | Should -BeExactly 'Ready'
+        Should -Invoke Test-CtsGuestClock -Times 1 -Exactly -ParameterFilter {
+            $Definition.labId -eq 'ctsrel-v1' -and $ToleranceMilliseconds -eq 100 -and
+            $EvidencePath -eq $requestedEvidencePath -and -not $PlanPath -and -not $ApprovedPlanSha256
+        }
+        Should -Invoke Set-CtsGuestClock -Times 0
+    }
+
+    It 'rejects a lone <Name> before checking the clock' -ForEach @(
+        @{ Name = 'PlanPath'; Value = 'C:\clock-plan.json' }
+        @{ Name = 'ApprovedPlanSha256'; Value = 'a' * 64 }
+    ) {
+        Mock Set-CtsGuestClock { [pscustomobject]@{ status = 'Ready' } }
+        Mock Test-CtsGuestClock { [pscustomobject]@{ status = 'Ready' } }
+        $evidencePath = Join-Path $TestDrive "lone-$Name-evidence.json"
+
+        { Invoke-Entry 'Set-CtsGuestClock.ps1' @{
+                PreTrafficCheck = $true; ToleranceMilliseconds = 100; EvidencePath = $evidencePath; $Name = $Value
+            } } | Should -Throw
+
+        Should -Invoke Test-CtsGuestClock -Times 0
+        Should -Invoke Set-CtsGuestClock -Times 0
+        Test-Path -LiteralPath $evidencePath | Should -BeFalse
+    }
+
     It 'blocks traffic when <Mode> returns <Status>' -ForEach @(
         @{ Mode = 'Apply'; Status = 'Blocked' }
         @{ Mode = 'Apply'; Status = 'Unknown' }

@@ -396,11 +396,10 @@ before any state-changing action:
    system class, target allowlist, and output directory.
 2. **Revalidate the environment:** confirm device identities, VM states,
    topology, addresses, management isolation, verifier state, image/tool
-   versions, clock synchronization, recovery point, free disk/resources, and
+   versions, recovery point, free disk/resources, and
    remoting health. Compare with the referenced snapshot and block on
-   unexplained drift. Record guest-to-host clock offsets before setup; an
-   offset outside tolerance may proceed only to the explicitly planned clock
-   correction, not to the workload.
+   unexplained drift. Configure Hyper-V-only guest time once during
+   provisioning; the runner does not set clocks.
 3. **Show a no-mutation plan:** list target devices, planned configuration
    changes, exact ctsTraffic commands, the approved resource policy, stop
    conditions, artifact paths, and recovery actions. Require explicit operator
@@ -410,7 +409,10 @@ before any state-changing action:
    Phase 3A or verify the retained lab. Record every Phase 5A measurement at
    its capture point. Do not proceed partially if any participant fails its
    setup gate, and do not revert a checkpoint before post-run measurements and
-   evidence collection.
+   evidence collection. After preparation and approvals, use the read-only
+   clock check at the lifecycle's coordinated start barrier, including for
+   characterization and warm-up. Only a current `Ready` permits workload
+   release; if launch is delayed, rerun the check with a new evidence path.
 5. **Closeout:** collect and verify artifacts, write a manifest and summary,
    calculate criteria, classify the result as passed, failed, inconclusive, or
    aborted, and retain deviations/incidents.
@@ -418,9 +420,9 @@ before any state-changing action:
 The first runner must not enable verifiers or inject faults. Those paths need
 separate reviewed scenario definitions and safety gates.
 
-**Clock setup deliverable:** specified in
-[clock alignment](deliverables/clock-alignment.md). Implementation is
-present; lab validation is pending.
+**Clock readiness deliverable:** the standalone [guest clock validation command](deliverables/clock-alignment.md#validation-only-workflow)
+does not require a clock apply or resolution of its historical claim. Live
+validation is pending. This command does not add runner integration.
 
 **Exit gate:** preflight performs no mutation; invalid inputs, wrong targets,
 drift, missing tools, insufficient resources, inaccessible monitoring, or
@@ -448,14 +450,14 @@ and the scenario's desired state.
 
 | Measurement ID | What to verify and record | Source / unit / timing | Setup gate |
 | --- | --- | --- | --- |
-| SET-01 Device identity and OS | Host and guest IDs, VM IDs, OS edition/version/build/architecture, boot/reboot state, and guest-to-host clock offset | Snapshot and live host/guest inventory; UTC times, offsets and measurement uncertainty before and after clock setup and immediately before execution | Every expected participant is present, uniquely identified, healthy, and within the approved clock tolerance. A failed, uncertain, or undone clock correction blocks traffic. |
+| SET-01 Device identity and OS | Host and guest IDs, VM IDs, OS edition/version/build/architecture, boot/reboot state, and guest-to-host clock offset | Snapshot and live host/guest inventory; read-only time-source and offset sample with uncertainty immediately before execution | Every expected participant is present, uniquely identified and healthy; every guest uses Hyper-V time only and has a valid sample within the approved tolerance. |
 | SET-02 VM configuration | VM state, generation/config version, vCPU count, static/dynamic memory settings, firmware/Secure Boot, integration services, attached disks and recovery point | Hyper-V host configuration query/export compared with approved desired VM configuration | Every owned lab VM matches the approved scenario; missing or unexplained lab resources block execution. Inventory unrelated VMs for capacity but do not modify them. |
 | SET-03 vSwitch and port configuration | Switch ID/name/type, isolation mode, physical-adapter binding, management-OS sharing, extensions, switch ports, VLAN/QoS settings, and attached vNICs | Hyper-V switch/port configuration query/export; record each switch and attachment | Each test link maps to the planned isolated switch and expected endpoints. No test mutation can reach the management path. No unexpected attachment or setting is allowed on owned test switches; unrelated switches are not modified. |
 | SET-04 Guest vNIC, IP, and firewall configuration | vNIC ID/name/MAC, connected switch, link state, VLAN/QoS, guest interface index, address/prefix, routes, neighbors, DNS, gateways, network profile per adapter, firewall profile settings, and the effective `ctsTraffic Reliability` rules | Hyper-V vNIC inventory plus guest network and firewall configuration; values/counts and before/after comparison; ICMP and short ctsTraffic reachability check per test link | Every endpoint has the exact planned test configuration, no duplicate address or unintended route exists, firewall rules match the scenario's ports and local/remote IP addresses without application, service, or interface filters, every test link is reachable, and the separate management connection is reachable. |
 | SET-05 Capacity and recovery readiness | Assigned and available CPU/RAM/storage, recovery-point identity, free artifact space, and declared resource envelope | Host/guest inventory and live capacity counters; counts, bytes, percentages | Available capacity meets the calibrated minimum and remains within the approved envelope; recovery path and artifact space are available. |
 | SET-06 Tools, remote operations, verifier state | Declared control channel and session result, ctsTraffic/support-tool versions and hashes, debugger package cache check and installed version with `cdb.exe`/`ntsd.exe`/`appverif.exe` file versions, driver versions, verifier configuration, monitor/counter availability | Remote command result, version/hash records, cache metadata and MSI install log, verifier-state capture; status and exact identifiers | Every device is controllable and has the approved tool/configuration, including the same debugger package version on all guests of an architecture; both verifiers are disabled for G1B; all required monitors can collect data. |
 | SET-07 Baseline evidence readiness | Noise-floor snapshots, event-log position, network state, counter sample timestamps, and process-sampler readiness | Counter/snapshot outputs; bytes/counts and capture timestamps | The persistent servers are running, the noise-floor snapshots defined in [leak detection](leak-detection.md) exist for every applicable device with valid timestamps/units, and sampling begins before the warm-up iteration. |
-| SET-08 Setup mutation audit | Actual changes made by setup versus the approved plan, including guest clock corrections, VM, vSwitch, vNIC, IP, route, firewall rule, WinRM/host trust, debugger package install/upgrade, host package cache refresh, and verifier changes | Before/after configuration diff and setup operation log | Every change is declared and applied successfully; no unapproved change or unexplained drift remains. |
+| SET-08 Setup mutation audit | Actual changes made by setup versus the approved plan, including VM, vSwitch, vNIC, IP, route, firewall rule, WinRM/host trust, debugger package install/upgrade, host package cache refresh, and verifier changes | Before/after configuration diff and setup operation log | Every change is declared and applied successfully; no unapproved change or unexplained drift remains. |
 | SET-09 Crash and hang capture readiness | Complete-dump configuration, dump path and free space, injected-NMI dump setting, WER local-dump settings, heartbeat/probe availability, and KDNET connection if the campaign opted in | Guest configuration query, free-space check, host heartbeat and PowerShell Direct probe | Every guest can write a complete dump and be probed for hangs; an opted-in debugger is connected. Otherwise setup fails. |
 
 #### Execution phase

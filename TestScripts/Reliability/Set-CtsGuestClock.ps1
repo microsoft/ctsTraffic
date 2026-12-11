@@ -1,12 +1,15 @@
 <#
 .SYNOPSIS
-Plans UTC alignment for all declared lab guests, or applies/rechecks an approved plan.
+Checks UTC alignment for all declared lab guests, or plans/applies a legacy correction.
 
 .DESCRIPTION
 The default operation is read-only and creates a hashed identity-and-tolerance plan.
 Clock changes require -Apply, that plan, its SHA-256, an identical explicit tolerance,
-and an evidence path. -PreTrafficCheck is read-only and must be run immediately before
-traffic. An interrupted apply is unknown and the plan's durable claim prevents retry.
+and an evidence path. For normal use, run -PreTrafficCheck with an explicit tolerance
+and a fresh evidence path immediately before traffic; no plan or apply is required.
+Supplying both plan and approval hash selects the legacy check, which requires a
+matching Ready apply claim and blocks on unresolved claims. The normal check
+does not consult apply claims. Both checks use the shared lab operation lock.
 #>
 [CmdletBinding()]
 param(
@@ -27,20 +30,29 @@ if (-not (Get-Module -Name CtsReliability | Where-Object { $_.Path -eq $modulePa
     Import-Module $modulePath -Force
 }
 if ($Apply -and $PreTrafficCheck) { throw 'Choose either -Apply or -PreTrafficCheck, not both.' }
+if ($PreTrafficCheck) {
+    if (-not $EvidencePath) { throw '-PreTrafficCheck requires -EvidencePath.' }
+    if ($PSBoundParameters.ContainsKey('PlanPath') -or $PSBoundParameters.ContainsKey('ApprovedPlanSha256')) {
+        if (-not $PlanPath -or -not $ApprovedPlanSha256) {
+            throw 'Legacy -PreTrafficCheck requires both -PlanPath and -ApprovedPlanSha256; omit both for validation only.'
+        }
+    }
+}
 
 $definition = if ($LabDefinitionPath) { Get-CtsLabDefinition -Path $LabDefinitionPath } else { Get-CtsLabDefinition }
 if ($Apply -or $PreTrafficCheck) {
-    if (-not $PlanPath -or -not $ApprovedPlanSha256 -or -not $EvidencePath) {
-        throw '-Apply and -PreTrafficCheck require -PlanPath, -ApprovedPlanSha256, and -EvidencePath.'
-    }
     if ($Apply) {
+        if (-not $PlanPath -or -not $ApprovedPlanSha256 -or -not $EvidencePath) {
+            throw '-Apply and -PreTrafficCheck require -PlanPath, -ApprovedPlanSha256, and -EvidencePath.'
+        }
         $result = Set-CtsGuestClock -Definition $definition -PlanPath $PlanPath `
             -ApprovedPlanSha256 $ApprovedPlanSha256 -ToleranceMilliseconds $ToleranceMilliseconds `
             -EvidencePath $EvidencePath -TimeoutSeconds $TimeoutSeconds `
             -StabilityDelaySeconds $StabilityDelaySeconds -Apply
     } else {
-        $result = Test-CtsGuestClock -Definition $definition -PlanPath $PlanPath `
-            -ApprovedPlanSha256 $ApprovedPlanSha256 -ToleranceMilliseconds $ToleranceMilliseconds `
+        $approval = @{}
+        if ($PlanPath) { $approval = @{ PlanPath = $PlanPath; ApprovedPlanSha256 = $ApprovedPlanSha256 } }
+        $result = Test-CtsGuestClock @approval -Definition $definition -ToleranceMilliseconds $ToleranceMilliseconds `
             -EvidencePath $EvidencePath -TimeoutSeconds $TimeoutSeconds
     }
     $result

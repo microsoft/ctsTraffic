@@ -1,10 +1,43 @@
 # Guest Clock Alignment
 
-Status: **Implementation present; lab validation pending**. Requirements
-for `TestScripts\Reliability\Set-CtsGuestClock.ps1`, moved from Phase 5 of
-the [end-to-end readiness plan](../end-to-end-readiness-plan.md).
+Status: Validation-only command implemented for Phase 5 of the
+[end-to-end readiness plan](../end-to-end-readiness-plan.md); live validation
+is pending.
 
-## Requirements and design
+## Validation-only workflow
+
+Configure Hyper-V-only guest time once during provisioning. Keep Hyper-V
+Time Synchronization enabled and W32Time running, with the NTP client off.
+After setup and approvals, perform one read-only sample check for every
+declared guest at the coordinated start barrier, immediately before releasing
+the workload (including characterization or warm-up). Verify the time source
+and record the offset and uncertainty. A valid sample must satisfy `abs(offset) + uncertainty <=
+approved tolerance` (100 ms for the current lab). Missing, invalid, or
+out-of-tolerance evidence blocks launch; the workflow never calls `Set-Date`.
+
+Run `Set-CtsGuestClock.ps1 -PreTrafficCheck -ToleranceMilliseconds <ms>
+-EvidencePath <new-json>`, omitting both `-PlanPath` and `-ApprovedPlanSha256`.
+The check verifies the entire declared topology against the existing
+provisioning ownership journal before authenticating to any guest, then opens
+PowerShell Direct sessions by the verified VM IDs. It captures live host and
+guest identities as baselines for this invocation. It does not create an
+apply claim or require a prior apply. Use a new evidence file on a local
+drive, outside the lab's `clock-alignment` and `lab` state directories (even
+if those directories do not exist yet), with no reparse points along the path.
+A relative path is resolved from the PowerShell location. Validation requires
+FullLanguage mode and blocks if Windows cannot establish the filesystem
+identity. This assumes a trusted local filesystem; it does not protect
+against concurrent adversarial path changes. Release
+the workload only on the command's current `Ready`. If launch is delayed,
+repeat the check with a new evidence path; a prior `Ready` or evidence on
+disk is not a launch signal. The operator's 2026-12-10
+decision is to retain the legacy `Unknown` claim unchanged for audit and not
+consult it during validation-only checks. This is not a finding that the
+legacy apply succeeded. The existing per-lab operation lock excludes active
+local clock operations that hold it; it cannot establish whether a guest
+command outlived a terminated or timed-out operation.
+
+## Existing implementation (legacy workflow)
 
 `TestScripts\Reliability\Set-CtsGuestClock.ps1` plans by default. Planning
 enumerates every VM in the lab definition and pins the local Hyper-V host name
@@ -75,8 +108,8 @@ guest clock was changed but not verified), which leaves an unresolved claim, and
 leaves later guests unchanged. The later stability check still blocks if
 Windows Time or Hyper-V synchronization has reverted a correction.
 
-`-PreTrafficCheck` is a separate read-only all-guest check and must be run
-immediately before traffic. It runs in four stages:
+Both forms of `-PreTrafficCheck` use the same read-only all-guest check.
+Run it immediately before traffic. It runs in four stages:
 
 1. **Setup:** open and identity-check a PowerShell Direct session to every
    guest. The Hyper-V VM ID and Time Synchronization setting are checked here.
@@ -89,8 +122,10 @@ immediately before traffic. It runs in four stages:
    than 510 ms. The result is recorded as `measurementFreshness`.
 3. **Host recheck:** recheck host identity and host time source; a change
    blocks.
-4. **Decision:** after evidence persistence and session/lock cleanup, then
-   again after the final evidence write. Each guest must satisfy the drift
+4. **Decision:** after evidence persistence and session cleanup, then
+   again after the final evidence write. Validation-only holds the lab lock
+   through these checks; the legacy mode releases it during session cleanup.
+   Each guest must satisfy the drift
    budget `|offset| + uncertainty + 500 ppm x decision age <= tolerance`. This
    is the safety bound between sample and decision; its terms are recorded per
    guest as `driftBudget`. A failure after the Ready write replaces the saved
@@ -120,8 +155,10 @@ An apply claim is created before the first correction and is unique to the
 approved plan hash. Apply and pre-traffic checks hold an exclusive per-lab
 operation lock. A timeout, interrupted command, incomplete result, or
 process interruption is unknown; an unresolved claim blocks subsequent applies
-and pre-traffic checks, including under a different plan. A successful
-stability-checked claim for the approved plan is required for pre-traffic.
+and the legacy pre-traffic check, including under a different plan.
+The legacy check (with a plan and approval hash) requires a successful
+stability-checked claim for the approved plan. Validation-only shares the lock
+but does not read or change the claim.
 Claim updates use atomic file replacement and retain `.writing` markers on
 failure. Any orphan `.writing` claim replacement is treated as unresolved, even
 if the prior JSON claim is absent or appears complete. Cleanup or evidence-write
@@ -130,24 +167,9 @@ The lock and claim protection is local to the configured lab root; operators
 must not use a different lab root to bypass an unresolved claim.
 Do not blindly retry or make a new plan after an unknown result: independently
 inspect state and obtain fresh operator approval first. Session establishment
-itself is not hard-time-bounded. Local focused tests use mocked guests. The
-operator chose a 100 ms tolerance on 2026-12-05; it has not yet been used
-against the VMs. No guest correction,
-live identity query, or lab validation has been performed. The exact action
-sequence for independent review is: plan-only identity/policy/time-health
-capture for both named guests, which must also confirm each guest's Windows
-Time source and Hyper-V Time Synchronization setting; review the resulting
-host/VM/guest pins and tolerance; only then align `ctsRel-A` followed by
-`ctsRel-B`; wait 30 seconds
-for the stability check; then run the all-guest read-only pre-traffic check
-immediately before a separately approved workload, and set the 5000 ms
-decision-age limit from its recorded burst span, sample age and decision age.
-No host clock/configuration
-change, guest reboot, or traffic launch is part of clock alignment. Before
-integration into setup, validate plan-only operation,
-all-target selection, successful correction, latency/offset uncertainty,
-policy preservation, later/pre-traffic checks, and failed/uncertain outcomes
-in the dedicated lab under separate authorization.
+itself is not hard-time-bounded. Local focused tests use mocked guests. See
+[current status](../STATUS.md#open-blockers) for the outcome of the legacy
+lab apply.
 
 ### Trust assumption
 
@@ -208,7 +230,7 @@ source, such as a domain or NTP source. Accepted by the operator (Keith Horton,
   checkpoint taken before the change, is blocked until it is rebooted,
   verified and its marker cleared.
 
-## Operator procedure
+## Legacy operator procedure (not part of the planned workflow)
 
 Run clock alignment as a separate, operator-approved step after guest setup
 and reboots. Choose an evidence directory and a tolerance appropriate to the

@@ -1560,6 +1560,9 @@ Describe 'Pre-traffic readiness over a sample burst' {
                     [Parameter(Mandatory)]$Definition,
                     [Parameter(Mandatory)][string]$Root,
                     [Parameter(Mandatory)][string]$Name,
+                    [ValidateSet('Ready', 'None', 'Unknown')][string]$LegacyClaim = 'Ready',
+                    [ValidateSet('Valid', 'Missing', 'Malformed', 'Mismatch')][string]$Ownership = 'Valid',
+                    [int]$ToleranceMilliseconds = 250,
                     [hashtable]$SessionDelay = @{},
                     # VM name -> per-candidate send-leg delays (ms), slept before the guest edges, so they
                     # raise that candidate's uncertainty. Setup is calls 1..N, the burst is calls N+1..2N.
@@ -1593,17 +1596,43 @@ Describe 'Pre-traffic readiness over a sample burst' {
                         hyperVTimeSyncEnabled = $true
                     }
                 })
-                $plan = [ordered]@{
-                    schema = 'ctsReliability.clockAlignmentPlan/1'; labId = $fixtureDefinition.labId
-                    toleranceMilliseconds = 250; host = $hostIdentity
-                    hostTimeHealth = [ordered]@{ source = 'time.example' }; targets = $planTargets
-                }
-                $planPath = Join-Path $Root "burst-$Name-plan.json"
-                $saved = Save-CtsGuestClockPlan -Plan $plan -Path $planPath
-                $claim = New-CtsClockApplyClaim -LabRoot $fixtureDefinition.labRoot -PlanHash $saved.ApprovalSha256
-                Update-CtsClockApplyClaim -Claim $claim -Status 'Ready'
                 $approvedByVm = @{}
                 foreach ($target in $planTargets) { $approvedByVm[$target.vmName] = $target }
+
+                $evidencePath = Join-Path $Root "burst-$Name-evidence.json"
+                $invoke = @{
+                    Definition = $fixtureDefinition; ToleranceMilliseconds = $ToleranceMilliseconds
+                    EvidencePath = $evidencePath; TimeoutSeconds = 5
+                }
+                if ($LegacyClaim -ne 'Ready' -and $Ownership -ne 'Missing') {
+                    foreach ($target in $planTargets) {
+                        $id = $target.vmId
+                        if ($target.vmName -ceq $planTargets[1].vmName) {
+                            if ($Ownership -eq 'Malformed') { $id = 'not-a-guid' }
+                            if ($Ownership -eq 'Mismatch') { $id = [guid]::NewGuid().ToString() }
+                        }
+                        Add-CtsOwnershipRecord -Definition $fixtureDefinition -Kind VM -Name $target.vmName -Id $id
+                    }
+                }
+                if ($LegacyClaim -eq 'Ready') {
+                    $plan = [ordered]@{
+                        schema = 'ctsReliability.clockAlignmentPlan/1'; labId = $fixtureDefinition.labId
+                        toleranceMilliseconds = $ToleranceMilliseconds; host = $hostIdentity
+                        hostTimeHealth = [ordered]@{ source = 'time.example' }; targets = $planTargets
+                    }
+                    $invoke.PlanPath = Join-Path $Root "burst-$Name-plan.json"
+                    $saved = Save-CtsGuestClockPlan -Plan $plan -Path $invoke.PlanPath
+                    $invoke.ApprovedPlanSha256 = $saved.ApprovalSha256
+                    $claim = New-CtsClockApplyClaim -LabRoot $fixtureDefinition.labRoot -PlanHash $saved.ApprovalSha256
+                    Update-CtsClockApplyClaim -Claim $claim -Status 'Ready'
+                } elseif ($LegacyClaim -eq 'Unknown') {
+                    $claim = New-CtsClockApplyClaim -LabRoot $fixtureDefinition.labRoot -PlanHash ('a' * 64)
+                    # Seed the completed historical record without a long atomic-replacement scratch path.
+                    $claim.State.status = 'Unknown'
+                    $claim.State.updatedUtc = [DateTimeOffset]::UtcNow.ToString('o')
+                    $claim.State.reason = 'historical apply outcome'
+                    $claim.State | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $claim.Path -Encoding UTF8
+                }
 
                 $script:ClockBurst = @{
                     Approved = $approvedByVm; HostIdentity = $hostIdentity
@@ -1613,15 +1642,11 @@ Describe 'Pre-traffic readiness over a sample burst' {
                     WriteDelay = $WriteDelay; WriteDelayOn = $WriteDelayOn
                     GuestCalls = @{}; CallLog = [System.Collections.Generic.List[string]]::new()
                     OpenedSessions = [System.Collections.Generic.List[string]]::new()
+                    SessionVmIds = [System.Collections.Generic.List[string]]::new()
                     RemovedSessions = [System.Collections.Generic.List[string]]::new()
                     Writes = [System.Collections.Generic.List[object]]::new()
                     HostIdentityCalls = 0; HostHealthCalls = 0; WriteDelays = 0
-                    EvidencePath = Join-Path $Root "burst-$Name-evidence.json"
-                    Invoke = @{
-                        Definition = $fixtureDefinition; PlanPath = $planPath
-                        ApprovedPlanSha256 = $saved.ApprovalSha256; ToleranceMilliseconds = 250
-                        EvidencePath = Join-Path $Root "burst-$Name-evidence.json"; TimeoutSeconds = 5
-                    }
+                    EvidencePath = $evidencePath; Invoke = $invoke
                 }
 
                 Mock Get-CtsClockHostIdentity {
@@ -1643,17 +1668,36 @@ Describe 'Pre-traffic readiness over a sample burst' {
                 }
                 Mock Get-CtsClockHyperVTarget {
                     param($Vm, $ExpectedVmName)
+                    $id = $script:ClockBurst.Approved[$ExpectedVmName].vmId
                     [pscustomobject]@{
-                        name = $ExpectedVmName; id = $script:ClockBurst.Approved[$ExpectedVmName].vmId; state = 'Running'
-                        timeSyncEnabled = $true; timeSyncStatus = 'OK'; vm = $null
+                        name = $ExpectedVmName; id = $id; state = 'Running'
+                        timeSyncEnabled = $true; timeSyncStatus = 'OK'
+                        vm = [pscustomobject]@{ Name = $ExpectedVmName; Id = [guid]$id; State = 'Running' }
                     }
                 }
-                Mock New-CtsGuestSession {
-                    param($VMName, $Channel, $Credential, $ComputerName, $LogPath)
+                Mock New-PSSession {
+                    param($VMName, $VMId)
                     $f = $script:ClockBurst
-                    if ($f.SessionDelay[$VMName]) { Start-Sleep -Milliseconds $f.SessionDelay[$VMName] }
-                    $f.OpenedSessions.Add($VMName)
-                    [pscustomobject]@{ VmName = $VMName; Session = [pscustomobject]@{ VmName = $VMName } }
+                    $name = $VMName
+                    if ($VMId) {
+                        $ids = @($VMId)
+                        if ($ids.Count -ne 1 -or $ids[0] -eq [guid]::Empty) { throw 'Mock expected one nonempty VM ID.' }
+                        $id = [guid]$ids[0]
+                        $f.SessionVmIds.Add($id.ToString())
+                        $name = @($f.Approved.Keys | Where-Object { [guid]$f.Approved[$_].vmId -eq $id })[0]
+                    }
+                    if (-not $name) { throw 'Mock received an invalid session target.' }
+                    $f.OpenedSessions.Add($name)
+                    [pscustomobject]@{ VmName = $name }
+                }
+                if ($LegacyClaim -eq 'Ready') {
+                    Mock New-CtsGuestSession {
+                        param($VMName, $Channel, $Credential, $ComputerName, $LogPath)
+                        $f = $script:ClockBurst
+                        if ($f.SessionDelay[$VMName]) { Start-Sleep -Milliseconds $f.SessionDelay[$VMName] }
+                        $f.OpenedSessions.Add($VMName)
+                        [pscustomobject]@{ VmName = $VMName; Session = [pscustomobject]@{ VmName = $VMName } }
+                    }
                 }
                 Mock Remove-PSSession {
                     param($Session)
@@ -1791,6 +1835,163 @@ Describe 'Pre-traffic readiness over a sample burst' {
             (Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json).status | Should -Be 'Ready'
             @($script:ClockBurst.CallLog) | Should -Be (& $script:ClockBurstExpectedLog)
             @($script:ClockBurst.RemovedSessions) | Should -Be @('ctsRel-A', 'ctsRel-B')
+        }
+    }
+
+    It 'persists fresh Ready evidence without approval with <Case> and does not write clocks or claims' -ForEach @(
+        @{ Case = 'no prior claim'; LegacyClaim = 'None' }
+        @{ Case = 'a historical Unknown claim'; LegacyClaim = 'Unknown' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive; LegacyClaim = $LegacyClaim } {
+            param($D, $Root, $LegacyClaim)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name $LegacyClaim `
+                -LegacyClaim $LegacyClaim -ToleranceMilliseconds 100
+            $invoke = $script:ClockBurst.Invoke
+            $claimDirectory = Join-Path $invoke.Definition.labRoot 'clock-alignment\claims'
+            if ($LegacyClaim -eq 'Unknown') {
+                $claimFiles = @(Get-ChildItem -LiteralPath $claimDirectory -File)
+                $claimFiles.Count | Should -Be 1
+                $claimPath = $claimFiles[0].FullName
+                (Get-Content -LiteralPath $claimPath -Raw | ConvertFrom-Json).status | Should -BeExactly 'Unknown'
+                $originalBytes = [IO.File]::ReadAllBytes($claimPath)
+            } else {
+                Test-Path -LiteralPath $claimDirectory | Should -BeFalse
+            }
+
+            Push-Location -LiteralPath $Root
+            try {
+                if ($LegacyClaim -eq 'None') { $invoke.EvidencePath = Split-Path -Leaf $invoke.EvidencePath }
+                $result = Test-CtsGuestClock @invoke
+            } finally { Pop-Location }
+
+            $result.status | Should -Be 'Ready' -Because "failure: $($result['failure'])"
+            $persisted = Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json
+            $persisted.status | Should -BeExactly 'Ready'
+            $persisted.freshness.passed | Should -BeTrue
+            @($persisted.targets | ForEach-Object vmName | Sort-Object) | Should -Be @('ctsRel-A', 'ctsRel-B')
+            $expectedIds = @($script:ClockBurst.Approved.Values | ForEach-Object vmId | Sort-Object)
+            @($script:ClockBurst.SessionVmIds | Sort-Object) | Should -Be $expectedIds
+            Should -Invoke New-PSSession -Times 2 -Exactly
+            Should -Invoke New-PSSession -Times 0 -Exactly -ParameterFilter { $VMName }
+            Should -Invoke Invoke-CtsClockGuestOperation -Times 0 -Exactly -ParameterFilter { $SetClock }
+            if ($LegacyClaim -eq 'Unknown') {
+                @(Get-ChildItem -LiteralPath $claimDirectory -File).Count | Should -Be 1
+                [Collections.StructuralComparisons]::StructuralEqualityComparer.Equals(
+                    $originalBytes, [IO.File]::ReadAllBytes($claimPath)) | Should -BeTrue
+            } else {
+                Test-Path -LiteralPath $claimDirectory | Should -BeFalse
+            }
+        }
+    }
+
+    It 'blocks planless readiness before authenticating to either guest with <Case> ownership' -ForEach @(
+        @{ Case = 'missing journal'; Ownership = 'Missing' }
+        @{ Case = 'malformed second VM ID'; Ownership = 'Malformed' }
+        @{ Case = 'mismatched second VM ID'; Ownership = 'Mismatch' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive; Ownership = $Ownership } {
+            param($D, $Root, $Ownership)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name "owner-$Ownership" `
+                -LegacyClaim None -Ownership $Ownership
+            $invoke = $script:ClockBurst.Invoke
+
+            $result = Test-CtsGuestClock @invoke
+
+            Should -Invoke New-PSSession -Times 0 -Exactly
+            $result.status | Should -BeExactly 'Blocked'
+        }
+    }
+
+    It 'rejects planless evidence before writing when its parent is <Case>' -ForEach @(
+        @{ Case = 'reported redirected'; InspectionFails = $false }
+        @{ Case = 'not inspectable'; InspectionFails = $true }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive; InspectionFails = $InspectionFails } {
+            param($D, $Root, $InspectionFails)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name "evidence-$InspectionFails" `
+                -LegacyClaim None -CaptureWrites
+            $invoke = $script:ClockBurst.Invoke
+            $script:ClockBurst.EvidenceParent = Join-Path $Root "parent-$InspectionFails"
+            $script:ClockBurst.InspectionFails = $InspectionFails
+            $null = New-Item -ItemType Directory -Path $script:ClockBurst.EvidenceParent
+            $invoke.EvidencePath = Join-Path $script:ClockBurst.EvidenceParent 'evidence.json'
+            Mock Get-Item {
+                if ($script:ClockBurst.InspectionFails) { throw [UnauthorizedAccessException]::new('Mocked inspection failure.') }
+                [pscustomobject]@{ PSIsContainer = $true; FullName = $script:ClockBurst.EvidenceParent
+                    Attributes = [IO.FileAttributes]'Directory, ReparsePoint' }
+            } -ParameterFilter { $LiteralPath -eq $script:ClockBurst.EvidenceParent -or $Path -eq $script:ClockBurst.EvidenceParent }
+
+            { Test-CtsGuestClock @invoke } | Should -Throw
+
+            Should -Invoke Write-CtsClockEvidence -Times 0 -Exactly
+            Should -Invoke New-PSSession -Times 0 -Exactly
+        }
+    }
+
+    It 'reserves the provisioning journal destination before it exists' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name 'journal-destination' `
+                -LegacyClaim None -Ownership Missing -CaptureWrites
+            $invoke = $script:ClockBurst.Invoke
+            $invoke.EvidencePath = (Get-CtsLabPaths -Definition $invoke.Definition).Journal
+            Test-Path -LiteralPath $invoke.EvidencePath | Should -BeFalse
+            Mock Enter-CtsClockOperation { throw 'Stopped before opening a lab operation lock.' }
+
+            $rejection = $null
+            try { Test-CtsGuestClock @invoke | Out-Null }
+            catch { $rejection = $_ }
+
+            Should -Invoke Write-CtsClockEvidence -Times 0 -Exactly
+            Should -Invoke Enter-CtsClockOperation -Times 0 -Exactly
+            $rejection | Should -Not -BeNullOrEmpty
+            Test-Path -LiteralPath $invoke.EvidencePath | Should -BeFalse
+        }
+    }
+
+    It 'rejects a logically separate evidence path whose resolved identity is in provisioning state' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name 'identity-reservation' `
+                -LegacyClaim None -Ownership Missing -CaptureWrites
+            $invoke = $script:ClockBurst.Invoke
+            $script:ClockBurst.ProvisioningDirectory = (Get-CtsLabPaths -Definition $invoke.Definition).LabDir
+            $script:ClockBurst.ClockDirectory = Join-Path $invoke.Definition.labRoot 'clock-alignment'
+            Mock Get-CtsClockValidationPathIdentity {
+                $rootIdentity = '\\?\Volume{11111111-1111-1111-1111-111111111111}\fixture'
+                if (-not $Directory -and $Path -eq $script:ClockBurst.EvidencePath) {
+                    return "$rootIdentity\provisioning-state\evidence.json"
+                }
+                if ($Directory -and $Path -eq $script:ClockBurst.ProvisioningDirectory) {
+                    return "$rootIdentity\provisioning-state"
+                }
+                if ($Directory -and $Path -eq $script:ClockBurst.ClockDirectory) {
+                    return "$rootIdentity\clock-state"
+                }
+                throw 'Unexpected mocked identity lookup.'
+            }
+            Mock Enter-CtsClockOperation { throw 'Stopped before opening a lab operation lock.' }
+
+            { Test-CtsGuestClock @invoke } | Should -Throw '*outside reserved clock and provisioning state*'
+
+            Should -Invoke Write-CtsClockEvidence -Times 0 -Exactly
+            Should -Invoke Enter-CtsClockOperation -Times 0 -Exactly
+        }
+    }
+
+    It 'blocks planless pre-traffic readiness while another clock operation holds the lab lock' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name 'lock' `
+                -LegacyClaim None -ToleranceMilliseconds 100
+            $invoke = $script:ClockBurst.Invoke
+            $lock = Enter-CtsClockOperation -LabRoot $invoke.Definition.labRoot
+            try { $result = Test-CtsGuestClock @invoke }
+            finally { $lock.Dispose() }
+
+            $result.status | Should -BeExactly 'Blocked'
+            $result.failure | Should -Match 'operation lock'
+            Should -Invoke New-PSSession -Times 0 -Exactly
         }
     }
 
