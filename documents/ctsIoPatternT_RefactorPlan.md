@@ -105,7 +105,8 @@ repairs Q4a/Q4b, ReadWrite/RIO pacing Q2, and D1 (no further Send while a
 delayed Send is outstanding, in both IO patterns), with `ctsSocket` holding one
 pending timer task. New project `ctsIoExecutorUnitTest` and script
 `TestScripts\ctsTraffic_PacingRuntimeTest.ps1`; all 20 test DLLs pass in Debug
-and Release x64 and the pacing script passes 12/12 in each. Next: batch 5+6. The other open questions are decided before the batches that
+and Release x64 and the pacing script passes 12/12 in each. Next: batch 5+6,
+then the teardown stress stage T last. The other open questions are decided before the batches that
 depend on them (contract §14). The contract owns recovered legacy behavior and policy
 contracts; this document owns the proposed design,
 implementation sequence, coverage requirements, and future product work.
@@ -414,8 +415,10 @@ authors; each batch receives one independent plan review and one code review
 before delivery, not one per slice (decided 2026-12-10). Do not use this planning document as authorization to run builds,
 traffic, or mutate shared machines.
 
-Order (consolidated 2026-12-10): 3+4, then E, then 5+6. Row S has no
-dependencies and may run in parallel with 3+4 or E, but lands before 5+6.
+Order (consolidated 2026-12-10): 3+4, then E, then 5+6, then T last. Row S
+has no dependencies and may run in parallel with 3+4 or E, but lands before
+5+6. The refactor is not done until row T passes; earlier batches are not held
+for it (decided 2026-12-10).
 
 | Order | Change and primary files | Exit condition |
 | --- | --- | --- |
@@ -425,6 +428,7 @@ dependencies and may run in parallel with 3+4 or E, but lands before 5+6.
 | S | **Done 2026-12-10 in batch 3+4.** `ctsIoPatternAccessSharedBuffers()`, `ctsIoPatternSharedBufferSize`, `ctsIoPatternRioSendIdCount`. Extract the INIT_ONCE shared-buffer accessor that legacy and the engine both use, with the shared-size and RIO send-pool formulas and their unit tests; legacy behavior unchanged (deferred from batch 1). The batch 4 engine uses the accessor once it lands. | Unit tests cover the formulas and single initialization; all existing suites pass unchanged. |
 | E | **Done 2026-12-10 (deferred items are listed below this table).** **Executor stage (decided 2026-12-10; before batch 5; changes legacy too).** In the shared executors: repair the SendRecv single timer slot (P1, Q4a) and return the task through `CompleteIo` when `SetTimer` throws (P1b, Q4b); implement `m_timeOffsetMilliseconds` pacing in the ReadWrite and RIO executors (P2, Q2). Separate, tested commits. Added 2026-12-10 by the user: D1 (in both IO patterns, not the executors): no further Send is returned while a delayed Send is outstanding, which keeps byte-stream order for data verification and changes legacy (contract §14). D1 bounds the timer depth at one, so `ctsSocket` keeps one pending task and a second `SetTimer` throws (decided 2026-12-10, replacing a due-time ordered queue). | Tests show each delayed send completes exactly once (a second `SetTimer` while one is pending is rejected and the pending task still runs once), a `SetTimer` failure returns the task, and ReadWrite/RIO honor send delays; all existing suites pass (24 existing tests were updated to the D1 rule). Rate/burst parity is then defined for all three TCP IO models. |
 | 5+6 | **One pass (consolidated 2026-12-10).** (5) Stitch into the product: extract the common interface and one shared `ctsIoStatus`, make legacy `ctsIoPattern` and `ctsIoPatternTcp` implement it (including `PrintTcpInfo`, `SetParent`, `SetIdealSendBacklog`, `GetRioBufferIdCount`, `IsProtocolError`), give `ctsTask` typed buffer accessors (`const char* SendBuffer() const` and `char* RecvBuffer()`, each failing fast on a mismatched `m_ioAction`, over the single existing buffer pointer, so the one const cast lives in `ctsTask` and new code sees const send buffers; executors still pass a non-const `WSABUF.buf` to Winsock), hold it in `ctsSocket`, and add `-PatternEngine` parsing, validation, help/settings and factory dispatch in `ctsConfig.{h,cpp}` and the factory. (6) Grow the bounded mixed-engine smoke test into the automated comparison matrix, run authorized correctness/performance validation, and update architecture/code-flow/usage documentation. | Both header families coexist in one translation unit; all existing suites pass with legacy as default; a complete template TCP connection works through the production interface; unsupported combinations reject; the acceptance criteria below are demonstrated with identified binaries, configurations, commands, results, and remaining limitations. |
+| T | **Teardown stress (added 2026-12-10; last stage).** Stress the cancellation and destruction of `ctsSocket` objects and everything behind them (`ctsSocketState`, the broker, the IO executors, the timer slot, and both pattern engines with their policies), which historically has been the hardest path to get right. Destruction can begin with IO pended, with a delayed send waiting on its timer, after one socket call fails while others are pended, or at a random moment when the broker shuts down. Two parts: (1) a process-level stress script under `TestScripts\` that runs many connections (hundreds) across SendRecv IOCP, ReadWrite IOCP and RIO; Push, Pull and Duplex; legacy and template engines; and paced (`-RateLimit`, `-BurstDelay`, so timers are pending) and unpaced runs, with data verification, and ends each run through the controlled shutdown at a seeded random time (`-TimeLimit`, Ctrl-C/Ctrl-Break to the client in its own process group) or by killing or time-limiting the peer mid-transfer; (2) a unit-level race test in `ctsSocketUnitTest` that drives `SetTimer`, timer callbacks, `Shutdown` and destruction concurrently across many sockets with seeded random timing. Optionally run part 1 under Application Verifier (Heaps, Handles, Locks, Threadpool), which needs elevation. | Every run exits within a watchdog timeout (no hang) with no crash, fail-fast, Debug assert or Windows Error Reporting dump; aborted connections report an expected error; each pending timer task and every pended IO completes exactly once; seeds and commands are logged so any failure can be replayed; Debug and Release, for a time budget agreed before the run. |
 
 Deferred from stage E (recorded when row E closed, 2026-12-10):
 
@@ -518,6 +522,7 @@ is not complete until its tests build in the solution and run.
 | Pattern | Push/Pull role reversal; PushPull segment boundaries and partial segments; Duplex independent directional budgets and odd-total rounding; fixed preposts and ISB changes; legal pipelining/completion orders; no-task periods and resumption. Do not assume verified receive completions may be reordered without checking the existing contract. |
 | Pacing | Existing fake QPC clock; no-op mode; before/at/after quantum boundaries; buffers larger than a quantum; long idle gaps; low rates and numeric bounds; burst count/delay; no pacing of receives or control tasks. Configuration tests verify rate/burst mutual exclusion. |
 | Whole engine | Repeated initiate/complete scripts; success, transport failure, corruption, partial completion, teardown with work pending; statistics/error results; bounded constructor/allocation failure injection using existing APIs/fakes. Exercise callback reentry and ISB/completion overlap through existing socket APIs in a bounded integration fixture, with an external timeout to detect hangs; source-check that the template uses only the socket lock. A passing stress run is not proof of deadlock freedom, and no new lock-inspection seam is required. |
+| Teardown stress | Row T: many concurrent connections ended by controlled shutdown (`-TimeLimit`, Ctrl-C/Ctrl-Break) or peer failure at seeded random times, with IO pended and delayed sends pending, for every TCP IO model, pattern and engine; a unit-level race of `SetTimer`, timer callback, `Shutdown` and destruction. Pass means no hang, crash, fail-fast or assert, and exactly-once completion. |
 | Configuration | Default legacy; explicit choices; invalid values; unsupported combinations; reported selected engine; randomized settings sampled at the correct lifetime. |
 | Live compatibility | Legacy/legacy, template/legacy, legacy/template, template/template peers; Push, Pull, PushPull, Duplex; SendRecv IOCP, ReadWrite IOCP, RIO; supported verification/allocation/pacing/shutdown/concurrency settings. |
 
@@ -582,6 +587,9 @@ execution for new coverage rather than equating a CI build with passing tests.
   models in the milestone are exercised, including RIO resource lifecycle.
 - Existing legacy, socket, statistics, and UDP behavior remains covered and
   passing. All new tests actually execute; unrun scenarios remain unverified.
+- The row T teardown stress passes for both engines: no hang, crash,
+  fail-fast or assert when sockets are cancelled and destroyed with IO and
+  delayed sends pending.
 - Measured throughput, CPU cost, per-connection memory, and binary size are
   reported for representative equivalent runs. Define acceptable regression
   limits before measurements; compile-time composition alone is not proof of
