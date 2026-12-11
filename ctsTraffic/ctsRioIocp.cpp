@@ -371,6 +371,9 @@ namespace ctsTraffic { namespace Rioiocp
         uint32_t m_requestQueueRecvSize = m_rioRqGrowthFactor / 2;
         uint32_t m_outstandingSends = 0;
         uint32_t m_outstandingRecvs = 0;
+        // delayed tasks scheduled with ctsSocket::SetTimer whose callback has not run yet
+        // - each holds an IO count on the socket, and keeps this context alive until its callback runs
+        uint32_t m_pendingTimers = 0;
         // pre-allocate all ctsTasks needed, so we don't alloc/free with each IO request
         std::vector<ctsTask> m_tasks;
 
@@ -584,7 +587,7 @@ namespace ctsTraffic { namespace Rioiocp
                 const auto lock = m_lock.lock();
                 // release the RQ and the ctsTask back to the RioSocketContext object before returning
                 ReleaseRoomInRequestQueue(pTask);
-                return m_outstandingRecvs + m_outstandingSends;
+                return m_outstandingRecvs + m_outstandingSends + m_pendingTimers;
             }
 
             // Must lock the socket before doing anything on it
@@ -595,7 +598,7 @@ namespace ctsTraffic { namespace Rioiocp
                 const auto lock = m_lock.lock();
                 // release the RQ and the ctsTask back to the RioSocketContext object before returning
                 ReleaseRoomInRequestQueue(pTask);
-                return m_outstandingRecvs + m_outstandingSends;
+                return m_outstandingRecvs + m_outstandingSends + m_pendingTimers;
             }
 
             // take a lock on our RioSocketContext before evaluating changes
@@ -651,13 +654,55 @@ namespace ctsTraffic { namespace Rioiocp
                 sharedSocket->CompleteState(error);
             }
 
-            FAIL_FAST_IF(currentIo != m_outstandingRecvs + m_outstandingSends);
+            FAIL_FAST_IF(currentIo != m_outstandingRecvs + m_outstandingSends + m_pendingTimers);
             return currentIo;
         }
 
+        //
+        // The ctsSocket timer callback for a delayed task
+        // - releases the IO count and the context reference the task held, on every path
+        // - deletes this context if nothing else references it
+        //
+        void RunTimerTask(const std::weak_ptr<ctsSocket>& weakSocket, const ctsTask& task) noexcept
+        {
+            uint32_t remaining{};
+            const auto sharedSocket(weakSocket.lock());
+            if (!sharedSocket)
+            {
+                // the socket is being destroyed: the task can't be issued, and its IO count went with the socket
+                const auto lock = m_lock.lock();
+                --m_pendingTimers;
+                remaining = m_outstandingRecvs + m_outstandingSends + m_pendingTimers;
+            }
+            else
+            {
+                const auto lockedSocket(sharedSocket->AcquireSocketLock());
+                // issues the task as is (it is never delayed again), then continues requesting IO
+                InitiateRequest(&task);
+
+                const auto lock = m_lock.lock();
+                --m_pendingTimers;
+                // release the IO count taken when the task was scheduled
+                remaining = sharedSocket->DecrementIo();
+                if (0 == remaining)
+                {
+                    // CompleteState reports the pattern's error when there is a pattern
+                    const bool aborted = INVALID_SOCKET == lockedSocket.GetSocket() || !lockedSocket.GetPattern();
+                    sharedSocket->CompleteState(aborted ? WSAECONNABORTED : NO_ERROR);
+                }
+                FAIL_FAST_IF(remaining != m_outstandingRecvs + m_outstandingSends + m_pendingTimers);
+            }
+
+            if (0 == remaining)
+            {
+                delete this;
+            }
+        }
+
         // Attempts to send/recv IO on the socket
+        // - pResumedTask: a delayed task whose delay has elapsed; it is issued first, as is (it is never delayed again)
         // Returns the counter of pended IO on the socket
-        int32_t InitiateRequest() noexcept
+        int32_t InitiateRequest(_In_opt_ const ctsTask* pResumedTask = nullptr) noexcept
         {
             const auto sharedSocket(m_weakSocket.lock());
             CTS_FAIL_FAST_IF_MSG(
@@ -667,13 +712,14 @@ namespace ctsTraffic { namespace Rioiocp
             // hold onto the RIO socket lock while posting IO on it
             const auto lockedSocket(sharedSocket->AcquireSocketLock());
             auto rioSocket = lockedSocket.GetSocket();
-            if (INVALID_SOCKET == rioSocket)
-            {
-                return WSAECONNABORTED;
-            }
             const auto lockedPattern(lockedSocket.GetPattern());
-            if (!lockedPattern)
+            if (INVALID_SOCKET == rioSocket || !lockedPattern)
             {
+                if (pResumedTask && lockedPattern)
+                {
+                    // the socket was closed while the task was delayed: return it to the pattern
+                    lockedPattern->CompleteIo(*pResumedTask, 0, WSAECONNABORTED);
+                }
                 return WSAECONNABORTED;
             }
 
@@ -685,8 +731,10 @@ namespace ctsTraffic { namespace Rioiocp
             const auto lock = m_lock.lock();
             while (continueIo)
             {
-                // push IO until None is returned
-                const ctsTask nextTask = lockedPattern->InitiateIo();
+                // push IO until None is returned, after the resumed task (if any) is issued
+                const bool resumed = pResumedTask != nullptr;
+                const ctsTask nextTask = resumed ? *pResumedTask : lockedPattern->InitiateIo();
+                pResumedTask = nullptr;
                 if (ctsTaskAction::None == nextTask.m_ioAction)
                 {
                     break;
@@ -721,6 +769,29 @@ namespace ctsTraffic { namespace Rioiocp
                 // if we're here, we're attempting IO
                 // pre-increment IO tracking on the socket before issuing the IO
                 ioRefCount = sharedSocket->IncrementIo();
+
+                if (!resumed && nextTask.m_timeOffsetMilliseconds > 0)
+                {
+                    // the IO count and a reference on this context are held until RunTimerTask runs
+                    ++m_pendingTimers;
+                    try
+                    {
+                        sharedSocket->SetTimer(
+                            nextTask,
+                            [this](const std::weak_ptr<ctsSocket>& weakSocket, const ctsTask& task) noexcept { RunTimerTask(weakSocket, task); });
+                        // RunTimerTask continues requesting IO, as ctsSendRecvIocp
+                        break;
+                    }
+                    catch (...)
+                    {
+                        // the task was not scheduled: release what it held, and return it to the pattern
+                        const auto error = ctsConfig::PrintThrownException();
+                        --m_pendingTimers;
+                        ioRefCount = sharedSocket->DecrementIo();
+                        continueIo = lockedPattern->CompleteIo(nextTask, 0, error) == ctsIoStatus::ContinueIo;
+                        continue;
+                    }
+                }
 
                 // must ensure we have room in the RQ & CQ before initiating the IO
                 // as well as getting a ctsTask* that we'll be using for this IO

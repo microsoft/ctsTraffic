@@ -117,6 +117,8 @@ private:
     std::function<void(const ctsTask&)> m_callback; // post-parity PP2
     Stats m_stats;
     bool m_started = false; // post-parity PP10
+    // D1: true from returning a delayed Send until CompleteIo for it (legacy ctsIoPattern::m_delayedSendPending)
+    bool m_delayedSendPending = false;
     ProtocolPolicy m_protocol;
     ctsIoPatternPatternPolicy<PatternTag, ProtocolTag> m_pattern;
     BufferPolicy m_buffer;
@@ -237,6 +239,12 @@ ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verifi
 
     // every lease is returned on every outcome; a task without a buffer is a no-op
     m_buffer.ReturnBuffer(task);
+
+    // a delayed Send releases the D1 hold on every status
+    if (ctsTaskAction::Send == task.m_ioAction && task.m_timeOffsetMilliseconds > 0)
+    {
+        m_delayedSendPending = false;
+    }
 
     switch (task.m_ioAction)
     {
@@ -417,6 +425,14 @@ ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verificati
     const auto verifiedLength = static_cast<uint32_t>(length);
 
     // nullopt only when every RIO send ID is leased: no IO now, and nothing else changes
+    // a Send is also held back while a delayed Send has not completed, so bytes reach the peer in pattern order
+    if (ctsTaskAction::Send == request->m_action && m_delayedSendPending)
+    {
+        // tracked like legacy (CreateTrackedTask marks this None task tracked); it carries no bytes
+        ctsTask held;
+        held.m_trackIo = true;
+        return held;
+    }
     std::optional<ctsTask> acquired = m_buffer.AcquireDataBuffer(request->m_action, verifiedLength);
     if (!acquired)
     {
@@ -433,6 +449,10 @@ ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verificati
     else
     {
         m_pacing.update_time_offset(task, verifiedLength);
+        if (task.m_timeOffsetMilliseconds > 0)
+        {
+            m_delayedSendPending = true;
+        }
     }
 
     m_pattern.NotifyIssued(task);

@@ -313,6 +313,12 @@ static std::vector<int64_t> RunLegacyScript(const RateScript& script)
         Assert::AreEqual(ctsTaskAction::Send, task.m_ioAction, L"legacy script step must produce a payload Send");
         Assert::AreEqual(step.m_length, task.m_bufferLength, L"legacy script step built an unexpected length");
         offsets.push_back(task.m_timeOffsetMilliseconds);
+        // D1: no Send is returned while a delayed Send is outstanding, so complete it before the next step;
+        // a completion does not touch the pacing state, so the offsets are unchanged
+        if (task.m_timeOffsetMilliseconds > 0)
+        {
+            Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(task, task.m_bufferLength, 0), L"legacy: completing the delayed Send");
+        }
     }
     return offsets;
 }
@@ -1608,7 +1614,9 @@ public:
         const auto pattern = MakeConnectedPattern(ctsTaskAction::Send);
         // same offsets as with no connection-ID send at all
         InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 0);
-        InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 100);
+        const auto delayed = InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 100);
+        // D1: the delayed Send completes before the next Send is returned; completion does not change the pacing
+        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(delayed, 10, 0));
         InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 200);
     }
 
@@ -1743,7 +1751,9 @@ public:
         InitiateAndCheck(pattern, ctsTaskAction::Send, 5, 0);
         Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(heldRecv, 5, 0));
         InitiateAndCheck(pattern, ctsTaskAction::Recv, 5, 0);
-        InitiateAndCheck(pattern, ctsTaskAction::Send, 5, 50);
+        const auto delayed = InitiateAndCheck(pattern, ctsTaskAction::Send, 5, 50);
+        // D1: the delayed Send completes before the next Send is returned
+        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(delayed, 5, 0));
         InitiateAndCheck(pattern, ctsTaskAction::Send, 5, 0);
     }
 
@@ -1761,9 +1771,10 @@ public:
         const auto pattern = MakeConnectedPattern(ctsTaskAction::Send);
         const auto first = InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 0);
         const auto second = InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 50);
-        const auto third = InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 0);
+        // D1: the delayed Send completes before the next Send is returned
         Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(first, 10, 0));
         Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(second, 10, 0));
+        const auto third = InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 0);
         Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(third, 10, 0));
 
         // the counter is at 1: had the DONE send counted, it would be delayed by 50

@@ -24,6 +24,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsIOTask.hpp"
 #include "ctsConfig.h"
 #include "ctsIOPattern.h"
+#include "..\ctsLegacyPacedDrive.h"
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/network.h>
@@ -1865,6 +1866,62 @@ public:
         Assert::AreEqual(ctsTaskAction::HardShutdown, test_task.m_ioAction);
         Logger::WriteMessage(ToString<ctsTask>(test_task).c_str());
         Assert::AreEqual(ctsIoStatus::CompletedIo, test_pattern->CompleteIo(test_task, 0, 0));
+    }
+
+    //
+    // P1: once a delayed Send is returned, no further Send until it completes; the transfer is otherwise unchanged
+    //
+    TEST_METHOD(P1_RateLimitedPushClientHoldsSendsBehindADelayedSend)
+    {
+        const paced::PacingConfigRestore restore;
+        this->SetTestBaseClassDefaults(Client, Graceful);
+        ctsConfig::g_configSettings->TcpBytesPerSecondPeriod = 1000;
+        g_tcpBytesPerSecond = 10LL; // 10 bytes per 1000 ms quantum: one 10-byte Send per quantum
+        RunPacedPushClient(L"rate");
+    }
+
+    TEST_METHOD(P1_BurstPushClientHoldsSendsBehindADelayedSend)
+    {
+        const paced::PacingConfigRestore restore;
+        this->SetTestBaseClassDefaults(Client, Graceful);
+        ctsConfig::g_configSettings->BurstCount = 2;
+        ctsConfig::g_configSettings->BurstDelay = 50;
+        RunPacedPushClient(L"burst");
+    }
+
+private:
+    // Push client, PrePostSends 2, four 10-byte Sends: the first is undelayed and the second delayed (both pacing
+    // configurations); after the first completes, no Send may be returned while the second is in flight
+    static void RunPacedPushClient(const wchar_t* name)
+    {
+        ctsConfig::g_configSettings->ShouldVerifyBuffers = false;
+        ctsConfig::g_configSettings->PrePostSends = 2;
+        g_MaxBufferSize = DefaultTransferSize;
+        g_BufferSize = DefaultTransferSize;
+        g_transferSize = DefaultTransferSize * 4;
+
+        const std::shared_ptr test_pattern(ctsIoPattern::MakeIoPattern());
+        paced::PacedDrive drive;
+
+        const ctsTask connectionId = paced::Post(*test_pattern, drive);
+        Assert::AreEqual(ctsTaskAction::Recv, connectionId.m_ioAction);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, paced::Complete(*test_pattern, drive, connectionId));
+
+        const ctsTask send1 = paced::Post(*test_pattern, drive);
+        Assert::AreEqual(ctsTaskAction::Send, send1.m_ioAction, name);
+        Assert::AreEqual(0LL, send1.m_timeOffsetMilliseconds, L"fixture: the first Send is not delayed");
+        const ctsTask send2 = paced::Post(*test_pattern, drive);
+        Assert::AreEqual(ctsTaskAction::Send, send2.m_ioAction, name);
+        Assert::IsTrue(send2.m_timeOffsetMilliseconds > 0, L"fixture: the second Send is delayed");
+        Assert::AreEqual(ctsTaskAction::None, paced::Post(*test_pattern, drive).m_ioAction, L"two Sends fill PrePostSends 2");
+
+        Assert::AreEqual(ctsIoStatus::ContinueIo, paced::Complete(*test_pattern, drive, send1));
+        Assert::AreEqual(ctsTaskAction::None, paced::Post(*test_pattern, drive).m_ioAction, L"no Send while the delayed Send is in flight");
+
+        paced::DriveToEnd(*test_pattern, drive);
+        Assert::AreEqual(static_cast<uint64_t>(DefaultTransferSize * 4), drive.m_payloadBytesSent, L"total bytes sent unchanged");
+        Assert::AreEqual(ctsIoStatus::CompletedIo, drive.m_status, L"final status");
+        Assert::AreEqual(0u, test_pattern->GetLastPatternError(), L"last error");
     }
 };
 }

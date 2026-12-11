@@ -147,9 +147,13 @@ status.
 - Multiple tasks may be outstanding. `InitiateIo` may be called repeatedly
   before completions, and each task must reach `CompleteIo` exactly once.
   The original object or a copy is acceptable (`ctsIOPattern.h:125-141`).
-  The engine depends on the IO executor for this: the SendRecv executor does
-  not meet it for delayed sends (P1, P1b; §12 item 1).
+  The engine depends on the IO executor for this. Stage E repaired the
+  SendRecv executor's delayed-send gaps (P1, P1b; §12 item 1).
 - At most one control step is outstanding at a time (`m_pendedState`).
+- While a Send with `m_timeOffsetMilliseconds > 0` is outstanding (returned
+  by `InitiateIo` and not yet passed to `CompleteIo`), neither engine returns
+  another Send; Receives may still be returned (D1, §14). The hold ends when
+  that Send reaches `CompleteIo` with any status.
 - Payload concurrency is bounded per pattern; see §3.
 - Completion order of payload tasks may differ from issue order.
   - In-flight accounting uses `m_bufferLength` per task, so it is
@@ -505,16 +509,28 @@ re-enters it safely while the pattern timer holds it.
 
 `CompleteState` FAIL_FASTs if the count is nonzero (`:144-146`).
 
-**Timers.** `ctsSocket::SetTimer` (`:335-351`) holds a **single** slot,
-`m_timerTask`/`m_timerCallback`, and re-arms one threadpool timer.
+**Timers.** Since stage E, `ctsSocket::SetTimer` holds one pending task
+(`ctsSocket.h` `m_timerTask`) and arms one threadpool timer for it. No queue
+or ordering is needed: only Sends are delayed, and D1 returns no further Send
+while a delayed Send is pending, so the depth is at most one.
 
-- The callback (`:353-367`) takes `this` as a raw pointer. It moves the slot
-  out under the lock and invokes it outside the lock.
-- `Shutdown` (`:316-328`) resets the IOCP and timer threadpool objects
-  outside the lock. Resetting waits for callbacks.
-- SendRecv exits its loop after scheduling one delayed task
-  (`ctsSendRecvIocp.cpp:378-386`). A later re-entry from another completion
-  can still call `SetTimer` while the slot is occupied. See P1.
+- The pending task runs exactly once, never before it is due, with the
+  socket lock held (`ThreadPoolTimerCallback`). It is no longer pending when
+  its callback runs, so the callback can schedule the next task.
+- If `SetTimer` throws (low resources, `WSAECONNABORTED` after `Shutdown`, or
+  `WSAEALREADY` when a task is already pending, a D1 violation), nothing was
+  scheduled, the pending task is unchanged, and the caller still owns the
+  task. Before stage E a second task overwrote the first (P1).
+- A callback that throws is logged (`ctsConfig::PrintThrownException`).
+- `Shutdown` closes the socket, resets the IOCP threadpool, stops accepting
+  tasks, resets the timer outside the lock (which waits for callbacks), and
+  then runs the task if it is still pending, so its caller gets it back.
+  The socket is closed by then, so those callbacks start no IO.
+- SendRecv exits its loop after scheduling a delayed task; the timer
+  callback resumes it. A later re-entry from another completion cannot
+  schedule another delayed Send (D1), and `SetTimer` rejects a second
+  pending task with `WSAEALREADY`, leaving the pending task untouched (P1,
+  repaired).
 
 **Parent references.**
 
@@ -588,11 +604,14 @@ less (a negative rate also uses burst):
 
 **Which functors honor the delay.**
 
-- Only SendRecv honors `m_timeOffsetMilliseconds`
-  (`ctsSendRecvIocp.cpp:378`). The MediaStream server also uses it
+- All three TCP IO models honor `m_timeOffsetMilliseconds` since stage E:
+  SendRecv (`ctsSendRecvIocp.cpp`), ReadWrite (`ctsReadWriteIocp.cpp`) and
+  RIO (`ctsRioIocp.cpp`) schedule a delayed task with `ctsSocket::SetTimer`,
+  stop issuing, and issue it from the timer callback without delaying it
+  again. The MediaStream server also uses it
   (`ctsMediaStreamServerConnectedSocket.cpp:62`).
-- ReadWrite and RIO ignore it (no references), and configuration does not
-  reject rate or burst with those IO models (P2).
+- Before stage E, ReadWrite and RIO ignored it, and configuration did not
+  reject rate or burst with those IO models (P2, repaired).
 
 **Validation**, at `ctsConfig.cpp` Startup:
 
@@ -632,7 +651,7 @@ returns a delay for payload sends only. Both rate and burst move into it.
 The engine must still emit `m_timeOffsetMilliseconds`. **Decided 2026-12-10
 (Q2):** the ReadWrite and RIO executors implement the delay, as a separately
 tested executor change before batch 5 that applies to both engines (the
-refactor plan's stage E).
+refactor plan's stage E). Implemented in stage E.
 
 ---
 
@@ -1058,8 +1077,9 @@ Error rules:
   `CompleteIo` exactly once. That includes success, error, abort and the inline
   failure paths (`CompleteIo(task, 0, error)`).
 - §9.7 step 2 returns the lease even after the pattern has failed.
-- Known executor gaps (P1, P1b) are legacy defects. Stage E repairs them
-  before batch 5 (Q4a, Q4b, decided 2026-12-10; §12 item 1).
+- The executor gaps P1 and P1b were legacy defects. Stage E repaired them
+  before batch 5 (Q4a, Q4b, decided 2026-12-10; §12 item 1): every delayed
+  task reaches `CompleteIo`, including when `SetTimer` throws.
 - **Retention.**
   - `ctsSocket` is the only long-lived owner of the pattern
     (`ctsSocket.h:195`).
@@ -1107,7 +1127,13 @@ Error rules:
 - `Delay` applies only to payload sends, never to receives or control tasks
   (§12 item 10).
 - Pacing owns no timers. The executor delays a task that has a nonzero
-  `m_timeOffsetMilliseconds` (`ctsIOTask.hpp:39`).
+  `m_timeOffsetMilliseconds` (`ctsIOTask.hpp:39`) with `ctsSocket::SetTimer`,
+  in all three TCP IO models since stage E.
+- D1: the engine returns no Send while a delayed Send is outstanding
+  (`ctsIoPatternTcp::m_delayedSendPending`, set when pacing returns a nonzero
+  offset and cleared in `CompleteIo` for that Send on any status). The held
+  Send is a `None` task marked tracked with no bytes, the same task legacy
+  returns (`ctsIoPattern::m_delayedSendPending`, `CreateNewTask`).
 
 ### 9.11 Synchronization
 
@@ -1189,8 +1215,9 @@ Layer key:
 | Draft verification policy | `ctsIOPatternVerificationPolicyUnitTest.cpp` (12 tests, :257-426): match, corruption reported once, short receive, offset wrap at 0x10000, offset advance on corruption, zero bytes, send and untracked receive ignored, `ctsIoPatternVerifyNone`, buffer/verification legality, zero allocations on a match | Verification through `CompleteIo`; FAIL_FAST checks (offset mismatch, overflow) are not unit-tested by design | IP / CE |
 | Statistics boundaries | `ctsStatisticsUnitTest` `Default` (:120) only | Start at the first initiate; end at the first control step; zero-byte success reporting (P5) | CE |
 | Socket IO count / `CompleteState` | `ctsSocketUnitTest` `IOCounters` (:302); `ctsSocketStateUnitTest` `IOFails` (:317) | No-progress None with 0 outstanding (P3) | CE |
-| Timer slot overwrite; `SetTimer` exception | **none** | Two delayed sends concurrently (P1); `SetTimer` throws with a task initiated (P1b) | LI or bounded fixture |
-| Pacing ignored by ReadWrite/RIO | **none** | Documentation and config test (P2) | LI |
+| Timer slot; `SetTimer` exception | Stage E: `ctsSocketUnitTest` `SetTimer_*` (F1-F5: sequential tasks each run once, a second `SetTimer` while one is pending throws and the first still runs once, a re-entrant schedule runs once, concurrent schedulers (one wins each round), `SetTimer` after `Shutdown` throws and never runs, a pending task runs once before `Shutdown` returns); `ctsIoExecutorUnitTest` X2a-c (SendRecv returns the task through `CompleteIo` when `SetTimer` throws); `TestScripts\ctsTraffic_PacingRuntimeTest.ps1` R3/R4 (rate limit with `-PrePostSends:2` and Duplex complete; Duplex with `-Verify:data`) | A real threadpool timer creation failure (no fault-injection seam; the fake covers the executor side) | IP / LI |
+| Send held behind a delayed Send (D1) | Stage E: `P1_*` tests in `ctsIOPatternTcpUnitTest` (both engines in lockstep: Push client with `PrePostSends` 2 and ISB, Pull server, Duplex client keeps receiving; throttle and burst), `ctsIOPatternUnitTest_Client` and `ctsIOPatternUnitTest_Duplex` (legacy, rate limit and burst); runtime script R4 with `-Verify:data` | Existing legacy-script tests in `ctsIOPatternRateLimitPolicyUnitTest` and `Rio_SendIdExhaustionReturnsNoneWithoutPatternOrPacingChange` issue several Sends without completing a delayed one; under D1 they see `None` and must complete the delayed Send first | CE |
+| Pacing in ReadWrite/RIO | Stage E: `ctsIoExecutorUnitTest` X4 (a ReadWrite delayed Send waits for its timer and completes aborted after close), X5 (ReadWrite returns the task when `SetTimer` throws); `TestScripts\ctsTraffic_PacingRuntimeTest.ps1` R1/R2/R4 for `readwritefile` and `rioiocp` (rate and burst take at least the paced time; Duplex with `-Verify:data` completes) | RIO executor paths without a real RIO socket (pending-timer release on `SetTimer` failure and on an expired socket): source inspection and the runtime script only | IP / LI |
 | UDP server pattern | `ctsMediaStreamServerConnectedSocketUnitTest` (:316-504) covers the connected socket, not pattern accounting | Frame offsets; consumed ID buffer | CE |
 | UDP client pattern | **none** | Abort/FatalAbort status; teardown with an armed timer (P6) | CE / LI |
 | Lock domain | source inspection only | Bounded reentry fixture with an external timeout | CE |
@@ -1231,11 +1258,11 @@ Layer key:
 
 1. Every issued task completes exactly once, and every lease returns, on
    success, error, abort and inline failure. The engine can meet this only if
-   the IO executor returns every task through `CompleteIo`. The SendRecv
-   executor does not when `SetTimer` throws (P1b), and can lose a delayed task
-   when the single timer slot is overwritten (P1). Repairing the executor is
-   **out of the policy batches**; it is done in stage E, a separate tested
-   commit before batch 5 (Q4a, Q4b, decided 2026-12-10).
+   the IO executor returns every task through `CompleteIo`. Before stage E
+   the SendRecv executor did not when `SetTimer` threw (P1b), and could lose
+   a delayed task when the single timer slot was overwritten (P1). Stage E
+   repaired both, **outside the policy batches**, in a separate tested commit
+   before batch 5 (Q4a, Q4b, decided 2026-12-10).
 2. The template does not add new ways to return `None` with 0 outstanding IO
    while running (P3 must not get worse). Legacy itself reaches that state
    through P4 (§3); the template corrects P4 (Q4c, decided 2026-12-10).
@@ -1269,18 +1296,29 @@ Batch 2 (2026-12-09) left P1 and P1b unchanged. Decided 2026-12-10: stage E
 repairs P1 and P1b in the shared SendRecv executor and implements pacing in
 the ReadWrite and RIO executors (P2), before batch 5, so these fixes also
 change legacy behavior (Q2, Q4a, Q4b). The template corrects P4 (Q4c).
+Stage E status: P1, P1b and P2 repaired. Decided 2026-12-10 by the user (D1,
+§14): both engines hold further Sends while a delayed Send is outstanding;
+this also changes legacy.
 
-- **P1.** The `SetTimer` single slot can be overwritten. Scenario: rate limit
+- **P1. Repaired in stage E (Q4a):** `ctsSocket::SetTimer` never overwrites
+  a pending task: a second one throws, and D1 keeps the depth at one
+  (§5 Timers). Before the repair, the `SetTimer` single slot
+  could be overwritten. Scenario: rate limit
   with `PrePostSends ≥ 2`, or ISB mode, or Duplex, or variable buffer sizes.
-  Two delayed sends can be scheduled while one is pending. One task is lost,
-  so the IO count is never released and the connection hangs
-  (`ctsSocket.cpp:335-351`, `ctsSendRecvIocp.cpp:378-386`). *Runtime-unproven.*
-- **P1b.** If `SetTimer` throws, the IO reference taken for the task is
-  released but the initiated task is never returned through `CompleteIo`.
-  Tracked bytes and leases leak, and the loop continues
-  (`ctsSendRecvIocp.cpp:378-408`). This is a separate defect from P1.
-- **P2.** ReadWrite and RIO ignore pacing delays, and configuration accepts
-  rate or burst with them.
+  Two delayed sends could be scheduled while one was pending. One task was
+  lost, so the IO count was never released and the connection hung
+  (`ctsSocket.cpp:335-351`, `ctsSendRecvIocp.cpp:378-386` at `1def821`).
+  Stage E's runtime script case R4 (iocp, Duplex, rate limit on both sides,
+  `-PrePostSends:2`) hung at `1def821` in Debug and passes after stage E.
+- **P1b. Repaired in stage E (Q4b):** the SendRecv executor now returns the
+  task through `CompleteIo` when `SetTimer` throws. Before the repair, the IO
+  reference taken for the task was released but the initiated task was never
+  returned through `CompleteIo`. Tracked bytes and leases leaked, and the
+  loop continued (`ctsSendRecvIocp.cpp:378-408` at `1def821`). This is a
+  separate defect from P1.
+- **P2. Repaired in stage E (Q2):** ReadWrite and RIO now honor pacing
+  delays (§6). Before, they ignored them, and configuration accepted rate or
+  burst with them.
 - **P3.** A `None` with no outstanding IO while running ends the connection
   with error `MAXINT`, classified as a connection error.
 - **P4.** Push/Pull/Duplex reduce the send backlog by completed bytes, not
@@ -1332,6 +1370,7 @@ change legacy behavior (Q2, Q4a, Q4b). The template corrects P4 (Q4c).
   executors (P2). The executors are shared, so legacy gains the pacing too.
   This is stage E in the refactor plan, a separately tested change before
   batch 5; rate/burst parity then covers all three TCP IO models.
+  Implemented in stage E.
 - **Q3. Decided 2026-12-06:** map internal errors (NoConnectionGuid,
   ZeroByteXfer and the draft MAXUINT values) to the existing legacy codes and
   text at the engine boundary; no new external codes. Refined 2026-12-09 by
@@ -1340,9 +1379,23 @@ change legacy behavior (Q2, Q4a, Q4b). The template corrects P4 (Q4c).
   - **Q4a (P1, timer-slot overwrite). Decided 2026-12-10:** repair it in the
     shared SendRecv executor in stage E, a separately tested commit before
     batch 5. The repair also changes legacy behavior (a lost delayed task
-    no longer hangs the connection).
+    no longer hangs the connection). Implemented in stage E: `ctsSocket`
+    never overwrites a pending task; a second `SetTimer` throws, and D1
+    bounds the depth at one (§5 Timers).
   - **Q4b (P1b, `SetTimer` exception leak). Decided 2026-12-10:** repaired
     with Q4a in stage E; the repair returns the task through `CompleteIo`.
+    Implemented in stage E.
+  - **D1 (send order behind a delayed send). Decided 2026-12-10 by the
+    user:** once `InitiateIo` has returned a Send with
+    `m_timeOffsetMilliseconds > 0`, the pattern returns no further Send until
+    that Send completes through `CompleteIo` (any status); Receives may still
+    be returned. Reason: a Send issued while an earlier one waits on its
+    timer would reach the peer first and break byte-stream order, so data
+    verification would fail (stage E's runtime script case R4 reported a
+    data mismatch in Release at `1def821`). Implemented identically in legacy `ctsIoPattern` and the
+    template `ctsIoPatternTcp` (stage E), so the lockstep differential still
+    matches. Changes legacy: tests that issue several Sends behind an
+    uncompleted delayed Send now see `None`.
   - **Q4c (P3/P4, backlog reduced by completed bytes). Decided 2026-12-10:**
     the template Pattern policy corrects it: a completed send reduces the
     send backlog by the task's issued length. Separately tested, and recorded
@@ -1439,5 +1492,5 @@ factory last; reordered 2026-12-06).
   2026-12-08); U1-U8 and T5b (decided 2026-12-09).
 - Before batch 3 (Pattern policies): Q8 and Q4c (decided 2026-12-10).
 - Before batch 5 (interface, factory and option): Q2, Q4a and Q4b (all
-  decided 2026-12-10; stage E implements them before batch 5).
+  decided 2026-12-10; implemented in stage E, with D1).
 - After batch 6 (with measurements): Q9 and Q10.

@@ -386,7 +386,9 @@ namespace ctsTraffic
                 }
                 catch (...)
                 {
+                    // the task was not scheduled: return it to the pattern, as ctsSendRecvProcessTask does
                     status.m_ioErrorCode = ctsConfig::PrintThrownException();
+                    status.m_ioDone = lockedPattern->CompleteIo(nextIo, 0, status.m_ioErrorCode) != ctsIoStatus::ContinueIo;
                     status.m_ioStarted = false;
                 }
             }

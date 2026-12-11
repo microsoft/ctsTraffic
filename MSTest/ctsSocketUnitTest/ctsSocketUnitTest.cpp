@@ -14,6 +14,13 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <sdkddkver.h>
 #include "CppUnitTest.h"
 
+#include <atomic>
+#include <chrono>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <vector>
+
 #include <ctString.hpp>
 
 #include "ctsSocket.h"
@@ -64,6 +71,22 @@ shared_ptr<ctsIoPattern> ctsIoPattern::MakeIoPattern()
 void ctsSocketState::CompleteState(DWORD) noexcept
 {
     Logger::WriteMessage(L"ctsSocketState::complete_state\n");
+}
+
+// ctsSocket::Shutdown is private (friend ctsSocketState); these fakes let the timer tests
+// reach it the same way the product does: ctsSocketState calling into its ctsSocket
+ctsSocket* g_shutdownTarget = nullptr;
+
+ctsSocketState::ctsSocketState(std::weak_ptr<ctsSocketBroker> pBroker) :
+    m_broker(std::move(pBroker))
+{
+}
+
+ctsSocketState::~ctsSocketState() noexcept = default;
+
+void ctsSocketState::Start() noexcept
+{
+    g_shutdownTarget->Shutdown();
 }
 
 wsIOResult ctsSetLingerToResetSocket(SOCKET) noexcept
@@ -327,7 +350,290 @@ public:
         // todo: not sure how to validate going below 0 invokes fail-fast
     }
 
+    // F1: the single timer slot is reusable: tasks scheduled one after another (each after the previous fired,
+    // equal and unequal delays) each run exactly once with their own task, none before its own delay
+    TEST_METHOD(SetTimer_SequentialTasksEachRunOnce)
+    {
+        const auto socket = MakeTimerSocket();
+        const auto recorder = std::make_shared<TimerRecorder>();
+
+        constexpr int64_t delays[]{50, 50, 80, 30};
+        for (uint32_t tag = 0; tag < std::size(delays); ++tag)
+        {
+            Schedule(socket, recorder, tag, delays[tag]);
+            recorder->WaitForCount(tag + 1);
+        }
+
+        recorder->AssertEachTagOnce(std::size(delays));
+        recorder->AssertNoneEarly();
+    }
+
+    // F2: one pending task per socket: a second SetTimer while one is pending throws and schedules nothing;
+    // the first task is untouched (runs exactly once, with its own task, at its own delay)
+    TEST_METHOD(SetTimer_SecondWhilePendingThrowsAndFirstStillRuns)
+    {
+        const auto socket = MakeTimerSocket();
+        const auto recorder = std::make_shared<TimerRecorder>();
+
+        Schedule(socket, recorder, 0, 300);
+        // shorter delay: if the second replaced or re-armed the slot, tag 1 would run, or tag 0 would run early
+        Assert::IsFalse(TrySchedule(socket, recorder, 1, 50), L"a second SetTimer while one was pending did not throw");
+
+        recorder->WaitForCount(1);
+        Sleep(200); // past the rejected task's 50 ms, to catch it running late
+        const auto fired = recorder->Snapshot();
+        Assert::AreEqual(static_cast<size_t>(1), fired.size(), L"expected exactly one callback");
+        Assert::AreEqual(0u, fired[0].m_tag, L"the callback did not run with the first task");
+        recorder->AssertNoneEarly();
+
+        // the slot is free again once the first task has run
+        Assert::IsTrue(TrySchedule(socket, recorder, 2, 20), L"SetTimer after the pending task ran threw");
+        recorder->WaitForCount(2);
+        Assert::AreEqual(static_cast<size_t>(2), recorder->Snapshot().size());
+        Assert::AreEqual(2u, recorder->Snapshot()[1].m_tag);
+    }
+
+    // F3: a callback that schedules another task: the new task also runs exactly once
+    TEST_METHOD(SetTimer_ReentrantScheduleRunsOnce)
+    {
+        const auto socket = MakeTimerSocket();
+        const auto recorder = std::make_shared<TimerRecorder>();
+
+        ctsTask first{};
+        first.m_bufferLength = 0;
+        first.m_timeOffsetMilliseconds = 30;
+        recorder->MarkScheduled(0, 30);
+        socket->SetTimer(first, [recorder](std::weak_ptr<ctsSocket> weakSocket, const ctsTask& task) {
+            recorder->Record(task.m_bufferLength);
+            if (const auto shared = weakSocket.lock())
+            {
+                ctsTask second{};
+                second.m_bufferLength = 1;
+                second.m_timeOffsetMilliseconds = 20;
+                recorder->MarkScheduled(1, 20);
+                shared->SetTimer(second, [recorder](std::weak_ptr<ctsSocket>, const ctsTask& innerTask) {
+                    recorder->Record(innerTask.m_bufferLength);
+                });
+            }
+        });
+
+        recorder->WaitForCount(2);
+        recorder->AssertEachTagOnce(2);
+        recorder->AssertNoneEarly();
+    }
+
+    // F4: concurrent SetTimer from several threads: in each round exactly one call wins the slot, the rest throw,
+    // and only the winner's task runs, exactly once. Deterministic: the delay is far longer than the test,
+    // so the slot cannot free before every thread has called; Shutdown then runs the pending task once.
+    TEST_METHOD(SetTimer_ConcurrentSchedulersOneWinsEachRound)
+    {
+        constexpr uint32_t threadCount = 4;
+        constexpr uint32_t rounds = 25;
+        for (uint32_t round = 0; round < rounds; ++round)
+        {
+            const auto socket = MakeTimerSocket();
+            socket->SetSocket(this->create_socket());
+            const auto recorder = std::make_shared<TimerRecorder>();
+
+            std::atomic<bool> go{false};
+            std::atomic<uint32_t> winners{0};
+            std::atomic<uint32_t> winningTag{0};
+            std::vector<std::thread> threads;
+            for (uint32_t t = 0; t < threadCount; ++t)
+            {
+                threads.emplace_back([&, t]() {
+                    while (!go.load())
+                    {
+                        std::this_thread::yield();
+                    }
+                    if (TrySchedule(socket, recorder, t, 600'000))
+                    {
+                        ++winners;
+                        winningTag = t;
+                    }
+                });
+            }
+            go = true;
+            for (auto& thread : threads)
+            {
+                thread.join();
+            }
+
+            Assert::AreEqual(1u, winners.load(), wil::str_printf<std::wstring>(L"round %u: %u SetTimer calls succeeded", round, winners.load()).c_str());
+            Assert::AreEqual(static_cast<size_t>(0), recorder->Snapshot().size(), wil::str_printf<std::wstring>(L"round %u: a task ran before its delay", round).c_str());
+
+            ShutdownSocket(socket);
+            const auto fired = recorder->Snapshot();
+            Assert::AreEqual(static_cast<size_t>(1), fired.size(), wil::str_printf<std::wstring>(L"round %u: wrong callback count", round).c_str());
+            Assert::AreEqual(winningTag.load(), fired[0].m_tag, wil::str_printf<std::wstring>(L"round %u: a losing task ran", round).c_str());
+        }
+    }
+
+    // F5a: a task still pending at Shutdown runs exactly once, with its own task, before Shutdown returns;
+    // no callback runs after Shutdown returns
+    TEST_METHOD(SetTimer_PendingTaskRunsOnceBeforeShutdownReturns)
+    {
+        const auto socket = MakeTimerSocket();
+        socket->SetSocket(this->create_socket());
+        const auto recorder = std::make_shared<TimerRecorder>();
+
+        Schedule(socket, recorder, 0, 300);
+        ShutdownSocket(socket);
+
+        const auto atShutdownReturn = recorder->Snapshot();
+        Assert::AreEqual(static_cast<size_t>(1), atShutdownReturn.size(), L"the pending task must run before Shutdown returns");
+        recorder->AssertEachTagOnce(1);
+
+        Sleep(700);
+        Assert::AreEqual(atShutdownReturn.size(), recorder->Snapshot().size(), L"a callback ran after Shutdown returned");
+    }
+
+    // F5b: SetTimer after Shutdown throws, and nothing runs afterward
+    TEST_METHOD(SetTimer_AfterShutdownThrowsAndNeverRuns)
+    {
+        const auto socket = MakeTimerSocket();
+        const auto recorder = std::make_shared<TimerRecorder>();
+
+        ShutdownSocket(socket);
+
+        bool threw = false;
+        try
+        {
+            Schedule(socket, recorder, 0, 20);
+        }
+        catch (...)
+        {
+            threw = true;
+        }
+
+        Sleep(300);
+        Assert::AreEqual(static_cast<size_t>(0), recorder->Snapshot().size(), L"a callback scheduled after Shutdown ran");
+        Assert::IsTrue(threw, L"SetTimer after Shutdown did not throw");
+    }
+
 private:
+    static int64_t NowMs() noexcept
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    struct FiredRecord
+    {
+        uint32_t m_tag;
+        int64_t m_firedMs;
+    };
+
+    class TimerRecorder
+    {
+    public:
+        void MarkScheduled(uint32_t tag, int64_t delayMs)
+        {
+            const auto lock = std::scoped_lock(m_lock);
+            // sampled before SetTimer: a conservative start for the "not early" check
+            m_scheduled[tag] = {NowMs(), delayMs};
+        }
+
+        void Record(uint32_t tag)
+        {
+            const auto lock = std::scoped_lock(m_lock);
+            m_fired.push_back({tag, NowMs()});
+        }
+
+        std::vector<FiredRecord> Snapshot()
+        {
+            const auto lock = std::scoped_lock(m_lock);
+            return m_fired;
+        }
+
+        // waits up to 5 seconds for the expected count, then a further 300 ms to catch duplicates
+        void WaitForCount(size_t expected)
+        {
+            const auto deadline = NowMs() + 5000;
+            while (Snapshot().size() < expected && NowMs() < deadline)
+            {
+                Sleep(5);
+            }
+            Sleep(300);
+        }
+
+        void AssertEachTagOnce(uint32_t tagCount)
+        {
+            const auto fired = Snapshot();
+            std::vector<uint32_t> counts(tagCount, 0);
+            for (const auto& record : fired)
+            {
+                Assert::IsTrue(record.m_tag < tagCount, L"callback ran with an unknown task");
+                ++counts[record.m_tag];
+            }
+            for (uint32_t tag = 0; tag < tagCount; ++tag)
+            {
+                Assert::AreEqual(1u, counts[tag],
+                    wil::str_printf<std::wstring>(L"task %u ran %u times (%zu callbacks total for %u tasks)",
+                        tag, counts[tag], fired.size(), tagCount).c_str());
+            }
+        }
+
+        void AssertNoneEarly()
+        {
+            const auto fired = Snapshot();
+            const auto lock = std::scoped_lock(m_lock);
+            for (const auto& record : fired)
+            {
+                const auto& [scheduledMs, delayMs] = m_scheduled.at(record.m_tag);
+                // ~1 ms allowance for timer/clock rounding
+                Assert::IsTrue(record.m_firedMs - scheduledMs >= delayMs - 1,
+                    wil::str_printf<std::wstring>(L"task %u ran after %lld ms, before its %lld ms delay",
+                        record.m_tag, record.m_firedMs - scheduledMs, delayMs).c_str());
+            }
+        }
+
+    private:
+        std::mutex m_lock;
+        std::vector<FiredRecord> m_fired;
+        std::map<uint32_t, std::pair<int64_t, int64_t>> m_scheduled;
+    };
+
+    static std::shared_ptr<ctsSocket> MakeTimerSocket()
+    {
+        const shared_ptr<ctsSocketState> noParent;
+        return make_shared<ctsSocket>(noParent);
+    }
+
+    static void Schedule(const std::shared_ptr<ctsSocket>& socket, const std::shared_ptr<TimerRecorder>& recorder, uint32_t tag, int64_t delayMs)
+    {
+        ctsTask task{};
+        task.m_ioAction = ctsTaskAction::Send;
+        task.m_bufferLength = tag;
+        task.m_timeOffsetMilliseconds = delayMs;
+        recorder->MarkScheduled(tag, delayMs);
+        socket->SetTimer(task, [recorder](std::weak_ptr<ctsSocket>, const ctsTask& firedTask) {
+            recorder->Record(firedTask.m_bufferLength);
+        });
+    }
+
+    // returns false if SetTimer threw
+    static bool TrySchedule(const std::shared_ptr<ctsSocket>& socket, const std::shared_ptr<TimerRecorder>& recorder, uint32_t tag, int64_t delayMs) noexcept
+    {
+        try
+        {
+            Schedule(socket, recorder, tag, delayMs);
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    static void ShutdownSocket(const std::shared_ptr<ctsSocket>& socket)
+    {
+        g_shutdownTarget = socket.get();
+        const auto state = std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{});
+        state->Start();
+        g_shutdownTarget = nullptr;
+    }
+
     [[nodiscard]] SOCKET create_socket() const
     {
         // create a valid UDP socket

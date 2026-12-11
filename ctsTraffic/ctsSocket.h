@@ -16,6 +16,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // cpp headers
 #include <memory>
 #include <functional>
+#include <optional>
 #include <type_traits>
 #include <utility>
 // os headers
@@ -156,10 +157,22 @@ public:
 
     //
     // Function to register a task for completion at the future point in time referenced
-    // - by ctsIOTask::time_offset_milliseconds
+    // - by ctsTask::m_timeOffsetMilliseconds
     //
-    // set_timer stores a weak_ptr to 'this' ctsSocket object
+    // One task can be pending: the IO pattern returns no further Send while a delayed Send
+    // - has not completed, and only Sends are delayed.
+    // func is invoked exactly once, with the socket lock held
+    // - not before the task's delay has elapsed
+    // - or by Shutdown(), after the socket is closed, if the task is still pending then
+    // - func should not throw: if it does, the exception is logged
+    // func may call SetTimer again: the task is no longer pending once func is invoked
+    //
+    // func is given a weak_ptr to 'this' ctsSocket object
     // - so that the object lifetime is not maintained just from a scheduled work item
+    //
+    // Throws under low resource conditions, after Shutdown() (WSAECONNABORTED),
+    // - or if a task is already pending (WSAEALREADY: a D1 violation; the pending task is not changed)
+    // - if it throws, nothing was scheduled and func is not invoked
     //
     void SetTimer(const ctsTask& task, std::function<void(std::weak_ptr<ctsSocket>, const ctsTask&)>&& func);
 
@@ -196,15 +209,27 @@ private:
 
     /// only guarded when returning to the caller
     std::shared_ptr<ctl::ctThreadIocp> m_tpIocp;
-    wil::unique_threadpool_timer m_tpTimer;
-    ctsTask m_timerTask{};
-    std::function<void(std::weak_ptr<ctsSocket>, const ctsTask&)> m_timerCallback;
+
+    struct TimerTask
+    {
+        ctsTask m_task;
+        std::function<void(std::weak_ptr<ctsSocket>, const ctsTask&)> m_callback;
+    };
+
+    // one threadpool timer, armed for the one pending task
+    // - no queue or ordering is needed: D1 bounds the depth at one, and SetTimer throws on a second task
+    _Guarded_by_(m_lock) wil::unique_threadpool_timer m_tpTimer;
+    _Guarded_by_(m_lock) std::optional<TimerTask> m_timerTask;
+    _Guarded_by_(m_lock) bool m_timerShutdown = false;
 
     wil::network::socket_address m_localSockaddr;
     wil::network::socket_address m_targetSockaddr;
 
     uint32_t m_ioCount = 0L;
 
-    static void NTAPI ThreadPoolTimerCallback(PTP_CALLBACK_INSTANCE, PVOID pContext, PTP_TIMER);
+    // m_lock must be held; runs the pending task, if any
+    void RunTimerTask() noexcept;
+
+    static void NTAPI ThreadPoolTimerCallback(PTP_CALLBACK_INSTANCE, PVOID pContext, PTP_TIMER) noexcept;
 };
 } // namespace

@@ -730,6 +730,104 @@ std::vector<ctsTask> RunToCompletion(Lockstep& lockstep, bool partialRecvs, cons
     return posted;
 }
 
+//
+// P1 paced-send gate, checked on both engines in lockstep: while a Send with m_timeOffsetMilliseconds > 0 is in
+// flight (not yet returned through CompleteIo), InitiateIo must not return another Send; Recvs may still be returned.
+// Completes undelayed tasks before delayed ones (as an executor would: a delayed Send completes only after its
+// timer fires), advancing the fake clock to a delayed Send's due time when it completes.
+//
+struct PacedRunResult
+{
+    std::vector<ctsTask> m_posted;
+    uint32_t m_delayedSends = 0;
+    uint32_t m_recvsPostedWhileDelayed = 0;
+};
+
+template <typename Lockstep>
+PacedRunResult RunPacedToCompletion(Lockstep& lockstep, const wchar_t* name)
+{
+    struct InFlight
+    {
+        typename Lockstep::Pair m_pair;
+        int64_t m_dueMs;
+    };
+
+    PacedRunResult result;
+    std::deque<InFlight> inFlight;
+    ctsIoStatus status = ctsIoStatus::ContinueIo;
+    const auto delayedInFlight = [&]() {
+        return std::any_of(inFlight.begin(), inFlight.end(), [](const InFlight& entry) {
+            return entry.m_pair.m_engine.m_timeOffsetMilliseconds > 0;
+        });
+    };
+
+    for (uint32_t iteration = 0; iteration < 100'000; ++iteration)
+    {
+        for (;;)
+        {
+            const bool gated = delayedInFlight();
+            const typename Lockstep::Pair pair{lockstep.Legacy().InitiateIo(), lockstep.Composed().InitiateIo()};
+            if (gated)
+            {
+                Assert::AreNotEqual(ctsTaskAction::Send, pair.m_engine.m_ioAction,
+                    Label(name, L"template engine returned a Send while a delayed Send was in flight").c_str());
+                Assert::AreNotEqual(ctsTaskAction::Send, pair.m_legacy.m_ioAction,
+                    Label(name, L"legacy engine returned a Send while a delayed Send was in flight").c_str());
+            }
+            AssertSameTask(pair.m_legacy, pair.m_engine, name);
+            if (ctsTaskAction::None == pair.m_engine.m_ioAction)
+            {
+                break;
+            }
+            if (gated && ctsTaskAction::Recv == pair.m_engine.m_ioAction)
+            {
+                ++result.m_recvsPostedWhileDelayed;
+            }
+            if (pair.m_engine.m_timeOffsetMilliseconds > 0)
+            {
+                ++result.m_delayedSends;
+            }
+            result.m_posted.push_back(pair.m_engine);
+            inFlight.push_back({pair, ctl::ctTimer::g_unitTestQpcTimeMs + pair.m_engine.m_timeOffsetMilliseconds});
+        }
+
+        if (inFlight.empty())
+        {
+            Assert::AreEqual(ctsIoStatus::CompletedIo, status, Label(name, L"no IO in flight only at the end").c_str());
+            return result;
+        }
+
+        auto next = std::find_if(inFlight.begin(), inFlight.end(), [](const InFlight& entry) {
+            return entry.m_pair.m_engine.m_timeOffsetMilliseconds == 0;
+        });
+        if (next == inFlight.end())
+        {
+            next = inFlight.begin();
+            ctl::ctTimer::g_unitTestQpcTimeMs = std::max(ctl::ctTimer::g_unitTestQpcTimeMs, next->m_dueMs);
+        }
+        const auto pair = next->m_pair;
+        inFlight.erase(next);
+        status = lockstep.Complete(pair, NO_ERROR, CompletionBytes(pair.m_legacy, false), name);
+    }
+
+    Assert::Fail(Label(name, L"the transfer did not finish").c_str());
+    return result;
+}
+
+template <typename Lockstep>
+void AssertPacedTransferComplete(Lockstep& lockstep, const PacedRunResult& result, const wchar_t* name)
+{
+    lockstep.AssertLastError(c_success, name);
+    lockstep.AssertEngineCompleted(true, name);
+    lockstep.AssertSameStatistics(name);
+    const auto& stats = lockstep.Composed().Statistics();
+    Assert::AreEqual(
+        lockstep.Composed().Protocol().GetMaxTransfer(),
+        static_cast<uint64_t>(stats.m_bytesSent.GetValue() + stats.m_bytesRecv.GetValue()),
+        Label(name, L"payload bytes == transfer").c_str());
+    Assert::IsTrue(result.m_delayedSends > 0, Label(name, L"fixture: the configuration produced no delayed Send").c_str());
+}
+
 // the differential configuration: Pull = server sends; Push = client sends; PushPull 300/200 segments
 static void ConfigureDifferential(bool listening, ctsConfig::IoPatternType ioPattern)
 {
@@ -1674,6 +1772,62 @@ public:
     }
 
     //
+    // P1: no Send is returned while a delayed Send is in flight; Recvs continue; the transfer completes unchanged
+    //
+    TEST_METHOD(P1_ThrottlePushClientPrePostSends2HoldsSendsBehindADelayedSend)
+    {
+        g_tcpBytesPerSecond = 1000; // 100 bytes per 100 ms quantum
+        Configure(false, ctsConfig::IoPatternType::Push, 1000, 100);
+        ctsConfig::g_configSettings->PrePostSends = 2;
+        EngineLockstep<Client, Push, VerifyNone, Private, Throttle> lockstep;
+        const auto result = RunPacedToCompletion(lockstep, L"throttle push client PrePostSends 2");
+        AssertPacedTransferComplete(lockstep, result, L"throttle push client PrePostSends 2");
+    }
+
+    TEST_METHOD(P1_ThrottlePushClientIsbHoldsSendsBehindADelayedSend)
+    {
+        g_tcpBytesPerSecond = 1000;
+        Configure(false, ctsConfig::IoPatternType::Push, 1000, 100);
+        ctsConfig::g_configSettings->PrePostSends = 0; // ISB: GetMaxBufferSize() bytes in flight
+        EngineLockstep<Client, Push, VerifyNone, Private, Throttle> lockstep;
+        const auto result = RunPacedToCompletion(lockstep, L"throttle push client ISB");
+        AssertPacedTransferComplete(lockstep, result, L"throttle push client ISB");
+    }
+
+    TEST_METHOD(P1_ThrottlePullServerPrePostSends2HoldsSendsBehindADelayedSend)
+    {
+        g_tcpBytesPerSecond = 1000;
+        Configure(true, ctsConfig::IoPatternType::Pull, 1000, 100);
+        ctsConfig::g_configSettings->PrePostSends = 2;
+        EngineLockstep<Server, Pull, VerifyNone, Private, Throttle> lockstep;
+        const auto result = RunPacedToCompletion(lockstep, L"throttle pull server PrePostSends 2");
+        AssertPacedTransferComplete(lockstep, result, L"throttle pull server PrePostSends 2");
+    }
+
+    TEST_METHOD(P1_ThrottleDuplexClientKeepsReceivingBehindADelayedSend)
+    {
+        g_tcpBytesPerSecond = 1000;
+        Configure(false, ctsConfig::IoPatternType::Duplex, 1000, 100);
+        ctsConfig::g_configSettings->PrePostSends = 2;
+        EngineLockstep<Client, Duplex, VerifyNone, Private, Throttle> lockstep;
+        const auto result = RunPacedToCompletion(lockstep, L"throttle duplex client");
+        AssertPacedTransferComplete(lockstep, result, L"throttle duplex client");
+        Assert::IsTrue(result.m_recvsPostedWhileDelayed > 0, L"Recvs must still be returned while a delayed Send is in flight");
+    }
+
+    TEST_METHOD(P1_BurstPushClientPrePostSends2HoldsSendsBehindADelayedSend)
+    {
+        ctsConfig::g_configSettings->BurstCount = 2;
+        ctsConfig::g_configSettings->BurstDelay = 7;
+        Configure(false, ctsConfig::IoPatternType::Push, 1000, 100);
+        ctsConfig::g_configSettings->PrePostSends = 2;
+        EngineLockstep<Client, Push, VerifyNone, Private, Burst> lockstep;
+        const auto result = RunPacedToCompletion(lockstep, L"burst push client PrePostSends 2");
+        AssertPacedTransferComplete(lockstep, result, L"burst push client PrePostSends 2");
+        Assert::AreEqual(5u, result.m_delayedSends, L"every second of the 10 payload Sends is delayed");
+    }
+
+    //
     // RIO buffers and exactly-once lease return
     //
     TEST_METHOD(Rio_BufferIdCountAndRegistrationsMatchLegacy)
@@ -1716,7 +1870,9 @@ public:
     }
 
     // with every RIO send ID in flight both engines return None without changing the pattern or the pacing;
-    // legacy marks that None task tracked, the template does not (an intentional difference)
+    // legacy marks that None task tracked, the template does not (an intentional difference).
+    // D1: no Send is returned while a delayed Send is outstanding, so each delayed (every 3rd) Send is
+    // completed at once, which also returns its send ID; only undelayed Sends are left holding IDs.
     TEST_METHOD(Rio_SendIdExhaustionReturnsNoneWithoutPatternOrPacingChange)
     {
         ctsConfig::g_configSettings->BurstCount = 3;
@@ -1726,12 +1882,23 @@ public:
         CompleteConnectionId(lockstep);
 
         std::vector<EngineLockstep<Client, Push, VerifyNone, Private, Burst, Rio>::Pair> sends;
-        for (uint32_t i = 0; i < c_testRioSendIdCount; ++i)
+        uint32_t posted = 0;
+        while (sends.size() < c_testRioSendIdCount)
         {
-            sends.push_back(lockstep.Post(ctsTaskAction::Send, L"Send"));
+            const auto send = lockstep.Post(ctsTaskAction::Send, L"Send");
+            ++posted;
+            if (send.m_engine.m_timeOffsetMilliseconds > 0)
+            {
+                Assert::AreEqual(0u, posted % 3, L"only every 3rd Send is delayed");
+                lockstep.Complete(send, NO_ERROR, 1, L"delayed Send");
+            }
+            else
+            {
+                sends.push_back(send);
+            }
         }
         const uint64_t remaining = lockstep.Composed().Protocol().GetRemainingTransfer();
-        Assert::AreEqual(uint64_t{1000} - c_testRioSendIdCount, remaining);
+        Assert::AreEqual(uint64_t{1000} - posted, remaining);
 
         const ctsTask legacyNone = lockstep.Legacy().InitiateIo();
         const ctsTask engineNone = lockstep.Composed().InitiateIo();
@@ -1744,8 +1911,10 @@ public:
 
         lockstep.Complete(sends.front(), NO_ERROR, 1, L"first Send");
         const auto next = lockstep.Post(ctsTaskAction::Send, L"Send after a send ID came back");
-        Assert::AreEqual(c_testRioSendIdCount, next.m_engine.m_bufferOffset, L"the pattern offset did not move");
-        Assert::AreEqual(int64_t{7}, next.m_engine.m_timeOffsetMilliseconds, L"the burst counter did not move (257 % 3 == 2)");
+        Assert::AreEqual(posted, next.m_engine.m_bufferOffset, L"the pattern offset did not move");
+        // the next Send is number posted + 1: delayed only if that is a multiple of 3 (a None that moved the counter would shift this)
+        const int64_t expectedOffset = (posted + 1) % 3 == 0 ? 7 : 0;
+        Assert::AreEqual(expectedOffset, next.m_engine.m_timeOffsetMilliseconds, L"the burst counter did not move");
     }
 
     TEST_METHOD(Lease_FailedRecvReturnsItsSlot)

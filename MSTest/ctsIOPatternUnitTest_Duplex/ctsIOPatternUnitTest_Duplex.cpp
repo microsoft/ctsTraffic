@@ -26,6 +26,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsIOTask.hpp"
 #include "ctsConfig.h"
 #include "ctsIOPattern.h"
+#include "..\ctsLegacyPacedDrive.h"
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/network.h>
@@ -1548,6 +1549,43 @@ public:
 
         CompleteSuccessfulShutdown(test_pattern, Server, Graceful);
         Assert::AreEqual(0u, test_pattern->GetLastPatternError());
+    }
+
+    // P1: Duplex client, PrePostSends 2, rate 10 bytes per 1000 ms quantum (one 10-byte Send per quantum): while the
+    // delayed second Send is in flight no Send is returned, but Recvs still are; the transfer completes unchanged
+    TEST_METHOD(P1_RateLimitedDuplexClientKeepsReceivingBehindADelayedSend)
+    {
+        const paced::PacingConfigRestore restore;
+        this->SetTestDuplexMultiSendDefaults(Client, 2, 3);
+        ctsConfig::g_configSettings->TcpBytesPerSecondPeriod = 1000;
+        g_tcpBytesPerSecond = 10LL;
+        const std::shared_ptr test_pattern(ctsIoPattern::MakeIoPattern());
+
+        CompleteConnectionId(test_pattern, Client);
+        paced::PacedDrive drive;
+
+        const ctsTask recv1 = paced::Post(*test_pattern, drive);
+        Assert::AreEqual(ctsTaskAction::Recv, recv1.m_ioAction);
+        const ctsTask send1 = paced::Post(*test_pattern, drive);
+        Assert::AreEqual(ctsTaskAction::Send, send1.m_ioAction);
+        Assert::AreEqual(0LL, send1.m_timeOffsetMilliseconds, L"fixture: the first Send is not delayed");
+        const ctsTask send2 = paced::Post(*test_pattern, drive);
+        Assert::AreEqual(ctsTaskAction::Send, send2.m_ioAction);
+        Assert::IsTrue(send2.m_timeOffsetMilliseconds > 0, L"fixture: the second Send is delayed");
+        Assert::AreEqual(ctsTaskAction::None, paced::Post(*test_pattern, drive).m_ioAction, L"one Recv and two Sends fill the budgets");
+
+        Assert::AreEqual(ctsIoStatus::ContinueIo, paced::Complete(*test_pattern, drive, send1));
+        Assert::AreEqual(ctsTaskAction::None, paced::Post(*test_pattern, drive).m_ioAction, L"no Send while the delayed Send is in flight");
+
+        Assert::AreEqual(ctsIoStatus::ContinueIo, paced::Complete(*test_pattern, drive, recv1));
+        Assert::AreEqual(ctsTaskAction::Recv, paced::Post(*test_pattern, drive).m_ioAction, L"Recvs continue while the delayed Send is in flight");
+        Assert::AreEqual(ctsTaskAction::None, paced::Post(*test_pattern, drive).m_ioAction, L"still no Send");
+
+        paced::DriveToEnd(*test_pattern, drive);
+        Assert::AreEqual(uint64_t{3 * MultiSendChunk}, drive.m_payloadBytesSent, L"total bytes sent unchanged");
+        Assert::AreEqual(uint64_t{3 * MultiSendChunk}, drive.m_payloadBytesRecv, L"total bytes received unchanged");
+        Assert::AreEqual(ctsIoStatus::CompletedIo, drive.m_status, L"final status");
+        Assert::AreEqual(0u, test_pattern->GetLastPatternError(), L"last error");
     }
 };
 }

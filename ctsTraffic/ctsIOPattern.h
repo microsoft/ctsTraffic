@@ -204,6 +204,10 @@ private:
     std::optional<uint32_t> m_burstCount;
     std::optional<uint32_t> m_burstDelay;
 
+    // true from returning a delayed Send until that Send is completed (on any status)
+    // - no other Send is returned meanwhile, so the bytes reach the peer in the order they were taken from the pattern
+    bool m_delayedSendPending = false;
+
     //
     // recv buffers to return to the caller
     // - tracking sending buffers separate from receiving buffers

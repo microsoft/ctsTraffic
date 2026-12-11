@@ -381,6 +381,12 @@ namespace ctsTraffic
 		// preserve the initial state for the prior task
 		const bool wasIoRequestedFromPattern = m_patternState.IsCurrentStateMoreIo();
 
+		// a delayed Send releases the hold on every status: Sends can be returned again
+		if (ctsTaskAction::Send == originalTask.m_ioAction && originalTask.m_timeOffsetMilliseconds > 0)
+		{
+			m_delayedSendPending = false;
+		}
+
 		// add the recv buffer back if it was one of our dynamically allocated recv buffers
 		// add back the RIO BufferId if it was a RIO request
 		if (ctsTask::BufferType::Dynamic == originalTask.m_bufferType)
@@ -600,6 +606,11 @@ namespace ctsTraffic
 			// if that's exhausted, return no-IO yet
 			returnTask = {};
 		}
+		else if ((ctsTaskAction::Send == action) && m_delayedSendPending)
+		{
+			// a delayed Send has not completed yet: a Send returned now could reach the peer ahead of it
+			returnTask = {};
+		}
 		else if (ctsTaskAction::Send == action)
 		{
 			//
@@ -710,6 +721,11 @@ namespace ctsTraffic
 			// now that we are indicating this buffer to send, increment the offset for the next send request
 			m_sendPatternOffset += verifiedNewBufferSize;
 			m_sendPatternOffset %= c_bufferPatternSize;
+
+			if (returnTask.m_timeOffsetMilliseconds > 0)
+			{
+				m_delayedSendPending = true;
+			}
 
 			CTS_FAIL_FAST_IF_MSG(
 				m_sendPatternOffset >= c_bufferPatternSize,

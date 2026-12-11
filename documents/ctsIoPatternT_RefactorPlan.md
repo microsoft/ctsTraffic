@@ -2,12 +2,11 @@
 
 ## Current state and next action
 
-**Batches 1, 2 and 3+4 (with row S) and stage K are complete; the remaining
-work is stage E and batch 5+6 (consolidated 2026-12-10).** Planning baseline:
+**Batches 1, 2 and 3+4 (with row S), stage K and stage E are complete; the
+remaining work is batch 5+6 (consolidated 2026-12-10).** Planning baseline:
 commit `4468b8085b6ac58c531596216f10e812287174ea`, inspected 2026-12-06.
-Since 2026-12-10 the work is in `C:\Users\khorton\source\repos\ctsTraffic`
-(branch `user/khorton/iopattern_refactor`); earlier work used
-`ctsTraffic_refactor` on another machine. Source file:line
+The work is in `C:\Users\khorton\source\repos\ctsTraffic_refactor` (branch
+`user/khorton/iopattern_refactor`). Source file:line
 citations in this document refer to commit `4fa7a1c`.
 
 Batch 1 (Buffer and Verification policies and their MSTest projects) is
@@ -101,8 +100,12 @@ legacy for every pattern, role and verification mode); the
 engine project (`ctsIOPatternProtocolPolicyUnitTest` now has 88 tests). All 493
 tests in 19 test DLLs pass in Debug and Release x64. Decided in this batch: V2E-6
 (no TooFewBytes rewrite in `PrintStatistics`) and the RIO send-ID exhaustion
-behavior (contract §11). Next: stage E (executor repairs Q4a/Q4b and
-ReadWrite/RIO pacing Q2), then batch 5+6. The other open questions are decided before the batches that
+behavior (contract §11). Stage E is complete (2026-12-10): the executor
+repairs Q4a/Q4b, ReadWrite/RIO pacing Q2, and D1 (no further Send while a
+delayed Send is outstanding, in both IO patterns), with `ctsSocket` holding one
+pending timer task. New project `ctsIoExecutorUnitTest` and script
+`TestScripts\ctsTraffic_PacingRuntimeTest.ps1`; all 20 test DLLs pass in Debug
+and Release x64 and the pacing script passes 12/12 in each. Next: batch 5+6. The other open questions are decided before the batches that
 depend on them (contract §14). The contract owns recovered legacy behavior and policy
 contracts; this document owns the proposed design,
 implementation sequence, coverage requirements, and future product work.
@@ -268,9 +271,10 @@ call order provides this, without a transaction framework.
 
 Obligations recovered from legacy (contract §3, §6, §13):
 
-- Pacing is applied by the IO model, not the pattern: only SendRecv and the
-  UDP server honor `m_timeOffsetMilliseconds`; ReadWrite and RIO ignore it.
-  Stage E implements it in ReadWrite and RIO (Q2, decided 2026-12-10).
+- Pacing is applied by the IO model, not the pattern: SendRecv, ReadWrite,
+  RIO and the UDP server honor `m_timeOffsetMilliseconds`. Before stage E,
+  ReadWrite and RIO ignored it; stage E implemented it (Q2, decided
+  2026-12-10).
 - Burst is base-class logic today (`ctsIOPattern.cpp:221-222`, `:661`). The
   pacing policy row above owns it; it may be a separate burst policy type.
   Batch 2 added it as `ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitBurst>`
@@ -287,10 +291,12 @@ Obligations recovered from legacy (contract §3, §6, §13):
   backlog by the task's issued length (Q4c, decided 2026-12-10; contract §11).
   Parity comparisons need not reproduce the stall;
   the legacy failure is characterized separately.
-- The exactly-once completion requirement depends on the IO executor. The
-  SendRecv executor can lose a delayed task (P1) or drop it without
-  `CompleteIo` when `SetTimer` throws (P1b). Stage E repairs both in the
-  shared executor before batch 5 (decisions Q4a, Q4b, 2026-12-10).
+- The exactly-once completion requirement depends on the IO executor. Before
+  stage E the SendRecv executor could lose a delayed task (P1) or drop it
+  without `CompleteIo` when `SetTimer` threw (P1b). Stage E repaired both
+  (decisions Q4a, Q4b, 2026-12-10): `ctsSocket::SetTimer` never overwrites a
+  pending task (a second one throws; D1 bounds the depth at one), and the
+  executor returns the task through `CompleteIo` when `SetTimer` throws.
 
 Use concrete selected policy types consistently; do not make a template
 parameter ambiguously mean a tag in one place and an instantiated policy in
@@ -390,9 +396,9 @@ Recommended first comparison milestone: **all four TCP patterns, both roles,
 all three existing TCP IO models, verification/buffer modes, rate/burst modes,
 and graceful/hard shutdown**. Stage delivery within that scope, but do not
 call the TCP milestone complete while one of those supported configurations
-is unimplemented. Legacy ReadWrite and RIO do not apply send delays
-(contract P2); stage E implements them (Q2, decided 2026-12-10), so rate/burst
-parity covers all three TCP IO models once stage E lands.
+is unimplemented. Before stage E, ReadWrite and RIO did not apply send delays
+(contract P2); stage E implemented them (Q2, decided 2026-12-10), so rate/burst
+parity covers all three TCP IO models.
 
 UDP MediaStream remains legacy-only in that first milestone, with template
 selection explicitly rejected. Its timers, rendering/jitter, out-of-band tasks,
@@ -417,8 +423,31 @@ dependencies and may run in parallel with 3+4 or E, but lands before 5+6.
 | 2 | Align and complete the Protocol and pacing policies using the existing protocol/rate test projects; add burst; preserve legacy error/timing contracts. Move the Protocol policy's names that collide with legacy into `ctsTraffic::details::pattern` and qualify its tests. | State transitions and pacing boundaries are covered, including cancellation/late completion and quantum edge cases. Any deliberate divergence is separated from the refactor and explicitly decided. **Done 2026-12-09 (slices 2a-2e); deferred items are listed below this table.** |
 | 3+4 | **Done 2026-12-10 (one pass, row S folded in).** (3) Add the Pattern policies (named after `-Pattern`): Push, Pull, PushPull and Duplex, with ISB-driven and fixed concurrency, written against the engine's call contract; a completed send reduces the send backlog by its issued length (Q4c), and an ISB update triggers no IO (Q8). (4) Compose the task lifecycle in `ctsIOPatternTcp.h` from the real policies: remove the draft's private critical section and rely on the caller's socket lock, and fix the draft's latent defects, including qualifying its uses of the Protocol names that batch 2 moved into `ctsTraffic::details::pattern` and removing its `ctsIoStatus`/`ctsIoPattern` definitions (`ctsIOPatternTcp.h:28-35`), which collide with legacy `ctsIOPattern.h` now that the protocol header includes it (slice 2d). Test the engine standalone with scripted initiate/complete sequences; it is not yet reachable from the product. Slices within the pass stay independently testable. | Isolated Pattern policy tests cover role reversal, segment boundaries, Duplex budgets and odd totals, slots/backlog (including the P4 correction), no-task periods and resumption; composed-engine tests cover the lifecycle, error ordering, exactly-once lease return and statistics for every supported TCP composition; legacy remains the only product path. |
 | S | **Done 2026-12-10 in batch 3+4.** `ctsIoPatternAccessSharedBuffers()`, `ctsIoPatternSharedBufferSize`, `ctsIoPatternRioSendIdCount`. Extract the INIT_ONCE shared-buffer accessor that legacy and the engine both use, with the shared-size and RIO send-pool formulas and their unit tests; legacy behavior unchanged (deferred from batch 1). The batch 4 engine uses the accessor once it lands. | Unit tests cover the formulas and single initialization; all existing suites pass unchanged. |
-| E | **Executor stage (decided 2026-12-10; before batch 5; changes legacy too).** In the shared executors: repair the SendRecv single timer slot (P1, Q4a) and return the task through `CompleteIo` when `SetTimer` throws (P1b, Q4b); implement `m_timeOffsetMilliseconds` pacing in the ReadWrite and RIO executors (P2, Q2). Separate, tested commits. | Tests show concurrent delayed sends all complete exactly once, a `SetTimer` failure returns the task, and ReadWrite/RIO honor send delays; all existing suites pass. Rate/burst parity is then defined for all three TCP IO models. |
+| E | **Done 2026-12-10 (deferred items are listed below this table).** **Executor stage (decided 2026-12-10; before batch 5; changes legacy too).** In the shared executors: repair the SendRecv single timer slot (P1, Q4a) and return the task through `CompleteIo` when `SetTimer` throws (P1b, Q4b); implement `m_timeOffsetMilliseconds` pacing in the ReadWrite and RIO executors (P2, Q2). Separate, tested commits. Added 2026-12-10 by the user: D1 (in both IO patterns, not the executors): no further Send is returned while a delayed Send is outstanding, which keeps byte-stream order for data verification and changes legacy (contract §14). D1 bounds the timer depth at one, so `ctsSocket` keeps one pending task and a second `SetTimer` throws (decided 2026-12-10, replacing a due-time ordered queue). | Tests show each delayed send completes exactly once (a second `SetTimer` while one is pending is rejected and the pending task still runs once), a `SetTimer` failure returns the task, and ReadWrite/RIO honor send delays; all existing suites pass (24 existing tests were updated to the D1 rule). Rate/burst parity is then defined for all three TCP IO models. |
 | 5+6 | **One pass (consolidated 2026-12-10).** (5) Stitch into the product: extract the common interface and one shared `ctsIoStatus`, make legacy `ctsIoPattern` and `ctsIoPatternTcp` implement it (including `PrintTcpInfo`, `SetParent`, `SetIdealSendBacklog`, `GetRioBufferIdCount`, `IsProtocolError`), give `ctsTask` typed buffer accessors (`const char* SendBuffer() const` and `char* RecvBuffer()`, each failing fast on a mismatched `m_ioAction`, over the single existing buffer pointer, so the one const cast lives in `ctsTask` and new code sees const send buffers; executors still pass a non-const `WSABUF.buf` to Winsock), hold it in `ctsSocket`, and add `-PatternEngine` parsing, validation, help/settings and factory dispatch in `ctsConfig.{h,cpp}` and the factory. (6) Grow the bounded mixed-engine smoke test into the automated comparison matrix, run authorized correctness/performance validation, and update architecture/code-flow/usage documentation. | Both header families coexist in one translation unit; all existing suites pass with legacy as default; a complete template TCP connection works through the production interface; unsupported combinations reject; the acceptance criteria below are demonstrated with identified binaries, configurations, commands, results, and remaining limitations. |
+
+Deferred from stage E (recorded when row E closed, 2026-12-10):
+
+- No unit harness covers the RIO executor's timer path (`m_pendingTimers`,
+  context deletion); only the pacing script's `rioiocp` cases exercise it.
+- No unit test covers ReadWrite resuming a delayed task on an open socket;
+  the pacing script's `readwritefile` cases cover it.
+- The executor pass that schedules a delayed Send stops there (SendRecv exits
+  its loop, ReadWrite sets `ioDone`, RIO breaks out of its loop), so that pass
+  posts no new receive until the timer fires or another IO completes. Other
+  in-flight IO still completes and re-enters `InitiateIo`, which can post
+  receives; D1 holds back only Sends. SendRecv did this before stage E;
+  ReadWrite and RIO now match it. Consider continuing to post receives in that
+  pass.
+- Timer callbacks now run under the socket lock (`ctsSocket.cpp`); the comment
+  on `ctsSocket::CompleteState` ("don't hold any locks when calling back into
+  the parent") describes only its own scope, since callers may hold the socket
+  lock. Reword it when that file next changes.
+- On RIO send-ID exhaustion the template engine returns an untracked None and
+  legacy a tracked one (contract §11); confirm in batch 5+6.
+- `ctsSocketBrokerUnitTest` failed three tests and hung once in Release, then
+  passed 20/20 on rerun; it does not use stage E code. Investigate as an
+  existing intermittent failure.
 
 Deferred from batch 2 (recorded when row 2 closed, 2026-12-09):
 
@@ -510,9 +539,10 @@ Duplex odd-total split, RIO and buffer leasing, or the MediaStream client
 pattern; the statistics tests have a single `Default` case; and
 `g_unitTestQpcTimeMs` is used only by the rate-policy test (contract §10).
 Characterize those legacy behaviors before relying on them as a comparison
-oracle. Also add bounded cases for: a second delayed send while a timer is
-pending, a reset during RequestFin, a "DONE" message split across receives,
-random shutdown sampling, and None returned with no IO outstanding. Parity
+oracle. Also add bounded cases for: a reset during RequestFin, a "DONE"
+message split across receives, random shutdown sampling, and None returned
+with no IO outstanding (a second delayed send while a timer is pending is
+covered by stage E: `ctsSocketUnitTest` `SetTimer_*`). Parity
 comparisons need not reproduce the P4 backlog stall; characterize that legacy
 failure separately (decision Q4c).
 

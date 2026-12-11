@@ -117,8 +117,10 @@ async engine.
   touch the socket + pattern together.
 - Owns the `ctsIoPattern` (`SetIoPattern()` creates it), the per-socket IOCP
   threadpool binding (`ctThreadIocp`, lazily created via `GetIocpThreadpool`),
-  local/remote `ctSockaddr`, and a per-socket timer for scheduled tasks
-  (`SetTimer`).
+  local/remote `ctSockaddr`, and one pending timer task (`SetTimer`): run
+  once under the socket lock when due; a second pending task is rejected
+  (the IO pattern delays at most one Send at a time); `Shutdown` runs a
+  still-pending task so it is returned.
 - `IncrementIo()/DecrementIo()` reference-count outstanding IO so the connection
   is only completed when the last IO finishes.
 - `CompleteState(error)` forwards to the parent `ctsSocketState`.

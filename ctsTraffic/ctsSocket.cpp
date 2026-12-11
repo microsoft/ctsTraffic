@@ -326,19 +326,40 @@ namespace ctsTraffic
         //   to this ctsSocket might be from a TP thread - in which case this destructor will deadlock
         //   (it will wait for all TP threads to exit, but it is using/blocking on of those TP threads)
         m_tpIocp.reset();
-        m_tpTimer.reset();
+
+        // stop accepting tasks first, so a timer callback still running can't schedule or re-arm
+        // - between the timer being canceled and its callbacks being waited on
+        wil::unique_threadpool_timer tpTimer;
+        {
+            const auto lock = m_lock.lock();
+            m_timerShutdown = true;
+            tpTimer = std::move(m_tpTimer);
+        }
+        tpTimer.reset();
+
+        // a pending task must still be run exactly once, so the caller can return it
+        // - the socket is closed: the callback completes its task without starting IO
+        const auto lock = m_lock.lock();
+        RunTimerTask();
     }
 
     ///
-    /// SetTimer schedules the callback function to be invoked with the given ctsSocket and ctsIOTask
-    /// - note that the timer 
-    /// - can throw under low resource conditions
+    /// SetTimer schedules the callback function to be invoked with the given ctsSocket and ctsTask
+    /// - can throw under low resource conditions, after Shutdown, or if a task is already pending (D1)
     ///
     void ctsSocket::SetTimer(const ctsTask& task, function<void(weak_ptr<ctsSocket>, const ctsTask&)>&& func)
     {
         const auto lock = m_lock.lock();
-        m_timerTask = task;
-        m_timerCallback = std::move(func);
+        if (m_timerShutdown)
+        {
+            THROW_WIN32_MSG(WSAECONNABORTED, "ctsSocket::SetTimer called after Shutdown");
+        }
+
+        // D1 bounds the depth at one: never overwrite the pending task, which would then never be completed
+        if (m_timerTask.has_value())
+        {
+            THROW_WIN32_MSG(WSAEALREADY, "ctsSocket::SetTimer called while a task is already pending (violates D1: no further Send while a delayed Send is pending)");
+        }
 
         if (!m_tpTimer)
         {
@@ -347,25 +368,47 @@ namespace ctsTraffic
             THROW_LAST_ERROR_IF(!m_tpTimer);
         }
 
+        m_timerTask.emplace(TimerTask{task, std::move(func)});
+
+        // a negative FILETIME is relative to now; zero expires immediately
         FILETIME relativeTimeout = wil::filetime::from_int64(
-            -1 * wil::filetime_duration::one_millisecond * task.m_timeOffsetMilliseconds);
+            -1 * wil::filetime_duration::one_millisecond * (std::max)(task.m_timeOffsetMilliseconds, 0LL));
         SetThreadpoolTimer(m_tpTimer.get(), &relativeTimeout, 0, 0);
     }
 
-    void NTAPI ctsSocket::ThreadPoolTimerCallback(PTP_CALLBACK_INSTANCE, PVOID pContext, PTP_TIMER)
+    void ctsSocket::RunTimerTask() noexcept
+    {
+        if (!m_timerTask.has_value())
+        {
+            return;
+        }
+
+        // take the task out before invoking it: the callback can schedule the next task
+        const TimerTask timerTask{std::move(m_timerTask.value())};
+        m_timerTask.reset();
+        try
+        {
+            timerTask.m_callback(weak_from_this(), timerTask.m_task);
+        }
+        catch (...)
+        {
+            // the callback has not completed its task: log it rather than terminate the process
+            ctsConfig::PrintThrownException();
+        }
+    }
+
+    void NTAPI ctsSocket::ThreadPoolTimerCallback(PTP_CALLBACK_INSTANCE, PVOID pContext, PTP_TIMER) noexcept
     {
         auto* pThis = static_cast<ctsSocket*>(pContext);
 
-        ctsTask task;
-        function<void(weak_ptr<ctsSocket>, const ctsTask&)> callback;
-
+        // invoke the callback while holding the socket lock (which the callback takes anyway)
+        // - so it cannot run at the same time as Shutdown
+        const auto lock = pThis->m_lock.lock();
+        if (pThis->m_timerShutdown)
         {
-            const auto lock = pThis->m_lock.lock();
-            task = pThis->m_timerTask;
-            callback = std::move(pThis->m_timerCallback);
+            return;
         }
 
-        // invoke the callback outside the lock
-        callback(pThis->weak_from_this(), task);
+        pThis->RunTimerTask();
     }
 } // namespace
