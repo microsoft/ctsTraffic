@@ -37,6 +37,25 @@ legacy apply succeeded. The existing per-lab operation lock excludes active
 local clock operations that hold it; it cannot establish whether a guest
 command outlived a terminated or timed-out operation.
 
+### Host Windows Time health
+
+Both pre-traffic modes and legacy apply require live Windows Time health.
+`w32tm /query /source` must agree with the `Source` in
+`w32tm /query /status /verbose` and must not report a local or free-running
+clock. The gate requires readable, unambiguous English field labels: leap
+indicator 0–2, stratum 1–15, numeric state 2, last sync error 0, a positive
+poll interval in seconds, and a finite nonnegative age since the last good
+sync. Missing, malformed or ambiguous results block.
+
+The effective sync age (reported age plus monotonic time since before the
+query) must be at most the smaller of twice the reported poll interval and
+2048 seconds. This provisional lab policy does not prove external UTC
+accuracy or change the 100 ms guest tolerance. Pre-traffic checks host health
+before guest authentication, after setup and after the sample burst, and
+checks the remaining age budget at both readiness decisions without querying
+again. Legacy apply also checks health before each clock write and at the
+stability rechecks. The gate does not resynchronize the host.
+
 ## Existing implementation (legacy workflow)
 
 `TestScripts\Reliability\Set-CtsGuestClock.ps1` plans by default. Planning
@@ -45,13 +64,11 @@ and hardware UUID, each exact VM name and Hyper-V VM ID, and each expected
 guest computer name and MachineGuid. It also captures the host's Windows Time
 source/status, each guest's UTC sample and uncertainty, guest time zone and
 Windows Time state, and the Hyper-V Time Synchronization setting. It refuses
-missing/ambiguous targets or unavailable identity/time-health evidence. The
-captured host source/status is evidence only; it does not prove that the host
-clock is externally accurate. A reported unsynchronized state (including
-Stratum 0 or a local/free-running source) is recorded and does not by itself
-block relative guest-to-host alignment. Failed W32Time queries or unusable
-status output still block because the required health evidence is unavailable;
-the host/guest monotonic consistency checks remain mandatory.
+missing/ambiguous targets or unavailable identity/time-health evidence.
+Planning can record a readable unhealthy host for diagnosis; a plan does not
+authorize clock writes or substitute for live host health. Failed queries,
+unusable status or disagreeing sources block planning. Existing approved
+plans need no new saved health fields; the live gate still applies.
 
 For the currently checked-in `lab.v1.json`, `vm.count` is 2 and
 `namePrefix` is `ctsRel`; the planned guest names are `ctsRel-A` / `CTSREL-A`
@@ -120,8 +137,8 @@ Run it immediately before traffic. It runs in four stages:
    policy. Immediately after the burst, each sample must be no older than
    510 ms from host send, and the all-guest host-send span must be no greater
    than 510 ms. The result is recorded as `measurementFreshness`.
-3. **Host recheck:** recheck host identity and host time source; a change
-   blocks.
+3. **Host recheck:** recheck host identity, time source and Windows Time
+   health; a change in identity or source, or unhealthy time, blocks.
 4. **Decision:** after evidence persistence and session cleanup, then
    again after the final evidence write. Validation-only holds the lab lock
    through these checks; the legacy mode releases it during session cleanup.
@@ -143,13 +160,9 @@ per invocation the span bound holds up to about 4 guests; the lab definition
 allows up to 5. A guest count whose burst exceeds the 510 ms age or span bound
 is unsupported: it blocks and cannot produce a false `Ready`. The supported
 counts are to be stated from the L0b measurement. The bounds gate evidence freshness
-only. They do not establish external UTC accuracy
-or prevent clock steps after the check. As of 2026-12-05 the host syncs to
-`time.windows.com` (stratum 5, root dispersion about 8 s); earlier observations
-reported it unsynchronized. Either way, relative offsets do not establish
-absolute time accuracy. A later step remains possible, so the check must be
-immediately before traffic. The clock utility is not integrated into a general
-G1B runner.
+only. They do not establish external UTC accuracy or prevent clock steps after
+the check. A later step remains possible, so the check must be immediately
+before traffic. The clock utility is not integrated into a general G1B runner.
 
 An apply claim is created before the first correction and is unique to the
 approved plan hash. Apply and pre-traffic checks hold an exclusive per-lab

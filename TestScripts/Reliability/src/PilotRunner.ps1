@@ -78,7 +78,8 @@ function Invoke-CtsFinitePilotRun {
     $exe = $Executable
     $root = 'C:\ctsReliability\runs'
     if ($null -eq $Definition) { $Definition = Get-CtsLabDefinition }
-    $endpoint = Resolve-CtsTestEndpoint -Topology (Get-CtsLabTopology -Definition $Definition) -ServerVmName $serverName `
+    $topology = Get-CtsLabTopology -Definition $Definition
+    $endpoint = Resolve-CtsTestEndpoint -Topology $topology -ServerVmName $serverName `
         -ClientVmName $clientName -AddressFamily (ConvertTo-CtsTestAddress -Address $serverAddress).AddressFamily
     $serverSpec = New-CtsPilotProcessSpec -Role Server -Executable $exe -RunDirectory $directory -ServerAddress $serverAddress
     $clientSpec = New-CtsPilotProcessSpec -Role Client -Executable $exe -RunDirectory $directory -ServerAddress $serverAddress `
@@ -98,6 +99,7 @@ function Invoke-CtsFinitePilotRun {
     $closeout = $null
     $errors = [Collections.Generic.List[string]]::new()
     $coordinatorInvoked = $false
+    $dispatch = @{ DispatchState = 'Unknown'; ClockEvidencePath = $null; ClockStatus = $null }
     $runToken = [guid]::NewGuid().ToString('N')
     $eventPath = [IO.Path]::Combine($directory, 'worker-events.jsonl')
     $endpoints = @()
@@ -196,14 +198,63 @@ function Invoke-CtsFinitePilotRun {
             ServerCommand = $Approval.ServerCommand; ClientCommand = $Approval.ClientCommand
             Sha256 = $hash; RebootBaselines = $reboots; LaunchUpdateChecks = $launchUpdateChecks
         })
+        $dispatch.Definition = $Definition
+        $dispatch.DeclaredVmNames = $topology.Vms.Name
+        $dispatch.ExpectedVmIds = $ids
+        $dispatch.Credential = $Credential
+        $dispatch.ClockEvidencePath = [IO.Path]::Combine($directory, "clock-validation-$runToken.json")
+        $beforeServerDispatch = {
+            param($Context)
+
+            $clockResults = @(Test-CtsGuestClock -Definition $Context.Definition -ToleranceMilliseconds 100 `
+                -EvidencePath $Context.ClockEvidencePath -Credential $Context.Credential -ErrorAction Stop)
+            if ($clockResults.Count -ne 1 -or $null -eq $clockResults[0]) {
+                throw 'Pre-dispatch clock validation returned no unique current result.'
+            }
+            $clock = $clockResults[0]
+            $status = Get-CtsPropValue $clock 'status'
+            if ($status -is [string]) { $Context.ClockStatus = $status }
+            if ($status -isnot [string] -or $status -cne 'Ready') {
+                $reason = Get-CtsPropValue $clock 'failure'
+                throw "Pre-dispatch clock validation did not return Ready. $reason"
+            }
+            $targets = Get-CtsPropValue $clock 'targets'
+            $declared = $Context.DeclaredVmNames
+            $expected = $Context.ExpectedVmIds
+            if ($targets -isnot [array] -or $targets.Count -ne $declared.Count) {
+                throw 'Clock validation did not sample exactly the declared lab VMs.'
+            }
+            $seen = @{}
+            foreach ($target in $targets) {
+                $name = Get-CtsPropValue $target 'vmName'
+                if ($name -isnot [string] -or $declared -notcontains $name -or $seen.ContainsKey($name)) {
+                    throw 'Clock validation returned an invalid, undeclared, or duplicate lab VM name.'
+                }
+                $seen[$name] = $true
+                if (-not $expected.ContainsKey($name)) { continue }
+                $id = Get-CtsPropValue $target 'vmId'
+                $vmId = [guid]::Empty
+                if ($id -is [guid]) { $vmId = $id }
+                elseif ($id -is [string]) { $null = [guid]::TryParseExact($id, 'D', [ref]$vmId) }
+                if ($vmId -eq [guid]::Empty -or $vmId -ne $expected[$name]) {
+                    throw 'Clock validation VM identity does not match the pinned pilot endpoints.'
+                }
+            }
+            foreach ($name in $expected.Keys) {
+                if (-not $seen.ContainsKey($name)) {
+                    throw 'Clock validation did not sample both pinned pilot endpoints.'
+                }
+            }
+        }
         $coordinatorInvoked = $true
         $coordinator = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $workers[0] -ClientWorker $workers[1] `
             -EventLogPath $eventPath -PollSeconds 1 -EnableCrashPeerStop -EnableRebootPeerStop `
-            -RebootBaselines $reboots -RunToken $runToken
+            -RebootBaselines $reboots -RunToken $runToken -BeforeServerDispatch $beforeServerDispatch -ServerDispatchContext $dispatch
     }
     catch { $errors.Add($_.Exception.Message) }
     finally {
-        if ($coordinatorInvoked) {
+        $workloadMayHaveStarted = $coordinatorInvoked -and $dispatch.DispatchState -cne 'KnownNotDispatched'
+        if ($workloadMayHaveStarted) {
             if ($null -eq $coordinator) {
                 $coordinator = [pscustomobject]@{
                     Outcome = 'Unknown'; RunToken = $runToken; EventLogPath = $eventPath
@@ -231,8 +282,9 @@ function Invoke-CtsFinitePilotRun {
     }
     $result = [pscustomobject]@{
         Outcome = if ($null -ne $closeout -and $closeout.Outcome -ceq 'Completed' -and $errors.Count -eq 0) { 'EvidenceCollected' } else { 'Incomplete' }
-        WorkloadStarted = if ($coordinatorInvoked) { 'UnknownOrStarted' } else { 'No' }
+        WorkloadStarted = if ($workloadMayHaveStarted) { 'UnknownOrStarted' } else { 'No' }
         Directory = $directory; Layout = $layout; Review = $review
+        ClockEvidencePath = $dispatch.ClockEvidencePath; ClockStatus = $dispatch.ClockStatus
         CoordinatorOutcome = Get-CtsProp $coordinator 'Outcome'; Closeout = $closeout; Errors = @($errors)
     }
     if ($null -ne $layout -and $layout.Reservations[0].Outcome -ceq 'Reserved') {

@@ -1,6 +1,6 @@
 # Reliability Automation Status
 
-Last updated: **2026-12-09**. Rewrite this file at each handoff; do not append
+Last updated: **2026-12-12**. Rewrite this file at each handoff; do not append
 history here. Dated records go in [history](history/). The
 [readiness plan](end-to-end-readiness-plan.md) owns phases and gates.
 
@@ -9,6 +9,42 @@ history here. Dated records go in [history](history/). The
 The finite characterization pilot works end to end on the two-VM lab. The
 general G1B scenario runner, acceptance thresholds and full scenario contract
 do not exist yet, so no acceptance (pass/fail) run is possible.
+
+The working tree now has an internal offline planner for the draft IPv4 G1B
+baseline. It resolves the persistent server and six client slots from a
+compatible snapshot and declared binary. It cannot approve or execute a
+workload. It fails closed on duplicate or tentative addresses, enabled or
+unverified Verifier state, an incomplete Application Verifier scan, and
+mismatched AB VLAN settings. Snapshots captured before the scan marker was
+added must be recaptured before planning. The final offline run reported
+1,451 passed, 0 failed, 1 skipped and 25 not run in each PowerShell edition;
+independent reviews found no open findings. The planner is uncommitted and
+unpublished, and no live recapture has been run. The server watchdog, stop
+procedure and acceptance calibration remain unresolved.
+
+The current working-tree pilot change requires a fresh, read-only 100 ms
+clock check before releasing the server worker. It uses the pilot's supplied
+guest credential; the standalone command still uses its existing credential
+source. The non-live suite reported 1,408 passed, 0 failed, 1 skipped and 25
+not run in each PowerShell edition. Three targeted checks failed before the
+credential correction and passed afterward in both editions. The live clock
+check ran on the VMs and blocked three times at 100 ms; the revised pilot has
+not run. Both families passed the isolation and peer-reachability checks.
+
+The working-tree clock change also checks verbose Windows Time status and
+last-good-sync age on the host before trusting it as the time reference.
+The final offline run reported 1,422 passed, 0 failed, 1 skipped and 25 not
+run in each PowerShell edition. A separate live read-only host probe blocked
+guest validation: the approved source (`time.windows.com,0x9`) still reported
+`Hold` about 12 minutes after a successful one-time resync, despite error 0
+and a last good sync within the 2,048 s freshness limit. The new guard has
+not run through the standalone guest entry point.
+
+Live validation is parked. Deferred investigation: determine why Windows
+Time remains in `Hold` despite a fresh sample. Resume with a read-only host
+health check, then rerun the 100 ms guest check only when the approved source
+reports `Sync`, error 0 and a fresh sample. Pilot traffic remains on hold;
+offline G1B scenario and runner work can proceed independently.
 
 ## Lab
 
@@ -108,12 +144,10 @@ Deferred, non-blocking follow-ups from review:
   TimeSync registry values applied (marker PendingSameBoot, source VMIC) but
   reported Failed because `w32tm` on build 26300 prints no
   `UtilizeSslTimeData` line. ctsRel-B untouched. Not reverted.
-- **Uncommitted fixes, untested and unreviewed**: no-route pattern with
+- **Follow-up fixes committed in `7e2a245`**: no-route pattern with
   `MessageId` (TestNetwork.ps1); `UtilizeSslTimeData` registry fallback
   (exactly DWORD 0) and a failed-job message that no longer says "timeout"
-  (Clock.ps1, GuestConfig.ps1). Next: full suite in both editions, tester,
-  review, then re-run M1 (the lab script must pass the upper-case computer
-  name).
+  (Clock.ps1, GuestConfig.ps1).
 - **Read-only clock plan, first lab run (2026-12-05)**: plan file
   `C:\ctsReliability\clock-alignment\clock-plan-20261205.json` is unusable
   (round trips about 1.05-1.09 s, so uncertainty 590-610 ms against 100 ms).
@@ -129,9 +163,9 @@ Deferred, non-blocking follow-ups from review:
 - **IPv4/IPv6 test network and isolation check** (implemented, mocked tests
   pass, reviewed, not lab-run): `Set-CtsTestNetwork.ps1`, `src/TestNetwork.ps1`,
   pilot `-Bind` and per-family endpoints (existing pilot approvals must be
-  re-created). Spec: [test network](deliverables/test-network.md). Route and
-  reachability checks return `InsufficientEvidence` until the L0 lab capture
-  records real no-route output.
+  re-created). Spec: [test network](deliverables/test-network.md).
+  The L0 no-route signature was captured; unrecognized route errors still
+  produce insufficient evidence.
 - Suite `-ExcludeLive`: 991 passed, 0 failed in both editions (2026-12-06).
 
 ## Active operator decisions
@@ -179,48 +213,43 @@ Deferred, non-blocking follow-ups from review:
 
 - Insider build expiry not checked (`insider-expiry`); blocks the first
   unattended multi-day longhaul run.
-- The validation-only clock command is implemented but not validated live.
-  The legacy apply returned `Unknown` after writing both guest clocks. Later
-  plan-only samples fit 100 ms but did not resolve it. Per the [2026-12-10
+- The lab has not passed the live 100 ms validation-only clock check. The
+  host was observed in NTP Hold with stale data. Confirm fresh host
+  synchronization before retesting; the tool does not resync the host.
+  The legacy apply returned `Unknown` after writing both guest clocks. Per the [2026-12-10
   decision](deliverables/clock-alignment.md#validation-only-workflow), leave
   the claim unchanged for audit: it still blocks legacy operations, but is
   not a prerequisite for validation-only checks.
-- IPv4/IPv6 isolation cannot reach `Ready` until the L0 no-route capture.
+- Before any future legacy clock apply, resolve how to enforce the host
+  time-health freshness deadline if a guest job is delayed before setting
+  its clock. Checking on the host before dispatch cannot bound that delay.
+- Pilot readiness has not been established. Refresh the passing IPv4/IPv6
+  isolation checks before any workload.
 - G1B scenario validator reports 10 blockers (execution unsupported, five
   calibration thresholds missing, four unresolved requirements).
 - Work-rate tolerance and leak thresholds not set (need 3 pilot leak series).
 - Remote-control channel selection (PowerShell Direct vs WinRM) incomplete.
-- Tamper Protection keeps Defender `Blocked` in both guests (reported finding).
+- Confirm Defender exclusions and evidence readability on both guests under
+  the current policy; the earlier `Blocked` finding predates the change to
+  exclusions with real-time protection left on.
 
 ## Next steps
 
-1. Finish the uncommitted fixes (see Recent work): run
-   `Tests\Invoke-CtsReliabilityTests.ps1 -ExcludeLive` in pwsh and in
-   `powershell.exe -Command "& '<path>'"` (baseline 991/0/1/25); tester adds
-   tests (no-route match and `MessageId` missing/different/case; registry
-   fallback accepts only DWORD 0; failed-job message); full review
-   (security-sdl, bug-hunter, Vault, networking). Fix authors' notes are in the
-   session's `workers\forge-8` and `workers\forge-9` folders when available.
-2. Resume the approved lab steps (operator approved R1-R4, M1-M4 and the
-   full-configuration apply, 2026-12-06), using the reviewed working-tree
-   module and the upper-case guest computer name. Same evidence folder.
-   1. Read-only check of ctsRel-A after the host reboot (VM state, marker,
-      W32Time values) against the M1 evidence; stop if unexpected.
-   2. M1: full-configuration apply on ctsRel-A (repeat), then ctsRel-B;
-      post-apply dry run: Learning, WindowsUpdate Compliant, TimeSync
-      pending, Defender Blocked.
-   3. M2: guest reboot one at a time; everything Compliant except Defender;
-      marker cleared; source VMIC; re-capture routes, IPv6 Dhcp/router
-      discovery (expect Disabled), addresses, `wuauserv` Manual and the
-      `NoAutoUpdate=1` and `DODownloadMode=99` policy values.
-   4. M3: replace the clean checkpoints. M4: retire
-      `clock-plan-20261205.json`.
-3. Validate the read-only clock gate before traffic. Leave the historical
-   claim untouched; do not rerun the legacy clock apply.
-4. IPv4/IPv6 lab operations L1-L6, each approved separately.
-5. Build the general G1B runner, close the scenario contract, then readiness
-   plan Phases 6–7 and the second-operator walkthrough.
-6. Later: make today's lab constraints (RRAS stopped, on-link routes only, no
+1. Finish validating the host time-health guard. Confirm the host has a
+   fresh successful sync, then run the standalone validation-only clock
+   check for both guests at 100 ms with a new evidence path. Leave the
+   historical claim untouched; do not rerun legacy clock apply. Stop on
+   unexpected state rather than applying configuration or restoring
+   checkpoints.
+2. Complete the per-family [test-network procedure](deliverables/test-network.md#operator-procedure-per-family)
+   and validate the integrated pilot guard with separately approved short
+   IPv4 and IPv6 pilots.
+3. In parallel with the parked live checks, rehearse the
+   [G1B plan-only slice](scenarios/goal1b-clean-baseline.md#first-offline-runner-slice-plan-only)
+   with synthetic inputs in both PowerShell editions. The general
+   runner and readiness plan Phases 6–7 follow; plan output is not execution
+   readiness.
+4. Later: make today's lab constraints (RRAS stopped, on-link routes only, no
    VPN interface, and so on) scenario-declared defaults so future scenarios can
    relax them. See the
    [work item](end-to-end-readiness-plan.md#later-work-item--declared-lab-constraints-become-scenario-parameters).

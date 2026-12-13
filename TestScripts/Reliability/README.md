@@ -45,10 +45,11 @@ in `C:\ctsReliability\lab.local.json`, outside it.
 .\TestScripts\Reliability\Invoke-CtsLabProvision.ps1 -Apply
 ```
 
-Provisioning configures Hyper-V-only time once. Immediately before execution,
-run the [read-only clock gate](../../documents/reliability/deliverables/clock-alignment.md#validation-only-workflow)
-with the approved tolerance and a new evidence path, omitting the plan and
-approval hash. Only `Ready` permits traffic. The gate uses the existing lab
+Provisioning configures Hyper-V-only time once. The internal finite-pilot
+runner runs the [read-only clock gate](../../documents/reliability/deliverables/clock-alignment.md#validation-only-workflow)
+at server worker release. For standalone validation, use the approved
+tolerance and a new evidence path, omitting the plan and approval hash.
+Only the current `Ready` permits traffic. The gate uses the existing lab
 operation lock, not legacy apply claims. Do not rerun apply or alter its
 claims as part of validation.
 
@@ -76,11 +77,38 @@ The implementation is the `CtsReliability` module: `CtsReliability.psm1`
 loads `src\*.ps1`.
 
 The device inventory records both configured and active Driver Verifier query
-output; a failed or empty query marks the verifier section unavailable.
+output; a failed or empty query or a failed IFEO scan marks the verifier
+section unavailable. A successful IFEO scan records
+`applicationVerifierScanComplete: true`, even if no images have verifier
+settings. Older v1 snapshots remain readable; comparing an older reference
+with a new capture reports this added field as drift and may require
+recapture and reapproval of the reference.
 
 The draft G1B scenario can be inspected with `Test-CtsScenario -Path
 <scenario.json>` after importing the module. This preliminary check always
 blocks execution; full scenario validation and a runner are not implemented.
+
+For internal offline inspection, `Get-CtsG1bBaselinePlan -Scenario <object>
+-SnapshotBytes <byte[]> -RunId <id> -Mode Characterization|Acceptance
+-BinarySha256 <hash> -BinaryArchitecture arm64` resolves only the checked-in
+IPv4 G1B draft preset. Pass the original UTF-8 `snapshot.json` bytes. An
+optional leading UTF-8 BOM is accepted and included in the snapshot SHA-256.
+The function does not verify a snapshot manifest or authenticate the snapshot
+or binary; the binary architecture and hash are caller declarations.
+Both guest inventories must record Boolean `true` for
+`applicationVerifierScanComplete` and an empty `applicationVerifierImages`
+array. Recapture snapshots that lack valid scan evidence before planning.
+The two AB adapters must record the same VLAN setting: both Untagged, or both
+Access with the same VLAN ID (1-4094). Missing, unsupported or mismatched VLAN
+evidence is rejected; recapture the snapshot if the evidence is missing.
+
+The plan reports the bound participants, one persistent server and six client
+slots, their argument vectors and proposed evidence paths, and execution
+blockers. Its baseline-only `C:\ctsReliability\runs\baseline-<id>` layout
+supersedes the draft's pilot paths for this view only. It does not check or
+reserve the path, contact the lab, or approve or start a workload. Both modes
+remain blocked on the unresolved watchdog and server stop procedure;
+acceptance also requires calibration that is not yet available.
 
 Internal pilot-runner building blocks (guardians, workers, coordinator,
 WER/system-dump collection, closeout, CSV readers) and their limits are

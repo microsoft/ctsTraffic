@@ -223,8 +223,13 @@ Describe 'Inventory verifier section (mocked IFEO registry and verifier.exe)' {
             'verified.exe' = [ordered]@{ VerifierDlls = 'afd.sys'; GlobalFlag = 0x100 }
         }
         $script:InvIfeoThrow = $null
+        $script:InvIfeoEnumerationError = $false
         Mock Get-ChildItem {
             foreach ($k in $script:InvIfeoKeys.Keys) { [pscustomobject]@{ PSPath = "IFEO::$k"; PSChildName = $k } }
+            if ($script:InvIfeoEnumerationError) {
+                $ea = if ($PesterBoundParameters.ContainsKey('ErrorAction')) { $PesterBoundParameters['ErrorAction'] } else { 'Stop' }
+                Write-Error 'simulated partial IFEO enumeration: access denied' -Category PermissionDenied -ErrorAction $ea
+            }
         } -ParameterFilter { $LiteralPath -eq $script:InvIfeo }
         Mock Get-ItemProperty {
             $k = ([string]$LiteralPath) -replace '^IFEO::', ''
@@ -247,6 +252,25 @@ Describe 'Inventory verifier section (mocked IFEO registry and verifier.exe)' {
         @($s.data.applicationVerifierImages | ForEach-Object { $_.image }) | Should -Be @('verified.exe')
         $s.data.applicationVerifierImages[0].verifierDlls | Should -Be 'afd.sys'
         Should -Invoke Get-ItemProperty -Times 2 -Exactly -ParameterFilter { $LiteralPath -like 'IFEO::*' }
+    }
+
+    It 'BH-G1B-02: attests a successful empty IFEO enumeration with a Boolean marker' {
+        $script:InvIfeoKeys = [ordered]@{}
+        $s = & $script:InvVerifier
+        $s.status | Should -Be 'ok' -Because $s.reason
+        ($s.data.applicationVerifierImages -is [array]) | Should -BeTrue
+        $s.data.applicationVerifierImages.Count | Should -Be 0
+        ($s.data.applicationVerifierScanComplete -is [bool]) | Should -BeTrue
+        $s.data.applicationVerifierScanComplete | Should -BeTrue
+    }
+
+    It 'BH-G1B-02: publishes no verifier data when IFEO enumeration succeeds only in part' {
+        $script:InvIfeoKeys = [ordered]@{ 'empty.exe' = $null }
+        $script:InvIfeoEnumerationError = $true
+        $s = & $script:InvVerifier
+        $s.status | Should -Be 'unavailable'
+        $s.reason | Should -Match 'simulated partial IFEO enumeration: access denied'
+        $s.data | Should -BeNullOrEmpty
     }
 
     # Control: passes before and after the value-less subkey fix, so its fixture has no value-less subkey.

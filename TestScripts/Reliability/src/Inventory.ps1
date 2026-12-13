@@ -186,7 +186,7 @@ $script:CtsDeviceInventoryScript = {
 
     $sections.verifier = Section 'HKLM Image File Execution Options, verifier.exe /querysettings and /query' {
         $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
-        $appVerifier = @(Get-ChildItem -LiteralPath $ifeo -ErrorAction SilentlyContinue | ForEach-Object {
+        $appVerifier = @(Get-ChildItem -LiteralPath $ifeo -ErrorAction Stop | ForEach-Object {
                 $p = Get-ItemProperty -LiteralPath $_.PSPath
                 # Get-ItemProperty returns nothing for a subkey with no values.
                 $names = if ($null -ne $p) { @($p.PSObject.Properties.Name) } else { @() }
@@ -213,6 +213,7 @@ $script:CtsDeviceInventoryScript = {
             throw "verifier.exe /query failed or returned no output (exit $activeExit)."
         }
         [ordered]@{
+            applicationVerifierScanComplete = $true
             applicationVerifierImages = $appVerifier
             driverVerifierDrivers     = if ($dv -and $dv.Contains('VerifyDrivers')) { $dv['VerifyDrivers'] } else { $null }
             driverVerifierLevel       = if ($dv -and $dv.Contains('VerifyDriverLevel')) { $dv['VerifyDriverLevel'] } else { $null }

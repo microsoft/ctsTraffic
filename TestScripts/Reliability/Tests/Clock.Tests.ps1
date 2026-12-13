@@ -32,6 +32,59 @@ BeforeAll {
                 utilizeSslTimeData = '0'; problems = @(); passed = $true
             }
         }
+        $script:ClockTestHostSource = 'time.windows.com,0x9'
+        # Healthy host NTP is synthetic: observed host source/stratum plus the native Sync, success and age line format.
+        $script:ClockTestHostStatus = {
+            param(
+                [string]$Source = $script:ClockTestHostSource, [string]$Fault, [switch]$VerboseStatus,
+                [switch]$NativeLeapIndicator
+            )
+            if ($Fault -eq 'local') {
+                'Leap Indicator: 3 (not synchronized)'
+                'Stratum: 0 (unspecified)'
+                "Source: $Source"
+                'Poll Interval: 10 (1024s)'
+                if ($VerboseStatus) {
+                    'State Machine: 1 (Hold)'
+                    'Last Sync Error: 1 (The computer did not resync because no time data was available.)'
+                    'Time since Last Good Sync Time: 3042.0961401s'
+                }
+                return
+            }
+            if ($NativeLeapIndicator) { 'Leap Indicator: 0(no warning)' } else { 'Leap Indicator: 0 (no warning)' }
+            'Stratum: 5 (secondary reference - syncd by (S)NTP)'
+            if ($Fault -eq 'mismatch') { 'Source: other.example' } else { "Source: $Source" }
+            switch ($Fault) {
+                'poll-age' { 'Poll Interval: 4 (16s)' }
+                'capped-age' { 'Poll Interval: 11 (2048s)' }
+                default { 'Poll Interval: 10 (1024s)' }
+            }
+            if (-not $VerboseStatus) { return }
+            if ($Fault -eq 'hold') {
+                'State Machine: 1 (Hold)'
+                'Last Sync Error: 2 (The computer did not resync because only stale time data was available.)'
+                'Time since Last Good Sync Time: 3042.0961401s'
+            } else {
+                'State Machine: 2 (Sync)'
+                'Last Sync Error: 0 (The command completed successfully.)'
+                switch ($Fault) {
+                    'poll-age' { 'Time since Last Good Sync Time: 61.25s' }
+                    'capped-age' { 'Time since Last Good Sync Time: 3042.0961401s' }
+                    'ambiguous-age' {
+                        'Time since Last Good Sync Time: 5.8817099s'
+                        'Time since Last Good Sync Time: 3042.0961401s'
+                    }
+                    default { 'Time since Last Good Sync Time: 5.8817099s' }
+                }
+            }
+        }
+        $script:ClockTestHealthyHostMock = {
+            Mock w32tm.exe {
+                $global:LASTEXITCODE = 0
+                if ($args -contains '/source') { return $script:ClockTestHostSource }
+                & $script:ClockTestHostStatus -VerboseStatus:($args -contains '/verbose')
+            }
+        }
     }
 }
 
@@ -759,7 +812,7 @@ Describe 'UTC clock plan and apply safeguards' {
                     timeZoneId = 'UTC'; windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
                 }
             }
-            Mock Get-CtsClockHostHealth { [pscustomobject]@{ source = 'time.example'; stratum = 3; status = 'healthy'; externalAccuracyProven = $false } }
+            . $script:ClockTestHealthyHostMock
             Mock Get-CtsStoredCredential {
                 param($Target)
                 [pscredential]::new('ctsadmin', (ConvertTo-SecureString 'not-used' -AsPlainText -Force))
@@ -823,7 +876,7 @@ Describe 'UTC clock plan and apply safeguards' {
                     timeZoneId = 'UTC'; windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
                 }
             }
-            Mock Get-CtsClockHostHealth { [pscustomobject]@{ source = 'time.example'; stratum = 3; status = 'healthy' } }
+            . $script:ClockTestHealthyHostMock
             Mock Get-CtsStoredCredential { [pscredential]::new('ctsadmin', (ConvertTo-SecureString 'not-used' -AsPlainText -Force)) }
             Mock Get-CtsClockHyperVTarget {
                 param($Vm, $ExpectedVmName)
@@ -859,9 +912,15 @@ Describe 'UTC clock plan and apply safeguards' {
         }
     }
 
-    It 'allows a stable unsynchronized host for relative planning and records health without accuracy proof' {
-        InModuleScope CtsReliability -Parameters @{ D = $script:Definition } {
-            param($D)
+    It 'allows a readable <Case> host for relative planning and records health without accuracy proof' -ForEach @(
+        @{ Case = 'local unsynchronized'; Fault = 'local'; Source = 'Local CMOS Clock'; Stratum = 0 }
+        @{ Case = 'external Hold with stale data'; Fault = 'hold'; Source = 'time.windows.com,0x9'; Stratum = 5 }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            D = $script:Definition; Fault = $Fault; Source = $Source; Stratum = $Stratum
+        } {
+            param($D, $Fault, $Source, $Stratum)
+            $script:ClockReportHost = @{ Fault = $Fault; Source = $Source }
             Mock Get-CtsClockHostIdentity {
                 [pscustomobject]@{
                     name = 'HOST'; computerName = 'HOST'; machineUuid = 'HOST-UUID'
@@ -869,12 +928,10 @@ Describe 'UTC clock plan and apply safeguards' {
                 }
             }
             Mock w32tm.exe {
-                if ($args -contains '/source') {
-                    $global:LASTEXITCODE = 0
-                    return 'Local CMOS Clock'
-                }
                 $global:LASTEXITCODE = 0
-                @('Leap Indicator: 3 (not synchronized)', 'Stratum: 0 (unspecified)')
+                if ($args -contains '/source') { return $script:ClockReportHost.Source }
+                $hostReport = $script:ClockReportHost
+                & $script:ClockTestHostStatus @hostReport -VerboseStatus:($args -contains '/verbose')
             }
             Mock Get-CtsStoredCredential {
                 [pscredential]::new('ctsadmin', (ConvertTo-SecureString 'not-used' -AsPlainText -Force))
@@ -903,14 +960,50 @@ Describe 'UTC clock plan and apply safeguards' {
                 }
             }
             Mock Remove-PSSession { } -RemoveParameterType Session
+            Mock Invoke-CtsClockGuestOperation { throw 'Diagnostic planning must not dispatch a clock write.' }
 
             $plan = Get-CtsGuestClockPlan -Definition $D -ToleranceMilliseconds 250
 
             @($plan.targets).Count | Should -Be $D.vm.count
-            $plan.hostTimeHealth.source | Should -Be 'Local CMOS Clock'
-            $plan.hostTimeHealth.stratum | Should -Be 0
-            $plan.hostTimeHealth.status | Should -Match 'Leap Indicator: 3'
+            $plan.hostTimeHealth.source | Should -Be $Source
+            $plan.hostTimeHealth.stratum | Should -Be $Stratum
+            $plan.hostTimeHealth.status | Should -Match "Stratum: $Stratum"
             $plan.hostTimeHealth.externalAccuracyProven | Should -BeFalse
+            Should -Invoke Invoke-CtsClockGuestOperation -Times 0 -Exactly
+        }
+    }
+
+    It 'classifies native no-space leap status for <Case>' -ForEach @(
+        @{
+            Case = 'Hold with stale data'; Fault = 'hold'
+            ExpectedFailure = 'Host Windows Time does not report a healthy synchronization state.'
+        }
+        @{
+            Case = 'Sync with recent good data'; Fault = $null; ExpectedFailure = $null
+        }
+        @{
+            Case = 'conflicting good-sync ages'; Fault = 'ambiguous-age'
+            ExpectedFailure = 'Host Windows Time source or verbose status is missing, ambiguous, or cannot be interpreted.'
+        }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ Fault = $Fault; ExpectedFailure = $ExpectedFailure } {
+            param($Fault, $ExpectedFailure)
+            $script:ClockNativeStatusFault = $Fault
+            Mock w32tm.exe {
+                $global:LASTEXITCODE = 0
+                if ($args -contains '/source') { return $script:ClockTestHostSource }
+                & $script:ClockTestHostStatus -Fault $script:ClockNativeStatusFault `
+                    -VerboseStatus:($args -contains '/verbose') -NativeLeapIndicator
+            }
+
+            if ($ExpectedFailure) {
+                { Get-CtsClockHostHealth -RequireHealthy } | Should -Throw -ExpectedMessage $ExpectedFailure
+            } else {
+                $health = Get-CtsClockHostHealth -RequireHealthy
+                $health.source | Should -BeExactly $script:ClockTestHostSource
+                $health.synchronizationState | Should -BeExactly 'Synchronized'
+                $health.reason | Should -BeNullOrEmpty
+            }
         }
     }
 
@@ -947,11 +1040,13 @@ Describe 'UTC clock plan and apply safeguards' {
                 $global:LASTEXITCODE = $script:ClockW32TimeFixture.StatusExit
                 $script:ClockW32TimeFixture.StatusOutput
             }
+            Mock Get-CtsStoredCredential { throw 'W32Time query failure must precede stored credential access.' }
             Mock New-CtsGuestSession { throw 'W32Time health failure must precede guest access.' }
 
             { Get-CtsGuestClockPlan -Definition $D -ToleranceMilliseconds 250 } |
                 Should -Throw '*Host Windows Time health is unavailable*'
-            Should -Invoke New-CtsGuestSession -Times 0
+            Should -Invoke Get-CtsStoredCredential -Times 0 -Exactly
+            Should -Invoke New-CtsGuestSession -Times 0 -Exactly
         }
     }
 
@@ -1300,6 +1395,8 @@ Describe 'UTC clock plan and apply safeguards' {
         @{ Case = 'unsafe-immediate-after'; ApplyOutcome = 'Completed'; ExpectedStatus = $null; ExpectedWrites = 1 }
         @{ Case = 'orphaned-claim-update'; ApplyOutcome = 'Completed'; ExpectedStatus = 'Blocked'; ExpectedWrites = 0 }
         @{ Case = 'noncompliant-after'; ApplyOutcome = 'Completed'; ExpectedStatus = 'Unknown'; ExpectedWrites = 1 }
+        @{ Case = 'host-before-write'; ApplyOutcome = 'Completed'; ExpectedStatus = 'Blocked'; ExpectedWrites = 0 }
+        @{ Case = 'host-after-write'; ApplyOutcome = 'Completed'; ExpectedStatus = 'Unknown'; ExpectedWrites = 1 }
     ) {
         InModuleScope CtsReliability -Parameters @{
             D = $script:Definition; Root = $TestDrive; Case = $Case
@@ -1313,7 +1410,7 @@ Describe 'UTC clock plan and apply safeguards' {
                 name = 'HOST'; machineUuid = 'HOST-UUID'; timeZoneId = 'UTC'
                 windowsTimeState = 'Running'; windowsTimeStartMode = 'Auto'
             }
-            $hostHealth = [pscustomobject]@{ source = 'time.example'; status = 'healthy' }
+            $hostHealth = [pscustomobject]@{ source = $script:ClockTestHostSource }
             $targets = @($topology.Vms | ForEach-Object {
                 [pscustomobject]@{
                     vmName = $_.Name; vmId = ([guid]::NewGuid()).ToString()
@@ -1349,8 +1446,19 @@ Describe 'UTC clock plan and apply safeguards' {
             $script:ClockObservationCount = 0
             $script:ClockMutationGuests = @()
             $script:ClockOpenTargetCount = 0
+            $script:ClockApplyRecheckCount = 0
+            Mock w32tm.exe {
+                $global:LASTEXITCODE = 0
+                if ($args -contains '/source') { return $script:ClockTestHostSource }
+                $fault = if (
+                    ($script:ClockFixtureCase -eq 'host-before-write' -and $script:ClockApplyRecheckCount -gt 0) -or
+                    ($script:ClockFixtureCase -eq 'host-after-write' -and $script:ClockMutationGuests.Count -gt 0)
+                ) { 'hold' }
+                & $script:ClockTestHostStatus -Fault $fault -VerboseStatus:($args -contains '/verbose')
+            }
             Mock Open-CtsApprovedClockTargets {
                 $script:ClockOpenTargetCount++
+                $script:ClockFixtureContext.HostHealth = Get-CtsClockHostHealth
                 foreach ($target in $script:ClockFixtureContext.Targets) {
                     $receiveUtc = [DateTimeOffset]::UtcNow
                     $receiveTick = [Diagnostics.Stopwatch]::GetTimestamp()
@@ -1373,9 +1481,9 @@ Describe 'UTC clock plan and apply safeguards' {
                 $script:ClockFixtureContext
             }
             Mock Get-CtsClockHostIdentity { $script:ClockFixtureContext.HostIdentity }
-            Mock Get-CtsClockHostHealth { $script:ClockFixtureContext.HostHealth }
             Mock Get-CtsClockHyperVTarget {
                 param($Vm, $ExpectedVmName)
+                $script:ClockApplyRecheckCount++
                 $t = @($script:ClockFixtureContext.Targets | Where-Object { $_.Vm.Name -eq $ExpectedVmName })[0]
                 [pscustomobject]@{ id = $t.Live.id; timeSyncEnabled = $true }
             }
@@ -1443,6 +1551,27 @@ Describe 'UTC clock plan and apply safeguards' {
                     $violations += 'second guest was mutated despite unsafe first-guest evidence'
                 }
                 ($violations -join '; ') | Should -BeNullOrEmpty
+            } elseif ($Case -in 'host-before-write', 'host-after-write') {
+                $persisted = Get-Content -LiteralPath (Join-Path $Root "apply-evidence-$Case.json") -Raw |
+                    ConvertFrom-Json
+                $claim = @(Get-CtsClockClaims -LabRoot $D.labRoot)
+                $actual = @($result.status, $persisted.status, $script:ClockMutationGuests.Count, @($claim | Where-Object status -eq 'Ready').Count)
+                if ($Case -eq 'host-before-write') {
+                    $script:ClockApplyRecheckCount | Should -Be 1
+                    $result.failure | Should -BeExactly 'Host Windows Time does not report a healthy synchronization state.'
+                    Should -Invoke Invoke-CtsClockGuestOperation -Times $ExpectedWrites -Exactly -ParameterFilter { $SetClock }
+                    $claimStatuses = ($claim | ForEach-Object status) -join ', '
+                    "$($result.status)/$($persisted.status)/$($claim.Count)" | Should -Be "$ExpectedStatus/$ExpectedStatus/0" `
+                        -Because "a known pre-submission rejection must leave no claim (claim statuses: $claimStatuses)"
+                } else {
+                    $result.status | Should -Be $ExpectedStatus -Because "result/evidence/writes/Ready claims: $($actual -join '/')"
+                    $script:ClockMutationGuests[0] | Should -Be 'CTSREL-A'
+                }
+                $result.failure | Should -Match 'host|w32time'
+                $persisted.status | Should -Be $result.status
+                @($claim | Where-Object status -eq 'Ready').Count | Should -Be 0
+                Should -Invoke Invoke-CtsClockGuestOperation -Times $ExpectedWrites -Exactly -ParameterFilter { $SetClock }
+                return
             } else {
                 $result.status | Should -Be $ExpectedStatus
             }
@@ -1493,11 +1622,11 @@ Describe 'UTC clock plan and apply safeguards' {
             })
             $plan = [ordered]@{
                 schema = 'ctsReliability.clockAlignmentPlan/1'; labId = $D.labId; toleranceMilliseconds = 250
-                host = $script:ClockPendingHost; hostTimeHealth = [pscustomobject]@{ source = 'time.example' }
+                host = $script:ClockPendingHost; hostTimeHealth = [pscustomobject]@{ source = $script:ClockTestHostSource }
                 targets = $script:ClockPendingTargets
             }
             Mock Get-CtsClockHostIdentity { $script:ClockPendingHost }
-            Mock Get-CtsClockHostHealth { [pscustomobject]@{ source = 'time.example'; status = 'healthy' } }
+            . $script:ClockTestHealthyHostMock
             Mock Get-CtsStoredCredential { [pscredential]::new('ctsadmin', (ConvertTo-SecureString 'not-used' -AsPlainText -Force)) }
             Mock Get-CtsClockHyperVTarget {
                 param($Vm, $ExpectedVmName)
@@ -1574,6 +1703,7 @@ Describe 'Pre-traffic readiness over a sample burst' {
                     [hashtable]$SetupFault = @{},
                     [string]$CleanupFailVm,
                     [string]$HostChange,
+                    [string]$HostHealthFault,
                     [hashtable]$FixedSample,
                     [switch]$CaptureWrites,
                     [int]$WriteDelay = 0,
@@ -1618,7 +1748,7 @@ Describe 'Pre-traffic readiness over a sample burst' {
                     $plan = [ordered]@{
                         schema = 'ctsReliability.clockAlignmentPlan/1'; labId = $fixtureDefinition.labId
                         toleranceMilliseconds = $ToleranceMilliseconds; host = $hostIdentity
-                        hostTimeHealth = [ordered]@{ source = 'time.example' }; targets = $planTargets
+                        hostTimeHealth = [ordered]@{ source = $script:ClockTestHostSource }; targets = $planTargets
                     }
                     $invoke.PlanPath = Join-Path $Root "burst-$Name-plan.json"
                     $saved = Save-CtsGuestClockPlan -Plan $plan -Path $invoke.PlanPath
@@ -1638,7 +1768,7 @@ Describe 'Pre-traffic readiness over a sample burst' {
                     Approved = $approvedByVm; HostIdentity = $hostIdentity
                     SessionDelay = $SessionDelay; SetupDelay = $SetupDelay; BurstDelay = $BurstDelay
                     CleanupDelay = $CleanupDelay; BurstFault = $BurstFault; SetupFault = $SetupFault
-                    CleanupFailVm = $CleanupFailVm; HostChange = $HostChange; FixedSample = $FixedSample
+                    CleanupFailVm = $CleanupFailVm; HostChange = $HostChange; HostHealthFault = $HostHealthFault; FixedSample = $FixedSample
                     WriteDelay = $WriteDelay; WriteDelayOn = $WriteDelayOn
                     GuestCalls = @{}; CallLog = [System.Collections.Generic.List[string]]::new()
                     OpenedSessions = [System.Collections.Generic.List[string]]::new()
@@ -1657,11 +1787,26 @@ Describe 'Pre-traffic readiness over a sample burst' {
                     if ($f.HostChange -eq 'identity' -and $f.HostIdentityCalls -ge 3) { $current.machineUuid = 'OTHER-HOST-UUID' }
                     $current
                 }
-                Mock Get-CtsClockHostHealth {
+                Mock w32tm.exe {
                     $f = $script:ClockBurst
-                    $f.HostHealthCalls++
-                    $source = if ($f.HostChange -eq 'source' -and $f.HostHealthCalls -ge 3) { 'other.example' } else { 'time.example' }
-                    [pscustomobject]@{ source = $source; stratum = 3; status = 'healthy'; externalAccuracyProven = $false }
+                    $global:LASTEXITCODE = 0
+                    if ($args -contains '/source') {
+                        $f.HostHealthCalls++
+                        if ($f.HostChange -eq 'source' -and $f.HostHealthCalls -ge 3) { return 'other.example' }
+                        return $script:ClockTestHostSource
+                    }
+                    if ($f.HostHealthFault -eq 'status-exit') {
+                        $global:LASTEXITCODE = 5
+                        return 'simulated status query failure'
+                    }
+                    $source = if ($f.HostChange -eq 'source' -and $f.HostHealthCalls -ge 3) {
+                        'other.example'
+                    } else {
+                        $script:ClockTestHostSource
+                    }
+                    $fault = $f.HostHealthFault
+                    if ($f.HostChange -eq 'health' -and $f.HostHealthCalls -ge 3) { $fault = 'hold' }
+                    & $script:ClockTestHostStatus -Source $source -Fault $fault -VerboseStatus:($args -contains '/verbose')
                 }
                 Mock Get-CtsStoredCredential {
                     [pscredential]::new('ctsadmin', (ConvertTo-SecureString 'not-used' -AsPlainText -Force))
@@ -1838,6 +1983,37 @@ Describe 'Pre-traffic readiness over a sample burst' {
         }
     }
 
+    It 'blocks <Case> host health before guest authentication or readiness' -ForEach @(
+        @{ Case = 'observed Hold and stale data'; Fault = 'hold'; LegacyClaim = 'None' }
+        @{ Case = 'Sync and no error but stale for the reported poll'; Fault = 'poll-age'; LegacyClaim = 'None' }
+        @{ Case = 'Sync and no error but older than the absolute cap'; Fault = 'capped-age'; LegacyClaim = 'None' }
+        @{ Case = 'conflicting good-sync ages'; Fault = 'ambiguous-age'; LegacyClaim = 'None' }
+        @{ Case = 'disagreeing source and verbose source'; Fault = 'mismatch'; LegacyClaim = 'None' }
+        @{ Case = 'unreadable native status'; Fault = 'status-exit'; LegacyClaim = 'None' }
+        @{ Case = 'Hold despite a legacy approved Ready claim'; Fault = 'hold'; LegacyClaim = 'Ready' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            D = $script:Definition; Root = $TestDrive; Fault = $Fault; LegacyClaim = $LegacyClaim
+        } {
+            param($D, $Root, $Fault, $LegacyClaim)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name "early-$Fault-$LegacyClaim" `
+                -LegacyClaim $LegacyClaim -ToleranceMilliseconds 100 -HostHealthFault $Fault
+            $invoke = $script:ClockBurst.Invoke
+
+            $result = Test-CtsGuestClock @invoke
+
+            $persisted = Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json
+            $actual = @($result.status, $persisted.status, $script:ClockBurst.OpenedSessions.Count)
+            $result.status | Should -Be 'Blocked' -Because "result/evidence/opened guest sessions: $($actual -join '/')"
+            $result.failure | Should -Match 'host|w32time'
+            $persisted.status | Should -Be 'Blocked'
+            Should -Invoke Get-CtsStoredCredential -Times 0 -Exactly
+            Should -Invoke New-PSSession -Times 0 -Exactly
+            if ($LegacyClaim -eq 'Ready') { Should -Invoke New-CtsGuestSession -Times 0 -Exactly }
+            Should -Invoke Invoke-CtsClockGuestOperation -Times 0 -Exactly
+        }
+    }
+
     It 'persists fresh Ready evidence without approval with <Case> and does not write clocks or claims' -ForEach @(
         @{ Case = 'no prior claim'; LegacyClaim = 'None' }
         @{ Case = 'a historical Unknown claim'; LegacyClaim = 'Unknown' }
@@ -1871,6 +2047,9 @@ Describe 'Pre-traffic readiness over a sample burst' {
             @($persisted.targets | ForEach-Object vmName | Sort-Object) | Should -Be @('ctsRel-A', 'ctsRel-B')
             $expectedIds = @($script:ClockBurst.Approved.Values | ForEach-Object vmId | Sort-Object)
             @($script:ClockBurst.SessionVmIds | Sort-Object) | Should -Be $expectedIds
+            Should -Invoke Get-CtsStoredCredential -Times 1 -Exactly -ParameterFilter {
+                $Target -ceq $script:ClockBurst.Invoke.Definition.guest.credentialTarget
+            }
             Should -Invoke New-PSSession -Times 2 -Exactly
             Should -Invoke New-PSSession -Times 0 -Exactly -ParameterFilter { $VMName }
             Should -Invoke Invoke-CtsClockGuestOperation -Times 0 -Exactly -ParameterFilter { $SetClock }
@@ -1880,6 +2059,47 @@ Describe 'Pre-traffic readiness over a sample burst' {
                     $originalBytes, [IO.File]::ReadAllBytes($claimPath)) | Should -BeTrue
             } else {
                 Test-Path -LiteralPath $claimDirectory | Should -BeFalse
+            }
+        }
+    }
+
+    It 'uses only the supplied credential for planless readiness when authentication is <Case>' -ForEach @(
+        @{ Case = 'accepted'; Status = 'Ready'; SessionCount = 2 }
+        @{ Case = 'rejected'; Status = 'Blocked'; SessionCount = 1 }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive; Case = $Case; Status = $Status; SessionCount = $SessionCount } {
+            param($D, $Root, $Case, $Status, $SessionCount)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name "credential-$Case" -LegacyClaim None
+            $secretMarker = 'cts-test-clock-secret-marker'
+            $script:ClockBurst.SuppliedCredential = [pscredential]::new('cts-test-clock-user-marker',
+                (ConvertTo-SecureString $secretMarker -AsPlainText -Force))
+            $invoke = $script:ClockBurst.Invoke
+            $invoke.Credential = $script:ClockBurst.SuppliedCredential
+            if ($Status -eq 'Blocked') {
+                Mock New-PSSession { throw [UnauthorizedAccessException]::new('Mocked authentication rejection.') } -ParameterFilter {
+                    [object]::ReferenceEquals($Credential, $script:ClockBurst.SuppliedCredential)
+                }
+            }
+
+            $result = Test-CtsGuestClock @invoke
+
+            $result.status | Should -BeExactly $Status
+            Should -Invoke Get-CtsStoredCredential -Times 0 -Exactly
+            Should -Invoke New-PSSession -Times $SessionCount -Exactly
+            Should -Invoke New-PSSession -Times $SessionCount -Exactly -ParameterFilter {
+                $VMId -and -not $VMName -and [object]::ReferenceEquals($Credential, $script:ClockBurst.SuppliedCredential)
+            }
+            if ($Status -eq 'Ready') {
+                $expectedIds = @($script:ClockBurst.Approved.Values | ForEach-Object vmId | Sort-Object)
+                @($script:ClockBurst.SessionVmIds | Sort-Object) | Should -Be $expectedIds
+            } else {
+                Should -Invoke Invoke-CtsClockGuestOperation -Times 0 -Exactly
+            }
+            $persistedJson = Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw
+            ($persistedJson | ConvertFrom-Json).status | Should -BeExactly $Status
+            foreach ($evidenceJson in $persistedJson, (ConvertTo-Json -InputObject $result -Depth 14)) {
+                $evidenceJson | Should -Not -Match ([regex]::Escape($invoke.Credential.UserName))
+                $evidenceJson | Should -Not -Match ([regex]::Escape($secretMarker))
             }
         }
     }
@@ -2422,6 +2642,7 @@ Describe 'Pre-traffic readiness over a sample burst' {
     It 'blocks when the host <Case> changes after the burst' -ForEach @(
         @{ Case = 'time source'; HostChange = 'source'; ExpectedFailure = 'Host time source changed during the pre-traffic sample burst.' }
         @{ Case = 'identity'; HostChange = 'identity'; ExpectedFailure = 'Host identity, time zone, or Windows Time policy changed (machineUuid).' }
+        @{ Case = 'health without a source change'; HostChange = 'health'; ExpectedFailure = 'host|w32time' }
     ) {
         InModuleScope CtsReliability -Parameters @{
             D = $script:Definition; Root = $TestDrive; HostChange = $HostChange; ExpectedFailure = $ExpectedFailure
@@ -2432,13 +2653,14 @@ Describe 'Pre-traffic readiness over a sample burst' {
 
             $result = Test-CtsGuestClock @invoke
 
-            $result.status | Should -Be 'Blocked'
-            $result.failure | Should -BeExactly $ExpectedFailure
+            $result.status | Should -Be 'Blocked' -Because "failure: $($result['failure'])"
+            if ($HostChange -eq 'health') { $result.failure | Should -Match $ExpectedFailure }
+            else { $result.failure | Should -BeExactly $ExpectedFailure }
             (Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json).status | Should -Be 'Blocked'
             @($script:ClockBurst.CallLog) | Should -Be (& $script:ClockBurstExpectedLog)
             # The burst itself was fresh; only the post-burst bracket blocks.
             $result.measurementFreshness.passed | Should -BeTrue
-            if ($HostChange -eq 'source') { $script:ClockBurst.HostHealthCalls | Should -Be 3 }
+            if ($HostChange -in 'source', 'health') { $script:ClockBurst.HostHealthCalls | Should -Be 3 }
             else { $script:ClockBurst.HostIdentityCalls | Should -Be 3 }
             @($script:ClockBurst.RemovedSessions) | Should -Be @('ctsRel-A', 'ctsRel-B')
         }

@@ -4,6 +4,24 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## G1B offline planner author checks (2026-12-12)
+
+At `8875e8627d61217ad4cd87168b86a69f0bef0bd1` plus the uncommitted planner,
+targeted `Scenario.Tests.ps1` run `20261212T212941Z` (`-ExcludeLive`) passed
+13 tests in each edition: PowerShell 7.7.1 / Pester 6.2.0 and Windows
+PowerShell 5.1.29727.1000 / Pester 5.7.1. These tests exercise the unchanged
+preliminary validator, not the new planner.
+
+Full non-live run `20261212T212947Z` excluded `Live` and `Share`. Each
+edition reported 1,421 passed, 1 failed, 1 skipped and 25 not run. The
+only failure was `EntryScripts.Tests.ps1`'s source-coverage check:
+`ScenarioPlan.ps1` did not yet have a matching test file.
+
+An in-memory author probe in both editions resolved six synthetic client
+slots and verified a same-byte snapshot digest including the UTF-8 BOM.
+Both editions rejected exact, case-only, and JSON-escaped duplicate keys.
+These are local checks, not independent test coverage or lab evidence.
+
 Full suite run `20261206T062044Z` (`-ExcludeLive`, 2026-12-05), on the ARM64
 lab host, after the BH-3 pre-traffic sampling redesign (back-to-back burst,
 500 ppm drift budget, 5000 ms decision-age limit) and its tests. Not

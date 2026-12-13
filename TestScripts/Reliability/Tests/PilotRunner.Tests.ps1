@@ -105,7 +105,16 @@ Describe 'finite pilot runner' {
         $script:CoordinatorFailure = $false
         $script:ReceivedCoordinator = $null
         $script:ReceivedWorkers = $null
-        Mock -ModuleName CtsReliability Assert-CtsPilotFreshSnapshot { }
+        $script:ClockEvidence = [ordered]@{
+            status = 'Ready'; operation = 'validatePreTraffic'; planSha256 = $null
+            targets = @(
+                [pscustomobject]@{ vmName = 'ctsRel-A'; vmId = $script:Ids['ctsRel-A'].ToString(); passed = $true }
+                [pscustomobject]@{ vmName = 'ctsRel-B'; vmId = $script:Ids['ctsRel-B'].ToString(); passed = $true }
+            )
+        }
+        $script:LaunchSteps = [Collections.Generic.List[string]]::new()
+        $script:HostEvidencePaths = [Collections.Generic.List[string]]::new()
+        Mock -ModuleName CtsReliability Assert-CtsPilotFreshSnapshot { $script:LaunchSteps.Add('snapshot freshness') }
         Mock -ModuleName CtsReliability Get-VM {
             $vmName = [string]@($Name)[0]
             [pscustomobject]@{ Name = $vmName; Id = $script:Ids[$vmName] }
@@ -118,6 +127,7 @@ Describe 'finite pilot runner' {
         }
         Mock -ModuleName CtsReliability Remove-PSSession { }
         Mock -ModuleName CtsReliability Test-CtsPilotRunReview {
+            $script:LaunchSteps.Add('input review and baselines')
             $records = @(foreach ($entry in @(
                 @{ Role = 'Server'; Target = 'ctsRel-A' },
                 @{ Role = 'Client'; Target = 'ctsRel-B' }
@@ -134,8 +144,9 @@ Describe 'finite pilot runner' {
                 CaptureBaselines = [pscustomobject]@{ Outcome = 'Ready'; Endpoints = $records }
             }
         }
-        Mock -ModuleName CtsReliability Assert-CtsPilotServerPortFree { }
+        Mock -ModuleName CtsReliability Assert-CtsPilotServerPortFree { $script:LaunchSteps.Add('server port') }
         Mock -ModuleName CtsReliability New-CtsPilotRunLayout {
+            $script:LaunchSteps.Add('run reservation')
             [pscustomobject]@{
                 Outcome = $script:LayoutOutcome
                 Reservations = @([pscustomobject]@{ Outcome = 'Reserved' }, [pscustomobject]@{ Outcome = $script:LayoutOutcome })
@@ -143,17 +154,35 @@ Describe 'finite pilot runner' {
         }
         $script:LaunchPlan = $null
         Mock -ModuleName CtsReliability Write-CtsPilotRunnerEvidence {
-            if ($Path -like '*launch-plan.json') { $script:LaunchPlan = $Value | ConvertTo-Json -Depth 30 | ConvertFrom-Json }
+            $script:HostEvidencePaths.Add($Path)
+            if ($Path -like '*launch-plan.json') {
+                $script:LaunchSteps.Add('launch plan persisted')
+                $script:LaunchPlan = $Value | ConvertTo-Json -Depth 30 | ConvertFrom-Json
+            }
         }
         # Pre-launch update recheck: compliant unless a test overrides it.
         Mock -ModuleName CtsReliability Get-CtsPilotLiveUpdate {
+            $script:LaunchSteps.Add("update $($GuestSession.Target)")
             [pscustomobject]@{ Guest = $GuestSession.Target.ToUpperInvariant(); StartMode = 'Manual'; State = 'Running'; NoAutoUpdate = 1; DODownloadMode = 99; UpdateRebootPending = $false }
         }
         Mock -ModuleName CtsReliability Get-CtsPoolTagSnapshot {
             if ($script:PoolFailure) { throw 'pool unavailable' }
+            if ($Path -like '*-before.csv') { $script:LaunchSteps.Add([IO.Path]::GetFileName($Path)) }
+            $script:HostEvidencePaths.Add($Path)
             [pscustomobject]@{ Tag = 'Test' }
         }
+        Mock -ModuleName CtsReliability Test-CtsGuestClock {
+            $script:LaunchSteps.Add('clock validation')
+            $script:ClockEvidence
+        }
+        Mock -ModuleName CtsReliability Start-CtsPilotEndpointWorker { throw 'Unexpected direct endpoint worker start' }
         Mock -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers {
+            if ($PesterBoundParameters.ContainsKey('BeforeServerDispatch')) {
+                $ServerDispatchContext.DispatchState = 'KnownNotDispatched'
+                & $BeforeServerDispatch $ServerDispatchContext
+                $ServerDispatchContext.DispatchState = 'DispatchAttempted'
+            }
+            $script:LaunchSteps.Add('mocked worker dispatch')
             $script:ReceivedWorkers = @($ServerWorker, $ClientWorker)
             if ($script:CoordinatorFailure) { throw 'coordination failed' }
             [pscustomobject]@{ Outcome = 'Completed'; RunToken = $RunToken }
@@ -174,6 +203,9 @@ Describe 'finite pilot runner' {
         }
         Should -Invoke -ModuleName CtsReliability Get-VM -Times 0
         Should -Invoke -ModuleName CtsReliability New-CtsPilotRunLayout -Times 0
+        Should -Invoke -ModuleName CtsReliability Test-CtsGuestClock -Times 0
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers -Times 0
+        Should -Invoke -ModuleName CtsReliability Start-CtsPilotEndpointWorker -Times 0
     }
 
     It 'rejects a changed approved command before connecting' {
@@ -262,6 +294,7 @@ Describe 'finite pilot runner' {
             $result.WorkloadStarted | Should -Be 'No'
             $result.Errors | Should -Contain 'evidence write failed'
         }
+        Should -Invoke -ModuleName CtsReliability Test-CtsGuestClock -Times 0
         Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers -Times 0
     }
 
@@ -278,6 +311,111 @@ Describe 'finite pilot runner' {
             $result.Errors[0] | Should -Match 'approval changed'
         }
         Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers -Times 0
+    }
+
+    It 'runs one planless 100 ms clock validation after setup and before worker dispatch' {
+        InModuleScope CtsReliability -Parameters @{ Approval = $script:Approval; Credential = $script:Credential } {
+            param($Approval, $Credential)
+            $result = Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential `
+                -ReferenceSnapshotPath C:\reference -ReferenceSnapshotId reference -CurrentSnapshotPath C:\current -Apply
+            $result.Outcome | Should -Be 'EvidenceCollected'
+        }
+        @($script:LaunchSteps.ToArray()) | Should -Be @(
+            'snapshot freshness', 'input review and baselines', 'server port', 'snapshot freshness', 'run reservation',
+            'pool-host-before.csv', 'pool-server-before.csv', 'pool-client-before.csv', 'server port', 'snapshot freshness',
+            'update ctsRel-A', 'update ctsRel-B', 'launch plan persisted', 'clock validation', 'mocked worker dispatch'
+        )
+        Should -Invoke -ModuleName CtsReliability Test-CtsGuestClock -Times 1 -Exactly
+        Should -Invoke -ModuleName CtsReliability Test-CtsGuestClock -Times 1 -Exactly -ParameterFilter {
+            $Definition.labId -eq 'ctsrel-v1' -and $ToleranceMilliseconds -eq 100 -and
+                -not $PesterBoundParameters.ContainsKey('PlanPath') -and
+                -not $PesterBoundParameters.ContainsKey('ApprovedPlanSha256') -and
+                [IO.Path]::GetDirectoryName($EvidencePath) -eq $script:Approval.RunDirectory -and
+                $EvidencePath -notin $script:HostEvidencePaths
+        }
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers -Times 1 -Exactly
+        Should -Invoke -ModuleName CtsReliability Test-CtsGuestClock -Times 1 -Exactly -ParameterFilter {
+            [object]::ReferenceEquals($PesterBoundParameters['Credential'], $script:Credential)
+        }
+    }
+
+    It 'requires declared three-VM mesh clock coverage for an A/B pilot: <Coverage>' -ForEach @(
+        @{ Coverage = 'all declared guests'; ThirdName = 'ctsRel-C'; Dispatch = $true }
+        @{ Coverage = 'missing C'; ThirdName = $null; Dispatch = $false }
+        @{ Coverage = 'unknown guest instead of C'; ThirdName = 'ctsRel-D'; Dispatch = $false }
+    ) {
+        $definition = InModuleScope CtsReliability -Parameters @{ FixtureDirectory = $PSScriptRoot } {
+            param($FixtureDirectory)
+            Get-CtsLabDefinition -LocalPath $FixtureDirectory
+        }
+        $definition.vm.count = 3
+        $script:Ids['ctsRel-C'] = [guid]::NewGuid()
+        if ($ThirdName) {
+            $script:ClockEvidence.targets += [pscustomobject]@{
+                vmName = $ThirdName; vmId = $script:Ids['ctsRel-C'].ToString(); passed = $true
+            }
+        }
+        $result = InModuleScope CtsReliability -Parameters @{ Approval = $script:Approval; Credential = $script:Credential; Definition = $definition } {
+            param($Approval, $Credential, $Definition)
+            Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential `
+                -ReferenceSnapshotPath C:\reference -ReferenceSnapshotId reference -CurrentSnapshotPath C:\current -Definition $Definition -Apply
+        }
+        Should -Invoke -ModuleName CtsReliability Test-CtsGuestClock -Times 1 -Exactly -ParameterFilter {
+            $PesterBoundParameters.Definition.vm.count -eq 3
+        }
+        if ($Dispatch) {
+            $result.Outcome | Should -Be 'EvidenceCollected'
+            $script:LaunchSteps | Should -Contain 'mocked worker dispatch'
+            @($script:ReceivedWorkers | ForEach-Object { $_.VMName }) | Should -Be @('ctsRel-A', 'ctsRel-B')
+        } else {
+            $script:LaunchSteps | Should -Not -Contain 'mocked worker dispatch'
+            $result.WorkloadStarted | Should -Be 'No'
+            Should -Invoke -ModuleName CtsReliability Start-CtsPilotEndpointWorker -Times 0
+            Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotRunCloseout -Times 0
+        }
+    }
+
+    It 'does not launch when current clock validation is <ClockResult> even with stale Ready evidence' -ForEach @(
+        @{ ClockResult = 'Blocked' }, @{ ClockResult = 'Missing' }, @{ ClockResult = 'Throwing' },
+        @{ ClockResult = 'Ambiguous' }, @{ ClockResult = 'Wrong VM identity' }
+    ) {
+        $script:ClockResult = $ClockResult
+        $definition = InModuleScope CtsReliability { Get-CtsLabDefinition }
+        Mock -ModuleName CtsReliability Test-CtsGuestClock {
+            switch ($script:ClockResult) {
+                'Blocked' { [ordered]@{ status = 'Blocked'; operation = 'validatePreTraffic'; failure = 'Clock uncertainty exceeded tolerance.' } }
+                'Missing' { $null }
+                'Throwing' { throw 'Clock validation evidence could not be created.' }
+                'Ambiguous' { $script:ClockEvidence; $script:ClockEvidence }
+                'Wrong VM identity' {
+                    $script:ClockEvidence.targets[1].vmId = [guid]::NewGuid().ToString()
+                    $script:ClockEvidence
+                }
+            }
+        }
+        Mock -ModuleName CtsReliability Get-Content {
+            [ordered]@{
+                status = 'Ready'; operation = 'validatePreTraffic'; createdUtc = '2000-01-01T00:00:00Z'
+                targets = @(
+                    [pscustomobject]@{ vmName = 'ctsRel-A'; vmId = $script:Ids['ctsRel-A'].ToString(); passed = $true }
+                    [pscustomobject]@{ vmName = 'ctsRel-B'; vmId = $script:Ids['ctsRel-B'].ToString(); passed = $true }
+                )
+            } | ConvertTo-Json -Compress -Depth 4
+        } -ParameterFilter {
+            @($LiteralPath) -like "$($script:Approval.RunDirectory)\*" -or @($Path) -like "$($script:Approval.RunDirectory)\*"
+        }
+        $result = InModuleScope CtsReliability -Parameters @{ Approval = $script:Approval; Credential = $script:Credential; Definition = $definition } {
+            param($Approval, $Credential, $Definition)
+            Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential `
+                -ReferenceSnapshotPath C:\reference -ReferenceSnapshotId reference -CurrentSnapshotPath C:\current -Definition $Definition -Apply
+        }
+        $script:LaunchSteps | Should -Not -Contain 'mocked worker dispatch'
+        $result.Outcome | Should -Be 'Incomplete'
+        $result.WorkloadStarted | Should -Be 'No'
+        $result.Errors | Should -Not -BeNullOrEmpty
+        Should -Invoke -ModuleName CtsReliability Test-CtsGuestClock -Times 1 -Exactly
+        Should -Invoke -ModuleName CtsReliability Start-CtsPilotEndpointWorker -Times 0
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotRunCloseout -Times 0
     }
 
     # R1

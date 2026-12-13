@@ -63,6 +63,48 @@ BeforeAll {
     }
 }
 
+Describe 'coordinator server dispatch barrier' {
+    It 'checks the barrier after reboot and signal preparation and does not dispatch on rejection' {
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        foreach ($worker in @($server, $client)) {
+            $worker.CrashContext = @{
+                ExpectedGuest = $worker.VMName.ToUpperInvariant(); ExpectedBootUtc = '2026-01-01T00:00:00Z'
+                Executable = $worker.Executable; ObservationSeconds = 10
+            }
+        }
+        $script:DispatchSteps = [Collections.Generic.List[string]]::new()
+        Mock -ModuleName CtsReliability Assert-CtsPilotRebootBeforeStart { $script:DispatchSteps.Add("reboot $($Worker.VMName)") }
+        Mock -ModuleName CtsReliability New-CtsPilotPeerSignal {
+            $script:DispatchSteps.Add('peer signal')
+            [IO.MemoryStream]::new()
+        }
+        Mock -ModuleName CtsReliability Start-CtsPilotEndpointWorker { throw 'Unexpected endpoint dispatch' }
+        $path = Join-Path $TestDrive 'dispatch-barrier.jsonl'
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path; Steps = $script:DispatchSteps } {
+            param($Server, $Client, $Path, $Steps)
+            $dispatchContext = @{ DispatchState = 'Unknown' }
+            $beforeDispatch = {
+                param($Context)
+                $Steps.Add("event log created: $([IO.File]::Exists($Path))")
+                $Steps.Add("state at barrier: $($Context.DispatchState)")
+                throw 'Clock gate fixture rejected dispatch'
+            }
+            {
+                Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client -EventLogPath $Path `
+                    -PollSeconds 1 -EnableCrashPeerStop -EnableRebootPeerStop -RebootBaselines @{ Server = @{}; Client = @{} } `
+                    -BeforeServerDispatch $beforeDispatch -ServerDispatchContext $dispatchContext
+            } | Should -Throw '*Clock gate fixture rejected dispatch*'
+            $dispatchContext.DispatchState | Should -BeExactly 'KnownNotDispatched'
+        }
+        @($script:DispatchSteps.ToArray()) | Should -Be @(
+            'reboot ctsRel-A', 'reboot ctsRel-B', 'peer signal', 'peer signal',
+            'event log created: True', 'state at barrier: KnownNotDispatched'
+        )
+        Should -Invoke -ModuleName CtsReliability Start-CtsPilotEndpointWorker -Times 0
+    }
+}
+
 Describe 'crash-triggered peer control' {
     BeforeEach {
         $script:CrashOutcome = 'CrashObserved'

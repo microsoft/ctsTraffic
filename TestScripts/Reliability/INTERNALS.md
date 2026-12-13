@@ -214,6 +214,19 @@ authentication, and a valid input review alone is not authorization. A failed
 or uncertain reservation, start, or closeout is not retried. After an
 unexpected coordinator exception, it requests shutdown of its own worker jobs
 and treats their outcomes as unknown; shutdown is not proof of child exit.
+After coordinator preparation, the runner takes one validation-only clock
+sample check with a 100 ms tolerance and a new JSON path in the reserved
+host run directory. After ownership verification the check uses the runner's
+in-memory guest credential, without falling back to the credential store.
+Standalone validation still uses the credential store. Only the current
+`Ready` for the pinned endpoints
+releases server worker dispatch. This is the coordinated release point,
+not the later guest process start; there is no second check for client dispatch.
+The run directory must be trusted and satisfy the clock evidence path rules.
+If dispatch is delayed, discard `Ready` and obtain a fresh check and evidence
+path; the runner does not pause, retry, or resume from saved evidence.
+On confirmed no dispatch the runner keeps its diagnostics and skips worker
+closeout; a dispatch exception remains unknown.
 Port and preflight checks are point-in-time, and remoting operations are not
 hard-bounded. This runner is for finite characterization, not an acceptance
 scenario or a traffic pass/fail decision.

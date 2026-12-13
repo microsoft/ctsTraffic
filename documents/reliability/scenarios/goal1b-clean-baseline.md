@@ -267,6 +267,36 @@ draft JSON records an owner-approved waiver of threshold-based resource aborts,
 but still lacks calibrated work/leak thresholds and other required execution
 details. Phase 4 is not complete and no workload is authorized by this section.
 
+### First offline runner slice: plan only
+
+Implement the resolved-input contract before wiring up any execution. Given
+the same scenario, snapshot, and explicit selections, the planner should
+produce the same resolved fields and ordered argument vectors. It must not
+contact the lab, reserve directories, start processes, or grant approval.
+
+| Area | Required planner output |
+| --- | --- |
+| Identity | Scenario ID/version, snapshot ID and SHA-256, caller-supplied run ID/mode, binary SHA-256 and target architecture, and both VM IDs with their roles and addresses on one declared link. Reject a snapshot or binary declaration incompatible with the selected preset; do not silently substitute another architecture or family. |
+| Lifecycle | One persistent server, one warm-up client, then five measured clients, with `S0` after warm-up and `S1` through `S5` after the measured clients. Each snapshot follows its bounded quiescence check. The finite 1,024-attempt pilot is a separate workflow, not an iteration of this plan. |
+| Commands and evidence | Record each role's exact argument vector and output paths. Give every client iteration distinct logs and a separate result slot; the persistent server has one set of logs for the series. Preserve missing summaries as missing, never as zero completed work. |
+| Readiness | Report blockers separately from the resolved plan. Missing calibration permits characterization only, not acceptance. An unresolved server bound or stop procedure blocks both modes. A plan does not replace fresh live evidence or operator approval. |
+
+For the v1 defaults, the server must cover up to 62 minutes for the noise-floor
+sampling span (2 minutes), six client time caps (30 minutes), and six
+quiescence waits (30 minutes). That subtotal is **not** a server watchdog
+value: it excludes listener startup, client dispatch and exit confirmation,
+snapshot capture, controlled shutdown, and safety margin. The server stop
+procedure and outer watchdog must be bounded separately. Preserve the
+distinction between a confirmed stop and an unknown outcome; never retry an
+uncertain start or stop. Retain partial evidence and do not claim clean
+completion when the stop is unknown.
+
+Offline rehearsal should prove that wrong-family endpoints and incompatible
+architecture are rejected, per-iteration paths cannot collide, an omitted
+server stop policy blocks both modes, and missing calibration blocks
+acceptance. Use synthetic inputs in both PowerShell editions; live
+cutoff attribution and graceful server shutdown remain separate rehearsals.
+
 ## Measurement points
 
 Follow the [leak detection workflow](../leak-detection.md):

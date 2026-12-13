@@ -135,8 +135,15 @@ function Invoke-CtsPilotCoordinatedWorkers {
         [switch]$EnableCrashPeerStop,
         [switch]$EnableRebootPeerStop,
         [System.Collections.IDictionary]$RebootBaselines,
-        [string]$RunToken = ''
+        [string]$RunToken = '',
+        [scriptblock]$BeforeServerDispatch,
+        [System.Collections.IDictionary]$ServerDispatchContext
     )
+
+    if (($null -eq $BeforeServerDispatch) -ne ($null -eq $ServerDispatchContext)) {
+        throw 'A server dispatch gate and its context must be supplied together.'
+    }
+    if ($null -ne $BeforeServerDispatch) { $ServerDispatchContext.DispatchState = 'KnownNotDispatched' }
 
     foreach ($worker in @($ServerWorker, $ClientWorker)) {
         foreach ($name in 'VMName', 'Credential', 'Directory', 'Token', 'Executable', 'Arguments',
@@ -234,6 +241,10 @@ function Invoke-CtsPilotCoordinatedWorkers {
         $serverParameters.Role = 'Server'
         if ($EnableCrashPeerStop) { $serverParameters.PeerStopControl = $controls.Server }
         if ($EnableRebootPeerStop) { $serverParameters.RebootBaseline = $RebootBaselines.Server }
+        if ($null -ne $BeforeServerDispatch) {
+            $null = & $BeforeServerDispatch $ServerDispatchContext
+            $ServerDispatchContext.DispatchState = 'DispatchAttempted'
+        }
         $serverJob = Start-CtsPilotEndpointWorker @serverParameters
         if ($null -eq $serverJob) { throw 'Server worker did not return a job.' }
         $serverObservation = New-CtsPilotWorkerObservation -Job $serverJob -Role Server `

@@ -453,30 +453,94 @@ function Assert-CtsClockHostPolicy {
     }
 }
 
+function Get-CtsClockHostSyncAgeSeconds([double]$ReportedAgeSeconds, [long]$QueryStarted) {
+    return $ReportedAgeSeconds + (([Diagnostics.Stopwatch]::GetTimestamp() - $QueryStarted) / [Diagnostics.Stopwatch]::Frequency)
+}
+
+function Assert-CtsClockHostHealthFresh($Health, [long]$QueryStarted) {
+    if ((Get-CtsClockHostSyncAgeSeconds $Health.lastGoodSyncAgeSeconds $QueryStarted) -gt $Health.maxSyncAgeSeconds) {
+        throw 'Host Windows Time last good synchronization is too old.'
+    }
+}
+
 function Get-CtsClockHostHealth {
     [CmdletBinding()]
-    param()
-    $sourceOutput = @(& w32tm.exe /query /source 2>&1)
-    $sourceExit = $LASTEXITCODE
-    $statusOutput = @(& w32tm.exe /query /status 2>&1)
-    $statusExit = $LASTEXITCODE
-    $source = ($sourceOutput -join ' ').Trim()
+    param([switch]$RequireHealthy, [ref]$QueryStarted)
+
+    # Charge the entire query interval to the reported age to avoid underestimating it.
+    $started = [Diagnostics.Stopwatch]::GetTimestamp()
+    try {
+        $sourceOutput = @(& w32tm.exe /query /source 2>&1)
+        $sourceExit = $LASTEXITCODE
+        $statusOutput = @(& w32tm.exe /query /status /verbose 2>&1)
+        $statusExit = $LASTEXITCODE
+    } catch {
+        throw 'Host Windows Time health is unavailable (W32Time query failed).'
+    }
+    $source = ($sourceOutput -join [Environment]::NewLine).Trim()
     $status = ($statusOutput -join [Environment]::NewLine).Trim()
-    if ($sourceExit -ne 0 -or $statusExit -ne 0 -or -not $source -or -not $status) {
-        throw "Host Windows Time health is unavailable (source exit $sourceExit, status exit $statusExit)."
+    if ($sourceExit -ne 0 -or $statusExit -ne 0 -or -not $source -or -not $status -or
+        @($sourceOutput + $statusOutput | Where-Object { $_ -isnot [string] }).Count -ne 0) {
+        throw 'Host Windows Time health is unavailable (W32Time query failed or returned no usable output).'
     }
-    $stratumMatch = [regex]::Match($status, '(?im)^\s*Stratum:\s*(\d+)\b')
-    if (-not $stratumMatch.Success -or [int]$stratumMatch.Groups[1].Value -gt 15) {
-        throw 'Host Windows Time status is not healthy or cannot be interpreted; refusing clock alignment.'
+    $invalidStatus = 'Host Windows Time source or verbose status is missing, ambiguous, or cannot be interpreted.'
+    if ($source -match '[\p{Cc}\p{Zl}\p{Zp}]') { throw $invalidStatus }
+    $code = '^([0-9]+)(?:[ \t]+\([^\r\n]*\))?$'
+    $patterns = [ordered]@{
+        'Source' = '^([^\p{Cc}\p{Zl}\p{Zp}]+)$'
+        'Leap Indicator' = '^([0-9]+)(?:[ \t]*\([^\r\n]*\))?$'
+        'Stratum' = $code
+        'State Machine' = $code
+        'Last Sync Error' = $code
+        'Poll Interval' = '^[0-9]+[ \t]+\(([0-9]+)s\)$'
+        'Time since Last Good Sync Time' = '^([0-9]+(?:\.[0-9]+)?)s$'
     }
-    $stratum = [int]$stratumMatch.Groups[1].Value
-    $unsynchronizedSource = $source -match '^(Local CMOS Clock|Free-running System Clock)$'
-    $unsynchronizedStatus = $stratum -eq 0 -or $status -match '(?im)^\s*Leap Indicator:\s*3\b'
+    $fields = @{}
+    foreach ($label in $patterns.Keys) {
+        $lines = [regex]::Matches($status, '(?im)^[ \t]*' + [regex]::Escape($label) + '[ \t]*:([^\r\n]*)')
+        if ($lines.Count -ne 1) { throw $invalidStatus }
+        $value = [regex]::Match($lines[0].Groups[1].Value.Trim(), $patterns[$label])
+        if (-not $value.Success) { throw $invalidStatus }
+        $fields[$label] = $value.Groups[1].Value
+    }
+    if ($fields['Source'] -cne $source) { throw 'Host Windows Time source and verbose status source disagree.' }
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    foreach ($label in 'Leap Indicator', 'Stratum', 'State Machine', 'Last Sync Error', 'Poll Interval') {
+        $number = [uint32]0
+        if (-not [uint32]::TryParse($fields[$label], [Globalization.NumberStyles]::None, $culture, [ref]$number)) {
+            throw $invalidStatus
+        }
+        $fields[$label] = $number
+    }
+    $age = 0.0
+    if ($fields['Poll Interval'] -eq 0 -or
+        -not [double]::TryParse($fields['Time since Last Good Sync Time'], [Globalization.NumberStyles]::AllowDecimalPoint, $culture, [ref]$age) -or
+        [double]::IsInfinity($age) -or [double]::IsNaN($age)) {
+        throw $invalidStatus
+    }
+    $ageLimit = [Math]::Min(2.0 * $fields['Poll Interval'], 2048.0)
+    $reason = if ($source -match '^(Local CMOS Clock|Free-running System Clock)$') {
+        'Host Windows Time uses a local or free-running source.'
+    } elseif ($fields['Leap Indicator'] -gt 2 -or $fields['Stratum'] -lt 1 -or $fields['Stratum'] -gt 15 -or
+        $fields['State Machine'] -ne 2 -or $fields['Last Sync Error'] -ne 0) {
+        'Host Windows Time does not report a healthy synchronization state.'
+    } elseif ((Get-CtsClockHostSyncAgeSeconds $age $started) -gt $ageLimit) {
+        'Host Windows Time last good synchronization is too old.'
+    }
+    if ($RequireHealthy -and $reason) { throw $reason }
+    if ($PSBoundParameters.ContainsKey('QueryStarted')) { $QueryStarted.Value = $started }
     [pscustomobject]@{
         capturedUtc = [DateTimeOffset]::UtcNow.ToString('o')
         source = $source
-        stratum = $stratum
-        synchronizationState = if ($unsynchronizedSource -or $unsynchronizedStatus) { 'Unsynchronized' } else { 'Synchronized' }
+        leapIndicator = $fields['Leap Indicator']
+        stratum = $fields['Stratum']
+        stateMachine = $fields['State Machine']
+        lastSyncError = $fields['Last Sync Error']
+        lastGoodSyncAgeSeconds = $age
+        pollIntervalSeconds = $fields['Poll Interval']
+        maxSyncAgeSeconds = $ageLimit
+        synchronizationState = if ($reason) { 'Unsynchronized' } else { 'Synchronized' }
+        reason = $reason
         status = $status
         sourceExitCode = $sourceExit
         statusExitCode = $statusExit
@@ -1066,11 +1130,12 @@ function Open-CtsClockTargets {
     param(
         $Approved,
         [Parameter(Mandatory)]$Definition,
-        [ValidateRange(1, 600)][int]$TimeoutSeconds = 60
+        [ValidateRange(1, 600)][int]$TimeoutSeconds = 60,
+        [ValidateNotNull()][pscredential]$Credential
     )
     $hostIdentity = Get-CtsClockHostIdentity
     if ($Approved) { Assert-CtsClockHostPolicy -Current $hostIdentity -Approved $Approved.Plan.host }
-    $hostHealth = Get-CtsClockHostHealth
+    $hostHealth = Get-CtsClockHostHealth -RequireHealthy
     if ($Approved -and $hostHealth.source -cne $Approved.Plan.hostTimeHealth.source) {
         throw 'Current host time source differs from the approved plan.'
     }
@@ -1081,7 +1146,10 @@ function Open-CtsClockTargets {
         # Materialize the entire ownership preflight before retrieving credentials or opening a session.
         Get-CtsClockValidationTargets -Definition $Definition -Topology $topology
     })
-    $credential = Get-CtsStoredCredential -Target $Definition.guest.credentialTarget
+    $useExplicitCredential = $PSBoundParameters.ContainsKey('Credential')
+    if (-not $useExplicitCredential) {
+        $Credential = Get-CtsStoredCredential -Target $Definition.guest.credentialTarget
+    }
     $opened = [System.Collections.Generic.List[object]]::new()
     try {
         for ($i = 0; $i -lt $topology.Vms.Count; $i++) {
@@ -1092,11 +1160,17 @@ function Open-CtsClockTargets {
                 if ($live.id -cne $baseline.vmId -or $live.timeSyncEnabled -ne [bool]$baseline.hyperVTimeSyncEnabled) {
                     throw "Hyper-V VM identity or time-synchronization policy changed for '$($vm.Name)'."
                 }
-                $guestSession = New-CtsGuestSession -VMName $live.name -Channel Direct -Credential $credential
+                $guestSession = New-CtsGuestSession -VMName $live.name -Channel Direct -Credential $Credential
             } else {
                 $target = $validationTargets[$i]
                 $live = $target.Live
-                $session = New-PSSession -VMId $target.Id -Credential $credential -ErrorAction Stop
+                try {
+                    $session = New-PSSession -VMId $target.Id -Credential $Credential -ErrorAction Stop
+                } catch {
+                    if (-not $useExplicitCredential) { throw }
+                    # Remoting errors may include the supplied account name.
+                    throw "Could not open the guest clock validation session for '$($vm.Name)'."
+                }
                 $guestSession = [pscustomobject]@{ VMName = $vm.Name; Target = $vm.Name; Channel = 'Direct'; Session = $session; LogPath = '' }
             }
             $item = [pscustomobject]@{ Vm = $vm; Live = $live; Approved = $baseline; Session = $guestSession }
@@ -1132,7 +1206,7 @@ function Open-CtsClockTargets {
             throw 'Not every declared guest was reached.'
         }
         Assert-CtsClockHostPolicy -Current (Get-CtsClockHostIdentity) -Approved $hostIdentity
-        $finalHostHealth = Get-CtsClockHostHealth
+        $finalHostHealth = Get-CtsClockHostHealth -RequireHealthy
         if ($finalHostHealth.source -cne $hostHealth.source) { throw 'Host time source changed while validating guests.' }
         [pscustomobject]@{ HostIdentity = $hostIdentity; HostHealth = $finalHostHealth; Targets = @($opened.ToArray()) }
     }
@@ -1475,25 +1549,27 @@ function Set-CtsGuestClock {
             $record.before = $target.Observation
             $record.beforeHostTimeHealth = $context.HostHealth
         }
-        $claim = New-CtsClockApplyClaim -LabRoot $Definition.labRoot -PlanHash $approved.Hash
-        $evidence.status = 'Applying'
-        Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence
         for ($i = 0; $i -lt $context.Targets.Count; $i++) {
             $target = $context.Targets[$i]
             $record = $evidence.targets | Where-Object vmName -CEQ $target.Vm.Name
-            $record.applyStatus = 'Applying'
-            Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence
             Assert-CtsClockHostPolicy -Current (Get-CtsClockHostIdentity) -Approved $approved.Plan.host
             $currentVm = Get-CtsClockHyperVTarget -Vm $target.Vm -ExpectedVmName $target.Vm.Name
             if ($currentVm.id -cne $target.Approved.vmId -or
                 $currentVm.timeSyncEnabled -ne [bool]$target.Approved.hyperVTimeSyncEnabled) {
                 throw "Hyper-V identity or time-synchronization policy changed for '$($target.Vm.Name)'."
             }
-            $currentHostHealth = Get-CtsClockHostHealth
+            $currentHostHealth = Get-CtsClockHostHealth -RequireHealthy
             if ($currentHostHealth.source -cne $approved.Plan.hostTimeHealth.source) {
                 throw 'Host time source changed during clock alignment.'
             }
+            if (-not $claim) {
+                $claim = New-CtsClockApplyClaim -LabRoot $Definition.labRoot -PlanHash $approved.Hash
+                $evidence.status = 'Applying'
+                Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence
+            }
             $record.applyHostTimeHealth = $currentHostHealth
+            $record.applyStatus = 'Applying'
+            Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence
             $targetUtc = [DateTimeOffset]::UtcNow
             $result = Invoke-CtsClockGuestOperation -GuestSession $target.Session `
                 -ExpectedComputerName $target.Approved.guestComputerName `
@@ -1533,7 +1609,7 @@ function Set-CtsGuestClock {
         Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence
         Start-Sleep -Seconds $StabilityDelaySeconds
         Assert-CtsClockHostPolicy -Current (Get-CtsClockHostIdentity) -Approved $approved.Plan.host
-        $stabilityHostHealth = Get-CtsClockHostHealth
+        $stabilityHostHealth = Get-CtsClockHostHealth -RequireHealthy
         if ($stabilityHostHealth.source -cne $approved.Plan.hostTimeHealth.source) {
             throw 'Host time source changed before the stability check.'
         }
@@ -1558,7 +1634,7 @@ function Set-CtsGuestClock {
             Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence
         }
         Assert-CtsClockHostPolicy -Current (Get-CtsClockHostIdentity) -Approved $approved.Plan.host
-        $finalHostHealth = Get-CtsClockHostHealth
+        $finalHostHealth = Get-CtsClockHostHealth -RequireHealthy
         if ($finalHostHealth.source -cne $approved.Plan.hostTimeHealth.source) {
             throw 'Host time source changed during the stability check.'
         }
@@ -1744,12 +1820,18 @@ function Test-CtsGuestClock {
         [string]$ApprovedPlanSha256,
         [Parameter(Mandatory)][ValidateRange(1, 300000)][int]$ToleranceMilliseconds,
         [Parameter(Mandatory)][string]$EvidencePath,
-        [ValidateRange(1, 600)][int]$TimeoutSeconds = 60
+        [ValidateRange(1, 600)][int]$TimeoutSeconds = 60,
+        [ValidateNotNull()][pscredential]$Credential
     )
     $ErrorActionPreference = 'Stop'
     $approved = $null
     $evidencePathOptions = @{}
+    $credentialOptions = @{}
+    if ($PSBoundParameters.ContainsKey('Credential')) { $credentialOptions.Credential = $Credential }
     if ($PSBoundParameters.ContainsKey('PlanPath') -or $PSBoundParameters.ContainsKey('ApprovedPlanSha256')) {
+        if ($credentialOptions.Count) {
+            throw 'Explicit credentials are supported only for validation without -PlanPath or -ApprovedPlanSha256.'
+        }
         if (-not $PlanPath -or -not $ApprovedPlanSha256) {
             throw 'Legacy -PreTrafficCheck requires both -PlanPath and -ApprovedPlanSha256; omit both for validation only.'
         }
@@ -1795,7 +1877,7 @@ function Test-CtsGuestClock {
             if ($matchingClaims.Count -ne 1) { throw 'A completed stability-checked apply for this approved plan is required.' }
             $context = Open-CtsApprovedClockTargets -Approved $approved -Definition $Definition -TimeoutSeconds $TimeoutSeconds
         } else {
-            $context = Open-CtsClockTargets -Definition $Definition -TimeoutSeconds $TimeoutSeconds
+            $context = Open-CtsClockTargets -Definition $Definition -TimeoutSeconds $TimeoutSeconds @credentialOptions
         }
         $evidence.hostIdentity = $context.HostIdentity
         $evidence.hostTimeHealth = $context.HostHealth
@@ -1803,7 +1885,8 @@ function Test-CtsGuestClock {
         $measurementFreshness = Test-CtsClockSampleFreshness -Targets $context.Targets
         $evidence.measurementFreshness = $measurementFreshness
         Assert-CtsClockHostPolicy -Current (Get-CtsClockHostIdentity) -Approved $context.HostIdentity
-        $postSampleHostHealth = Get-CtsClockHostHealth
+        $postSampleHostQueryStarted = 0L
+        $postSampleHostHealth = Get-CtsClockHostHealth -RequireHealthy -QueryStarted ([ref]$postSampleHostQueryStarted)
         if ($postSampleHostHealth.source -cne $context.HostHealth.source) {
             throw 'Host time source changed during the pre-traffic sample burst.'
         }
@@ -1870,11 +1953,13 @@ function Test-CtsGuestClock {
     try {
         $null = Set-CtsClockReadinessFromFreshness -Evidence $evidence -Targets $context.Targets `
             -MeasurementFreshness $measurementFreshness -ToleranceMilliseconds $ToleranceMilliseconds
+        Assert-CtsClockHostHealthFresh $postSampleHostHealth $postSampleHostQueryStarted
         Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence @evidencePathOptions
         if ($evidence.status -eq 'Ready') {
-            # Re-evaluate freshness and the drift budget after the Ready write; either can expire during it.
+            # Re-evaluate freshness and the drift budget after the Ready write; these can expire during it.
             $finalReadiness = Set-CtsClockReadinessFromFreshness -Evidence $evidence -Targets $context.Targets `
                 -MeasurementFreshness $measurementFreshness -ToleranceMilliseconds $ToleranceMilliseconds
+            Assert-CtsClockHostHealthFresh $postSampleHostHealth $postSampleHostQueryStarted
             if (-not $finalReadiness.passed -or $evidence.status -ne 'Ready') {
                 $evidence.status = 'Blocked'
                 $evidence.failure = "Final readiness check failed after evidence persistence: $($finalReadiness.reason)"

@@ -34,6 +34,7 @@ Export-ModuleMember -Function @(
     'New-CtsSnapshot'
     'Test-CtsSnapshot'
     'Test-CtsScenario'
+    'Get-CtsG1bBaselinePlan'
     'Test-CtsPilotPreflight'
     'Test-CtsPilotRunReview'
     'Get-CtsPilotLiveBinary'
