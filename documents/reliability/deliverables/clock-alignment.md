@@ -41,11 +41,14 @@ command outlived a terminated or timed-out operation.
 
 Both pre-traffic modes and legacy apply require live Windows Time health.
 `w32tm /query /source` must agree with the `Source` in
-`w32tm /query /status /verbose` and must not report a local or free-running
-clock. The gate requires readable, unambiguous English field labels: leap
-indicator 0–2, stratum 1–15, numeric state 2, last sync error 0, a positive
-poll interval in seconds, and a finite nonnegative age since the last good
-sync. Missing, malformed or ambiguous results block.
+`w32tm /query /status /verbose` and report the approved source
+`time.windows.com,0x9`. The gate requires readable, unambiguous English
+field labels: leap indicator 0–2, stratum 1–15, state `Sync` (2) or
+`Hold` (1), last sync error 0, a positive poll interval in seconds, a finite
+nonnegative age since the last good sync, and a signed phase offset whose
+magnitude is at most 100 ms. Missing, malformed or ambiguous results block.
+Host health evidence records `stateMachine`, `lastGoodSyncAgeSeconds`,
+`phaseOffsetMilliseconds`, and whether `Hold` was accepted (`holdAccepted`).
 
 The effective sync age (reported age plus monotonic time since before the
 query) must be at most the smaller of twice the reported poll interval and

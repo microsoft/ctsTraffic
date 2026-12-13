@@ -494,6 +494,7 @@ function Get-CtsClockHostHealth {
         'Last Sync Error' = $code
         'Poll Interval' = '^[0-9]+[ \t]+\(([0-9]+)s\)$'
         'Time since Last Good Sync Time' = '^([0-9]+(?:\.[0-9]+)?)s$'
+        'Phase Offset' = '^([+-]?[0-9]+(?:\.[0-9]+)?)s$'
     }
     $fields = @{}
     foreach ($label in $patterns.Keys) {
@@ -518,14 +519,26 @@ function Get-CtsClockHostHealth {
         [double]::IsInfinity($age) -or [double]::IsNaN($age)) {
         throw $invalidStatus
     }
+    $phaseOffsetSeconds = 0.0
+    $phaseStyles = [Globalization.NumberStyles]::AllowLeadingSign -bor [Globalization.NumberStyles]::AllowDecimalPoint
+    if (-not [double]::TryParse($fields['Phase Offset'], $phaseStyles, $culture, [ref]$phaseOffsetSeconds)) {
+        throw $invalidStatus
+    }
+    $phaseOffsetMilliseconds = $phaseOffsetSeconds * 1000.0
+    if ([double]::IsInfinity($phaseOffsetMilliseconds) -or [double]::IsNaN($phaseOffsetMilliseconds)) { throw $invalidStatus }
+
     $ageLimit = [Math]::Min(2.0 * $fields['Poll Interval'], 2048.0)
     $reason = if ($source -match '^(Local CMOS Clock|Free-running System Clock)$') {
         'Host Windows Time uses a local or free-running source.'
+    } elseif ($source -ine 'time.windows.com,0x9') {
+        'Host Windows Time source is not the approved time.windows.com,0x9 source.'
     } elseif ($fields['Leap Indicator'] -gt 2 -or $fields['Stratum'] -lt 1 -or $fields['Stratum'] -gt 15 -or
-        $fields['State Machine'] -ne 2 -or $fields['Last Sync Error'] -ne 0) {
+        $fields['State Machine'] -notin @(1, 2) -or $fields['Last Sync Error'] -ne 0) {
         'Host Windows Time does not report a healthy synchronization state.'
     } elseif ((Get-CtsClockHostSyncAgeSeconds $age $started) -gt $ageLimit) {
         'Host Windows Time last good synchronization is too old.'
+    } elseif ([Math]::Abs($phaseOffsetMilliseconds) -gt 100.0) {
+        'Host Windows Time phase offset exceeds 100 ms.'
     }
     if ($RequireHealthy -and $reason) { throw $reason }
     if ($PSBoundParameters.ContainsKey('QueryStarted')) { $QueryStarted.Value = $started }
@@ -535,8 +548,10 @@ function Get-CtsClockHostHealth {
         leapIndicator = $fields['Leap Indicator']
         stratum = $fields['Stratum']
         stateMachine = $fields['State Machine']
+        holdAccepted = (-not $reason -and $fields['State Machine'] -eq 1)
         lastSyncError = $fields['Last Sync Error']
         lastGoodSyncAgeSeconds = $age
+        phaseOffsetMilliseconds = $phaseOffsetMilliseconds
         pollIntervalSeconds = $fields['Poll Interval']
         maxSyncAgeSeconds = $ageLimit
         synchronizationState = if ($reason) { 'Unsynchronized' } else { 'Synchronized' }

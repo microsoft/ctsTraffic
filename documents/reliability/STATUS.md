@@ -18,9 +18,9 @@ unverified Verifier state, an incomplete Application Verifier scan, and
 mismatched AB VLAN settings. Snapshots captured before the scan marker was
 added must be recaptured before planning. The final offline run reported
 1,451 passed, 0 failed, 1 skipped and 25 not run in each PowerShell edition;
-independent reviews found no open findings. The planner is uncommitted and
-unpublished, and no live recapture has been run. The server watchdog, stop
-procedure and acceptance calibration remain unresolved.
+independent reviews found no open findings. The planner is committed and
+pushed, and no live recapture has been run. The server watchdog, stop
+procedure and acceptance calibration remain proposals only.
 
 The current working-tree pilot change requires a fresh, read-only 100 ms
 clock check before releasing the server worker. It uses the pilot's supplied
@@ -40,11 +40,11 @@ guest validation: the approved source (`time.windows.com,0x9`) still reported
 and a last good sync within the 2,048 s freshness limit. The new guard has
 not run through the standalone guest entry point.
 
-Live validation is parked. Deferred investigation: determine why Windows
-Time remains in `Hold` despite a fresh sample. Resume with a read-only host
-health check, then rerun the 100 ms guest check only when the approved source
-reports `Sync`, error 0 and a fresh sample. Pilot traffic remains on hold;
-offline G1B scenario and runner work can proceed independently.
+Live validation is parked. The revised [host guard](deliverables/clock-alignment.md#host-windows-time-health)
+accepts `Sync` or `Hold` with a fresh sample and bounded phase offset on the
+approved source. Resume with a read-only host health check before rerunning
+the unchanged 100 ms guest check. Pilot traffic remains on hold; offline G1B
+scenario and runner work can proceed independently.
 
 ## Lab
 

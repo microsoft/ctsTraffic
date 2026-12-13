@@ -127,7 +127,9 @@ envelope, monitoring, stop procedure, and explicit approval.
 Pass/fail thresholds are not part of v1. The work-rate tolerance and leak
 thresholds are proposed from 3 pilot leak series and approved by the lab owner
 (see [leak detection](../leak-detection.md#analysis)). Until then, every run of
-this configuration is pilot or characterization only.
+this configuration is pilot or characterization only. The proposed derivation
+for each calibration item is in [acceptance calibration](goal1b-calibration.md)
+(Proposed, not approved).
 
 Leak growth is normalized per GiB transferred as well as per 1,000 connections;
 the number of completed connections per iteration remains to be measured.
@@ -286,7 +288,8 @@ sampling span (2 minutes), six client time caps (30 minutes), and six
 quiescence waits (30 minutes). That subtotal is **not** a server watchdog
 value: it excludes listener startup, client dispatch and exit confirmation,
 snapshot capture, controlled shutdown, and safety margin. The server stop
-procedure and outer watchdog must be bounded separately. Preserve the
+procedure and outer watchdog must be bounded separately (see the
+[execution proposal](goal1b-execution.md), Proposed). Preserve the
 distinction between a confirmed stop and an unknown outcome; never retry an
 uncertain start or stop. Retain partial evidence and do not claim clean
 completion when the stop is unknown.

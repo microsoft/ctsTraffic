@@ -45,6 +45,7 @@ BeforeAll {
                 "Source: $Source"
                 'Poll Interval: 10 (1024s)'
                 if ($VerboseStatus) {
+                    'Phase Offset: 0.0000000s'
                     'State Machine: 1 (Hold)'
                     'Last Sync Error: 1 (The computer did not resync because no time data was available.)'
                     'Time since Last Good Sync Time: 3042.0961401s'
@@ -60,6 +61,7 @@ BeforeAll {
                 default { 'Poll Interval: 10 (1024s)' }
             }
             if (-not $VerboseStatus) { return }
+            'Phase Offset: 0.0496950s'
             if ($Fault -eq 'hold') {
                 'State Machine: 1 (Hold)'
                 'Last Sync Error: 2 (The computer did not resync because only stale time data was available.)'
@@ -802,6 +804,71 @@ Describe 'Guest time-source evidence' {
     }
 }
 
+Describe 'Host Windows Time reference policy' {
+    BeforeAll {
+        function Assert-HostClockHealthFixture([hashtable]$Fixture) {
+            InModuleScope CtsReliability -Parameters @{ Fixture = $Fixture } {
+                param($Fixture)
+                $script:ClockPolicyStatus = $Fixture
+                Mock Get-CtsClockHostSyncAgeSeconds { param($ReportedAgeSeconds) $ReportedAgeSeconds }
+                Mock w32tm.exe {
+                    $f = $script:ClockPolicyStatus
+                    $global:LASTEXITCODE = 0
+                    if ($args -contains '/source') { return $f.Source }
+                    'Leap Indicator: 0(no warning)'
+                    'Stratum: 5 (secondary reference - syncd by (S)NTP)'
+                    "Source: $($f.Source)"
+                    'Poll Interval: 10 (1024s)'
+                    if ($null -ne $f.Phase) { "Phase Offset: $($f.Phase)" }
+                    "State Machine: $($f.State)"
+                    "Last Sync Error: $($f.SyncError)"
+                    "Time since Last Good Sync Time: $($f.Age)s"
+                }
+                if ($Fixture.ContainsKey('Expected')) {
+                    { Get-CtsClockHostHealth -RequireHealthy } | Should -Throw -ExpectedMessage $Fixture.Expected
+                } else {
+                    $health = Get-CtsClockHostHealth -RequireHealthy
+                    $health.synchronizationState | Should -BeExactly 'Synchronized'
+                    $health.reason | Should -BeNullOrEmpty
+                    $health.stateMachine | Should -Be $Fixture.Code
+                    $health.lastGoodSyncAgeSeconds | Should -Be $Fixture.Age
+                    $offset = $health.PSObject.Properties['phaseOffsetMilliseconds']
+                    $offset | Should -Not -BeNullOrEmpty
+                    [Math]::Round($offset.Value, 3) | Should -Be $Fixture.Milliseconds
+                }
+            }
+        }
+    }
+
+    It 'accepts <Case> and records state, age and signed phase offset' -ForEach @(
+        @{ Case = 'observed Hold +68.756 ms at 40 s'; State = '1 (Hold)'; Code = 1; Age = 40; Phase = '+0.0687560s'; Milliseconds = 68.756 }
+        @{ Case = 'observed Hold +49.695 ms at 38 s'; State = '1 (Hold)'; Code = 1; Age = 38; Phase = '+0.0496950s'; Milliseconds = 49.695 }
+        @{ Case = 'observed Hold +71.806 ms at 38 s'; State = '1 (Hold)'; Code = 1; Age = 38; Phase = '+0.0718060s'; Milliseconds = 71.806 }
+        @{ Case = 'Sync exactly +100 ms'; State = '2 (Sync)'; Code = 2; Age = 40; Phase = '+0.1000000s'; Milliseconds = 100 }
+        @{ Case = 'Sync exactly -100 ms'; State = '2 (Sync)'; Code = 2; Age = 40; Phase = '-0.1000000s'; Milliseconds = -100 }
+    ) {
+        Assert-HostClockHealthFixture @{
+            Source = 'time.windows.com,0x9'; State = $State; SyncError = '0 (The command completed successfully.)'
+            Age = $Age; Phase = $Phase; Code = $Code; Milliseconds = $Milliseconds
+        }
+    }
+
+    It 'fails closed for <Case>' -ForEach @(
+        @{ Case = 'phase just above +100 ms'; Override = @{ Phase = '+0.1000010s' }; Expected = '*phase offset*' }
+        @{ Case = 'phase just below -100 ms'; Override = @{ Phase = '-0.1000010s' }; Expected = '*phase offset*' }
+        @{ Case = 'missing phase offset'; Override = @{ Phase = $null }; Expected = '*Host Windows Time*' }
+        @{ Case = 'unparseable phase offset'; Override = @{ Phase = 'not-a-duration' }; Expected = '*Host Windows Time*' }
+        @{ Case = 'unapproved external source'; Override = @{ Source = 'other.example,0x9' }; Expected = '*source*' }
+        @{ Case = 'Unsync state'; Override = @{ State = '0 (Unsync)' }; Expected = '*synchronization state*' }
+        @{ Case = 'nonzero last sync error'; Override = @{ SyncError = '2 (The computer did not resync because only stale time data was available.)' }; Expected = '*Host Windows Time*' }
+        @{ Case = 'last good sample beyond the unchanged 2048 s limit'; Override = @{ Age = 2049 }; Expected = '*last good synchronization is too old*' }
+    ) {
+        $fixture = @{ Source = 'time.windows.com,0x9'; State = '2 (Sync)'; SyncError = '0'; Age = 40; Phase = '0.0496950s'; Expected = $Expected }
+        foreach ($key in $Override.Keys) { $fixture[$key] = $Override[$key] }
+        Assert-HostClockHealthFixture $fixture
+    }
+}
+
 Describe 'UTC clock plan and apply safeguards' {
     It 'plans every declared VM and does not invoke a guest mutation' {
         InModuleScope CtsReliability -Parameters @{ D = $script:Definition } {
@@ -989,6 +1056,7 @@ Describe 'UTC clock plan and apply safeguards' {
         InModuleScope CtsReliability -Parameters @{ Fault = $Fault; ExpectedFailure = $ExpectedFailure } {
             param($Fault, $ExpectedFailure)
             $script:ClockNativeStatusFault = $Fault
+            Mock Get-CtsClockHostSyncAgeSeconds { param($ReportedAgeSeconds) $ReportedAgeSeconds }
             Mock w32tm.exe {
                 $global:LASTEXITCODE = 0
                 if ($args -contains '/source') { return $script:ClockTestHostSource }
@@ -2640,7 +2708,7 @@ Describe 'Pre-traffic readiness over a sample burst' {
     }
 
     It 'blocks when the host <Case> changes after the burst' -ForEach @(
-        @{ Case = 'time source'; HostChange = 'source'; ExpectedFailure = 'Host time source changed during the pre-traffic sample burst.' }
+        @{ Case = 'time source'; HostChange = 'source'; ExpectedFailure = '(?i)host.*source' }
         @{ Case = 'identity'; HostChange = 'identity'; ExpectedFailure = 'Host identity, time zone, or Windows Time policy changed (machineUuid).' }
         @{ Case = 'health without a source change'; HostChange = 'health'; ExpectedFailure = 'host|w32time' }
     ) {
@@ -2654,7 +2722,7 @@ Describe 'Pre-traffic readiness over a sample burst' {
             $result = Test-CtsGuestClock @invoke
 
             $result.status | Should -Be 'Blocked' -Because "failure: $($result['failure'])"
-            if ($HostChange -eq 'health') { $result.failure | Should -Match $ExpectedFailure }
+            if ($HostChange -in 'health', 'source') { $result.failure | Should -Match $ExpectedFailure }
             else { $result.failure | Should -BeExactly $ExpectedFailure }
             (Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json).status | Should -Be 'Blocked'
             @($script:ClockBurst.CallLog) | Should -Be (& $script:ClockBurstExpectedLog)
