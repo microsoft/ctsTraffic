@@ -150,7 +150,7 @@ ctsTask ctsIoPattern::InitiateIo() noexcept
 ctsIoStatus ctsIoPattern::CompleteIo(const ctsTask& originalTask, uint32_t currentTransfer, uint32_t statusCode) noexcept
 {
     const auto lock = std::scoped_lock(g_script->m_lock);
-    g_script->m_completions.push_back({originalTask, currentTransfer, statusCode});
+    g_script->m_completions.push_back({.m_task = originalTask, .m_bytes = currentTransfer, .m_status = statusCode});
     return g_script->m_completeResult;
 }
 
@@ -242,7 +242,7 @@ void ctsSocket::SetTimer(const ctsTask& task, std::function<void(std::weak_ptr<c
     {
         throw std::bad_alloc();
     }
-    g_script->m_timers.push_back({task, std::move(func)});
+    g_script->m_timers.push_back({.m_task = task, .m_callback = std::move(func)});
 }
 
 ///
@@ -492,7 +492,7 @@ private:
         {
             fd_set readSet{};
             FD_SET(m_peer.get(), &readSet);
-            constexpr timeval timeout{0, 300'000};
+            constexpr timeval timeout{.tv_sec = 0, .tv_usec = 300'000};
             const int ready = select(0, &readSet, nullptr, nullptr, &timeout);
             Assert::AreEqual(0, ready, L"the peer received data before the delayed send's timer fired");
         }

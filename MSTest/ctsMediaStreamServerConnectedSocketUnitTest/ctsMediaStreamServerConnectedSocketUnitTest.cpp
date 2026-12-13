@@ -21,6 +21,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <ctString.hpp>
 
 #include <ctsConfig.h>
+#include "ctsIOPattern.h"
 #include "ctsSocket.h"
 #include "ctsSocketState.h"
 

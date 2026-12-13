@@ -21,6 +21,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <Windows.h>
 // project headers
 #include "ctsConfig.h"
+#include "ctsIOPatternInterface.h"
 #include "ctsIOPatternState.hpp"
 #include "ctsIOTask.hpp"
 #include "ctsStatistics.hpp"
@@ -34,49 +35,10 @@ namespace ctsTraffic
 // cannot include its header in this header as there will be a circular reference
 class ctsSocket;
 
-// Possible status values returned to the caller upon completing IO
-// - on failure, these codes can be reported as errors back to the caller
-enum class ctsIoStatus : std::uint8_t
-{
-    ContinueIo,
-    CompletedIo,
-    FailedIo
-};
-
-constexpr int c_statusIoRunning = MAXINT;
-constexpr int c_statusErrorNotAllDataTransferred = MAXINT - 1;
-constexpr int c_statusErrorTooMuchDataTransferred = MAXINT - 2;
-constexpr int c_statusErrorDataDidNotMatchBitPattern = MAXINT - 3;
-constexpr int c_statusMinimumValue = MAXINT - 3;
-
-class ctsIoPattern
+class ctsIoPattern : public ctsIoPatternInterface
 {
 public:
-    constexpr static bool IsProtocolError(uint32_t status) noexcept
-    {
-        return status >= c_statusMinimumValue && status < c_statusIoRunning;
-    }
-
-    constexpr static const wchar_t* BuildProtocolErrorString(uint32_t status) noexcept
-    {
-        switch (status)
-        {
-            case c_statusErrorNotAllDataTransferred:
-                return L"ErrorNotAllDataTransferred";
-
-            case c_statusErrorTooMuchDataTransferred:
-                return L"ErrorTooMuchDataTransferred";
-
-            case c_statusErrorDataDidNotMatchBitPattern:
-                return L"ErrorDataDidNotMatchBitPattern";
-
-            default:
-                FAIL_FAST_MSG(
-                    "ctsIOPattern: internal inconsistency - expecting a protocol error ctsIOProtocolState (%u)", status);
-        }
-    }
-
-    // Helper factory to build known patterns
+    // Helper factory to build the known legacy patterns
     static std::shared_ptr<ctsIoPattern> MakeIoPattern();
     // Making available the shared buffer used for sends and recvs
     static char* AccessSharedBuffer() noexcept;
@@ -84,34 +46,34 @@ public:
     virtual ~ctsIoPattern() noexcept = default;
 
     // Exposing statistics members publicly to ctsSocket
-    virtual void PrintStatistics(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr) noexcept = 0;
-    virtual void PrintTcpInfo(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr, SOCKET socket) noexcept = 0;
+    void PrintStatistics(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr) noexcept override = 0;
+    void PrintTcpInfo(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr, SOCKET socket) noexcept override = 0;
 
     //
     // These are public functions exposed to ctsSocket and the derived types
     // it's required they have already acquired the socket or pattern lock
     //
-    virtual void RegisterCallback(std::function<void(const ctsTask&)> callback) noexcept
+    void RegisterCallback(std::function<void(const ctsTask&)> callback) noexcept override
     {
         m_callback = std::move(callback);
     }
 
-    [[nodiscard]] virtual uint32_t GetLastPatternError() const noexcept
+    [[nodiscard]] uint32_t GetLastPatternError() const noexcept override
     {
         return m_lastError;
     }
 
-    void SetParent(const std::shared_ptr<ctsSocket>& parentSocket) noexcept
+    void SetParent(const std::shared_ptr<ctsSocket>& parentSocket) noexcept override
     {
         m_parentSocket = parentSocket;
     }
 
-    void SetIdealSendBacklog(uint32_t newIsb) noexcept
+    void SetIdealSendBacklog(uint32_t newIsb) noexcept override
     {
         m_patternState.SetIdealSendBacklog(newIsb);
     }
 
-    [[nodiscard]] size_t GetRioBufferIdCount() const noexcept
+    [[nodiscard]] size_t GetRioBufferIdCount() const noexcept override
     {
         if (WI_IsFlagClear(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO))
         {
@@ -140,8 +102,8 @@ public:
     //   _current_transfer : the number of bytes successfully transferred from the task
     //   _status_code: the return code from the prior IO operation [assumes a Win32 error code]
     //
-    [[nodiscard]] ctsTask InitiateIo() noexcept;
-    ctsIoStatus CompleteIo(const ctsTask& originalTask, uint32_t currentTransfer, uint32_t statusCode) noexcept; // NOLINT(bugprone-exception-escape)
+    [[nodiscard]] ctsTask InitiateIo() noexcept override;
+    ctsIoStatus CompleteIo(const ctsTask& originalTask, uint32_t currentTransfer, uint32_t statusCode) noexcept override; // NOLINT(bugprone-exception-escape)
 
     ctsIoPattern() = delete;
     ctsIoPattern(const ctsIoPattern&) = delete;

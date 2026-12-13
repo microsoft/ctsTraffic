@@ -251,6 +251,8 @@ struct RateScript
     // BurstCount/BurstDelay in the config when the pattern/policy is constructed
     std::optional<uint32_t> m_burstCount{};
     std::optional<uint32_t> m_burstDelay{};
+    // template burst policy offsets (U5-fix: delayed sends are N+1, 2N+1, ...); legacy uses the step values
+    std::vector<int64_t> m_expectedBurstPolicyOffsets{};
 };
 
 static void ApplyStepConfig(const RateStep& step, int64_t ctorTimeMs)
@@ -378,17 +380,18 @@ static std::vector<int64_t> RunBurstPolicyScript(const RateScript& script)
     return offsets;
 }
 
-static void AssertOffsets(const RateScript& script, const std::vector<int64_t>& actual, PCWSTR engine)
+static void AssertOffsets(const RateScript& script, const std::vector<int64_t>& actual, PCWSTR engine, const std::vector<int64_t>* expectedOverride = nullptr)
 {
     Assert::AreEqual(script.m_steps.size(), actual.size());
     for (size_t index = 0; index < actual.size(); ++index)
     {
+        const auto expected = expectedOverride ? (*expectedOverride)[index] : script.m_steps[index].m_expectedOffsetMs;
         const auto message = wil::str_printf<std::wstring>(
             L"%ws: step %zu (t=+%lld ms, %u bytes): expected offset %lld, got %lld",
             engine, index, script.m_steps[index].m_relativeTimeMs, script.m_steps[index].m_length,
-            script.m_steps[index].m_expectedOffsetMs, actual[index]);
+            expected, actual[index]);
         Logger::WriteMessage((message + L"\n").c_str());
-        Assert::AreEqual(script.m_steps[index].m_expectedOffsetMs, actual[index], message.c_str());
+        Assert::AreEqual(expected, actual[index], message.c_str());
     }
 }
 
@@ -417,22 +420,25 @@ static void VerifyBurstDifferential(const RateScript& script)
     const auto legacy = RunLegacyScript(script);
     const auto policy = RunBurstPolicyScript(script);
     AssertOffsets(script, legacy, L"legacy");
-    AssertOffsets(script, policy, L"burst policy");
+    Assert::AreEqual(script.m_steps.size(), script.m_expectedBurstPolicyOffsets.size(), L"script must define the template burst offsets");
+    AssertOffsets(script, policy, L"burst policy", &script.m_expectedBurstPolicyOffsets);
 }
 
 // Burst scripts (rate 0 unless noted, so legacy takes the BurstCount branch; all sends at the ctor time).
 // Legacy (ctsIOPattern.cpp CreateNewTask): the counter starts at BurstCount, is re-armed from the live
 // config only when it is 0, then decremented; the send that brings it to 0 is itself delayed by BurstDelay.
+// The template policy (U5-fix) delays the send after the burst instead: sends N+1, 2N+1, ...
 namespace BurstScripts
 {
-    static RateScript Sends(int64_t bytesPerSecond, uint32_t burstCount, uint32_t burstDelay, std::vector<int64_t> expectedOffsets)
+    static RateScript Sends(int64_t bytesPerSecond, uint32_t burstCount, uint32_t burstDelay, std::vector<int64_t> expectedOffsets, std::vector<int64_t> templateOffsets = {})
     {
-        RateScript script{bytesPerSecond, 100, {}};
+        RateScript script{.m_bytesPerSecond = bytesPerSecond, .m_periodMs = 100, .m_steps = {}};
         script.m_burstCount = burstCount;
         script.m_burstDelay = burstDelay;
+        script.m_expectedBurstPolicyOffsets = std::move(templateOffsets);
         for (const auto expected : expectedOffsets)
         {
-            script.m_steps.push_back({0, 10, expected});
+            script.m_steps.push_back({.m_relativeTimeMs = 0, .m_length = 10, .m_expectedOffsetMs = expected});
         }
         return script;
     }
@@ -440,25 +446,25 @@ namespace BurstScripts
     // B1: count 1 delays every send, including the first
     static RateScript CountOneDelaysEverySend()
     {
-        return Sends(0, 1, 50, {50, 50, 50, 50});
+        return Sends(0, 1, 50, {50, 50, 50, 50}, {0, 50, 50, 50});
     }
 
     // B2 (and B8 via the reused task): count 2 -> every 2nd send delayed, and the send after a delayed one is 0
     static RateScript CountTwoDelaysEverySecondSend()
     {
-        return Sends(0, 2, 50, {0, 50, 0, 50, 0, 50});
+        return Sends(0, 2, 50, {0, 50, 0, 50, 0, 50}, {0, 0, 50, 0, 50, 0});
     }
 
     // B3: count 3, two full cycles
     static RateScript CountThreeDelaysEveryThirdSend()
     {
-        return Sends(0, 3, 7, {0, 0, 7, 0, 0, 7});
+        return Sends(0, 3, 7, {0, 0, 7, 0, 0, 7}, {0, 0, 0, 7, 0, 0});
     }
 
     // B4: the count is re-armed from the live config: 2 -> 3 during the first burst, the next cycle is 3 long
     static RateScript CountReArmedFromLiveConfig()
     {
-        auto script = Sends(0, 2, 50, {0, 50, 0, 0, 50, 0});
+        auto script = Sends(0, 2, 50, {0, 50, 0, 0, 50, 0}, {0, 0, 50, 0, 0, 50});
         script.m_steps[1].m_setBurstCountBefore = 3;
         return script;
     }
@@ -466,26 +472,47 @@ namespace BurstScripts
     // B5: the delay is copied at construction; changing it afterwards has no effect
     static RateScript DelayCopiedAtConstruction()
     {
-        auto script = Sends(0, 1, 50, {50, 50, 50});
+        auto script = Sends(0, 1, 50, {50, 50, 50}, {0, 50, 50});
         script.m_steps[1].m_setBurstDelayBefore = 75;
         return script;
+    }
+
+    // B9: BurstDelay 0 delays nothing in either engine, whatever the count
+    static RateScript ZeroDelayNeverDelays()
+    {
+        return Sends(0, 2, 0, {0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0});
+    }
+
+    // B10: the template re-arms to the live count minus one (legacy re-arms to the live count and counts the
+    // delayed send itself): count 1 raised to 2 before the second send
+    static RateScript CountOneRaisedToTwo()
+    {
+        auto script = Sends(0, 1, 50, {50, 0, 50, 0, 50}, {0, 50, 0, 50, 0});
+        script.m_steps[1].m_setBurstCountBefore = 2;
+        return script;
+    }
+
+    // B11: N = 4 over two cycles: delayed sends 4, 8 (legacy) vs 5, 9 (template)
+    static RateScript CountFourTwoCycles()
+    {
+        return Sends(0, 4, 9, {0, 0, 0, 9, 0, 0, 0, 9, 0}, {0, 0, 0, 0, 9, 0, 0, 0, 9});
     }
 
     // B7: a negative rate (budget < 0) is not paced by rate, so legacy applies burst: same as B2
     static RateScript NegativeRateUsesBurst()
     {
-        return Sends(-100, 2, 50, {0, 50, 0, 50, 0, 50});
+        return Sends(-100, 2, 50, {0, 50, 0, 50, 0, 50}, {0, 0, 50, 0, 50, 0});
     }
 
     // Precedence: with a positive budget legacy rate-limits and never applies burst (count 1 would delay every send)
     static RateScript PositiveRateIgnoresBurst()
     {
-        RateScript script{100, 100, {}};
+        RateScript script{.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {}};
         script.m_burstCount = 1;
         script.m_burstDelay = 50;
         for (uint32_t count = 0; count < 11; ++count)
         {
-            script.m_steps.push_back({0, 1, count == 10 ? 100 : 0});
+            script.m_steps.push_back({.m_relativeTimeMs = 0, .m_length = 1, .m_expectedOffsetMs = count == 10 ? 100 : 0});
         }
         return script;
     }
@@ -497,17 +524,17 @@ namespace RateScripts
     // 1: sends within the budget at one instant are not delayed
     static RateScript WithinBudgetAtOneInstant()
     {
-        return {100, 100, {{0, 2, 0}, {0, 3, 0}, {0, 4, 0}}};
+        return {.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 0, .m_length = 2, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = 3, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = 4, .m_expectedOffsetMs = 0}}};
     }
 
     // 2: fill a quantum exactly; the 11th send is delayed, then (Q-a) the next 9 go undelayed, the 21st is delayed again
     static RateScript FillExactlyThenRestOfFutureQuantumReleased()
     {
-        RateScript script{100, 100, {}};
+        RateScript script{.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {}};
         for (uint32_t count = 0; count < 21; ++count)
         {
             const int64_t expected = count == 10 ? 100 : count == 20 ? 200 : 0;
-            script.m_steps.push_back({0, 1, expected});
+            script.m_steps.push_back({.m_relativeTimeMs = 0, .m_length = 1, .m_expectedOffsetMs = expected});
         }
         return script;
     }
@@ -515,61 +542,61 @@ namespace RateScripts
     // 3: strict '>' boundary: at exactly start+P the quantum does not roll over
     static RateScript StrictBoundaryAtExactlyOnePeriod()
     {
-        return {100, 100, {{0, 5, 0}, {100, 5, 0}, {100, 5, 0}, {100, 1, 0}}};
+        return {.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 0, .m_length = 5, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 100, .m_length = 5, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 100, .m_length = 5, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 100, .m_length = 1, .m_expectedOffsetMs = 0}}};
     }
 
     // 3 contrast: same lengths with the second send just before the boundary
     static RateScript StrictBoundaryContrastJustBeforePeriod()
     {
-        return {100, 100, {{0, 5, 0}, {99, 5, 0}, {100, 5, 0}, {100, 1, 0}}};
+        return {.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 0, .m_length = 5, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 99, .m_length = 5, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 100, .m_length = 5, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 100, .m_length = 1, .m_expectedOffsetMs = 0}}};
     }
 
     // 4: over-budget send at P-1, P, P+1 and 2.5P after a full quantum
     static RateScript OverBudgetAfterFullQuantum(int64_t sendTimeMs, int64_t expectedOffsetMs)
     {
-        return {100, 100, {{0, 10, 0}, {sendTimeMs, 1, expectedOffsetMs}}};
+        return {.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 0, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = sendTimeMs, .m_length = 1, .m_expectedOffsetMs = expectedOffsetMs}}};
     }
 
     // 5: multi-quantum buffer: the remainder is carried forward
     static RateScript MultiQuantumBufferCarriesRemainder()
     {
-        return {100, 100, {{0, 35, 0}, {0, 1, 300}, {0, 1, 0}, {0, 1, 0}}};
+        return {.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 0, .m_length = 35, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = 1, .m_expectedOffsetMs = 300}, {.m_relativeTimeMs = 0, .m_length = 1, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = 1, .m_expectedOffsetMs = 0}}};
     }
 
     // 6: idle gap: the grid adjust clamps to zero and erases the bytes just sent (Q-c); filling afterwards proves it
     static RateScript IdleGapClampErasesBytes()
     {
-        return {100, 100, {{0, 3, 0}, {1050, 4, 0}, {1051, 4, 0}, {1052, 4, 0}, {1052, 1, 0}, {1052, 1, 0}, {1052, 1, 48}}};
+        return {.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 0, .m_length = 3, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 1050, .m_length = 4, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 1051, .m_length = 4, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 1052, .m_length = 4, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 1052, .m_length = 1, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 1052, .m_length = 1, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 1052, .m_length = 1, .m_expectedOffsetMs = 48}}};
     }
 
     // 7: idle gap with a partial adjust (budget left after subtracting the skipped quanta)
     static RateScript IdleGapPartialAdjust()
     {
-        return {100, 100, {{0, 9, 0}, {150, 25, 0}, {151, 1, 149}}};
+        return {.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 0, .m_length = 9, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 150, .m_length = 25, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 151, .m_length = 1, .m_expectedOffsetMs = 149}}};
     }
 
     // 8: first send long after the ctor: quanta stay on the ctor-time grid
     static RateScript FirstSendLongAfterCtorKeepsCtorGrid()
     {
-        return {100, 100, {{250, 4, 0}, {260, 10, 0}, {270, 1, 30}}};
+        return {.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 250, .m_length = 4, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 260, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 270, .m_length = 1, .m_expectedOffsetMs = 30}}};
     }
 
     // 9: slow sender of a large buffer (10 B/s -> 1 byte per quantum, 100 B every 10 s): delay ignores elapsed time (Q-b)
     static RateScript SlowSenderLargeBufferIgnoresElapsedTime()
     {
-        return {10, 100, {{0, 100, 0}, {10000, 100, 9900}, {20000, 100, 9900}, {30000, 100, 9900}}};
+        return {.m_bytesPerSecond = 10, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 0, .m_length = 100, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 10000, .m_length = 100, .m_expectedOffsetMs = 9900}, {.m_relativeTimeMs = 20000, .m_length = 100, .m_expectedOffsetMs = 9900}, {.m_relativeTimeMs = 30000, .m_length = 100, .m_expectedOffsetMs = 9900}}};
     }
 
     // 10: low rate, long period (1 B/s, 1000 ms -> 1 byte per quantum)
     static RateScript LowRateLongPeriod()
     {
-        return {1, 1000, {{0, 1, 0}, {0, 1, 1000}, {500, 1, 1500}}};
+        return {.m_bytesPerSecond = 1, .m_periodMs = 1000, .m_steps = {{.m_relativeTimeMs = 0, .m_length = 1, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = 1, .m_expectedOffsetMs = 1000}, {.m_relativeTimeMs = 500, .m_length = 1, .m_expectedOffsetMs = 1500}}};
     }
 
     // 12: the rate is sampled before the clock: sampling advances the clock 50 ms, so the quantum starts at +50
     static RateScript RateSampledBeforeQuantumStart()
     {
-        RateScript script{100, 100, {{50, 10, 0}, {60, 1, 90}}};
+        RateScript script{.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 50, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 60, .m_length = 1, .m_expectedOffsetMs = 90}}};
         script.m_qpcAdvanceOnRateSample = 50;
         return script;
     }
@@ -577,35 +604,35 @@ namespace RateScripts
     // 13: the rate is sampled once at construction; changing it afterwards has no effect
     static RateScript RateSampledOnceAtConstruction()
     {
-        RateStep first{0, 10, 0};
+        RateStep first{.m_relativeTimeMs = 0, .m_length = 10, .m_expectedOffsetMs = 0};
         first.m_setRateBefore = 1000;
-        return {100, 100, {first, {0, 1, 100}}};
+        return {.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {first, {.m_relativeTimeMs = 0, .m_length = 1, .m_expectedOffsetMs = 100}}};
     }
 
     // 14: the period is read live on every send
     static RateScript PeriodReadOnEverySend()
     {
-        RateStep second{50, 1, 150};
+        RateStep second{.m_relativeTimeMs = 50, .m_length = 1, .m_expectedOffsetMs = 150};
         second.m_setPeriodBefore = 200;
-        return {100, 100, {{0, 10, 0}, second}};
+        return {.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 0, .m_length = 10, .m_expectedOffsetMs = 0}, second}};
     }
 
     // 15: negative rate -> negative budget -> not paced
     static RateScript NegativeRateNotPaced()
     {
-        return {-100, 100, {{0, 10, 0}, {0, 10, 0}, {0, 10, 0}, {50, 10, 0}, {150, 100, 0}}};
+        return {.m_bytesPerSecond = -100, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 0, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 50, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 150, .m_length = 100, .m_expectedOffsetMs = 0}}};
     }
 
     // 16: positive rate truncated to a zero budget (5 B/s * 100 ms / 1000 == 0) -> not paced
     static RateScript TruncatedZeroBudgetNotPaced()
     {
-        return {5, 100, {{0, 10, 0}, {0, 10, 0}, {0, 10, 0}, {50, 10, 0}, {150, 100, 0}}};
+        return {.m_bytesPerSecond = 5, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 0, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 50, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 150, .m_length = 100, .m_expectedOffsetMs = 0}}};
     }
 
     // 17: rate 0 -> not paced
     static RateScript ZeroRateNotPaced()
     {
-        return {0, 100, {{0, 10, 0}, {0, 10, 0}, {0, 10, 0}, {50, 10, 0}, {150, 100, 0}}};
+        return {.m_bytesPerSecond = 0, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 0, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 50, .m_length = 10, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 150, .m_length = 100, .m_expectedOffsetMs = 0}}};
     }
 }
 
@@ -1399,7 +1426,22 @@ public:
     // and carries the remainder forward like legacy
     TEST_METHOD(Policy_MaxLengthCarriesRemainder)
     {
-        RateScript script{100, 100, {{0, UINT32_MAX, 0}, {0, 1, 42949672900LL}, {0, 1, 0}}};
+        RateScript script{.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 0, .m_length = UINT32_MAX, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = 1, .m_expectedOffsetMs = 42949672900LL}, {.m_relativeTimeMs = 0, .m_length = 1, .m_expectedOffsetMs = 0}}};
+        VerifyPolicy(script);
+    }
+
+    // the template's worst accepted configuration (ctsConfig: one send delayed at most 3,600,000 ms): a 3600 byte buffer at
+    // 1 byte/second over a 1000 ms period fills 3600 quanta, and the next send is delayed exactly that long
+    TEST_METHOD(Policy_WorstCaseAcceptedDelayIsExactlyOneHour)
+    {
+        RateScript script{.m_bytesPerSecond = 1, .m_periodMs = 1000, .m_steps = {{.m_relativeTimeMs = 0, .m_length = 3600, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = 1, .m_expectedOffsetMs = 3600000LL}}};
+        VerifyPolicy(script);
+    }
+
+    // 2^40 bytes/second over the 1 hour period (the config's maxima): the budget is computed without overflow
+    TEST_METHOD(Policy_MaximumAcceptedRateAndPeriodDoNotOverflowTheBudget)
+    {
+        RateScript script{.m_bytesPerSecond = 1LL << 40, .m_periodMs = 3600000, .m_steps = {{.m_relativeTimeMs = 0, .m_length = UINT32_MAX, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = UINT32_MAX, .m_expectedOffsetMs = 0}}};
         VerifyPolicy(script);
     }
 
@@ -1460,6 +1502,21 @@ public:
         VerifyBurstDifferential(BurstScripts::NegativeRateUsesBurst());
     }
 
+    TEST_METHOD(Differential_Burst_ZeroDelayNeverDelays)
+    {
+        VerifyBurstDifferential(BurstScripts::ZeroDelayNeverDelays());
+    }
+
+    TEST_METHOD(Differential_Burst_CountOneRaisedToTwoRearmsFromLiveCountMinusOne)
+    {
+        VerifyBurstDifferential(BurstScripts::CountOneRaisedToTwo());
+    }
+
+    TEST_METHOD(Differential_Burst_CountFourDelaysNPlusOneAndTwoNPlusOne)
+    {
+        VerifyBurstDifferential(BurstScripts::CountFourTwoCycles());
+    }
+
     // with a positive budget the Throttle policy matches legacy, which ignores the burst settings
     TEST_METHOD(Differential_PositiveRateIgnoresBurst)
     {
@@ -1482,9 +1539,11 @@ public:
             Assert::AreEqual(123LL, task.m_timeOffsetMilliseconds);
         }
 
-        // had any non-send counted, the first send would already complete the burst
+        // had any non-send counted, the burst would already be spent and the 3rd send would not be the delayed one
         ctsTask send;
         send.m_ioAction = ctsTaskAction::Send;
+        policy->update_time_offset(send, 10);
+        Assert::AreEqual(0LL, send.m_timeOffsetMilliseconds);
         policy->update_time_offset(send, 10);
         Assert::AreEqual(0LL, send.m_timeOffsetMilliseconds);
         policy->update_time_offset(send, 10);
@@ -1728,6 +1787,21 @@ public:
     TEST_METHOD(Legacy_Burst_NegativeRateUsesBurst)
     {
         VerifyLegacy(BurstScripts::NegativeRateUsesBurst());
+    }
+
+    TEST_METHOD(Legacy_Burst_ZeroDelayNeverDelays)
+    {
+        VerifyLegacy(BurstScripts::ZeroDelayNeverDelays());
+    }
+
+    TEST_METHOD(Legacy_Burst_CountOneRaisedToTwo)
+    {
+        VerifyLegacy(BurstScripts::CountOneRaisedToTwo());
+    }
+
+    TEST_METHOD(Legacy_Burst_CountFourDelaysEveryFourthSend)
+    {
+        VerifyLegacy(BurstScripts::CountFourTwoCycles());
     }
 
     TEST_METHOD(Legacy_PositiveRateIgnoresBurst)

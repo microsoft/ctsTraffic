@@ -46,3 +46,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
     } \
     __pragma(warning(pop)) while ((void)0, 0)
 #endif
+
+// unconditional fail-fast with a formatted message: the project's name for WIL's FAIL_FAST_MSG, so every
+// fail-fast in the pattern engine goes through a CTS_ macro
+#define CTS_FAIL_FAST_MSG(fmt, ...) FAIL_FAST_MSG(fmt, ##__VA_ARGS__)

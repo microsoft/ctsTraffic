@@ -224,7 +224,7 @@ VOID NTAPI ctsSocketState::ThreadPoolWorker(PTP_CALLBACK_INSTANCE, PVOID context
                 {
                     g_configSettings->ConnectionStatusDetails.m_successfulCompletionCount.Increment();
                 }
-                else if (ctsIoPattern::IsProtocolError(thisPtr->m_lastError))
+                else if (ctsIoPatternInterface::IsProtocolError(thisPtr->m_lastError))
                 {
                     g_configSettings->ConnectionStatusDetails.m_protocolErrorCount.Increment();
                 }

@@ -24,7 +24,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // ctl headers
 #include <ctThreadIocp.hpp>
 // project headers
-#include "ctsIOPattern.h"
+#include "ctsIOPatternInterface.h"
 #include "ctsIOTask.hpp"
 // wil headers always included last
 #include <wil/stl.h>
@@ -59,7 +59,7 @@ public:
             return m_socket;
         }
 
-        [[nodiscard]] std::shared_ptr<ctsIoPattern> GetPattern() const noexcept
+        [[nodiscard]] std::shared_ptr<ctsIoPatternInterface> GetPattern() const noexcept
         {
             return m_patternWeakRef.lock();
         }
@@ -67,14 +67,14 @@ public:
     private:
         friend class ctsSocket;
 
-        SocketReference(wil::cs_leave_scope_exit&& socketLock, SOCKET socket, std::weak_ptr<ctsIoPattern> patternWeakRef) noexcept :
+        SocketReference(wil::cs_leave_scope_exit&& socketLock, SOCKET socket, std::weak_ptr<ctsIoPatternInterface> patternWeakRef) noexcept :
             m_socketLock(std::move(socketLock)), m_socket(socket), m_patternWeakRef(std::move(patternWeakRef))
         {
         }
 
         const wil::cs_leave_scope_exit m_socketLock;
         const SOCKET m_socket = INVALID_SOCKET;
-        const std::weak_ptr<ctsIoPattern> m_patternWeakRef;
+        const std::weak_ptr<ctsIoPatternInterface> m_patternWeakRef;
     };
 
     [[nodiscard]] SocketReference AcquireSocketLock() const noexcept;
@@ -199,13 +199,13 @@ private:
 
     // private members for this socket instance
     // mutable is required to EnterCriticalSection/LeaveCriticalSection in const methods
-    mutable wil::critical_section m_lock{ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock};
+    mutable wil::critical_section m_lock;
     _Guarded_by_(m_lock) wil::unique_socket m_socket;
 
     // maintain a weak-reference to the parent and child
     std::weak_ptr<ctsSocketState> m_parent;
     // maintain a shared_ptr to the pattern
-    std::shared_ptr<ctsIoPattern> m_pattern;
+    std::shared_ptr<ctsIoPatternInterface> m_pattern;
 
     /// only guarded when returning to the caller
     std::shared_ptr<ctl::ctThreadIocp> m_tpIocp;

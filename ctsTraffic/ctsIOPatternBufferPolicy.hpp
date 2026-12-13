@@ -20,6 +20,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <new>
 #include <optional>
 #include <type_traits>
 #include <vector>
@@ -27,6 +28,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <ctFailfast.hpp>
 // project headers
 #include "ctsConfig.h"
+#include "ctsIOPatternInterface.h"
 #include "ctsIOPatternState.hpp"
 #include "ctsIOTask.hpp"
 // wil headers always included last
@@ -61,6 +63,8 @@ constexpr uint32_t ctsIoPatternSharedBufferSize(uint32_t maxBufferSize) noexcept
 {
     return ctsIoPatternSharedBuffers::c_patternOffsetLimit + maxBufferSize;
 }
+
+// receive-pool sizing: see ctsIOPatternInterface.h (ctsIoPatternReceivePoolSlots)
 
 // RIO send-pool size: enough IDs to keep 16 MB in flight at the smallest buffer size
 constexpr uint32_t ctsIoPatternRioSendIdCount(uint32_t minBufferSize) noexcept
@@ -107,9 +111,10 @@ public:
     static constexpr bool c_sharedReceive = ReceiveStorage::c_shared;
     static constexpr bool c_rio = Registration::c_rio;
 
-    // receiveCount: the selected Pattern's payload receive-slot count, may be 0
-    //   (Pull: server 0/client PrePostRecvs; Push: server PrePostRecvs/client 0; PushPull 1;
-    //    Duplex PrePostRecvs -- ctsIOPattern.cpp:797, :850, :907, :1001)
+    // receiveCount: the receive-slot count the caller wants allocated, may be 0. The engine passes the Pattern
+    //   policy's slot count (Pull: server 0/client PrePostRecvs; Push: server PrePostRecvs/client 0; PushPull 1;
+    //    Duplex PrePostRecvs -- ctsIOPattern.cpp:797, :850, :907, :1001), doubled with -Verify:data so a receive
+    //   held for verification keeps its slot (the pool is allocated and RIO-registered here, never grown)
     // connectionId: borrowed; must outlive *this
     // Throws std::bad_alloc; under RIO also wil::ResultException from THROW_WIN32_MSG(WSAGetLastError(), "RIORegisterBuffer")
     // as legacy (ctsIOPattern.cpp:146-150). On throw, every registration made so far is deregistered exactly once,
@@ -120,7 +125,7 @@ public:
         _Inout_updates_(ctsStatistics::ConnectionIdLength) char* connectionId) :
         m_shared{ValidateSharedBuffers(shared, receiveCount, connectionId)},
         m_connectionId{connectionId},
-        m_rawRecvBuffer(c_sharedReceive ? 0 : static_cast<size_t>(shared.m_maxBufferSize) * receiveCount),
+        m_rawRecvBuffer(c_sharedReceive ? 0 : PrivateReceiveBytes(shared.m_maxBufferSize, receiveCount)),
         m_receiveSlots{MakeReceiveSlots(receiveCount, m_shared.m_receiveBuffer, m_rawRecvBuffer.data(), m_shared.m_maxBufferSize)},
         m_rio{static_cast<size_t>(receiveCount) + 2 + shared.m_rioSendIdCount, shared.m_rioSendIdCount}
     {
@@ -151,7 +156,8 @@ public:
     ctsIoPatternBufferPolicy(ctsIoPatternBufferPolicy&&) = delete;
     ctsIoPatternBufferPolicy& operator=(ctsIoPatternBufferPolicy&&) = delete;
 
-    // returns nullopt only for a RIO send when every send-pool ID is leased (ctsIOPattern.cpp:580-587)
+    // returns nullopt when no resource is free: a RIO send when every send-pool ID is leased (ctsIOPattern.cpp:580-587),
+    // or a Recv when every receive slot is leased
     // the send pattern offset advances only on a successful send acquisition (ctsIOPattern.cpp:695-697)
     [[nodiscard]] std::optional<ctsTask> AcquireDataBuffer(ctsTaskAction action, uint32_t length) noexcept
     {
@@ -179,7 +185,7 @@ public:
             }
 
             task.m_ioAction = ctsTaskAction::Send;
-            task.m_buffer = SendBufferForApi();
+            task.SetSendBuffer(m_shared.m_sendBuffer);
             task.m_bufferLength = length;
             task.m_bufferOffset = m_sendOffset;
 
@@ -190,10 +196,15 @@ public:
         CTS_FAIL_FAST_IF_MSG(
             ctsTaskAction::Recv != action,
             "ctsIoPatternBufferPolicy::AcquireDataBuffer: invalid action (%u)", static_cast<uint32_t>(action));
-        // the lowest-index free slot is leased first
+        // the lowest-index free slot is leased first; none free is not an error: the engine then posts fewer
+        // receives until a held receive resolves and returns its slot (only possible when the pool is larger
+        // than the posting concurrency, i.e. with -Verify:data)
         const auto freeSlot = std::find_if(
             m_receiveSlots.cbegin(), m_receiveSlots.cend(), [](const ReceiveSlot& slot) { return !slot.m_leased; });
-        CTS_FAIL_FAST_IF_MSG(freeSlot == m_receiveSlots.cend(), "ctsIoPatternBufferPolicy::AcquireDataBuffer: no free receive slot");
+        if (freeSlot == m_receiveSlots.cend())
+        {
+            return std::nullopt;
+        }
         CTS_FAIL_FAST_IF_MSG(
             length > ReceiveSlotLength(),
             "ctsIoPatternBufferPolicy::AcquireDataBuffer: Recv length (%u) exceeds the slot size (%u)",
@@ -257,7 +268,7 @@ public:
                 break;
 
             default:
-                FAIL_FAST_MSG("ctsIoPatternBufferPolicy::AcquireControlBuffer: invalid role (%u)", static_cast<uint32_t>(role));
+                CTS_FAIL_FAST_MSG("ctsIoPatternBufferPolicy::AcquireControlBuffer: invalid role (%u)", static_cast<uint32_t>(role));
         }
         return task;
     }
@@ -300,7 +311,7 @@ public:
                 }
                 else if constexpr (c_rio)
                 {
-                    FAIL_FAST_MSG("ctsIoPatternBufferPolicy::ReturnBuffer: Static non-FIN task under RIO (task %p)", &task);
+                    CTS_FAIL_FAST_MSG("ctsIoPatternBufferPolicy::ReturnBuffer: Static non-FIN task under RIO (task %p)", &task);
                 }
                 else
                 {
@@ -320,7 +331,7 @@ public:
                     }
                     else
                     {
-                        FAIL_FAST_MSG("ctsIoPatternBufferPolicy::ReturnBuffer: Dynamic Send under heap (task %p)", &task);
+                        CTS_FAIL_FAST_MSG("ctsIoPatternBufferPolicy::ReturnBuffer: Dynamic Send under heap (task %p)", &task);
                     }
                 }
                 else
@@ -333,7 +344,7 @@ public:
                 break;
 
             default:
-                FAIL_FAST_MSG(
+                CTS_FAIL_FAST_MSG(
                     "ctsIoPatternBufferPolicy::ReturnBuffer: unexpected buffer type (%u) (task %p)",
                     static_cast<uint32_t>(task.m_bufferType), &task);
         }
@@ -368,6 +379,18 @@ private:
         char* m_buffer = nullptr; // the shared receive sink, or this slot's span of m_rawRecvBuffer
         mutable bool m_leased = false; // lease bookkeeping only: flipped through the const slot table
     };
+
+    // private receive storage size: computed in 64 bits so the product cannot wrap where size_t is 32 bits (Win32)
+    // throws std::bad_alloc when it does not fit in size_t
+    [[nodiscard]] static size_t PrivateReceiveBytes(uint32_t maxBufferSize, uint32_t receiveCount)
+    {
+        const uint64_t bytes = static_cast<uint64_t>(maxBufferSize) * receiveCount;
+        if (bytes > (std::numeric_limits<size_t>::max)())
+        {
+            throw std::bad_alloc{};
+        }
+        return static_cast<size_t>(bytes);
+    }
 
     // every shared slot names the one shared receive sink; private slots tile the raw receive buffer
     [[nodiscard]] static std::vector<ReceiveSlot> MakeReceiveSlots(
@@ -490,9 +513,8 @@ private:
         return shared;
     }
 
-    // the single place the read-only send buffer is made writable-typed:
-    // ctsTask::m_buffer (ctsIOTask.hpp:42) and RIORegisterBuffer both take char*
-    // temporary until ctsTask gains typed SendBuffer()/RecvBuffer() accessors (batch 5)
+    // the one place left that makes the read-only send buffer writable-typed:
+    // RIORegisterBuffer takes char* (task leases go through ctsTask::SetSendBuffer)
     // the bytes are never written through a send lease (contract section 9.3)
     [[nodiscard]] char* SendBufferForApi() const noexcept
     {
@@ -613,7 +635,7 @@ private:
                 word = 0;
             }
         }
-        FAIL_FAST_MSG("ctsIoPatternBufferPolicy: send pool free count (%u) with no free ID", m_rio.m_sendFree);
+        CTS_FAIL_FAST_MSG("ctsIoPatternBufferPolicy: send pool free count (%u) with no free ID", m_rio.m_sendFree);
     }
 
     void ReturnSendId(RIO_BUFFERID id) noexcept

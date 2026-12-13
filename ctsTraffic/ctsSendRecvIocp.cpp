@@ -131,7 +131,7 @@ namespace ctsTraffic
     //
     // ** ctsSocket::increment_io must have been called before this function was invoked
     //
-    static ctsSendRecvStatus ctsSendRecvProcessTask(SOCKET socket, const std::shared_ptr<ctsSocket>& sharedSocket, const std::shared_ptr<ctsIoPattern>& sharedPattern, const ctsTask& nextIo) noexcept
+    static ctsSendRecvStatus ctsSendRecvProcessTask(SOCKET socket, const std::shared_ptr<ctsSocket>& sharedSocket, const std::shared_ptr<ctsIoPatternInterface>& sharedPattern, const ctsTask& nextIo) noexcept
     {
         ctsSendRecvStatus returnStatus;
 

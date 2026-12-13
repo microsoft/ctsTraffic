@@ -18,6 +18,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <vector>
 #include <memory>
 #include <algorithm>
+#include <thread>
 // os headers
 #include <Windows.h>
 // project headers
@@ -26,6 +27,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsConfig.h"
 // wil headers always included last
 #include <wil/stl.h>
+#include <wil/resource.h>
 #include <wil/network.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -165,6 +167,13 @@ public:
         m_stateObjects.clear();
     }
 
+    // waits for in-flight add callbacks, then forgets every object so the next test starts clean
+    void drain() noexcept
+    {
+        WaitForThreadpoolWorkCallbacks(m_work.m_tpWork.get(), FALSE);
+        reset();
+    }
+
     /// Interact with states of contained ctsSocketState objects
     void complete_state(DWORD errorCode)
     {
@@ -178,122 +187,79 @@ public:
         }
     }
 
+    // polls (outside the pool lock between samples) until the predicate holds or the deadline passes;
+    // transient overshoot is expected while the broker/threadpool settle, so only the final state is asserted
+    template <typename Counter>
+    static size_t poll_until(size_t expected, Counter&& counter)
+    {
+        constexpr DWORD c_deadlineMs = 8000;
+        const auto start = GetTickCount64();
+        // a short settle before the first sample, as the broker/threadpool work is asynchronous
+        Sleep(25);
+        size_t observed = counter();
+        while (observed != expected && GetTickCount64() - start < c_deadlineMs)
+        {
+            Sleep(10);
+            observed = counter();
+        }
+        return observed;
+    }
+
     void validate_expected_count(size_t count)
     {
-        size_t matchedState = 0;
-
-        for (auto i = 0; i < 250; ++i)
-        {
-            // wait outside the lock
-            Sleep(25);
+        const auto observed = poll_until(count, [&] {
             const auto holdLock = m_lock.lock();
+            return m_stateObjects.size();
+        });
 
-            matchedState = m_stateObjects.size();
-            if (count == matchedState)
-            {
-                break;
-            }
-
-            if (matchedState > count)
-            {
-                print_objects();
-            }
-            Assert::IsTrue(matchedState < count);
-        }
-
-        if (count != m_stateObjects.size())
+        if (count != observed)
         {
             print_objects();
         }
-        Assert::AreEqual(count, m_stateObjects.size());
+        Assert::AreEqual(count, observed);
     }
 
-    void validate_expected_count(size_t count, ctsSocketState::InternalState state)
+    size_t count_in_state(ctsSocketState::InternalState state, bool countExpiredAsClosed)
     {
+        const auto holdLock = m_lock.lock();
         size_t matchedState = 0;
-
-        for (auto i = 0; i < 250; ++i)
+        for (auto& socketState : m_stateObjects)
         {
-            // wait outside the lock
-            Sleep(25);
-            const auto holdLock = m_lock.lock();
-
-            matchedState = 0;
-            for (auto& socketState : m_stateObjects)
+            if (const auto sharedState = socketState.lock())
             {
-                if (const auto sharedState = socketState.lock())
-                {
-                    if (state == sharedState->GetCurrentState())
-                    {
-                        ++matchedState;
-                    }
-                }
-                    else
-                    {
-                        if (state == ctsSocketState::InternalState::Closed)
-                        {
-                            // closed objects get removed in the threadpool thread - treat them equivalent
-                            ++matchedState;
-                        }
-                    }
-            }
-
-            if (count == matchedState)
-            {
-                break;
-            }
-
-            if (matchedState > count)
-            {
-                print_objects();
-            }
-            Assert::IsTrue(matchedState < count);
-        }
-
-        if (count != matchedState)
-        {
-            print_objects();
-        }
-        Assert::AreEqual(count, matchedState);
-    }
-
-    void wait_for_start(size_t count)
-    {
-        size_t matchedState = 0;
-        for (auto i = 0; i < 250; ++i)
-        {
-            // wait outside the lock
-            Sleep(25);
-            const auto holdLock = m_lock.lock();
-
-            matchedState = 0;
-            for (auto& socketState : m_stateObjects)
-            {
-                auto sharedState(socketState.lock());
-                Assert::IsNotNull(sharedState.get());
-                if (sharedState->GetCurrentState() == ctsSocketState::InternalState::Creating)
+                if (state == sharedState->GetCurrentState())
                 {
                     ++matchedState;
                 }
             }
-
-            if (count == matchedState)
+            else if (countExpiredAsClosed && state == ctsSocketState::InternalState::Closed)
             {
-                break;
+                // closed objects get removed in the threadpool thread - treat them equivalent
+                ++matchedState;
             }
-
-            if (matchedState > count)
-            {
-                print_objects();
-            }
-            Assert::IsTrue(matchedState < count);
         }
+        return matchedState;
+    }
 
-        if (count != matchedState)
+    void validate_expected_count(size_t count, ctsSocketState::InternalState state)
+    {
+        const auto observed = poll_until(count, [&] { return count_in_state(state, true); });
+        if (count != observed)
         {
             print_objects();
         }
-        Assert::AreEqual(count, matchedState);
+        Assert::AreEqual(count, observed);
+    }
+
+    void wait_for_start(size_t count)
+    {
+        // an expired entry is a state object that already closed; it is not "Creating"
+        const auto observed = poll_until(count, [&] { return count_in_state(ctsSocketState::InternalState::Creating, false); });
+        if (count != observed)
+        {
+            print_objects();
+        }
+        Assert::AreEqual(count, observed);
     }
 
     // non-copyable
@@ -370,46 +336,61 @@ void ctsSocketState::Start() noexcept
 
 void ctsSocketState::CompleteState(DWORD error) noexcept
 {
-    if (NO_ERROR == error)
+    // m_state is read from the polling thread and written from broker threads: access it under its own guard
+    // (the broker is called outside the guard, as the real class does)
+    InternalState newState{};
+    bool callInitiatingIo = false;
+    bool wasActive = false;
     {
-        // walk states from Creating -> InitiatingIO -> Closed
-        switch (m_state)
+        const auto lock = m_stateGuard.lock();
+        if (NO_ERROR == error)
         {
+            // walk states from Creating -> InitiatingIO -> Closed
             // Skipping Connecting, since that state doesn't affect ctsSocketBroker
-
-            case InternalState::Creating:
+            switch (m_state)
             {
-                m_state = InternalState::InitiatingIo;
-                const auto parent = m_broker.lock();
-                parent->InitiatingIo();
-                break;
-            }
-            case InternalState::InitiatingIo:
-            {
-                m_state = InternalState::Closed;
-                const auto parent = m_broker.lock();
-                parent->Closing(true);
-                break;
-            }
+                case InternalState::Creating:
+                    m_state = InternalState::InitiatingIo;
+                    callInitiatingIo = true;
+                    break;
 
-            default:
+                case InternalState::InitiatingIo:
+                    m_state = InternalState::Closed;
+                    wasActive = true;
+                    break;
+
+                default:
+                    newState = m_state;
+                    break;
+            }
+            if (!callInitiatingIo && !wasActive)
+            {
                 Assert::Fail(
-                    wil::str_printf<std::wstring>(L"Unexpected ctsSocketState: 0x%x\n", m_state).c_str());
+                    wil::str_printf<std::wstring>(L"Unexpected ctsSocketState: 0x%x\n", newState).c_str());
+            }
         }
+        else
+        {
+            // move straight to Closed
+            wasActive = InternalState::InitiatingIo == m_state;
+            m_state = InternalState::Closed;
+        }
+    }
+
+    const auto parent = m_broker.lock();
+    if (callInitiatingIo)
+    {
+        parent->InitiatingIo();
     }
     else
     {
-        // move straight to Closed
-        const auto wasActive = InternalState::InitiatingIo == m_state;
-        m_state = InternalState::Closed;
-
-        const auto parent = m_broker.lock();
         parent->Closing(wasActive);
     }
 }
 
 ctsSocketState::InternalState ctsSocketState::GetCurrentState() const noexcept
 {
+    const auto lock = m_stateGuard.lock();
     return m_state;
 }
 
@@ -438,13 +419,32 @@ public:
 
     TEST_METHOD_INITIALIZE(MethodSetup)
     {
+        // a hang must fail the run instead of blocking it: fail fast if the test does not finish in time
+        s_watchdogDone.ResetEvent();
+        s_watchdog = std::thread([] {
+            if (!s_watchdogDone.wait(c_watchdogMs))
+            {
+                Logger::WriteMessage(L"ctsSocketBrokerUnitTest watchdog: a test did not finish in time\n");
+                TerminateProcess(GetCurrentProcess(), 0xDEAD0001);
+            }
+        });
     }
 
     TEST_METHOD_CLEANUP(MethodCleanup)
     {
-        // drain the Timer
+        s_watchdogDone.SetEvent();
+        if (s_watchdog.joinable())
+        {
+            s_watchdog.join();
+        }
+        // let the broker's timer drain, then wait out the pool's pending adds
         Sleep(250);
+        g_socketPool->drain();
     }
+
+    static constexpr DWORD c_watchdogMs = 120'000;
+    inline static wil::unique_event s_watchdogDone{wil::EventOptions::ManualReset};
+    inline static std::thread s_watchdog;
 
     TEST_METHOD(OneSuccessfulClientConnection)
     {

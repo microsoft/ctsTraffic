@@ -424,5 +424,283 @@ public:
         Assert::AreEqual(size_t{1}, ledger::g_allocations);
         Assert::AreEqual(size_t{1}, ledger::g_frees);
     }
+
+    //
+    // PP11: registered receives resolve in posting order, whatever order they complete in
+    //
+private:
+    // a tracked payload receive with its own buffer, holding the send pattern from streamOffset
+    static ctsTask MakeOwnReceive(std::vector<char>& buffer, const std::vector<char>& send, uint32_t streamOffset, uint32_t length)
+    {
+        buffer.assign(send.begin() + streamOffset, send.begin() + streamOffset + length);
+        ctsTask task;
+        task.m_ioAction = ctsTaskAction::Recv;
+        task.m_bufferType = ctsTask::BufferType::Dynamic;
+        task.m_buffer = buffer.data();
+        task.m_bufferOffset = 0;
+        task.m_bufferLength = length;
+        task.m_trackIo = true;
+        return task;
+    }
+
+public:
+    TEST_METHOD(PP11_RegisterReceiveReturnsTheOffsetAssumingEarlierReceivesCompleteInFull)
+    {
+        ctsIoPatternVerifyData verifier{m_shared};
+        std::vector<char> a, b, c;
+        const ctsTask first = MakeOwnReceive(a, m_send, 0, 16);
+        const ctsTask second = MakeOwnReceive(b, m_send, 16, 32);
+        const ctsTask third = MakeOwnReceive(c, m_send, 48, 8);
+        Assert::AreEqual(0u, verifier.RegisterReceive(first));
+        Assert::AreEqual(16u, verifier.RegisterReceive(second));
+        Assert::AreEqual(48u, verifier.RegisterReceive(third));
+        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset(), L"nothing resolved yet");
+    }
+
+    TEST_METHOD(PP11_RegisteredOffsetWrapsAt0x10000)
+    {
+        ctsIoPatternVerifyData verifier{m_shared};
+        AdvanceTo(verifier, 0xFFF0);
+        std::vector<char> a, b;
+        const ctsTask first = MakeOwnReceive(a, m_send, 0xFFF0, 0x20);
+        const ctsTask second = MakeOwnReceive(b, m_send, 0xFFF0 + 0x20, 0x20);
+        Assert::AreEqual(0xFFF0u, verifier.RegisterReceive(first));
+        Assert::AreEqual(0x10u, verifier.RegisterReceive(second), L"0xFFF0 + 0x20 wraps");
+        Assert::IsTrue(verifier.Verify(first, 0x20));
+        Assert::IsTrue(verifier.Verify(second, 0x20));
+        Assert::AreEqual(0x30u, verifier.ExpectedReceiveOffset());
+    }
+
+    TEST_METHOD(PP11_OutOfOrderCompletionsAreResolvedInPostingOrder)
+    {
+        ctsIoPatternVerifyData verifier{m_shared};
+        std::vector<char> a, b, c;
+        const ctsTask first = MakeOwnReceive(a, m_send, 0, 16);
+        const ctsTask second = MakeOwnReceive(b, m_send, 16, 16);
+        const ctsTask third = MakeOwnReceive(c, m_send, 32, 16);
+        for (const ctsTask* task : {&first, &second, &third})
+        {
+            (void)verifier.RegisterReceive(*task);
+        }
+
+        Assert::IsTrue(verifier.Verify(third, 16), L"held");
+        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset(), L"a held receive does not advance the offset");
+        Assert::IsTrue(verifier.Verify(second, 16), L"held");
+        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset());
+        Assert::IsTrue(verifier.Verify(first, 16), L"the oldest completes: all three resolve");
+        Assert::AreEqual(48u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(0u, g_printErrorInfoCount);
+    }
+
+    TEST_METHOD(PP11_PartialCompletionsUseTheActualRunningOffset)
+    {
+        ctsIoPatternVerifyData verifier{m_shared};
+        std::vector<char> a, b, c;
+        const ctsTask first = MakeOwnReceive(a, m_send, 0, 16);
+        const ctsTask second = MakeOwnReceive(b, m_send, 10, 16); // the bytes that follow a 10-byte first receive
+        (void)verifier.RegisterReceive(first);
+        (void)verifier.RegisterReceive(second);
+
+        Assert::IsTrue(verifier.Verify(first, 10));
+        Assert::AreEqual(10u, verifier.ExpectedReceiveOffset());
+        const ctsTask third = MakeOwnReceive(c, m_send, 26, 16);
+        Assert::AreEqual(26u, verifier.RegisterReceive(third), L"prediction: the second still pending in full");
+        Assert::IsTrue(verifier.Verify(second, 16));
+        Assert::AreEqual(26u, verifier.ExpectedReceiveOffset());
+        Assert::IsTrue(verifier.Verify(third, 16));
+        Assert::AreEqual(42u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(0u, g_printErrorInfoCount);
+    }
+
+    TEST_METHOD(PP11_HeldReceiveAtThePredictedOffsetFailsWhenAnEarlierReceiveWasShort)
+    {
+        ctsIoPatternVerifyData verifier{m_shared};
+        std::vector<char> a, b;
+        const ctsTask first = MakeOwnReceive(a, m_send, 0, 16);
+        const ctsTask second = MakeOwnReceive(b, m_send, 16, 16); // right only if the first completed in full
+        (void)verifier.RegisterReceive(first);
+        (void)verifier.RegisterReceive(second);
+
+        Assert::IsTrue(verifier.Verify(second, 16), L"not verified while held");
+        Assert::IsFalse(verifier.Verify(first, 10), L"the held receive fails when it drains");
+        Assert::AreEqual(1u, g_printErrorInfoCount);
+        Assert::AreEqual(26u, verifier.ExpectedReceiveOffset(), L"the offset advances on a mismatch");
+    }
+
+    TEST_METHOD(PP11_SkipReceiveResolvesAFailedReceiveAsZeroBytes)
+    {
+        ctsIoPatternVerifyData verifier{m_shared};
+        std::vector<char> a, b;
+        const ctsTask first = MakeOwnReceive(a, m_send, 0, 16);
+        const ctsTask second = MakeOwnReceive(b, m_send, 0, 16); // the stream did not move past the failed receive
+        (void)verifier.RegisterReceive(first);
+        (void)verifier.RegisterReceive(second);
+
+        Assert::IsTrue(verifier.Verify(second, 16), L"held");
+        Assert::IsTrue(verifier.SkipReceive(first), L"the failed receive transferred nothing");
+        Assert::AreEqual(16u, verifier.ExpectedReceiveOffset(), L"the held receive verified at offset 0");
+        Assert::AreEqual(0u, g_printErrorInfoCount);
+    }
+
+    TEST_METHOD(PP11_SkipReceiveReleasesLaterReceivesThatCompletedFirst)
+    {
+        ctsIoPatternVerifyData verifier{m_shared};
+        std::vector<char> a, b;
+        const ctsTask first = MakeOwnReceive(a, m_send, 0, 16);
+        const ctsTask second = MakeOwnReceive(b, m_send, 0, 16);
+        (void)verifier.RegisterReceive(first);
+        (void)verifier.RegisterReceive(second);
+
+        Assert::IsTrue(verifier.SkipReceive(second), L"a failed receive that is not the oldest is held too");
+        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset());
+        Assert::IsTrue(verifier.Verify(first, 16));
+        Assert::AreEqual(16u, verifier.ExpectedReceiveOffset());
+    }
+
+    // B-2
+    TEST_METHOD(B2_AbandonDiscardsPendingAndHeldReceivesWithoutVerifyingThem)
+    {
+        ctsIoPatternVerifyData verifier{m_shared};
+        std::vector<char> a, b, c;
+        const ctsTask first = MakeOwnReceive(a, m_send, 0, 16);
+        const ctsTask second = MakeOwnReceive(b, m_send, 16, 16);
+        const ctsTask third = MakeOwnReceive(c, m_send, 32, 16);
+        for (const ctsTask* task : {&first, &second, &third})
+        {
+            (void)verifier.RegisterReceive(*task);
+        }
+        std::fill(c.begin(), c.end(), static_cast<char>(0x5a)); // wrong, and held
+        Assert::IsTrue(verifier.Verify(third, 16));
+
+        verifier.Abandon();
+        std::fill(a.begin(), a.end(), static_cast<char>(0xa5));
+        Assert::IsTrue(verifier.Verify(first, 16), L"accepted unverified");
+        Assert::IsTrue(verifier.Verify(second, 3), L"accepted unverified, any length");
+        Assert::IsTrue(verifier.SkipReceive(third));
+        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset(), L"the offset no longer advances");
+        Assert::AreEqual(0u, g_printErrorInfoCount, L"nothing is reported");
+    }
+
+    TEST_METHOD(B2_AbandonWithNothingPendingStillAcceptsLaterCompletionsUnverified)
+    {
+        ctsIoPatternVerifyData verifier{m_shared};
+        verifier.Abandon();
+        std::vector<char> a;
+        ctsTask unregistered = MakeOwnReceive(a, m_send, 0, 16);
+        a[0] = static_cast<char>(a[0] ^ 0xff);
+        unregistered.m_expectedPatternOffset = 1234; // would fail fast if it were checked
+        Assert::IsTrue(verifier.Verify(unregistered, 16));
+        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(0u, g_printErrorInfoCount);
+    }
+
+    // MsgWaitAll policy: stamped at post time, verified at completion in any order, nothing held
+    static ctsTask PostWaitAll(ctsIoPatternVerifyDataWaitAll& verifier, std::vector<char>& buffer, const std::vector<char>& send, uint32_t streamOffset, uint32_t length)
+    {
+        ctsTask task = MakeOwnReceive(buffer, send, streamOffset, length);
+        task.m_expectedPatternOffset = verifier.RegisterReceive(task);
+        return task;
+    }
+
+    TEST_METHOD(WA_RegisterStampsTheRunningPostedTotalAndWraps)
+    {
+        ctsIoPatternVerifyDataWaitAll verifier{m_shared};
+        Assert::IsFalse(ctsIoPatternVerifyDataWaitAll::c_holdsReceiveSlots);
+        std::vector<char> a, b, c;
+        const ctsTask first = PostWaitAll(verifier, a, m_send, 0, 0xFFF0);
+        const ctsTask second = PostWaitAll(verifier, b, m_send, 0xFFF0, 0x20);
+        const ctsTask third = PostWaitAll(verifier, c, m_send, 0x10, 0x20);
+        Assert::AreEqual(0u, first.m_expectedPatternOffset);
+        Assert::AreEqual(0xFFF0u, second.m_expectedPatternOffset);
+        Assert::AreEqual(0x10u, third.m_expectedPatternOffset, L"0xFFF0 + 0x20 wraps");
+    }
+
+    TEST_METHOD(WA_CompletionsVerifyImmediatelyInAnyOrder)
+    {
+        ctsIoPatternVerifyDataWaitAll verifier{m_shared};
+        std::vector<char> a, b, c;
+        const ctsTask first = PostWaitAll(verifier, a, m_send, 0, 16);
+        const ctsTask second = PostWaitAll(verifier, b, m_send, 16, 16);
+        const ctsTask third = PostWaitAll(verifier, c, m_send, 32, 16);
+        Assert::IsTrue(verifier.Verify(third, 16));
+        Assert::IsTrue(verifier.Verify(first, 16));
+        Assert::IsTrue(verifier.Verify(second, 16));
+        Assert::AreEqual(0u, g_printErrorInfoCount);
+    }
+
+    TEST_METHOD(WA_CorruptionIsDetectedImmediatelyWhileEarlierReceivesAreStillPending)
+    {
+        ctsIoPatternVerifyDataWaitAll verifier{m_shared};
+        std::vector<char> a, b;
+        (void)PostWaitAll(verifier, a, m_send, 0, 16);
+        const ctsTask second = PostWaitAll(verifier, b, m_send, 16, 16);
+        b[3] = static_cast<char>(b[3] ^ 0xff);
+        Assert::IsFalse(verifier.Verify(second, 16), L"no need to wait for the older receive");
+        Assert::AreEqual(1u, g_printErrorInfoCount);
+    }
+
+    TEST_METHOD(WA_FinalShorterReceiveVerifiesItsBytes)
+    {
+        ctsIoPatternVerifyDataWaitAll verifier{m_shared};
+        std::vector<char> a, b;
+        const ctsTask first = PostWaitAll(verifier, a, m_send, 0, 16);
+        const ctsTask last = PostWaitAll(verifier, b, m_send, 16, 16); // posted for 16, only 5 remain
+        for (size_t i = 5; i < b.size(); ++i)
+        {
+            b[i] = static_cast<char>(b[i] ^ 0xff);
+        }
+        Assert::IsTrue(verifier.Verify(first, 16));
+        Assert::IsTrue(verifier.Verify(last, 5), L"only the transferred bytes are compared");
+        Assert::AreEqual(0u, g_printErrorInfoCount);
+    }
+
+    TEST_METHOD(WA_ShortCompletionAtCloseDoesNotAffectEarlierCompletions)
+    {
+        ctsIoPatternVerifyDataWaitAll verifier{m_shared};
+        std::vector<char> a, b, c;
+        const ctsTask first = PostWaitAll(verifier, a, m_send, 0, 16);
+        const ctsTask second = PostWaitAll(verifier, b, m_send, 16, 16);
+        const ctsTask third = PostWaitAll(verifier, c, m_send, 32, 16);
+        Assert::IsTrue(verifier.Verify(second, 7), L"the stream ended inside the second receive");
+        Assert::IsTrue(verifier.Verify(first, 16));
+        Assert::IsTrue(verifier.Verify(third, 0), L"nothing arrives after the end of the stream");
+        Assert::AreEqual(0u, g_printErrorInfoCount);
+    }
+
+    TEST_METHOD(WA_ZeroByteAndSkippedReceivesVerifyTrivially)
+    {
+        ctsIoPatternVerifyDataWaitAll verifier{m_shared};
+        std::vector<char> a;
+        ctsTask task = PostWaitAll(verifier, a, m_send, 0, 16);
+        a[0] = static_cast<char>(a[0] ^ 0xff);
+        Assert::IsTrue(verifier.Verify(task, 0));
+        Assert::IsTrue(verifier.SkipReceive(task));
+        Assert::AreEqual(0u, g_printErrorInfoCount);
+    }
+
+    TEST_METHOD(WA_SendsAndUntrackedReceivesAreIgnored)
+    {
+        ctsIoPatternVerifyDataWaitAll verifier{m_shared};
+        std::vector<char> a;
+        ctsTask task = PostWaitAll(verifier, a, m_send, 0, 16);
+        a[0] = static_cast<char>(a[0] ^ 0xff);
+        task.m_trackIo = false;
+        Assert::IsTrue(verifier.Verify(task, 16));
+        task.m_trackIo = true;
+        task.m_ioAction = ctsTaskAction::Send;
+        Assert::IsTrue(verifier.Verify(task, 16));
+        Assert::AreEqual(0u, g_printErrorInfoCount);
+    }
+
+    TEST_METHOD(WA_AbandonAcceptsLaterCompletionsUnverified)
+    {
+        ctsIoPatternVerifyDataWaitAll verifier{m_shared};
+        std::vector<char> a;
+        const ctsTask task = PostWaitAll(verifier, a, m_send, 0, 16);
+        a[0] = static_cast<char>(a[0] ^ 0xff);
+        verifier.Abandon();
+        Assert::IsTrue(verifier.Verify(task, 16), L"a failure must not look like corruption");
+        Assert::AreEqual(0u, g_printErrorInfoCount);
+    }
 };
 }

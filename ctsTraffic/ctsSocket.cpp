@@ -35,6 +35,7 @@ namespace ctsTraffic
 
     // default values are assigned in the class declaration
     ctsSocket::ctsSocket(weak_ptr<ctsSocketState> parent) noexcept :
+        m_lock(ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock),
         m_parent(std::move(parent))
     {
     }
@@ -156,7 +157,8 @@ namespace ctsTraffic
             }
         }
 
-        // don't hold any locks when calling back into the parent
+        // this function releases its own lock before calling the parent; callers (such as a timer callback)
+        // may still hold the socket lock, which is a recursive lock
         if (const auto refParent = m_parent.lock())
         {
             refParent->CompleteState(recordedError);
@@ -185,7 +187,7 @@ namespace ctsTraffic
 
     void ctsSocket::SetIoPattern()
     {
-        m_pattern = ctsIoPattern::MakeIoPattern();
+        m_pattern = ctsIoPatternInterface::MakeIoPattern();
         if (!m_pattern)
         {
             // in test scenarios
@@ -368,7 +370,7 @@ namespace ctsTraffic
             THROW_LAST_ERROR_IF(!m_tpTimer);
         }
 
-        m_timerTask.emplace(TimerTask{task, std::move(func)});
+        m_timerTask.emplace(TimerTask{.m_task = task, .m_callback = std::move(func)});
 
         // a negative FILETIME is relative to now; zero expires immediately
         FILETIME relativeTimeout = wil::filetime::from_int64(

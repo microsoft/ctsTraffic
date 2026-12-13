@@ -312,12 +312,37 @@ template <
     typename Protocol = ctsIoPatternProtocolPolicy<Role>>
 using Engine = ctsIoPatternTcp<ctsTcpStatistics, Role, PatternTag, ctsIoPatternBufferPolicy<Receive, Registration>, Verification, Rate, Protocol>;
 
-// legacy last-error values (int in ctsIOPattern.h; the last error is a uint32_t)
+// the template's last-error values (details::pattern); the running value is shared with legacy
 constexpr uint32_t c_lastErrorRunning = static_cast<uint32_t>(c_statusIoRunning);
-constexpr uint32_t c_lastErrorTooFew = static_cast<uint32_t>(c_statusErrorNotAllDataTransferred);
-constexpr uint32_t c_lastErrorTooMany = static_cast<uint32_t>(c_statusErrorTooMuchDataTransferred);
-constexpr uint32_t c_lastErrorCorrupted = static_cast<uint32_t>(c_statusErrorDataDidNotMatchBitPattern);
+constexpr uint32_t c_lastErrorNoGuid = details::pattern::c_statusErrorNoConnectionGuid;
+constexpr uint32_t c_lastErrorNoData = details::pattern::c_statusErrorNoDataTransferred;
+constexpr uint32_t c_lastErrorTooFew = details::pattern::c_statusErrorNotAllDataTransferred;
+constexpr uint32_t c_lastErrorTooMany = details::pattern::c_statusErrorTooMuchDataTransferred;
+constexpr uint32_t c_lastErrorCorrupted = details::pattern::c_statusErrorDataDidNotMatchBitPattern;
 constexpr uint32_t c_success = 0;
+
+// the legacy code the template code corresponds to (NoGuid and NoData are both legacy's NotAllData)
+constexpr uint32_t ToLegacyLastError(uint32_t templateError) noexcept
+{
+    switch (templateError)
+    {
+    case c_lastErrorNoGuid:
+    case c_lastErrorNoData:
+    case c_lastErrorTooFew:
+        return static_cast<uint32_t>(c_statusErrorNotAllDataTransferred);
+    case c_lastErrorTooMany:
+        return static_cast<uint32_t>(c_statusErrorTooMuchDataTransferred);
+    case c_lastErrorCorrupted:
+        return static_cast<uint32_t>(c_statusErrorDataDidNotMatchBitPattern);
+    default:
+        return templateError;
+    }
+}
+
+inline void AssertSameLastError(uint32_t legacyError, uint32_t engineError, const wchar_t* message)
+{
+    Assert::AreEqual(legacyError, ToLegacyLastError(engineError), message);
+}
 
 static const wil::network::socket_address c_address{};
 
@@ -586,6 +611,12 @@ public:
         ctsTask m_engine;
     };
 
+    // The Burst pacing deliberately differs from legacy (U5-fix: delayed sends are N+1, 2N+1...; contract §11),
+    // and the delayed-send hold then changes which tasks are returned, so a Burst lockstep has no legacy side:
+    // both halves of each pair are the engine's task. The legacy burst behavior is covered by
+    // ctsIOPatternRateLimitPolicyUnitTest and ctsIOPatternUnitTest_Client.
+    static constexpr bool c_hasLegacy = !std::is_same_v<Rate, Burst>;
+
     EngineLockstep() :
         m_legacy(MakeLegacy()),
         m_engine(std::make_unique<EngineType>(ctsIoPatternAccessSharedBuffers()))
@@ -595,9 +626,22 @@ public:
     // InitiateIo on both; the tasks must match
     Pair Post(const wchar_t* step)
     {
-        Pair pair{m_legacy->InitiateIo(), m_engine->InitiateIo()};
+        Pair pair = PostUnchecked();
         AssertSameTask(pair.m_legacy, pair.m_engine, step);
         return pair;
+    }
+
+    Pair PostUnchecked()
+    {
+        if constexpr (c_hasLegacy)
+        {
+            return Pair{.m_legacy = m_legacy->InitiateIo(), .m_engine = m_engine->InitiateIo()};
+        }
+        else
+        {
+            const ctsTask task = m_engine->InitiateIo();
+            return Pair{.m_legacy = task, .m_engine = task};
+        }
     }
 
     Pair Post(ctsTaskAction expected, const wchar_t* step)
@@ -610,13 +654,21 @@ public:
     // CompleteIo on both; the statuses and last errors must match
     ctsIoStatus Complete(const Pair& pair, uint32_t status, uint32_t bytes, bool matches, const wchar_t* step)
     {
-        FillPeerData(pair.m_legacy, bytes, matches);
-        const ctsIoStatus legacyStatus = m_legacy->CompleteIo(pair.m_legacy, bytes, status);
-        FillPeerData(pair.m_engine, bytes, matches);
-        const ctsIoStatus engineStatus = m_engine->CompleteIo(pair.m_engine, bytes, status);
-        Assert::AreEqual(legacyStatus, engineStatus, Label(step, L"CompleteIo status").c_str());
-        Assert::AreEqual(m_legacy->GetLastPatternError(), m_engine->GetLastPatternError(), Label(step, L"last error").c_str());
-        return engineStatus;
+        if constexpr (c_hasLegacy)
+        {
+            FillPeerData(pair.m_legacy, bytes, matches);
+            const ctsIoStatus legacyStatus = m_legacy->CompleteIo(pair.m_legacy, bytes, status);
+            FillPeerData(pair.m_engine, bytes, matches);
+            const ctsIoStatus engineStatus = m_engine->CompleteIo(pair.m_engine, bytes, status);
+            Assert::AreEqual(legacyStatus, engineStatus, Label(step, L"CompleteIo status").c_str());
+            AssertSameLastError(m_legacy->GetLastPatternError(), m_engine->GetLastPatternError(), Label(step, L"last error").c_str());
+            return engineStatus;
+        }
+        else
+        {
+            FillPeerData(pair.m_engine, bytes, matches);
+            return m_engine->CompleteIo(pair.m_engine, bytes, status);
+        }
     }
 
     ctsIoStatus Complete(const Pair& pair, uint32_t status, uint32_t bytes, const wchar_t* step)
@@ -633,7 +685,10 @@ public:
 
     void AssertLastError(uint32_t expected, const wchar_t* step) const
     {
-        Assert::AreEqual(expected, m_legacy->GetLastPatternError(), Label(step, L"legacy last error").c_str());
+        if constexpr (c_hasLegacy)
+        {
+            Assert::AreEqual(ToLegacyLastError(expected), m_legacy->GetLastPatternError(), Label(step, L"legacy last error").c_str());
+        }
         Assert::AreEqual(expected, m_engine->GetLastPatternError(), Label(step, L"engine last error").c_str());
     }
 
@@ -646,15 +701,18 @@ public:
     // the statistics as each side reports them through PrintStatistics
     void AssertSameStatistics(const wchar_t* step) const
     {
-        m_legacy->PrintStatistics(c_address, c_address);
-        const PrintCapture legacy = g_connectionResults;
-        m_engine->PrintStatistics(c_address, c_address);
-        const PrintCapture engine = g_connectionResults;
-        Assert::AreEqual(legacy.m_lastError, engine.m_lastError, Label(step, L"printed last error").c_str());
-        Assert::AreEqual(legacy.m_bytesSent, engine.m_bytesSent, Label(step, L"bytes sent").c_str());
-        Assert::AreEqual(legacy.m_bytesRecv, engine.m_bytesRecv, Label(step, L"bytes received").c_str());
-        Assert::AreEqual(legacy.m_startTime, engine.m_startTime, Label(step, L"start time").c_str());
-        Assert::AreEqual(legacy.m_endTime, engine.m_endTime, Label(step, L"end time").c_str());
+        if constexpr (c_hasLegacy)
+        {
+            m_legacy->PrintStatistics(c_address, c_address);
+            const PrintCapture legacy = g_connectionResults;
+            m_engine->PrintStatistics(c_address, c_address);
+            const PrintCapture engine = g_connectionResults;
+            Assert::AreEqual(legacy.m_lastError, engine.m_lastError, Label(step, L"printed last error").c_str());
+            Assert::AreEqual(legacy.m_bytesSent, engine.m_bytesSent, Label(step, L"bytes sent").c_str());
+            Assert::AreEqual(legacy.m_bytesRecv, engine.m_bytesRecv, Label(step, L"bytes received").c_str());
+            Assert::AreEqual(legacy.m_startTime, engine.m_startTime, Label(step, L"start time").c_str());
+            Assert::AreEqual(legacy.m_endTime, engine.m_endTime, Label(step, L"end time").c_str());
+        }
     }
 
     [[nodiscard]] ctsIoPattern& Legacy() const noexcept
@@ -684,7 +742,14 @@ private:
             ctsConfig::g_configSettings->SocketFlags |= WSA_FLAG_REGISTERED_IO;
         }
         Assert::AreEqual(std::is_same_v<Role, Server>, g_isListening, L"the configured role must match the engine's role");
-        return ctsIoPattern::MakeIoPattern();
+        if constexpr (c_hasLegacy)
+        {
+            return ctsIoPattern::MakeIoPattern();
+        }
+        else
+        {
+            return nullptr;
+        }
     }
 
     std::shared_ptr<ctsIoPattern> m_legacy;
@@ -766,7 +831,7 @@ PacedRunResult RunPacedToCompletion(Lockstep& lockstep, const wchar_t* name)
         for (;;)
         {
             const bool gated = delayedInFlight();
-            const typename Lockstep::Pair pair{lockstep.Legacy().InitiateIo(), lockstep.Composed().InitiateIo()};
+            const typename Lockstep::Pair pair = lockstep.PostUnchecked();
             if (gated)
             {
                 Assert::AreNotEqual(ctsTaskAction::Send, pair.m_engine.m_ioAction,
@@ -1027,6 +1092,214 @@ void EngineCompleteConnectionId(EngineType& engine)
     Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(id, ctsStatistics::ConnectionIdLength, NO_ERROR), L"connection ID");
 }
 
+// PP11: a Pull client with several pended receives that verifies data (buffers of 100 bytes, 1000 byte transfer)
+using VerifyEngine = Engine<Client, Pull, VerifyData, Private, DontThrottle, Heap, ExposedProtocol<Client>>;
+constexpr uint32_t c_pp11Recvs = 3;
+constexpr uint32_t c_pp11BufferSize = 100;
+
+// the peer's bytes for a receive: the send pattern starting at the receive's actual stream offset
+static void FillStream(const ctsTask& task, uint32_t streamOffset, uint32_t bytes, bool matches = true)
+{
+    const char* const pattern = ctsIoPattern::AccessSharedBuffer() + streamOffset;
+    memcpy_s(task.m_buffer + task.m_bufferOffset, task.m_bufferLength, pattern, bytes);
+    if (!matches)
+    {
+        task.m_buffer[task.m_bufferOffset] = static_cast<char>(~pattern[0]);
+    }
+}
+
+// the connection ID exchange, then c_pp11Recvs payload receives posted at once
+static std::vector<ctsTask> PostPp11Receives(VerifyEngine& engine)
+{
+    EngineCompleteConnectionId(engine);
+    std::vector<ctsTask> receives;
+    for (uint32_t i = 0; i < c_pp11Recvs; ++i)
+    {
+        receives.push_back(engine.InitiateIo());
+        Assert::AreEqual(ctsTaskAction::Recv, receives.back().m_ioAction, L"posted payload Recv");
+        Assert::AreEqual(i * c_pp11BufferSize, receives.back().m_expectedPatternOffset, L"the offset predicted at posting");
+        Assert::IsTrue(receives.back().m_trackIo);
+    }
+    Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction, L"no more than PrePostRecvs receives");
+    return receives;
+}
+
+static void ConfigurePp11()
+{
+    Configure(false, ctsConfig::IoPatternType::Pull, 1000, c_pp11BufferSize);
+    ctsConfig::g_configSettings->PrePostRecvs = c_pp11Recvs;
+    ctsConfig::g_configSettings->ShouldVerifyBuffers = true;
+}
+
+// Drives c_pp11Recvs pended receives that complete out of posting order, the engine reposting after every completion.
+// Receive i's peer bytes are the pattern at the sum of the actual byte counts of receives 0..i-1 (partial: short counts).
+// reverse: complete C,B,A (reposting each time), then every reposted receive in order.
+// !reverse: A stays unresolved while the newest receive completes and is reposted `rounds` times; then B, A, and the rest.
+// corruptIndex >= 0: that receive's bytes are wrong; the failure must surface when A completes, not before.
+class Pp11OutOfOrderRun
+{
+public:
+    Pp11OutOfOrderRun(bool partial, int corruptIndex) :
+        m_partial(partial), m_corruptIndex(corruptIndex)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 5000, c_pp11BufferSize);
+        ctsConfig::g_configSettings->PrePostRecvs = c_pp11Recvs;
+        ctsConfig::g_configSettings->ShouldVerifyBuffers = true;
+        m_engine = std::make_unique<VerifyEngine>(ctsIoPatternAccessSharedBuffers());
+        m_posted = PostPp11Receives(*m_engine);
+    }
+
+    void Reverse()
+    {
+        for (const uint32_t index : {2u, 1u, 0u})
+        {
+            Complete(index, ctsIoStatus::ContinueIo);
+            Repost();
+            Assert::AreEqual(size_t{3} + (2 - index) + 1, m_posted.size());
+        }
+        for (uint32_t index = 3; index < m_posted.size(); ++index)
+        {
+            Complete(index, ctsIoStatus::ContinueIo);
+        }
+        AssertAllResolved();
+    }
+
+    void WorstCase(uint32_t rounds)
+    {
+        // The newest outstanding receive completes (and is held behind A) and the engine reposts when it can.
+        // A design that keeps a held receive's slot leased may run out of slots and post fewer receives for a while,
+        // so a missing repost is accepted here; the unresolved count and the final drain must hold either way.
+        std::deque<uint32_t> outstanding{1, 2};
+        for (uint32_t round = 0; round < rounds && !outstanding.empty(); ++round)
+        {
+            const uint32_t newest = outstanding.back();
+            outstanding.pop_back();
+            Complete(newest, ctsIoStatus::ContinueIo);
+            if (TryRepost())
+            {
+                outstanding.push_back(static_cast<uint32_t>(m_posted.size() - 1));
+            }
+        }
+        // nothing is resolved: A is pending, so every other completion is held
+        Assert::IsTrue(m_posted.size() > c_pp11Recvs + 1, L"receives were reposted behind the unresolved first receive");
+        Assert::AreEqual(c_lastErrorRunning, m_engine->GetLastPatternError());
+
+        if (!outstanding.empty())
+        {
+            const uint32_t second = outstanding.front();
+            outstanding.pop_front();
+            Complete(second, ctsIoStatus::ContinueIo);
+        }
+        const bool corrupt = m_corruptIndex >= 0;
+        Complete(0, corrupt ? ctsIoStatus::FailedIo : ctsIoStatus::ContinueIo);
+        if (corrupt)
+        {
+            Assert::AreEqual(c_lastErrorCorrupted, m_engine->GetLastPatternError());
+            return;
+        }
+        // A drained everything up to the receive still pended
+        Assert::AreEqual(c_lastErrorRunning, m_engine->GetLastPatternError());
+        for (const uint32_t index : outstanding)
+        {
+            Complete(index, ctsIoStatus::ContinueIo);
+        }
+        AssertAllResolved();
+    }
+
+private:
+    [[nodiscard]] uint32_t Length(uint32_t index) const
+    {
+        return m_partial ? 40 + (index * 7) % 50 : c_pp11BufferSize;
+    }
+
+    [[nodiscard]] uint32_t StreamOffset(uint32_t index) const
+    {
+        uint32_t offset = 0;
+        for (uint32_t i = 0; i < index; ++i)
+        {
+            offset += Length(i);
+        }
+        return offset;
+    }
+
+    void Complete(uint32_t index, ctsIoStatus expected)
+    {
+        const uint32_t length = Length(index);
+        FillStream(m_posted[index], StreamOffset(index), length, static_cast<int>(index) != m_corruptIndex);
+        Assert::AreEqual(expected, m_engine->CompleteIo(m_posted[index], length, NO_ERROR), std::to_wstring(index).c_str());
+        m_completedBytes += length;
+    }
+
+    void Repost()
+    {
+        const ctsTask next = m_engine->InitiateIo();
+        Assert::AreEqual(ctsTaskAction::Recv, next.m_ioAction, L"reposting is not blocked by unresolved receives");
+        Assert::IsTrue(next.m_trackIo);
+        m_posted.push_back(next);
+    }
+
+    bool TryRepost()
+    {
+        const ctsTask next = m_engine->InitiateIo();
+        if (ctsTaskAction::None == next.m_ioAction)
+        {
+            return false;
+        }
+        Assert::AreEqual(ctsTaskAction::Recv, next.m_ioAction);
+        Assert::IsTrue(next.m_trackIo);
+        m_posted.push_back(next);
+        return true;
+    }
+
+    void AssertAllResolved() const
+    {
+        Assert::AreEqual(c_lastErrorRunning, m_engine->GetLastPatternError());
+        Assert::AreEqual(m_completedBytes, m_engine->Statistics().m_bytesRecv.GetValue());
+        // every posted receive was completed
+        int64_t expected = 0;
+        for (uint32_t i = 0; i < m_posted.size(); ++i)
+        {
+            expected += Length(i);
+        }
+        Assert::AreEqual(expected, m_completedBytes, L"every posted receive completed");
+    }
+
+    bool m_partial;
+    int m_corruptIndex;
+    std::unique_ptr<VerifyEngine> m_engine;
+    std::vector<ctsTask> m_posted;
+    int64_t m_completedBytes = 0;
+};
+
+// PP10: the statistics the engine owned when it was destroyed. The engine's destructor runs before its members
+// are destroyed, so this records what the destructor left behind.
+struct DestroyedStats
+{
+    uint32_t m_count = 0;
+    int64_t m_startTime = -1;
+    int64_t m_endTime = -1;
+};
+DestroyedStats g_destroyedStats;
+
+struct ObservedStats : ctsTcpStatistics
+{
+    ObservedStats() = default;
+
+    ~ObservedStats() noexcept
+    {
+        ++g_destroyedStats.m_count;
+        g_destroyedStats.m_startTime = m_startTime.GetValue();
+        g_destroyedStats.m_endTime = m_endTime.GetValue();
+    }
+
+    ObservedStats(const ObservedStats&) = delete;
+    ObservedStats& operator=(const ObservedStats&) = delete;
+};
+
+using ObservedEngine = ctsIoPatternTcp<
+    ObservedStats, Client, Pull, ctsIoPatternBufferPolicy<Private, Heap>, VerifyNone, DontThrottle, ctsIoPatternProtocolPolicy<Client>>;
+using ScriptedEngine = Engine<Client, Pull, VerifyNone, Private, DontThrottle, Heap, ScriptedProtocol>;
+
 TEST_CLASS(ctsIOPatternTcpUnitTest)
 {
 public:
@@ -1181,7 +1454,7 @@ public:
         RunClientPayloadTooFew(lockstep);
         lockstep.AssertLastError(c_lastErrorTooFew, L"after the 0-byte payload Recv");
         lockstep.AssertEngineCompleted(true, L"completed");
-        Assert::AreEqual(std::wstring(L"ErrorNotAllDataTransferred"), std::wstring(ctsIoPattern::BuildProtocolErrorString(lockstep.Composed().GetLastPatternError())));
+        Assert::AreEqual(std::wstring(L"Protocol Error: Not All Data Transferred"), std::wstring(ctsIoPattern::BuildProtocolErrorString(lockstep.Composed().GetLastPatternError())));
         lockstep.Post(ctsTaskAction::None, L"no IO after the failure");
     }
 
@@ -1192,7 +1465,7 @@ public:
         RunClientFinTooMany(lockstep);
         lockstep.AssertLastError(c_lastErrorTooMany, L"after the FIN Recv");
         lockstep.AssertEngineCompleted(true, L"completed");
-        Assert::AreEqual(std::wstring(L"ErrorTooMuchDataTransferred"), std::wstring(ctsIoPattern::BuildProtocolErrorString(lockstep.Composed().GetLastPatternError())));
+        Assert::AreEqual(std::wstring(L"Protocol Error: Too Much Data Transferred"), std::wstring(ctsIoPattern::BuildProtocolErrorString(lockstep.Composed().GetLastPatternError())));
     }
 
     TEST_METHOD(D5_CorruptedFinalPayloadReportsDataDidNotMatch)
@@ -1202,7 +1475,7 @@ public:
         RunServerPayloadCorrupted(lockstep);
         lockstep.AssertLastError(c_lastErrorCorrupted, L"after the corrupted payload Recv");
         lockstep.AssertEngineCompleted(true, L"completed");
-        Assert::AreEqual(std::wstring(L"ErrorDataDidNotMatchBitPattern"), std::wstring(ctsIoPattern::BuildProtocolErrorString(lockstep.Composed().GetLastPatternError())));
+        Assert::AreEqual(std::wstring(L"Protocol Error: Data Did Not Match Bit Pattern"), std::wstring(ctsIoPattern::BuildProtocolErrorString(lockstep.Composed().GetLastPatternError())));
         lockstep.Post(ctsTaskAction::None, L"no completion message after corruption");
     }
 
@@ -1252,7 +1525,7 @@ public:
         CompleteConnectionId(lockstep);
         const auto task = lockstep.Post(ctsTaskAction::Recv, L"payload");
         lockstep.Complete(task, NO_ERROR, 0, false, L"0-byte mismatched Recv");
-        lockstep.AssertLastError(c_lastErrorTooFew, L"after the 0-byte mismatched Recv");
+        lockstep.AssertLastError(c_lastErrorNoData, L"after the 0-byte mismatched Recv");
     }
 
     TEST_METHOD(D9_FailedCompletedTaskSkipsBufferVerification)
@@ -1465,7 +1738,7 @@ public:
         EngineLockstep<Server, Push> lockstep;
         const auto id = lockstep.Post(ctsTaskAction::Send, L"connection ID");
         Assert::AreEqual(ctsIoStatus::FailedIo, lockstep.Complete(id, NO_ERROR, 5, L"short connection ID"));
-        lockstep.AssertLastError(c_lastErrorTooFew, L"after the short connection ID");
+        lockstep.AssertLastError(c_lastErrorNoGuid, L"after the short connection ID");
         lockstep.AssertEngineCompleted(true, L"completed");
         lockstep.Post(ctsTaskAction::None, L"no IO after the failure");
     }
@@ -1477,7 +1750,7 @@ public:
         CompleteConnectionId(lockstep);
         const auto payload = lockstep.Post(ctsTaskAction::Recv, L"payload");
         Assert::AreEqual(ctsIoStatus::FailedIo, lockstep.Complete(payload, NO_ERROR, 0, L"0-byte payload"));
-        lockstep.AssertLastError(c_lastErrorTooFew, L"after the 0-byte payload");
+        lockstep.AssertLastError(c_lastErrorNoData, L"after the 0-byte payload");
         lockstep.AssertEngineCompleted(true, L"completed");
     }
 
@@ -1744,7 +2017,53 @@ public:
                 ++delayed;
             }
         }
-        Assert::AreEqual(5u, delayed, L"every second of the 10 payload Sends is delayed");
+        Assert::AreEqual(4u, delayed, L"with count 2 the 3rd, 5th, 7th and 9th of the 10 payload Sends are delayed (U5-fix)");
+    }
+
+    // U5-fix, template only: with count N the delayed payload Sends are N+1, 2N+1, ... (contract §11)
+    template <uint32_t N>
+    static void ExpectBurstDelaysPayloadSendNumbers(const std::vector<uint32_t>& expectedDelayedSendNumbers)
+    {
+        ctsConfig::g_configSettings->BurstCount = N;
+        ctsConfig::g_configSettings->BurstDelay = 7;
+        ConfigureDifferential(true, ctsConfig::IoPatternType::Pull);
+        EngineLockstep<Server, Pull, VerifyNone, Private, Burst> lockstep;
+        const auto posted = RunToCompletion(lockstep, false, L"burst");
+        lockstep.AssertLastError(c_success, L"burst");
+
+        std::vector<uint32_t> delayed;
+        uint32_t payloadSend = 0;
+        for (const auto& task : posted)
+        {
+            if (task.m_ioAction != ctsTaskAction::Send ||
+                task.m_bufferType == ctsTask::BufferType::TcpConnectionId ||
+                task.m_bufferType == ctsTask::BufferType::CompletionMessage)
+            {
+                continue;
+            }
+            ++payloadSend;
+            if (task.m_timeOffsetMilliseconds != 0)
+            {
+                Assert::AreEqual(int64_t{7}, task.m_timeOffsetMilliseconds);
+                delayed.push_back(payloadSend);
+            }
+        }
+        Assert::IsTrue(expectedDelayedSendNumbers == delayed, L"delayed payload Send numbers");
+    }
+
+    TEST_METHOD(Pacing_BurstCountOneDelaysEveryPayloadSendButTheFirst)
+    {
+        ExpectBurstDelaysPayloadSendNumbers<1>({2, 3, 4, 5, 6, 7, 8, 9, 10});
+    }
+
+    TEST_METHOD(Pacing_BurstCountTwoDelaysPayloadSendsNPlusOne)
+    {
+        ExpectBurstDelaysPayloadSendNumbers<2>({3, 5, 7, 9});
+    }
+
+    TEST_METHOD(Pacing_BurstCountThreeDelaysPayloadSendsNPlusOne)
+    {
+        ExpectBurstDelaysPayloadSendNumbers<3>({4, 7, 10});
     }
 
     TEST_METHOD(Pacing_ThrottleDelaysOnlyPayloadSends)
@@ -1824,7 +2143,7 @@ public:
         EngineLockstep<Client, Push, VerifyNone, Private, Burst> lockstep;
         const auto result = RunPacedToCompletion(lockstep, L"burst push client PrePostSends 2");
         AssertPacedTransferComplete(lockstep, result, L"burst push client PrePostSends 2");
-        Assert::AreEqual(5u, result.m_delayedSends, L"every second of the 10 payload Sends is delayed");
+        Assert::AreEqual(4u, result.m_delayedSends, L"with count 2 the 3rd, 5th, 7th and 9th of the 10 payload Sends are delayed (U5-fix)");
     }
 
     //
@@ -1871,7 +2190,7 @@ public:
 
     // with every RIO send ID in flight both engines return None without changing the pattern or the pacing;
     // legacy marks that None task tracked, the template does not (an intentional difference).
-    // D1: no Send is returned while a delayed Send is outstanding, so each delayed (every 3rd) Send is
+    // D1: no Send is returned while a delayed Send is outstanding, so each delayed (4th, 7th, ...) Send is
     // completed at once, which also returns its send ID; only undelayed Sends are left holding IDs.
     TEST_METHOD(Rio_SendIdExhaustionReturnsNoneWithoutPatternOrPacingChange)
     {
@@ -1889,7 +2208,7 @@ public:
             ++posted;
             if (send.m_engine.m_timeOffsetMilliseconds > 0)
             {
-                Assert::AreEqual(0u, posted % 3, L"only every 3rd Send is delayed");
+                Assert::IsTrue(posted > 1 && posted % 3 == 1, L"only Sends 4, 7, ... are delayed (U5-fix)");
                 lockstep.Complete(send, NO_ERROR, 1, L"delayed Send");
             }
             else
@@ -1900,20 +2219,17 @@ public:
         const uint64_t remaining = lockstep.Composed().Protocol().GetRemainingTransfer();
         Assert::AreEqual(uint64_t{1000} - posted, remaining);
 
-        const ctsTask legacyNone = lockstep.Legacy().InitiateIo();
         const ctsTask engineNone = lockstep.Composed().InitiateIo();
-        Assert::AreEqual(ctsTaskAction::None, legacyNone.m_ioAction, L"legacy: no send ID");
         Assert::AreEqual(ctsTaskAction::None, engineNone.m_ioAction, L"engine: no send ID");
-        Assert::IsTrue(legacyNone.m_trackIo, L"legacy marks the None task tracked");
-        Assert::IsFalse(engineNone.m_trackIo, L"the engine returns a default task");
+        Assert::IsFalse(engineNone.m_trackIo, L"the engine returns a default task (legacy marks its None task tracked, contract §11)");
         Assert::AreEqual(int64_t{0}, engineNone.m_timeOffsetMilliseconds);
         Assert::AreEqual(remaining, lockstep.Composed().Protocol().GetRemainingTransfer(), L"the protocol is unchanged");
 
         lockstep.Complete(sends.front(), NO_ERROR, 1, L"first Send");
         const auto next = lockstep.Post(ctsTaskAction::Send, L"Send after a send ID came back");
         Assert::AreEqual(posted, next.m_engine.m_bufferOffset, L"the pattern offset did not move");
-        // the next Send is number posted + 1: delayed only if that is a multiple of 3 (a None that moved the counter would shift this)
-        const int64_t expectedOffset = (posted + 1) % 3 == 0 ? 7 : 0;
+        // the next Send is number posted + 1: delayed only if that is 4, 7, ... (a None that moved the counter would shift this)
+        const int64_t expectedOffset = (posted + 1) % 3 == 1 ? 7 : 0;
         Assert::AreEqual(expectedOffset, next.m_engine.m_timeOffsetMilliseconds, L"the burst counter did not move");
     }
 
@@ -1986,6 +2302,537 @@ public:
         const ctsTask next = engine.InitiateIo();
         Assert::AreEqual(ctsTaskAction::Send, next.m_ioAction, L"the failed Send returned its send ID");
         Assert::IsTrue(sends.front().m_rioBufferid == next.m_rioBufferid, L"the same send ID");
+    }
+
+    //
+    // PP11: several pended receives with -Verify:data (template engine only). Each receive is verified against the
+    // stream offset it actually has, not the offset predicted when it was posted.
+    //
+    TEST_METHOD(PP11_ReceivesCompletingOutOfOrderVerify)
+    {
+        ConfigurePp11();
+        VerifyEngine engine(ctsIoPatternAccessSharedBuffers());
+        const std::vector<ctsTask> recvs = PostPp11Receives(engine);
+
+        FillStream(recvs[2], 200, 100);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[2], 100, NO_ERROR), L"third completes first");
+        FillStream(recvs[1], 100, 100);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[1], 100, NO_ERROR), L"second completes second");
+        Assert::AreEqual(c_lastErrorRunning, engine.GetLastPatternError(), L"held receives are not a failure");
+        FillStream(recvs[0], 0, 100);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[0], 100, NO_ERROR), L"first completes last");
+        Assert::AreEqual(c_lastErrorRunning, engine.GetLastPatternError());
+        Assert::AreEqual(int64_t{300}, engine.Statistics().m_bytesRecv.GetValue());
+    }
+
+    // PP11: when every slot is leased by an unresolved receive, fewer than PrePostRecvs receives are posted; the
+    // completion that resolves them frees the slots and the next InitiateIo calls post receives up to PrePostRecvs again
+    TEST_METHOD(PP11_ExhaustedPoolPostsFewerReceivesAndTheResolvingCompletionCatchesUp)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 5000, c_pp11BufferSize);
+        ctsConfig::g_configSettings->PrePostRecvs = c_pp11Recvs;
+        ctsConfig::g_configSettings->ShouldVerifyBuffers = true;
+        VerifyEngine engine(ctsIoPatternAccessSharedBuffers());
+        std::vector<ctsTask> posted = PostPp11Receives(engine);
+
+        // the pool is 2 x PrePostRecvs: the first receive stays unresolved while the others complete and are held
+        constexpr uint32_t poolSlots = 2 * c_pp11Recvs;
+        uint32_t pended = c_pp11Recvs;
+        uint32_t next = c_pp11Recvs - 1; // the newest posted receive completes first
+        std::vector<uint32_t> held;
+        while (pended > 1)
+        {
+            FillStream(posted[next], next * c_pp11BufferSize, c_pp11BufferSize);
+            Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(posted[next], c_pp11BufferSize, NO_ERROR));
+            held.push_back(next);
+            --pended;
+            const ctsTask repost = engine.InitiateIo();
+            if (ctsTaskAction::None != repost.m_ioAction)
+            {
+                Assert::IsTrue(posted.size() < poolSlots, L"no more receives than slots");
+                posted.push_back(repost);
+                ++pended;
+                next = static_cast<uint32_t>(posted.size() - 1);
+            }
+            else
+            {
+                // pool exhausted: complete the newest receive that is still in flight (but not the first)
+                Assert::AreEqual(static_cast<size_t>(poolSlots), posted.size());
+                next = 1;
+                while (std::find(held.begin(), held.end(), next) != held.end())
+                {
+                    ++next;
+                }
+            }
+            Assert::AreEqual(c_lastErrorRunning, engine.GetLastPatternError(), L"exhaustion is not a failure");
+        }
+        Assert::AreEqual(static_cast<size_t>(poolSlots), posted.size(), L"the pool was exhausted");
+        Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction);
+
+        // the oldest receive completes: everything resolves and the engine catches up to PrePostRecvs
+        FillStream(posted[0], 0, c_pp11BufferSize);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(posted[0], c_pp11BufferSize, NO_ERROR));
+        Assert::AreEqual(c_lastErrorRunning, engine.GetLastPatternError());
+        for (uint32_t i = 0; i < c_pp11Recvs; ++i)
+        {
+            const ctsTask repost = engine.InitiateIo();
+            Assert::AreEqual(ctsTaskAction::Recv, repost.m_ioAction, L"caught up");
+            Assert::AreEqual(poolSlots + i, static_cast<uint32_t>(posted.size()));
+            Assert::AreEqual(poolSlots * c_pp11BufferSize + i * c_pp11BufferSize, repost.m_expectedPatternOffset);
+            posted.push_back(repost);
+        }
+        Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction, L"PrePostRecvs pended again");
+        Assert::AreEqual(int64_t{poolSlots * c_pp11BufferSize}, engine.Statistics().m_bytesRecv.GetValue());
+    }
+
+    TEST_METHOD(PP11_RepostAfterAHeldCompletionKeepsPrePostRecvsPended)
+    {
+        ConfigurePp11();
+        VerifyEngine engine(ctsIoPatternAccessSharedBuffers());
+        const std::vector<ctsTask> recvs = PostPp11Receives(engine);
+
+        FillStream(recvs[1], 100, 100);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[1], 100, NO_ERROR));
+        const ctsTask reposted = engine.InitiateIo();
+        Assert::AreEqual(ctsTaskAction::Recv, reposted.m_ioAction, L"the held completion does not block a repost");
+        Assert::AreEqual(uint32_t{300}, reposted.m_expectedPatternOffset, L"predicted behind the three receives not yet resolved");
+        Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction, L"three receives are pended again");
+
+        FillStream(recvs[0], 0, 100);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[0], 100, NO_ERROR));
+        FillStream(recvs[2], 200, 100);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[2], 100, NO_ERROR));
+        FillStream(reposted, 300, 100);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(reposted, 100, NO_ERROR));
+        Assert::AreEqual(c_lastErrorRunning, engine.GetLastPatternError());
+        Assert::AreEqual(int64_t{400}, engine.Statistics().m_bytesRecv.GetValue());
+    }
+
+    TEST_METHOD(PP11_PartialReceivesAdvanceTheStreamOffset)
+    {
+        ConfigurePp11();
+        VerifyEngine engine(ctsIoPatternAccessSharedBuffers());
+        const std::vector<ctsTask> recvs = PostPp11Receives(engine);
+
+        FillStream(recvs[0], 0, 60);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[0], 60, NO_ERROR));
+        // the second receive's data actually starts at stream offset 60
+        FillStream(recvs[1], 60, 100);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[1], 100, NO_ERROR));
+        FillStream(recvs[2], 160, 40);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[2], 40, NO_ERROR));
+        Assert::AreEqual(c_lastErrorRunning, engine.GetLastPatternError());
+        Assert::AreEqual(int64_t{200}, engine.Statistics().m_bytesRecv.GetValue());
+    }
+
+    TEST_METHOD(PP11_PartialEarlierReceiveShiftsAHeldReceive)
+    {
+        ConfigurePp11();
+        VerifyEngine engine(ctsIoPatternAccessSharedBuffers());
+        const std::vector<ctsTask> recvs = PostPp11Receives(engine);
+
+        // the second completes in full first; the first then turns out to be short, so the second's bytes began at 60
+        FillStream(recvs[1], 60, 100);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[1], 100, NO_ERROR));
+        FillStream(recvs[0], 0, 60);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[0], 60, NO_ERROR));
+        Assert::AreEqual(c_lastErrorRunning, engine.GetLastPatternError());
+    }
+
+    TEST_METHOD(PP11_HeldReceiveAtThePredictedOffsetIsCorruptWhenAnEarlierReceiveIsShort)
+    {
+        ConfigurePp11();
+        VerifyEngine engine(ctsIoPatternAccessSharedBuffers());
+        const std::vector<ctsTask> recvs = PostPp11Receives(engine);
+
+        // the held bytes match the offset predicted at posting (100), but the stream offset is 60
+        FillStream(recvs[1], 100, 100);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[1], 100, NO_ERROR));
+        FillStream(recvs[0], 0, 60);
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(recvs[0], 60, NO_ERROR), L"found when the held receive drains");
+        Assert::AreEqual(c_lastErrorCorrupted, engine.GetLastPatternError());
+    }
+
+    TEST_METHOD(PP11_CorruptHeldReceiveFailsTheConnectionWhenItDrains)
+    {
+        ConfigurePp11();
+        VerifyEngine engine(ctsIoPatternAccessSharedBuffers());
+        const std::vector<ctsTask> recvs = PostPp11Receives(engine);
+
+        FillStream(recvs[2], 200, 100, false);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[2], 100, NO_ERROR), L"not verified while held");
+        FillStream(recvs[1], 100, 100);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[1], 100, NO_ERROR));
+        FillStream(recvs[0], 0, 100);
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(recvs[0], 100, NO_ERROR), L"drained: the third is corrupt");
+        Assert::AreEqual(c_lastErrorCorrupted, engine.GetLastPatternError());
+        Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction, L"no IO after corruption");
+    }
+
+    TEST_METHOD(PP11_ReverseCompletionWithImmediateRepostsResolvesInPostingOrder)
+    {
+        Pp11OutOfOrderRun run(false, -1);
+        run.Reverse();
+    }
+
+    TEST_METHOD(PP11_ReverseCompletionWithImmediateRepostsAndPartialReceives)
+    {
+        Pp11OutOfOrderRun run(true, -1);
+        run.Reverse();
+    }
+
+    TEST_METHOD(PP11_UnresolvedFirstReceiveWithManyHeldReceivesThenDrains)
+    {
+        Pp11OutOfOrderRun run(false, -1);
+        run.WorstCase(8);
+    }
+
+    TEST_METHOD(PP11_UnresolvedFirstReceiveWithManyHeldPartialReceivesThenDrains)
+    {
+        Pp11OutOfOrderRun run(true, -1);
+        run.WorstCase(8);
+    }
+
+    TEST_METHOD(PP11_CorruptReceiveHeldDeepIsReportedWhenTheFirstReceiveCompletes)
+    {
+        Pp11OutOfOrderRun run(false, 4);
+        run.WorstCase(8);
+    }
+
+    TEST_METHOD(PP11_CorruptPartialReceiveHeldDeepIsReportedWhenTheFirstReceiveCompletes)
+    {
+        Pp11OutOfOrderRun run(true, 3);
+        run.WorstCase(8);
+    }
+
+    TEST_METHOD(PP11_FailedReceiveIsSkippedAndTheOthersAreNotLeftPending)
+    {
+        ConfigurePp11();
+        VerifyEngine engine(ctsIoPatternAccessSharedBuffers());
+        const std::vector<ctsTask> recvs = PostPp11Receives(engine);
+
+        FillStream(recvs[1], 100, 100);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[1], 100, NO_ERROR));
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(recvs[0], 0, WSAECONNRESET));
+        Assert::AreEqual(static_cast<uint32_t>(WSAECONNRESET), engine.GetLastPatternError());
+        // the last receive completes (canceled) after the failure: no fail-fast, nothing replaced
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(recvs[2], 0, WSAECONNABORTED));
+        Assert::AreEqual(static_cast<uint32_t>(WSAECONNRESET), engine.GetLastPatternError());
+    }
+
+    // B-2: after a failure, receives completing later are accepted without verification; no fail-fast, no new error
+    TEST_METHOD(B2_ReceivesCompletingAfterAFailureAreNotVerified)
+    {
+        ConfigurePp11();
+        VerifyEngine engine(ctsIoPatternAccessSharedBuffers());
+        const std::vector<ctsTask> recvs = PostPp11Receives(engine);
+
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(recvs[0], 0, WSAECONNRESET));
+        // garbage that would be corruption in a running connection, and a length no pattern offset explains
+        memset(recvs[1].m_buffer + recvs[1].m_bufferOffset, 0x5a, recvs[1].m_bufferLength);
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(recvs[1], 100, NO_ERROR));
+        memset(recvs[2].m_buffer + recvs[2].m_bufferOffset, 0xa5, recvs[2].m_bufferLength);
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(recvs[2], 37, NO_ERROR));
+        Assert::AreEqual(static_cast<uint32_t>(WSAECONNRESET), engine.GetLastPatternError());
+        Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction, L"no IO after the failure");
+    }
+
+    TEST_METHOD(B2_HeldReceiveIsDiscardedWhenAnEarlierReceiveFails)
+    {
+        ConfigurePp11();
+        VerifyEngine engine(ctsIoPatternAccessSharedBuffers());
+        const std::vector<ctsTask> recvs = PostPp11Receives(engine);
+
+        // held with data that is wrong at every possible offset, then the earlier receive fails
+        FillStream(recvs[2], 200, 100, false);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(recvs[2], 100, NO_ERROR));
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(recvs[0], 0, ERROR_OPERATION_ABORTED));
+        Assert::AreEqual(static_cast<uint32_t>(ERROR_OPERATION_ABORTED), engine.GetLastPatternError(), L"the held corruption is never reported");
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(recvs[1], 0, ERROR_OPERATION_ABORTED));
+        Assert::AreEqual(static_cast<uint32_t>(ERROR_OPERATION_ABORTED), engine.GetLastPatternError());
+    }
+
+    // B-3: the first recorded error is kept
+    TEST_METHOD(B3_CorruptionAfterAnIoErrorDoesNotReplaceTheFirstError)
+    {
+        ConfigurePp11();
+        VerifyEngine engine(ctsIoPatternAccessSharedBuffers());
+        const std::vector<ctsTask> recvs = PostPp11Receives(engine);
+
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(recvs[1], 0, WSAENETRESET));
+        FillStream(recvs[0], 0, 100, false);
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(recvs[0], 100, NO_ERROR));
+        Assert::AreEqual(static_cast<uint32_t>(WSAENETRESET), engine.GetLastPatternError(), L"not CorruptedBytes");
+    }
+
+    TEST_METHOD(B3_CorruptionWhileRunningFailsTheConnection)
+    {
+        ConfigurePp11();
+        VerifyEngine engine(ctsIoPatternAccessSharedBuffers());
+        const std::vector<ctsTask> recvs = PostPp11Receives(engine);
+
+        FillStream(recvs[0], 0, 100, false);
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(recvs[0], 100, NO_ERROR));
+        Assert::AreEqual(c_lastErrorCorrupted, engine.GetLastPatternError());
+        // the connection has failed: the other receives complete unverified and keep the corruption error
+        memset(recvs[1].m_buffer + recvs[1].m_bufferOffset, 0x5a, recvs[1].m_bufferLength);
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(recvs[1], 100, NO_ERROR));
+        Assert::AreEqual(c_lastErrorCorrupted, engine.GetLastPatternError());
+    }
+
+    TEST_METHOD(B3_CorruptionAfterARecordedSuccessStillFailsTheConnection)
+    {
+        ConfigurePp11();
+        VerifyEngine engine(ctsIoPatternAccessSharedBuffers());
+        const std::vector<ctsTask> recvs = PostPp11Receives(engine);
+        Assert::AreEqual(c_success, ExposedProtocol<Client>::s_last->UpdateLastError(NO_ERROR));
+
+        FillStream(recvs[1], 100, 100, false);
+        Assert::AreEqual(ctsIoStatus::CompletedIo, engine.CompleteIo(recvs[1], 100, NO_ERROR), L"held: the recorded success stands");
+        FillStream(recvs[0], 0, 100);
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(recvs[0], 100, NO_ERROR), L"the held corruption drains");
+        Assert::AreEqual(c_lastErrorCorrupted, engine.GetLastPatternError());
+    }
+
+    //
+    // PP10: the template's statistics handling as it is before the refactor. EndStatistics stores the clock only the
+    // first time it is called (SetConditionally against 0), so which call ended the statistics is visible only
+    // through the clock value at that call.
+    //
+    TEST_METHOD(PP10_DestructorDoesNotEndStatistics)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        g_destroyedStats = {};
+        {
+            ObservedEngine engine(ctsIoPatternAccessSharedBuffers());
+            ctl::ctTimer::g_unitTestQpcTimeMs = 2000;
+            const ctsTask id = engine.InitiateIo();
+            Assert::AreEqual(int64_t{0}, engine.Statistics().m_endTime.GetValue(), L"running");
+            ctl::ctTimer::g_unitTestQpcTimeMs = 2500;
+            engine.CompleteIo(id, ctsStatistics::ConnectionIdLength, NO_ERROR);
+            Assert::AreEqual(int64_t{0}, engine.Statistics().m_endTime.GetValue(), L"a running completion does not end them");
+            ctl::ctTimer::g_unitTestQpcTimeMs = 3000;
+        }
+        Assert::AreEqual(1u, g_destroyedStats.m_count);
+        Assert::AreEqual(int64_t{2000}, g_destroyedStats.m_startTime);
+        // PP10 (changed from "ended by the destructor"): the statistics die with the engine, so ending them was unobservable
+        Assert::AreEqual(int64_t{0}, g_destroyedStats.m_endTime, L"the destructor no longer ends the statistics");
+    }
+
+    TEST_METHOD(PP10_DestructorOfAnEngineThatNeverStartedChangesNothing)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        g_destroyedStats = {};
+        {
+            ObservedEngine engine(ctsIoPatternAccessSharedBuffers());
+            ctl::ctTimer::g_unitTestQpcTimeMs = 3500;
+        }
+        Assert::AreEqual(1u, g_destroyedStats.m_count);
+        Assert::AreEqual(int64_t{0}, g_destroyedStats.m_startTime, L"never started");
+        Assert::AreEqual(int64_t{0}, g_destroyedStats.m_endTime, L"and not ended (changed by PP10)");
+    }
+
+    TEST_METHOD(PP10_DestructorKeepsAnEndTimeThatWasAlreadySet)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        g_destroyedStats = {};
+        {
+            ObservedEngine engine(ctsIoPatternAccessSharedBuffers());
+            const ctsTask id = engine.InitiateIo();
+            ctl::ctTimer::g_unitTestQpcTimeMs = 4000;
+            Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(id, 0, WSAECONNRESET));
+            Assert::AreEqual(int64_t{4000}, engine.Statistics().m_endTime.GetValue());
+            ctl::ctTimer::g_unitTestQpcTimeMs = 9000;
+        }
+        Assert::AreEqual(int64_t{4000}, g_destroyedStats.m_endTime, L"the destructor does not move the end time");
+    }
+
+    // each protocol step that ends the statistics, and each that does not, at InitiateIo (before any completion)
+    TEST_METHOD(PP10_OnlyTheCompletionStagesEndTheStatisticsAtInitiateIo)
+    {
+        struct Stage
+        {
+            PType m_type;
+            bool m_ends;
+        };
+        const Stage stages[] = {
+            {.m_type = PType::SendConnectionGuid, .m_ends = false},
+            {.m_type = PType::RecvConnectionGuid, .m_ends = false},
+            {.m_type = PType::MoreIo, .m_ends = false},
+            {.m_type = PType::NoIo, .m_ends = false},
+            {.m_type = PType::SendCompletion, .m_ends = true},
+            {.m_type = PType::RecvCompletion, .m_ends = true},
+            {.m_type = PType::GracefulShutdown, .m_ends = true},
+            {.m_type = PType::HardShutdown, .m_ends = true},
+            {.m_type = PType::RequestFin, .m_ends = true},
+        };
+
+        for (const Stage& stage : stages)
+        {
+            ResetTestState();
+            Configure(false, ctsConfig::IoPatternType::Pull, 1000, 100);
+            g_script.m_nextType = stage.m_type;
+            ScriptedEngine engine(ctsIoPatternAccessSharedBuffers());
+            ctl::ctTimer::g_unitTestQpcTimeMs = 5000;
+            const ctsTask task = engine.InitiateIo();
+            Assert::AreEqual(int64_t{5000}, engine.Statistics().m_startTime.GetValue(), L"every InitiateIo starts the statistics");
+            Assert::AreEqual(stage.m_ends ? int64_t{5000} : int64_t{0}, engine.Statistics().m_endTime.GetValue(),
+                std::to_wstring(static_cast<int>(stage.m_type)).c_str());
+
+            // a later end is ignored: the first call wins
+            ctl::ctTimer::g_unitTestQpcTimeMs = 6000;
+            engine.CompleteIo(task, 0, NO_ERROR);
+            Assert::AreEqual(stage.m_ends ? int64_t{5000} : int64_t{0}, engine.Statistics().m_endTime.GetValue(), L"after the completion");
+            engine.PrintTcpInfo(c_address, c_address, INVALID_SOCKET);
+            Assert::AreEqual(stage.m_ends ? int64_t{5000} : int64_t{6000}, engine.Statistics().m_endTime.GetValue(), L"PrintTcpInfo ends only what is not ended");
+        }
+    }
+
+    TEST_METHOD(PP10_StartIsStoredOnceEvenWhenTheFirstInitiateIoReturnsNoIo)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 1000, 100);
+        g_script.m_nextType = PType::NoIo;
+        ScriptedEngine engine(ctsIoPatternAccessSharedBuffers());
+        ctl::ctTimer::g_unitTestQpcTimeMs = 2100;
+        Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction);
+        Assert::AreEqual(int64_t{2100}, engine.Statistics().m_startTime.GetValue());
+        ctl::ctTimer::g_unitTestQpcTimeMs = 2200;
+        Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction);
+        Assert::AreEqual(int64_t{2100}, engine.Statistics().m_startTime.GetValue());
+    }
+
+    TEST_METHOD(PP10_AbortCompletionChangesNothingWhileTheConnectionIsRunning)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        Engine<Client, Pull> engine(ctsIoPatternAccessSharedBuffers());
+        const ctsTask id = engine.InitiateIo();
+        ctsTask abort;
+        abort.m_ioAction = ctsTaskAction::Abort;
+
+        // the status code and byte count of an Abort are ignored
+        for (const uint32_t status : {static_cast<uint32_t>(NO_ERROR), static_cast<uint32_t>(WSAECONNRESET)})
+        {
+            ctl::ctTimer::g_unitTestQpcTimeMs = 7000;
+            Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(abort, 5, status));
+            Assert::AreEqual(c_lastErrorRunning, engine.GetLastPatternError());
+            Assert::IsFalse(engine.Protocol().IsCompleted());
+            Assert::AreEqual(int64_t{0}, engine.Statistics().m_endTime.GetValue(), L"an Abort does not end the statistics");
+            Assert::AreEqual(int64_t{0}, engine.Statistics().m_bytesSent.GetValue() + engine.Statistics().m_bytesRecv.GetValue());
+            Assert::AreEqual(int64_t{0}, ctsConfig::g_configSettings->TcpStatusDetails.m_bytesSent.GetValue() +
+                                         ctsConfig::g_configSettings->TcpStatusDetails.m_bytesRecv.GetValue());
+        }
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(id, ctsStatistics::ConnectionIdLength, NO_ERROR));
+    }
+
+    TEST_METHOD(PP10_AbortCompletionDuringPayloadIoChangesNothing)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        Engine<Client, Pull> engine(ctsIoPatternAccessSharedBuffers());
+        const ctsTask id = engine.InitiateIo();
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(id, ctsStatistics::ConnectionIdLength, NO_ERROR));
+        const ctsTask payload = engine.InitiateIo();
+        Assert::AreEqual(ctsTaskAction::Recv, payload.m_ioAction);
+        Assert::IsTrue(engine.Protocol().IsCurrentStateMoreIo());
+
+        ctsTask abort;
+        abort.m_ioAction = ctsTaskAction::Abort;
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(abort, 0, NO_ERROR));
+        Assert::AreEqual(c_lastErrorRunning, engine.GetLastPatternError());
+        Assert::AreEqual(int64_t{0}, engine.Statistics().m_endTime.GetValue());
+        // the receive slot is still held by the payload, so no further receive is issued
+        Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(payload, 100, NO_ERROR));
+    }
+
+    TEST_METHOD(PP10_FatalAbortCompletionFailsWithNotAllDataTransferredAndEndsTheStatistics)
+    {
+        for (const uint32_t status : {static_cast<uint32_t>(NO_ERROR), static_cast<uint32_t>(WSAECONNRESET)})
+        {
+            ResetTestState();
+            Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
+            Engine<Client, Pull> engine(ctsIoPatternAccessSharedBuffers());
+            const ctsTask id = engine.InitiateIo();
+            ctl::ctTimer::g_unitTestQpcTimeMs = 8000;
+            ctsTask fatal;
+            fatal.m_ioAction = ctsTaskAction::FatalAbort;
+
+            Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(fatal, 0, status));
+            Assert::AreEqual(c_lastErrorTooFew, engine.GetLastPatternError(), L"the status code is not the recorded error");
+            Assert::IsTrue(engine.Protocol().IsCompleted());
+            Assert::AreEqual(int64_t{8000}, engine.Statistics().m_endTime.GetValue(), L"the failure ended the statistics");
+            Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(id, 0, WSAECONNRESET));
+            Assert::AreEqual(c_lastErrorTooFew, engine.GetLastPatternError(), L"the first error is kept");
+            engine.PrintStatistics(c_address, c_address);
+            Assert::AreEqual(c_lastErrorTooFew, g_connectionResults.m_lastError);
+        }
+    }
+
+    TEST_METHOD(PP10_FatalAbortCompletionKeepsAnEarlierError)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        Engine<Client, Pull> engine(ctsIoPatternAccessSharedBuffers());
+        const ctsTask id = engine.InitiateIo();
+        ctl::ctTimer::g_unitTestQpcTimeMs = 8100;
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(id, 0, WSAECONNRESET));
+        ctl::ctTimer::g_unitTestQpcTimeMs = 8200;
+        ctsTask fatal;
+        fatal.m_ioAction = ctsTaskAction::FatalAbort;
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(fatal, 0, NO_ERROR));
+        Assert::AreEqual(static_cast<uint32_t>(WSAECONNRESET), engine.GetLastPatternError());
+        Assert::AreEqual(int64_t{8100}, engine.Statistics().m_endTime.GetValue());
+    }
+
+    TEST_METHOD(PP10_PrintStatisticsBeforeAnyIoReportsTheRunningErrorAndEndsNothing)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        g_destroyedStats = {};
+        {
+            ObservedEngine engine(ctsIoPatternAccessSharedBuffers());
+            ctl::ctTimer::g_unitTestQpcTimeMs = 9100;
+            engine.PrintStatistics(c_address, c_address);
+            Assert::AreEqual(1u, g_connectionResults.m_count);
+            Assert::AreEqual(c_lastErrorRunning, g_connectionResults.m_lastError, L"the running value is printed as is");
+            Assert::AreEqual(int64_t{0}, g_connectionResults.m_startTime);
+            Assert::AreEqual(int64_t{0}, g_connectionResults.m_endTime, L"PrintStatistics does not end the statistics");
+            Assert::AreEqual(int64_t{0}, g_connectionResults.m_bytesSent + g_connectionResults.m_bytesRecv);
+            Assert::AreEqual(int64_t{0}, engine.Statistics().m_endTime.GetValue());
+            Assert::AreEqual(0u, g_tcpDetails.m_count);
+            ctl::ctTimer::g_unitTestQpcTimeMs = 9200;
+        }
+        Assert::AreEqual(int64_t{0}, g_destroyedStats.m_endTime, L"nothing ended them (changed by PP10: the destructor no longer does)");
+    }
+
+    TEST_METHOD(PP10_PrintStatisticsWhileRunningPrintsTheOpenStatistics)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        Engine<Client, Pull> engine(ctsIoPatternAccessSharedBuffers());
+        ctl::ctTimer::g_unitTestQpcTimeMs = 9300;
+        const ctsTask id = engine.InitiateIo();
+        engine.CompleteIo(id, ctsStatistics::ConnectionIdLength, NO_ERROR);
+        const ctsTask payload = engine.InitiateIo();
+        engine.CompleteIo(payload, 100, NO_ERROR);
+        ctl::ctTimer::g_unitTestQpcTimeMs = 9400;
+
+        engine.PrintStatistics(c_address, c_address);
+        Assert::AreEqual(c_lastErrorRunning, g_connectionResults.m_lastError);
+        Assert::AreEqual(int64_t{9300}, g_connectionResults.m_startTime);
+        Assert::AreEqual(int64_t{0}, g_connectionResults.m_endTime);
+        Assert::AreEqual(int64_t{100}, g_connectionResults.m_bytesRecv);
+        // printing again prints again; nothing is consumed
+        engine.PrintStatistics(c_address, c_address);
+        Assert::AreEqual(2u, g_connectionResults.m_count);
+        Assert::AreEqual(int64_t{0}, engine.Statistics().m_endTime.GetValue());
+    }
+
+    TEST_METHOD(PP10_PrintTcpInfoOnAnEngineThatNeverStartedEndsWithoutStarting)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        Engine<Client, Pull> engine(ctsIoPatternAccessSharedBuffers());
+        ctl::ctTimer::g_unitTestQpcTimeMs = 9500;
+        engine.PrintTcpInfo(c_address, c_address, INVALID_SOCKET);
+        Assert::AreEqual(1u, g_tcpDetails.m_count);
+        Assert::AreEqual(int64_t{0}, g_tcpDetails.m_startTime);
+        Assert::AreEqual(int64_t{9500}, g_tcpDetails.m_endTime);
     }
 };
 } // namespace ctsUnitTest

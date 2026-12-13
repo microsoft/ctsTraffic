@@ -160,6 +160,26 @@ around raw data transfer:
 - `ctsIOPatternVerificationPolicy.hpp`: receive-data verification (verify or
   not) against the shared send pattern.
 
+#### Receive verification with several pended receives (template engine, `-PatternEngine:template`)
+- Verification policies: `ctsIoPatternVerifyNone`; the **queued** `ctsIoPatternVerifyData`
+  (`-MsgWaitAll:off`); and `ctsIoPatternVerifyDataWaitAll` (`-MsgWaitAll:on` with `-io:iocp` or
+  `-io:rioiocp`). The factory (`ctsIOPatternFactory.cpp`) selects one.
+- Queued policy: each posted receive is registered in posting order. A receive that completes before
+  an earlier one is *held*, not copied: it keeps its receive slot leased and is verified when every
+  earlier receive has completed, at the actual running stream offset (partial receives therefore verify
+  correctly). The pending entries live in a ring allocated once at construction.
+- Slot pool: with the queued policy receive slots = 2 x `-PrePostRecvs`, one shared pool allocated at
+  construction (RIO registers all of them); otherwise `-PrePostRecvs`. Receive memory per connection is
+  max buffer size x slots, e.g. `-Buffer:1048576 -PrePostRecvs:8 -Verify:data -MsgWaitAll:off` = 16 MB.
+  The banner prints this number (`ctsIoPatternReceivePoolSlots`, `ctsIOPatternInterface.h`).
+- Exhausted pool: no fail-fast. The engine posts fewer than `-PrePostRecvs` receives; the completion that
+  resolves held receives returns `ContinueIo` and the executor's `InitiateIo` loop (IOCP, ReadWrite, RIO)
+  posts receives back up to `-PrePostRecvs`. The oldest unresolved receive is always in flight, so no deadlock.
+- WaitAll policy: the offset is stamped at post time and each completion is verified immediately in any
+  order; no queue, no held slots, pool stays `-PrePostRecvs`. A short completion (end of stream, failure)
+  verifies the bytes it has. `ReadFile` cannot pass MSG_WAITALL, so `-MsgWaitAll:on` with
+  `-io:ReadWriteFile` is rejected at the command line for the template engine.
+- Details and legacy comparison: `ctsIoPattern_BehaviorContract.md` section 11.
 ### 3.7 The IO task — `ctsIOTask.hpp`
 `ctsTask` is the unit of work passed between pattern and functor: an action
 (`Send`/`Recv`/`GracefulShutdown`/`HardShutdown`/`Abort`/`FatalAbort`/`None`), a

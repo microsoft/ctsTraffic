@@ -32,7 +32,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // project headers
 #include "ctsConfig.h"
 #include "ctsLogger.hpp"
-#include "ctsIOPattern.h"
+#include "ctsIOPatternInterface.h"
 #include "ctsPrintStatus.hpp"
 #include "ctsTCPFunctions.h"
 #include "ctsMediaStreamClient.h"
@@ -76,6 +76,11 @@ namespace ctsTraffic::ctsConfig
 	constexpr uint64_t c_defaultTransfer = 0x40000000; // 1Gbyte
 
 	constexpr uint32_t c_defaultBufferSize = 0x10000; // 64kbyte
+	// -PatternEngine:template only: the longest single send delay accepted from -BurstDelay or -RateLimit
+	constexpr int64_t c_templateMaxSendDelayMs = 60LL * 60 * 1000; // 1 hour
+	// -PatternEngine:template only: the highest -RateLimit (either end of a range) accepted. With it and the send delay
+	// ceiling the Throttle policy's int64_t arithmetic cannot overflow (see ctsIOPatternRateLimitPolicy.hpp)
+	constexpr int64_t c_templateMaxBytesPerSecond = 1LL << 40; // 1,099,511,627,776 bytes/second
 	constexpr uint32_t c_defaultAcceptLimit = 10;
 	constexpr uint32_t c_defaultAcceptExLimit = 100;
 	constexpr uint32_t c_defaultTcpConnectionLimit = 8;
@@ -91,6 +96,8 @@ namespace ctsTraffic::ctsConfig
 	static const wchar_t* g_connectFunctionName = nullptr;
 	static const wchar_t* g_acceptFunctionName = nullptr;
 	static const wchar_t* g_ioFunctionName = nullptr;
+	// ReadFile/WriteFile cannot pass MSG_WAITALL: -MsgWaitAll:on is rejected with it under -PatternEngine:template
+	static bool g_ioFunctionIsReadWrite = false;
 
 	// connection info + error info
 	static uint32_t g_consoleVerbosity = 4;
@@ -704,6 +711,7 @@ namespace ctsTraffic::ctsConfig
 	//
 	static void ParseForIoFunction(vector<const wchar_t*>& args)
 	{
+		g_ioFunctionIsReadWrite = false;
 		const auto foundArgument = ranges::find_if(args, [](const wchar_t* parameter) -> bool
 			{
 				const auto* const value = ParseArgument(parameter, L"-io");
@@ -726,6 +734,7 @@ namespace ctsTraffic::ctsConfig
 			else if (ctString::iordinal_equals(L"ReadWriteFile", value))
 			{
 				g_configSettings->IoFunction = ctsReadWriteIocp;
+				g_ioFunctionIsReadWrite = true;
 				g_ioFunctionName = L"ReadWriteFile (ReadFile/WriteFile using IOCP)";
 			}
 			else if (ctString::iordinal_equals(L"rioiocp", value))
@@ -819,16 +828,20 @@ namespace ctsTraffic::ctsConfig
 				const auto* const value = ParseArgument(parameter, L"-msgwaitall");
 				return value != nullptr;
 			});
+		auto explicitOn = false;
+		auto explicitOff = false;
 		if (foundArgument != end(args))
 		{
 			const auto* const value = ParseArgument(*foundArgument, L"-msgwaitall");
 			if (ctString::iordinal_equals(L"on", value))
 			{
 				g_configSettings->Options |= MsgWaitAll;
+				explicitOn = true;
 			}
 			else if (ctString::iordinal_equals(L"off", value))
 			{
 				g_configSettings->Options &= ~MsgWaitAll;
+				explicitOff = true;
 			}
 			else
 			{
@@ -837,9 +850,33 @@ namespace ctsTraffic::ctsConfig
 			// always remove the arg from our vector
 			args.erase(foundArgument);
 		}
+
+		if (PatternEngineType::Legacy == g_configSettings->PatternEngine)
 		{
-			// default to enable msgwaitall
+			// legacy: the flag is always set, even after -MsgWaitAll:off (unchanged)
 			g_configSettings->Options |= MsgWaitAll;
+			return;
+		}
+
+		// -PatternEngine:template honors the option; this runs after the IO function is parsed, so the
+		// check does not depend on the order of the arguments
+		if (explicitOn && g_ioFunctionIsReadWrite)
+		{
+			throw invalid_argument(
+				"-MsgWaitAll:on cannot be used with -io:ReadWriteFile and -PatternEngine:template: ReadFile cannot pass MSG_WAITALL; "
+				"use -io:iocp or -io:rioiocp, remove -MsgWaitAll, or use -PatternEngine:legacy");
+		}
+		if (!explicitOn && !explicitOff)
+		{
+			// default: on, unless the IO function cannot honor it
+			if (g_ioFunctionIsReadWrite)
+			{
+				g_configSettings->Options &= ~MsgWaitAll;
+			}
+			else
+			{
+				g_configSettings->Options |= MsgWaitAll;
+			}
 		}
 	}
 
@@ -1015,6 +1052,39 @@ namespace ctsTraffic::ctsConfig
 	// -pattern:pushpull
 	// -pattern:duplex
 	//
+	// -patternengine:legacy
+	// -patternengine:template
+	//
+	static void ParseForPatternEngine(vector<const wchar_t*>& args)
+	{
+		const auto foundArgument = ranges::find_if(args, [](const wchar_t* parameter) -> bool
+			{
+				return ParseArgument(parameter, L"-patternengine") != nullptr;
+			});
+		if (foundArgument == end(args))
+		{
+			g_configSettings->PatternEngine = PatternEngineType::Legacy;
+			return;
+		}
+
+		const auto* const value = ParseArgument(*foundArgument, L"-patternengine");
+		if (ctString::iordinal_equals(L"legacy", value))
+		{
+			g_configSettings->PatternEngine = PatternEngineType::Legacy;
+		}
+		else if (ctString::iordinal_equals(L"template", value))
+		{
+			g_configSettings->PatternEngine = PatternEngineType::Template;
+		}
+		else
+		{
+			throw invalid_argument("-PatternEngine (expected legacy or template)");
+		}
+
+		// always remove the arg from our vector
+		args.erase(foundArgument);
+	}
+
 	static void ParseForIoPattern(vector<const wchar_t*>& args)
 	{
 		auto foundArgument = ranges::find_if(args, [](const wchar_t* parameter) -> bool
@@ -2741,10 +2811,17 @@ namespace ctsTraffic::ctsConfig
 				L"   - pushpull : client/server alternates sending/receiving data\n"
 				L"                PushBytes and PullBytes can further customize this option (see help:advanced)\n"
 				L"   - duplex : client/server sends and receives concurrently throughout the entire connection\n"
+				L"-PatternEngine:<legacy,template>\n"
+				L"   - the engine which implements the -Pattern\n"
+				L"     <default> == legacy\n"
+				L"   - template : the policy-composed engine (not supported with UDP)\n"
 				L"-RateLimit:#####\n"
 				L"   - rate limits the number of bytes/sec being sent and received on each individual connection\n"
 				L"     <default> == 0 (no rate limits)\n"
 				L"   - supports range : [low,high]  (each connection will randomly choose a rate limit setting from within this range)\n"
+				L"     note : with -PatternEngine:template the configuration is rejected if the worst-case delay of one send\n"
+				L"            (-buffer size at the lowest rate, spread over -RateLimitPeriod) exceeds 3600000 ms (1 hour),\n"
+				L"            or if either end of the rate is above 1099511627776 bytes/second (2^40)\n"
 				L"-Transfer:#####\n"
 				L"   - the total bytes to transfer per TCP connection\n"
 				L"     <default> == 1073741824  (each connection will transfer a sum total of 1GB)\n"
@@ -2756,6 +2833,8 @@ namespace ctsTraffic::ctsConfig
 				L"   - connection : the integrity of every connection is verified - the expected # of bytes sent and received\n"
 				L"   - data : the integrity of every received data buffer is verified against the an expected bit-pattern\n"
 				L"     note : data is a super-set of connection for the level of validation provided\n"
+				L"     note : -PatternEngine:template with data and -PrePostRecvs > 1 uses more receive memory per connection:\n"
+				L"            2 x -PrePostRecvs buffers (-MsgWaitAll:off) or -PrePostRecvs buffers (-MsgWaitAll:on); see -PrePostRecvs\n"
 				L"\n"
 				L"----------------------------------------------------------------------\n"
 				L"                    TCP client-only usage options                     \n"
@@ -2977,7 +3056,12 @@ namespace ctsTraffic::ctsConfig
 				L"-BurstDelay:####\n"
 				L"   - optional parameter\n"
 				L"   - applies to any TCP IO Pattern\n"
-				L"   - the number of milliseconds to delay after completing -BurstCount sends\n"
+				L"   - the number of milliseconds to delay a send after -BurstCount sends have been requested\n"
+				L"     note : the delay starts when the delayed send is requested, not when the earlier sends complete\n"
+				L"     note : with -PatternEngine:legacy the delayed sends are the -BurstCount'th, 2x, 3x ... sends\n"
+				L"            (the first burst has one fewer send); with -PatternEngine:template they are the\n"
+				L"            sends after each full burst (-BurstCount + 1, 2x + 1 ...)\n"
+				L"     note : with -PatternEngine:template the delay may not exceed 3600000 (1 hour)\n"
 				L"     note : this is a required field when using BurstCount\n"
 				L"-Compartment:<ifAlias>\n"
 				L"   - specifies the interface alias of the compartment to use for all sockets\n"
@@ -3039,6 +3123,11 @@ namespace ctsTraffic::ctsConfig
 				L"     <default> == on\n"
 				L"     note : the default behavior when not specified is for TCP to indicate data up to the app per RFC\n"
 				L"            thus apps generally only set this when they know precisely the number of bytes they are expecting\n"
+				L"     note : with -PatternEngine:template, -MsgWaitAll:on cannot be combined with -io:ReadWriteFile (ReadFile cannot\n"
+				L"            pass MSG_WAITALL: the option is rejected; unspecified, it defaults to off with -io:ReadWriteFile),\n"
+				L"            and -MsgWaitAll:off is honored. With -Verify:data, -MsgWaitAll:on verifies each receive on completion\n"
+				L"            at its own offset (-PrePostRecvs receive buffers); -MsgWaitAll:off holds out-of-order receives\n"
+				L"            until verified (2 x -PrePostRecvs receive buffers). With -PatternEngine:legacy the flag is always on.\n"
 				L"-OnError:<log,break>\n"
 				L"   - policy to control how errors are handled at runtime\n"
 				L"     <default> == log \n"
@@ -3071,6 +3160,14 @@ namespace ctsTraffic::ctsConfig
 				L"     <default> == 2 for UDP (two recv requests kept in-flight)\n"
 				L"     note : with TCP patterns, -verify:connection must be specified in order to specify\n"
 				L"            more than one -PrePostRecvs (UDP can always support any number)\n"
+				L"            (this -Verify:data limit applies to the legacy pattern engine only; the template\n"
+				L"            pattern engine accepts -Verify:data with more than one -PrePostRecvs)\n"
+				L"     note : the template engine with -Verify:data and without -MsgWaitAll allocates 2 x -PrePostRecvs receive\n"
+				L"            buffers per connection (a receive that completes out of order keeps its buffer until it is\n"
+				L"            verified); e.g. -Buffer:1048576 -PrePostRecvs:8 -Verify:data -MsgWaitAll:off uses 16 MB of\n"
+				L"            receive buffers per connection. If all are in use, fewer than -PrePostRecvs receives are\n"
+				L"            posted until some are verified. With -MsgWaitAll:on (the default for the template engine\n"
+				L"            with -io:iocp and -io:rioiocp) or without -Verify:data it allocates -PrePostRecvs buffers.\n"
 				L"-PrePostSends:#####\n"
 				L"   - specifies the number of send requests to issue concurrently within an IO Pattern\n"
 				L"   - for example, with the default -pattern:pull, the servers will post send calls \n"
@@ -3285,8 +3382,20 @@ namespace ctsTraffic::ctsConfig
 		ParseForProtocol(args);
 
 		ParseForIoPattern(args);
+		ParseForPatternEngine(args);
 		ParseForThreadpool(args);
 		// validate protocol & pattern combinations
+		if (PatternEngineType::Template == g_configSettings->PatternEngine &&
+			ProtocolType::UDP == g_configSettings->Protocol)
+		{
+						throw invalid_argument("-PatternEngine:template does not support UDP; use -PatternEngine:legacy");
+		}
+		if (PatternEngineType::Template == g_configSettings->PatternEngine &&
+			(IoPatternType::MediaStream == g_configSettings->IoPattern ||
+				IoPatternType::NoIoSet == g_configSettings->IoPattern))
+		{
+			throw invalid_argument("-PatternEngine:template supports only the Push, Pull, PushPull and Duplex IO Patterns; use -PatternEngine:legacy");
+		}
 		if (ProtocolType::UDP == g_configSettings->Protocol &&
 			IoPatternType::MediaStream != g_configSettings->IoPattern)
 		{
@@ -3356,6 +3465,45 @@ namespace ctsTraffic::ctsConfig
 				"RateLimit * RateLimitPeriod / 1000 must be greater than zero - meaning every period should send at least 1 byte");
 		}
 
+		// the template engine does not clamp delays at run time, so it rejects a configuration that can exceed the limit
+		if (PatternEngineType::Template == g_configSettings->PatternEngine &&
+			(g_rateLimitLow > c_templateMaxBytesPerSecond || g_rateLimitHigh > c_templateMaxBytesPerSecond))
+		{
+			throw invalid_argument(
+				"-RateLimit:" + to_string((std::max)(g_rateLimitLow, g_rateLimitHigh)) +
+				" exceeds the maximum of " + to_string(c_templateMaxBytesPerSecond) +
+				" bytes/second allowed with -PatternEngine:template; use a smaller value or -PatternEngine:legacy");
+		}
+		// the template engine does not clamp delays at run time, so it rejects a configuration that can exceed the limit
+		if (PatternEngineType::Template == g_configSettings->PatternEngine &&
+			g_configSettings->BurstDelay.has_value() &&
+			g_configSettings->BurstDelay.value() > c_templateMaxSendDelayMs)
+		{
+			throw invalid_argument(
+				"-BurstDelay:" + to_string(g_configSettings->BurstDelay.value()) +
+				" exceeds the maximum of " + to_string(c_templateMaxSendDelayMs) +
+				" ms (1 hour) allowed with -PatternEngine:template; use a smaller value or -PatternEngine:legacy");
+		}
+		if (PatternEngineType::Template == g_configSettings->PatternEngine &&
+			g_configSettings->Protocol == ProtocolType::TCP && ratePerPeriod > 0)
+		{
+			// worst case: the largest buffer sent at the lowest rate fills ceil(buffer / budget-per-quantum) quanta
+			// (GetMaxBufferSize() is not used: it runs the config init-once, which is still in progress here)
+			const int64_t maxBuffer = g_bufferSizeHigh == 0 ? g_bufferSizeLow : g_bufferSizeHigh;
+			const int64_t quanta = maxBuffer / ratePerPeriod + (maxBuffer % ratePerPeriod != 0 ? 1 : 0);
+			if (Int64MultiplyOverflows(quanta, g_configSettings->TcpBytesPerSecondPeriod) ||
+				quanta * g_configSettings->TcpBytesPerSecondPeriod > c_templateMaxSendDelayMs)
+			{
+				throw invalid_argument(
+					"-RateLimit:" + to_string(g_rateLimitLow) +
+					" with -RateLimitPeriod:" + to_string(g_configSettings->TcpBytesPerSecondPeriod) +
+					" and a -Buffer of " + to_string(maxBuffer) +
+					" bytes can delay a single send by more than the maximum of " + to_string(c_templateMaxSendDelayMs) +
+					" ms (1 hour) allowed with -PatternEngine:template; "
+					"raise the rate limit, reduce the buffer size, or use -PatternEngine:legacy");
+			}
+		}
+
 		//
 		// verify jitter logging requirements
 		//
@@ -3410,6 +3558,8 @@ namespace ctsTraffic::ctsConfig
 		g_configSettings->ShouldVerifyBuffers = true;
 		g_configSettings->UseSharedBuffer = false;
 		ParseForShouldVerifyBuffers(args);
+		// ParseForShouldVerifyBuffers sets ShouldVerifyBuffers and UseSharedBuffer as opposites, so the combination cannot occur;
+		// the engine factory still fail-fasts on it as a guard
 		if (ProtocolType::UDP == g_configSettings->Protocol)
 		{
 			// UDP clients can never recv into the same shared buffer since it uses it for seq. numbers, etc
@@ -3472,7 +3622,9 @@ namespace ctsTraffic::ctsConfig
 		}
 
 		ParseForPrePostRecvs(args);
+		// the template engine verifies each receive at its own offset, so only legacy is limited to one pended receive
 		if (ProtocolType::TCP == g_configSettings->Protocol &&
+			PatternEngineType::Legacy == g_configSettings->PatternEngine &&
 			g_configSettings->ShouldVerifyBuffers &&
 			g_configSettings->PrePostRecvs > 1)
 		{
@@ -3817,12 +3969,12 @@ namespace ctsTraffic::ctsConfig
 		}
 
 		wstring errorString;
-		if (ctsIoPattern::IsProtocolError(why))
+		if (ctsIoPatternInterface::IsProtocolError(why))
 		{
 			errorString = wil::str_printf<std::wstring>(
 				L"[%.3f] Connection aborted due to the protocol error %ws",
 				GetStatusTimeStamp(),
-				ctsIoPattern::BuildProtocolErrorString(why));
+				ctsIoPatternInterface::BuildProtocolErrorString(why));
 		}
 		else
 		{
@@ -4076,7 +4228,7 @@ namespace ctsTraffic::ctsConfig
 		{
 			errorType = ErrorType::Success;
 		}
-		else if (ctsIoPattern::IsProtocolError(error))
+		else if (ctsIoPatternInterface::IsProtocolError(error))
 		{
 			errorType = ErrorType::ProtocolError;
 		}
@@ -4212,7 +4364,7 @@ namespace ctsTraffic::ctsConfig
 		{
 			errorType = ErrorType::Success;
 		}
-		else if (ctsIoPattern::IsProtocolError(error))
+		else if (ctsIoPatternInterface::IsProtocolError(error))
 		{
 			errorType = ErrorType::ProtocolError;
 		}
@@ -4267,7 +4419,7 @@ namespace ctsTraffic::ctsConfig
 				totalTime > 0LL ? stats.m_bytesRecv.GetValue() * 1000LL / totalTime : 0LL,
 				totalTime,
 				ErrorType::ProtocolError == errorType
-				? ctsIoPattern::BuildProtocolErrorString(error)
+				? ctsIoPatternInterface::BuildProtocolErrorString(error)
 				: errorString.c_str(),
 				stats.m_connectionIdentifier);
 		}
@@ -4308,7 +4460,7 @@ namespace ctsTraffic::ctsConfig
 					: tcpNetworkFailureResultTextFormat,
 					currentTime,
 					ErrorType::ProtocolError == errorType
-					? ctsIoPattern::BuildProtocolErrorString(error)
+					? ctsIoPatternInterface::BuildProtocolErrorString(error)
 					: errorString.c_str(),
 					wsaLocalAddress,
 					wsaRemoteAddress,
@@ -4388,7 +4540,7 @@ namespace ctsTraffic::ctsConfig
 		{
 			errorType = ErrorType::Success;
 		}
-		else if (ctsIoPattern::IsProtocolError(error))
+		else if (ctsIoPatternInterface::IsProtocolError(error))
 		{
 			errorType = ErrorType::ProtocolError;
 		}
@@ -4442,7 +4594,7 @@ namespace ctsTraffic::ctsConfig
 				stats.m_duplicateFrames.GetValue(),
 				stats.m_errorFrames.GetValue(),
 				ErrorType::ProtocolError == errorType
-				? ctsIoPattern::BuildProtocolErrorString(error)
+				? ctsIoPatternInterface::BuildProtocolErrorString(error)
 				: errorString.c_str(),
 				stats.m_connectionIdentifier);
 		}
@@ -4483,7 +4635,7 @@ namespace ctsTraffic::ctsConfig
 					: udpNetworkFailureResultTextFormat,
 					currentTime,
 					ErrorType::ProtocolError == errorType
-					? ctsIoPattern::BuildProtocolErrorString(error)
+					? ctsIoPatternInterface::BuildProtocolErrorString(error)
 					: errorString.c_str(),
 					wsaLocalAddress,
 					wsaRemoteAddress,
@@ -4745,6 +4897,13 @@ namespace ctsTraffic::ctsConfig
 		ctsConfigInitOnce();
 
 		return 0 == g_rateLimitHigh ? g_rateLimitLow : g_randomTwister.uniform_int(g_rateLimitLow, g_rateLimitHigh);
+	}
+
+	bool IsTcpRateLimited() noexcept
+	{
+		ctsConfigInitOnce();
+
+		return g_rateLimitLow > 0 || g_rateLimitHigh > 0;
 	}
 
 	int GetListenBacklog() noexcept
@@ -5339,7 +5498,59 @@ namespace ctsTraffic::ctsConfig
 			FAIL_FAST_MSG("Unexpected Settings IoPattern");
 		}
 
+		settingString.append(wil::str_printf<std::wstring>(
+			L"\tPatternEngine: %ws\n",
+			PatternEngineType::Template == g_configSettings->PatternEngine ? L"template" : L"legacy"));
+
 		settingString.append(wil::str_printf<std::wstring>(L"\tPrePostRecvs: %u\n", g_configSettings->PrePostRecvs));
+		if (ProtocolType::TCP == g_configSettings->Protocol && g_configSettings->PrePostRecvs > 1)
+		{
+			const uint64_t maxBufferSize = g_bufferSizeHigh > 0 ? g_bufferSizeHigh : g_bufferSizeLow;
+			const bool templateEngine = PatternEngineType::Template == g_configSettings->PatternEngine;
+			const bool verifyData = g_configSettings->ShouldVerifyBuffers;
+			const bool waitAll = (g_configSettings->Options & MsgWaitAll) != 0;
+			// queued verification holds out-of-order receives; this is the allocation's own computation (ctsIoPatternReceivePoolSlots)
+			const bool holdsReceives = templateEngine && verifyData && !waitAll;
+			// the Pattern policy's receive-slot count (ctsIOPatternPatternPolicy.hpp InitialReceiveSlotCount):
+			// the stream-sending side (Push client, Pull server) posts no receives, PushPull posts 1
+			uint32_t postingSlots = g_configSettings->PrePostRecvs;
+			if (templateEngine)
+			{
+				const bool listening = IsListening();
+				if (IoPatternType::PushPull == g_configSettings->IoPattern)
+				{
+					postingSlots = 1;
+				}
+				else if ((IoPatternType::Push == g_configSettings->IoPattern && !listening) ||
+						 (IoPatternType::Pull == g_configSettings->IoPattern && listening))
+				{
+					postingSlots = 0;
+				}
+			}
+			const uint64_t receiveBytes =
+				maxBufferSize * ctsIoPatternReceivePoolSlots(postingSlots, holdsReceives);
+			const wchar_t* formula = L"max buffer size x PrePostRecvs";
+			const wchar_t* policy = L"legacy engine (one receive verified at a time)";
+			if (templateEngine)
+			{
+				if (!verifyData)
+				{
+					policy = L"template engine, no data verification";
+				}
+				else if (waitAll)
+				{
+					policy = L"template engine, MsgWaitAll verification (each receive verified at completion)";
+				}
+				else
+				{
+					formula = L"max buffer size x PrePostRecvs x 2: -Verify:data without -MsgWaitAll";
+					policy = L"template engine, queued verification (out-of-order receives held until verified)";
+				}
+			}
+			settingString.append(wil::str_printf<std::wstring>(
+				L"\t\treceive buffers per connection: %llu bytes (= %ws)\n\t\tverification policy: %ws\n",
+				receiveBytes, formula, policy));
+		}
 
 		if (g_configSettings->PrePostSends > 0)
 		{

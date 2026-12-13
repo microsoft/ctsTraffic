@@ -46,7 +46,11 @@ enum class ctsIoPatternError : std::int8_t
     TooFewBytes,
     CorruptedBytes,
     ErrorIoFailed,
-    SuccessfullyCompleted
+    SuccessfullyCompleted,
+    // template protocol policy only: TooFewBytes variants that record a more specific status code.
+    // Legacy never produces them; ctsIoPatternProtocolPolicy::CompletedTask reports them to its callers as TooFewBytes.
+    TooFewBytesNoData,
+    NoConnectionGuid
 };
 
 class ctsIoPatternState

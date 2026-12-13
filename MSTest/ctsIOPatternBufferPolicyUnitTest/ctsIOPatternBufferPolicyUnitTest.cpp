@@ -127,7 +127,7 @@ void OnAllocate(const void* ptr, size_t size) noexcept
         g_overflow = true;
         return;
     }
-    g_entries[g_entryCount++] = Entry{static_cast<const char*>(ptr), size, g_seq, 0};
+    g_entries[g_entryCount++] = Entry{.m_ptr = static_cast<const char*>(ptr), .m_size = size, .m_allocSeq = g_seq, .m_freeSeq = 0};
 }
 
 void OnFree(const void* ptr) noexcept
@@ -278,7 +278,7 @@ RIO_BUFFERID PASCAL FakeRegister(PCHAR buffer, DWORD length) noexcept
     }
 
     const RIO_BUFFERID id = MakeId(g_registrationCount);
-    g_registrations[g_registrationCount++] = Registration{ledger::g_seq, id, buffer, length, false};
+    g_registrations[g_registrationCount++] = Registration{.m_seq = ledger::g_seq, .m_id = id, .m_buffer = buffer, .m_length = length, .m_deregistered = false};
     return id;
 }
 
@@ -291,7 +291,7 @@ VOID PASCAL FakeDeregister(RIO_BUFFERID id) noexcept
         ++g_errors;
         return;
     }
-    g_deregistrations[g_deregistrationCount++] = Deregistration{seq, id};
+    g_deregistrations[g_deregistrationCount++] = Deregistration{.m_seq = seq, .m_id = id};
 
     Registration* registration = nullptr;
     for (size_t i = 0; i < g_registrationCount; ++i)
@@ -499,6 +499,33 @@ void ReceiveSlotsAreDistinctOrShared()
 
     policy.ReturnBuffer(second);
     policy.ReturnBuffer(first);
+}
+
+// every receive slot leased: the next Recv acquisition reports no-resource (the engine posts fewer receives);
+// a returned slot is leased again, and the exhaustion does not touch the Send pool
+template <typename Policy>
+void ReceivePoolExhaustionGivesNoResourceUntilASlotReturns()
+{
+    TestBuffers buffers;
+    Policy policy{buffers.m_shared, c_receiveCount, buffers.m_connectionId};
+
+    ctsTask leases[c_receiveCount];
+    for (auto& lease : leases)
+    {
+        lease = MustAcquire(policy, ctsTaskAction::Recv);
+    }
+    Assert::IsFalse(policy.AcquireDataBuffer(ctsTaskAction::Recv, c_maxBufferSize).has_value(), L"every receive slot is leased");
+    Assert::IsFalse(policy.AcquireDataBuffer(ctsTaskAction::Recv, c_maxBufferSize).has_value(), L"still exhausted");
+    const ctsTask send = MustAcquire(policy, ctsTaskAction::Send);
+    policy.ReturnBuffer(send);
+
+    policy.ReturnBuffer(leases[1]);
+    const ctsTask again = MustAcquire(policy, ctsTaskAction::Recv);
+    AssertSame(leases[1].m_buffer, again.m_buffer, L"the returned slot is the one leased again");
+    Assert::IsFalse(policy.AcquireDataBuffer(ctsTaskAction::Recv, c_maxBufferSize).has_value(), L"exhausted again");
+
+    policy.ReturnBuffer(again);
+    policy.ReturnBuffer(leases[0]);
 }
 
 // B2
@@ -1634,6 +1661,14 @@ public:
         ZeroReceiveSlotsRio<SharedRio>();
         rio::Reset();
         ZeroReceiveSlotsRio<PrivateRio>();
+    }
+
+    TEST_METHOD(B22b_ReceivePoolExhaustionGivesNoResourceUntilASlotReturns)
+    {
+        ReceivePoolExhaustionGivesNoResourceUntilASlotReturns<SharedHeap>();
+        ReceivePoolExhaustionGivesNoResourceUntilASlotReturns<SharedRio>();
+        ReceivePoolExhaustionGivesNoResourceUntilASlotReturns<PrivateHeap>();
+        ReceivePoolExhaustionGivesNoResourceUntilASlotReturns<PrivateRio>();
     }
 
     TEST_METHOD(B23_PoolBookkeepingUnderChurn)

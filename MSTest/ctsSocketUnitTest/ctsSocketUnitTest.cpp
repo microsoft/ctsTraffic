@@ -14,6 +14,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <sdkddkver.h>
 #include "CppUnitTest.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -57,7 +58,7 @@ inline std::wstring ToString<wil::network::socket_address>(const wil::network::s
 ///
 namespace ctsTraffic
 {
-shared_ptr<ctsIoPattern> ctsIoPattern::MakeIoPattern()
+shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern()
 {
     Logger::WriteMessage(L"ctsIOPattern::MakeIOPattern\n");
     return nullptr;
@@ -375,7 +376,7 @@ public:
         const auto socket = MakeTimerSocket();
         const auto recorder = std::make_shared<TimerRecorder>();
 
-        Schedule(socket, recorder, 0, 300);
+        Schedule(socket, recorder, 0, 1000);
         // shorter delay: if the second replaced or re-armed the slot, tag 1 would run, or tag 0 would run early
         Assert::IsFalse(TrySchedule(socket, recorder, 1, 50), L"a second SetTimer while one was pending did not throw");
 
@@ -537,7 +538,7 @@ private:
         void Record(uint32_t tag)
         {
             const auto lock = std::scoped_lock(m_lock);
-            m_fired.push_back({tag, NowMs()});
+            m_fired.push_back({.m_tag = tag, .m_firedMs = NowMs()});
         }
 
         std::vector<FiredRecord> Snapshot()
@@ -578,14 +579,28 @@ private:
         {
             const auto fired = Snapshot();
             const auto lock = std::scoped_lock(m_lock);
+            const auto toleranceMs = TimerToleranceMs();
             for (const auto& record : fired)
             {
                 const auto& [scheduledMs, delayMs] = m_scheduled.at(record.m_tag);
-                // ~1 ms allowance for timer/clock rounding
-                Assert::IsTrue(record.m_firedMs - scheduledMs >= delayMs - 1,
-                    wil::str_printf<std::wstring>(L"task %u ran after %lld ms, before its %lld ms delay",
-                        record.m_tag, record.m_firedMs - scheduledMs, delayMs).c_str());
+                // the timer is only as precise as the system clock tick (~15.6 ms), so a callback may fire up to a tick early
+                Assert::IsTrue(record.m_firedMs - scheduledMs >= delayMs - toleranceMs,
+                    wil::str_printf<std::wstring>(L"task %u ran after %lld ms, before its %lld ms delay (tolerance %lld ms)",
+                        record.m_tag, record.m_firedMs - scheduledMs, delayMs, toleranceMs).c_str());
             }
+        }
+
+        static int64_t TimerToleranceMs() noexcept
+        {
+            DWORD adjustment = 0;
+            DWORD incrementHns = 0;
+            BOOL disabled = FALSE;
+            int64_t tickMs = 16;
+            if (GetSystemTimeAdjustment(&adjustment, &incrementHns, &disabled))
+            {
+                tickMs = static_cast<int64_t>(incrementHns) / 10'000;
+            }
+            return (std::max)(int64_t{16}, 2 * tickMs);
         }
 
     private:

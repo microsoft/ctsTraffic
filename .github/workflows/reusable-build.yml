@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-# This workflow performs a build of the project and uploads the result as a build artifact.
+# This workflow performs a build of the project, runs the unit tests, and uploads the result as a build artifact.
 
 name: Reusable MSBuild Workflow
 
@@ -71,6 +71,27 @@ jobs:
 
     - name: Build
       run: msbuild /p:Configuration=${{matrix.configurations}} /p:Platform=${{env.BUILD_PLATFORM}} ${{env.BUILD_OPTIONS}} ${{env.SOLUTION_FILE_PATH}}
+
+    - name: Run Unit Tests
+      timeout-minutes: 30
+      shell: pwsh
+      run: |
+        $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+        $vstest = Get-ChildItem -Path $vsPath -Recurse -Filter vstest.console.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $vstest) { throw 'vstest.console.exe was not found' }
+        $dlls = Get-ChildItem -Path "x64/${{env:BUILD_CONFIGURATION}}" -Filter 'cts*UnitTest*.dll' | ForEach-Object { $_.FullName }
+        if (-not $dlls) { throw 'no unit test binaries were built' }
+        # the unit tests use fakes and do not open network connections; each test case is bounded to 5 minutes
+        & $vstest.FullName @dlls /Platform:x64 /InIsolation /TestCaseTimeout:300000 /Logger:"trx;LogFilePrefix=UnitTests-${{env:BUILD_CONFIGURATION}}" /ResultsDirectory:"${{github.workspace}}/TestResults"
+        if ($LASTEXITCODE -ne 0) { throw "unit tests failed (exit code $LASTEXITCODE)" }
+
+    - name: Upload Test Results
+      if: always()
+      uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3
+      with:
+        name: ${{env.BUILD_ARTIFACT_NAME}} ${{env.BUILD_CONFIGURATION}} TestResults
+        path: 'TestResults'
+        if-no-files-found: ignore
 
     - name: Upload Build Artifact
       uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3

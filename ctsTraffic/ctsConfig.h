@@ -87,6 +87,13 @@ namespace ctsTraffic
             MediaStream
         };
 
+        // which IO pattern engine implements the IoPatternType (-PatternEngine)
+        enum class PatternEngineType : std::uint8_t
+        {
+            Legacy,
+            Template
+        };
+
         enum class AffinityPolicy : std::uint8_t
         {
             PerCpu,
@@ -262,6 +269,8 @@ namespace ctsTraffic
 
         // Get* functions
         int64_t GetTcpBytesPerSecond() noexcept;
+        // true when any rate GetTcpBytesPerSecond() can return is positive; consumes no random sample
+        bool IsTcpRateLimited() noexcept;
         uint32_t GetMaxBufferSize() noexcept;
         uint32_t GetMinBufferSize() noexcept;
         uint32_t GetBufferSize() noexcept;
@@ -397,6 +406,7 @@ namespace ctsTraffic
             ProtocolType Protocol = ProtocolType::NoProtocolSet;
             TcpShutdownType TcpShutdown = TcpShutdownType::NoShutdownOptionSet;
             IoPatternType IoPattern = IoPatternType::NoIoSet;
+            PatternEngineType PatternEngine = PatternEngineType::Legacy;
             OptionType Options = NoOptionSet;
 
             uint32_t SocketFlags = 0;

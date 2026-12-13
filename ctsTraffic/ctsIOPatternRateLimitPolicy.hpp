@@ -13,6 +13,10 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 #pragma once
 
+// cpp headers
+#include <cstdint>
+#include <limits>
+#include <optional>
 // ctl headers
 #include <ctTimer.hpp>
 // project headers
@@ -38,6 +42,12 @@ struct ctsIOPatternRateLimitPolicy
 template <>
 struct ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitDontThrottle>
 {
+private:
+    // legacy samples the rate budget for every pattern (ctsIOPattern.cpp ctor), which can consume a
+    // random value for a rate range, so the sample is drawn here too and discarded (BH1/U4)
+    [[maybe_unused]] const int64_t m_unusedBytesPerSecond{ctsConfig::GetTcpBytesPerSecond()};
+
+public:
     // ReSharper disable once CppMemberFunctionMayBeStatic
     void update_time_offset(ctsTask&, uint32_t) const noexcept
     {
@@ -51,6 +61,18 @@ struct ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitDontThrottle>
 /// Reproduces the legacy ctsIoPattern rate limiting (ctsIOPattern.cpp ctor and the
 /// RateLimit branch of CreateNewTask) exactly, including its quirks.
 /// post-parity PP14: the exact legacy algorithm was chosen for parity (Q1)
+///
+/// Overflow: the arithmetic below is plain int64_t, with no run-time checks. Legacy's identical
+/// arithmetic has signed overflow (undefined behavior, colloquially "wraps") for extreme rates; the
+/// template excludes it by construction: ctsConfig rejects, with -PatternEngine:template, any
+/// -RateLimit above c_templateMaxBytesPerSecond (2^40) and any send delay above 1 hour
+/// (c_templateMaxSendDelayMs), so the period is at most 3,600,000 ms and:
+///   rate * period                        <= 2^40 * 3.6e6  < 2^62
+///   budget (bytes per quantum)           <= 2^40 * 3.6e6 / 1000
+///   bytes this quantum                   <  budget + 2^32 (the remainder is below the budget, plus one buffer)
+///   rate * elapsed ms / 1000 (adjust)    <  2^63 for about 266 years of elapsed time
+///   (quantums ahead - 1) * period        <= 2^32 * 1000 / rate, about 4.3e12 at the lowest useful rate
+/// The policy asserts none of this: it relies on the configuration.
 ///
 template <>
 struct ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>
@@ -114,9 +136,10 @@ public:
                 m_bytesSendingThisQuantum += bufferSize;
 
                 // delay to the end of this quantum (only if still inside it), plus any quantums to skip
-                if (currentTimeMs < m_quantumStartTimeMs + quantumPeriodMs)
+                const auto currentQuantumEndMs = m_quantumStartTimeMs + quantumPeriodMs;
+                if (currentTimeMs < currentQuantumEndMs)
                 {
-                    task.m_timeOffsetMilliseconds = m_quantumStartTimeMs + quantumPeriodMs - currentTimeMs;
+                    task.m_timeOffsetMilliseconds = currentQuantumEndMs - currentTimeMs;
                 }
                 task.m_timeOffsetMilliseconds += msForQuantumsToSkip;
                 PRINT_DEBUG_INFO(L"\t\tctsIOPattern : delaying the next send due to RateLimit (%llu ms)\n", task.m_timeOffsetMilliseconds);
@@ -131,9 +154,10 @@ public:
 ///
 /// ctsIOPatternRateLimitBurst
 ///
-/// Reproduces the legacy ctsIoPattern BurstCount/BurstDelay pacing (ctsIOPattern.cpp ctor and the
-/// BurstCount branch of CreateNewTask) exactly: the send that brings the counter to 0 is itself
-/// delayed. Legacy takes this branch only when the rate budget is not positive; choosing this
+/// Pacing is the intentional U5-fix difference from legacy (contract §11): the counter starts at
+/// BurstCount and each send decrements it; a send that finds it at 0 is delayed by BurstDelay and
+/// re-arms it from the live BurstCount, so the delayed sends are N+1, 2N+1, ... (legacy delays
+/// N, 2N, ...). Legacy takes its branch only when the rate budget is not positive; choosing this
 /// policy over Throttle is the caller's job. Callers must also not pass a send that legacy does not
 /// pace (control sends, or a send while the RIO send-ID pool is exhausted).
 ///
@@ -161,14 +185,14 @@ public:
         {
             if (m_burstCount.value() == 0)
             {
-                m_burstCount = ctsConfig::g_configSettings->BurstCount;
-            }
-
-            m_burstCount = m_burstCount.value() - 1;
-            if (m_burstCount.value() == 0)
-            {
                 task.m_timeOffsetMilliseconds = m_burstDelay.value();
                 PRINT_DEBUG_INFO(L"\t\tctsIOPattern : delaying the next send due to BurstDelay (%llu ms)\n", task.m_timeOffsetMilliseconds);
+                // the delayed send is the first send of the next burst
+                m_burstCount = ctsConfig::g_configSettings->BurstCount.value() - 1;
+            }
+            else
+            {
+                m_burstCount = m_burstCount.value() - 1;
             }
         }
     }

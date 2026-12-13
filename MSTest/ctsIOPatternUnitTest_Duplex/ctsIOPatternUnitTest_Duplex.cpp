@@ -531,6 +531,33 @@ public:
         Assert::AreEqual(0u, test_pattern->GetLastPatternError());
     }
 
+    // Odd total: legacy rounds the total up by one (21 -> 22) and splits it evenly, so each direction moves 11 bytes
+    TEST_METHOD(Duplex_OddTotalIsRoundedUpAndSplitEvenly_BothRoles)
+    {
+        for (const auto role : {Client, Server})
+        {
+            this->SetTestDuplexDefaults(role, Graceful);
+            g_transferSize = 21UL;
+            const std::shared_ptr test_pattern(ctsIoPattern::MakeIoPattern());
+
+            CompleteConnectionId(test_pattern, role);
+
+            const ctsTask recv_task = test_pattern->InitiateIo();
+            Assert::AreEqual(ctsTaskAction::Recv, recv_task.m_ioAction);
+            Assert::AreEqual(11u, recv_task.m_bufferLength);
+            const ctsTask send_task = test_pattern->InitiateIo();
+            Assert::AreEqual(ctsTaskAction::Send, send_task.m_ioAction);
+            Assert::AreEqual(11u, send_task.m_bufferLength);
+            Assert::AreEqual(ctsTaskAction::None, test_pattern->InitiateIo().m_ioAction);
+
+            Assert::AreEqual(ctsIoStatus::ContinueIo, CompleteDataRecv(test_pattern, recv_task, 11u));
+            Assert::AreEqual(ctsIoStatus::ContinueIo, test_pattern->CompleteIo(send_task, 11u, NO_ERROR));
+
+            CompleteSuccessfulShutdown(test_pattern, role, Graceful);
+            Assert::AreEqual(0u, test_pattern->GetLastPatternError());
+        }
+    }
+
     // Client, hard shutdown (RST) success.
     TEST_METHOD(Duplex_Client_HardShutdown)
     {

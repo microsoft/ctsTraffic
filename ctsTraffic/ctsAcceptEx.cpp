@@ -22,6 +22,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <ctFailfast.hpp>
 #include <ctThreadIocp.hpp>
 // project headers
+#include "ctsConfig.h"
 #include "ctsSocket.h"
 // wil headers always included last
 #include <wil/stl.h>

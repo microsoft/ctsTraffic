@@ -210,11 +210,17 @@ namespace ctsUnitTest
 // ctsIoPatternError and the c_status* codes are the legacy ones: the policy reports them directly (2d, U1).
 using ctsTraffic::details::pattern::ctsIoPatternType;
 
-// legacy last-error values (Eh:46-49 are int; the last error is a uint32_t)
+// the template's last-error values (ctsIOPatternInterface.h details::pattern); the running value is shared with legacy
 constexpr uint32_t c_lastErrorRunning = static_cast<uint32_t>(c_statusIoRunning);
-constexpr uint32_t c_lastErrorTooFew = static_cast<uint32_t>(c_statusErrorNotAllDataTransferred);
-constexpr uint32_t c_lastErrorTooMany = static_cast<uint32_t>(c_statusErrorTooMuchDataTransferred);
-constexpr uint32_t c_lastErrorCorrupted = static_cast<uint32_t>(c_statusErrorDataDidNotMatchBitPattern);
+constexpr uint32_t c_lastErrorNoGuid = details::pattern::c_statusErrorNoConnectionGuid;
+constexpr uint32_t c_lastErrorNoData = details::pattern::c_statusErrorNoDataTransferred;
+constexpr uint32_t c_lastErrorTooFew = details::pattern::c_statusErrorNotAllDataTransferred;
+constexpr uint32_t c_lastErrorTooMany = details::pattern::c_statusErrorTooMuchDataTransferred;
+constexpr uint32_t c_lastErrorCorrupted = details::pattern::c_statusErrorDataDidNotMatchBitPattern;
+// the legacy equivalents, for the differential comparisons
+constexpr uint32_t c_legacyErrorTooFew = static_cast<uint32_t>(c_statusErrorNotAllDataTransferred);
+constexpr uint32_t c_legacyErrorTooMany = static_cast<uint32_t>(c_statusErrorTooMuchDataTransferred);
+constexpr uint32_t c_legacyErrorCorrupted = static_cast<uint32_t>(c_statusErrorDataDidNotMatchBitPattern);
 
 // Rebuild with CTS_PT_LEGACY_ORACLE_ONLY defined (for example "set CL=/DCTS_PT_LEGACY_ORACLE_ONLY") to run only the
 // legacy halves of the StateLockstep tests. Only the 2e T-tests are meant for that mode.
@@ -694,7 +700,7 @@ void AssertCorruptedBytesAlwaysFails(CorruptionPoint point)
 
         case CorruptionPoint::AfterTooFewBytes:
             sequence.Complete(first, 0, ctsIoPatternError::TooFewBytes, L"0-byte payload");
-            Assert::AreEqual(c_lastErrorTooFew, policy.GetLastError(), L"TooFewBytes recorded");
+            Assert::AreEqual(c_lastErrorNoData, policy.GetLastError(), L"TooFewBytes recorded");
             break;
 
         case CorruptionPoint::AfterCompletedTransfer:
@@ -1046,21 +1052,21 @@ public:
         sequence.Complete(payload, 0, ctsIoPatternError::TooFewBytes, L"0-byte payload Recv");
 
         auto& policy = sequence.Policy();
-        Assert::AreEqual(c_lastErrorTooFew, policy.GetLastError(), L"after the 0-byte payload Recv");
-        Assert::AreEqual(c_lastErrorTooFew, policy.UpdateLastError(NO_ERROR));
+        Assert::AreEqual(c_lastErrorNoData, policy.GetLastError(), L"after the 0-byte payload Recv");
+        Assert::AreEqual(c_lastErrorNoData, policy.UpdateLastError(NO_ERROR));
         policy.UpdateLastPatternError(ctsIoPatternError::SuccessfullyCompleted);
-        Assert::AreEqual(c_lastErrorTooFew, policy.GetLastError());
+        Assert::AreEqual(c_lastErrorNoData, policy.GetLastError());
     }
 
     TEST_METHOD(D7_CompletedTaskMatchesLegacyStateOnTheClientGracefulPath)
     {
         ConfigureLockstep(false, ctsConfig::IoPatternType::Pull, 100, 100);
         AssertCompletedTaskMatchesLegacyState<ctsIoPatternProtocolTcpClient>({
-            {ctsTaskAction::Recv, false, ctsStatistics::ConnectionIdLength, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError},
-            {ctsTaskAction::Recv, true, 100, 100, ctsIoPatternError::NoError},
-            {ctsTaskAction::Recv, false, c_completionMessageSize, c_completionMessageSize, ctsIoPatternError::NoError},
-            {ctsTaskAction::GracefulShutdown, false, 0, 0, ctsIoPatternError::NoError},
-            {ctsTaskAction::Recv, false, c_completionMessageSize, 0, ctsIoPatternError::SuccessfullyCompleted}});
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = false, .m_postedLength = ctsStatistics::ConnectionIdLength, .m_completedBytes = ctsStatistics::ConnectionIdLength, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = true, .m_postedLength = 100, .m_completedBytes = 100, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = false, .m_postedLength = c_completionMessageSize, .m_completedBytes = c_completionMessageSize, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::GracefulShutdown, .m_trackIo = false, .m_postedLength = 0, .m_completedBytes = 0, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = false, .m_postedLength = c_completionMessageSize, .m_completedBytes = 0, .m_expected = ctsIoPatternError::SuccessfullyCompleted}});
     }
 
     TEST_METHOD(D7_CompletedTaskMatchesLegacyStateOnTheClientHardPath)
@@ -1068,20 +1074,20 @@ public:
         ConfigureLockstep(false, ctsConfig::IoPatternType::Pull, 100, 100);
         ctsConfig::g_configSettings->TcpShutdown = ctsConfig::TcpShutdownType::HardShutdown;
         AssertCompletedTaskMatchesLegacyState<ctsIoPatternProtocolTcpClient>({
-            {ctsTaskAction::Recv, false, ctsStatistics::ConnectionIdLength, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError},
-            {ctsTaskAction::Recv, true, 100, 100, ctsIoPatternError::NoError},
-            {ctsTaskAction::Recv, false, c_completionMessageSize, c_completionMessageSize, ctsIoPatternError::NoError},
-            {ctsTaskAction::HardShutdown, false, 0, 0, ctsIoPatternError::SuccessfullyCompleted}});
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = false, .m_postedLength = ctsStatistics::ConnectionIdLength, .m_completedBytes = ctsStatistics::ConnectionIdLength, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = true, .m_postedLength = 100, .m_completedBytes = 100, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = false, .m_postedLength = c_completionMessageSize, .m_completedBytes = c_completionMessageSize, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::HardShutdown, .m_trackIo = false, .m_postedLength = 0, .m_completedBytes = 0, .m_expected = ctsIoPatternError::SuccessfullyCompleted}});
     }
 
     TEST_METHOD(D7_CompletedTaskMatchesLegacyStateOnTheServerPath)
     {
         ConfigureLockstep(true, ctsConfig::IoPatternType::Push, 100, 100);
         AssertCompletedTaskMatchesLegacyState<ctsIoPatternProtocolTcpServer>({
-            {ctsTaskAction::Send, false, ctsStatistics::ConnectionIdLength, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError},
-            {ctsTaskAction::Recv, true, 100, 100, ctsIoPatternError::NoError},
-            {ctsTaskAction::Send, false, c_completionMessageSize, c_completionMessageSize, ctsIoPatternError::NoError},
-            {ctsTaskAction::Recv, false, c_completionMessageSize, 0, ctsIoPatternError::SuccessfullyCompleted}});
+            {.m_action = ctsTaskAction::Send, .m_trackIo = false, .m_postedLength = ctsStatistics::ConnectionIdLength, .m_completedBytes = ctsStatistics::ConnectionIdLength, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = true, .m_postedLength = 100, .m_completedBytes = 100, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::Send, .m_trackIo = false, .m_postedLength = c_completionMessageSize, .m_completedBytes = c_completionMessageSize, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = false, .m_postedLength = c_completionMessageSize, .m_completedBytes = 0, .m_expected = ctsIoPatternError::SuccessfullyCompleted}});
     }
 
     TEST_METHOD(D7_CompletedTaskMatchesLegacyStateOnProtocolErrors)
@@ -1089,18 +1095,18 @@ public:
         ConfigureLockstep(false, ctsConfig::IoPatternType::Pull, 100, 100);
         // a short connection ID (S:310-318)
         AssertCompletedTaskMatchesLegacyState<ctsIoPatternProtocolTcpClient>({
-            {ctsTaskAction::Recv, false, ctsStatistics::ConnectionIdLength, 1, ctsIoPatternError::TooFewBytes}});
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = false, .m_postedLength = ctsStatistics::ConnectionIdLength, .m_completedBytes = 1, .m_expected = ctsIoPatternError::TooFewBytes}});
         // a 0-byte payload before the transfer is complete (S:359-370)
         AssertCompletedTaskMatchesLegacyState<ctsIoPatternProtocolTcpClient>({
-            {ctsTaskAction::Recv, false, ctsStatistics::ConnectionIdLength, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError},
-            {ctsTaskAction::Recv, true, 100, 0, ctsIoPatternError::TooFewBytes}});
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = false, .m_postedLength = ctsStatistics::ConnectionIdLength, .m_completedBytes = ctsStatistics::ConnectionIdLength, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = true, .m_postedLength = 100, .m_completedBytes = 0, .m_expected = ctsIoPatternError::TooFewBytes}});
         // bytes on the FIN Recv (S:466-471)
         AssertCompletedTaskMatchesLegacyState<ctsIoPatternProtocolTcpClient>({
-            {ctsTaskAction::Recv, false, ctsStatistics::ConnectionIdLength, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError},
-            {ctsTaskAction::Recv, true, 100, 100, ctsIoPatternError::NoError},
-            {ctsTaskAction::Recv, false, c_completionMessageSize, c_completionMessageSize, ctsIoPatternError::NoError},
-            {ctsTaskAction::GracefulShutdown, false, 0, 0, ctsIoPatternError::NoError},
-            {ctsTaskAction::Recv, false, c_completionMessageSize, 1, ctsIoPatternError::TooManyBytes}});
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = false, .m_postedLength = ctsStatistics::ConnectionIdLength, .m_completedBytes = ctsStatistics::ConnectionIdLength, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = true, .m_postedLength = 100, .m_completedBytes = 100, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = false, .m_postedLength = c_completionMessageSize, .m_completedBytes = c_completionMessageSize, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::GracefulShutdown, .m_trackIo = false, .m_postedLength = 0, .m_completedBytes = 0, .m_expected = ctsIoPatternError::NoError},
+            {.m_action = ctsTaskAction::Recv, .m_trackIo = false, .m_postedLength = c_completionMessageSize, .m_completedBytes = 1, .m_expected = ctsIoPatternError::TooManyBytes}});
     }
 
     //
@@ -1711,7 +1717,7 @@ public:
         auto testPattern = InitClientGracefulShutdownTest(250);
         const ctsTask testTask = RequestConnectionGuid(testPattern);
         testPattern->CompletedTask(testTask, ctsStatistics::ConnectionIdLength - 1);
-        Assert::AreEqual(c_lastErrorTooFew, testPattern->GetLastError());
+        Assert::AreEqual(c_lastErrorNoGuid, testPattern->GetLastError());
         Assert::IsTrue(testPattern->IsCompleted());
         VerifyNoMoreIo(testPattern);
     }
@@ -1721,7 +1727,7 @@ public:
         auto testPattern = InitClientHardShutdownTest(250);
         const ctsTask testTask = RequestConnectionGuid(testPattern);
         testPattern->CompletedTask(testTask, ctsStatistics::ConnectionIdLength - 1);
-        Assert::AreEqual(c_lastErrorTooFew, testPattern->GetLastError());
+        Assert::AreEqual(c_lastErrorNoGuid, testPattern->GetLastError());
         Assert::IsTrue(testPattern->IsCompleted());
         VerifyNoMoreIo(testPattern);
     }
@@ -1731,7 +1737,7 @@ public:
         auto testPattern = InitClientGracefulShutdownTest(100);
         const ctsTask testTask = RequestConnectionGuid(testPattern);
         testPattern->CompletedTask(testTask, 0);
-        Assert::AreEqual(c_lastErrorTooFew, testPattern->GetLastError());
+        Assert::AreEqual(c_lastErrorNoGuid, testPattern->GetLastError());
         Assert::IsTrue(testPattern->IsCompleted());
         VerifyNoMoreIo(testPattern);
     }
@@ -1741,7 +1747,7 @@ public:
         auto testPattern = InitClientHardShutdownTest(100);
         const ctsTask testTask = RequestConnectionGuid(testPattern);
         testPattern->CompletedTask(testTask, 0);
-        Assert::AreEqual(c_lastErrorTooFew, testPattern->GetLastError());
+        Assert::AreEqual(c_lastErrorNoGuid, testPattern->GetLastError());
         Assert::IsTrue(testPattern->IsCompleted());
         VerifyNoMoreIo(testPattern);
     }
@@ -1753,7 +1759,7 @@ public:
 
         const ctsTask testTask = RequestMoreIo(testPattern, 100);
         testPattern->CompletedTask(testTask, 0);
-        Assert::AreEqual(c_lastErrorTooFew, testPattern->GetLastError());
+        Assert::AreEqual(c_lastErrorNoData, testPattern->GetLastError());
         Assert::IsTrue(testPattern->IsCompleted());
         VerifyNoMoreIo(testPattern);
     }
@@ -1765,7 +1771,7 @@ public:
 
         const ctsTask testTask = RequestMoreIo(testPattern, 100);
         testPattern->CompletedTask(testTask, 0);
-        Assert::AreEqual(c_lastErrorTooFew, testPattern->GetLastError());
+        Assert::AreEqual(c_lastErrorNoData, testPattern->GetLastError());
         Assert::IsTrue(testPattern->IsCompleted());
         VerifyNoMoreIo(testPattern);
     }
@@ -1777,7 +1783,7 @@ public:
 
         const ctsTask testTask = RequestMoreIo(testPattern, 100);
         testPattern->CompletedTask(testTask, 0);
-        Assert::AreEqual(c_lastErrorTooFew, testPattern->GetLastError());
+        Assert::AreEqual(c_lastErrorNoData, testPattern->GetLastError());
         Assert::IsTrue(testPattern->IsCompleted());
         VerifyNoMoreIo(testPattern);
     }

@@ -42,6 +42,9 @@
     <ClCompile Include="ctsIOPattern.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="ctsIOPatternFactory.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="ctsSocket.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -165,6 +168,9 @@
     </ClInclude>
     <ClInclude Include="ctsIOPatternTcp.h">
       <Filter>FutureIOPattern</Filter>
+    </ClInclude>
+    <ClInclude Include="ctsIOPatternInterface.h">
+      <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="ctsMediaStreamProtocol.hpp">
       <Filter>MediaStreaming</Filter>

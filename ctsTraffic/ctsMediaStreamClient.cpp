@@ -42,7 +42,7 @@ namespace ctsTraffic
     static IoImplStatus ctsMediaStreamClientIoImpl(
         const std::shared_ptr<ctsSocket>& sharedSocket,
         SOCKET socket,
-        const std::shared_ptr<ctsIoPattern>& lockedPattern,
+        const std::shared_ptr<ctsIoPatternInterface>& lockedPattern,
         const ctsTask& task) noexcept;
 
     static void ctsMediaStreamClientIoCompletionCallback(
@@ -214,7 +214,7 @@ namespace ctsTraffic
     IoImplStatus ctsMediaStreamClientIoImpl(
         const std::shared_ptr<ctsSocket>& sharedSocket,
         SOCKET socket,
-        const std::shared_ptr<ctsIoPattern>& lockedPattern,
+        const std::shared_ptr<ctsIoPatternInterface>& lockedPattern,
         const ctsTask& task) noexcept
     {
         IoImplStatus returnStatus;

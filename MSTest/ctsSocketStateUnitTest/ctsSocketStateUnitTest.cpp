@@ -19,6 +19,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <ctString.hpp>
 
 #include "ctsConfig.h"
+#include "ctsIOPattern.h"
 #include "ctsSocket.h"
 #include "ctsSocketState.h"
 #include "ctsSocketBroker.h"
@@ -58,7 +59,7 @@ using namespace std;
 
 namespace ctsTraffic
 {
-shared_ptr<ctsIoPattern> ctsIoPattern::MakeIoPattern()
+shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern()
 {
     Logger::WriteMessage(L"ctsIOPattern::MakeIOPattern\n");
     return nullptr;

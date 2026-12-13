@@ -313,6 +313,37 @@ public:
         Assert::AreEqual(ctsIoStatus::CompletedIo, test_pattern->CompleteIo(test_task, 0, 0));
     }
 
+    // Legacy None characterization: with the only allowed Send pended the pattern returns None (not another Send),
+    // leaves its state alone, and offers the next Send once the first completes
+    TEST_METHOD(Push_Client_NoneWhileTheOnlySendIsPendedThenNextSendAfterCompletion)
+    {
+        this->SetTestBaseClassDefaults(Client, Graceful);
+        g_BufferSize = DefaultTransferSize;
+        g_MaxBufferSize = DefaultTransferSize; // ISB budget == one chunk with PrePostSends==1
+        g_transferSize = DefaultTransferSize * 2;
+
+        const std::shared_ptr test_pattern(ctsIoPattern::MakeIoPattern());
+        ctsTask idTask = test_pattern->InitiateIo();
+        Assert::AreEqual(ctsTaskAction::Recv, idTask.m_ioAction);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, test_pattern->CompleteIo(idTask, ctsStatistics::ConnectionIdLength, 0));
+
+        const ctsTask first = test_pattern->InitiateIo();
+        Assert::AreEqual(ctsTaskAction::Send, first.m_ioAction);
+        Assert::AreEqual(DefaultTransferSize, first.m_bufferLength);
+
+        for (auto attempt = 0; attempt < 3; ++attempt)
+        {
+            const ctsTask none = test_pattern->InitiateIo();
+            Assert::AreEqual(ctsTaskAction::None, none.m_ioAction, L"no second Send while the only one is pended");
+            Assert::AreEqual(int64_t{0}, none.m_timeOffsetMilliseconds);
+        }
+
+        Assert::AreEqual(ctsIoStatus::ContinueIo, test_pattern->CompleteIo(first, DefaultTransferSize, 0));
+        const ctsTask second = test_pattern->InitiateIo();
+        Assert::AreEqual(ctsTaskAction::Send, second.m_ioAction);
+        Assert::AreEqual(DefaultTransferSize, second.m_bufferLength);
+    }
+
     TEST_METHOD(TestBaseClass_SuccessfulMultipleSends)
     {
         this->SetTestBaseClassDefaults(Client, Graceful);
@@ -408,6 +439,29 @@ public:
         Assert::AreEqual(ctsTaskAction::Recv, test_task.m_ioAction);
         Assert::AreEqual(g_TestBufferLength, test_task.m_bufferLength);
         Assert::AreEqual(ctsIoStatus::FailedIo, test_pattern->CompleteIo(test_task, 0, 0));
+    }
+
+    // the server's 'DONE' arriving in two pieces is not reassembled: the short first piece fails the connection
+    // (contract C6e), and no further Recv is offered
+    TEST_METHOD(Push_Client_CompletionDoneSplitRecv_ShortFirstPieceFailsWithoutReassembly)
+    {
+        for (const uint32_t firstPiece : {1u, 2u, 3u})
+        {
+            this->SetTestBaseClassDefaults(Client);
+
+            const std::shared_ptr test_pattern(ctsIoPattern::MakeIoPattern());
+            ctsTask test_task = test_pattern->InitiateIo();
+            Assert::AreEqual(ctsIoStatus::ContinueIo, test_pattern->CompleteIo(test_task, ctsStatistics::ConnectionIdLength, 0));
+            test_task = test_pattern->InitiateIo();
+            Assert::AreEqual(ctsTaskAction::Send, test_task.m_ioAction);
+            Assert::AreEqual(ctsIoStatus::ContinueIo, test_pattern->CompleteIo(test_task, DefaultTransferSize, 0));
+
+            test_task = test_pattern->InitiateIo();
+            Assert::AreEqual(ctsTaskAction::Recv, test_task.m_ioAction);
+            Assert::AreEqual(ctsIoStatus::FailedIo, test_pattern->CompleteIo(test_task, firstPiece, 0));
+            Assert::AreEqual(static_cast<uint32_t>(c_statusErrorNotAllDataTransferred), test_pattern->GetLastPatternError());
+            Assert::AreEqual(ctsTaskAction::None, test_pattern->InitiateIo().m_ioAction, L"no Recv to collect the rest of 'DONE'");
+        }
     }
 
     TEST_METHOD(TestBaseClass_FailedReceivingServerStatus)

@@ -13,6 +13,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 #pragma once
 
+#include <ctFailfast.hpp>
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/network.h>
@@ -58,6 +59,28 @@ struct ctsTask
 
     // (internal) flag if this IO request is tracked and verified
     bool m_trackIo = false;
+
+    void SetSendBuffer(const char* buffer) noexcept
+    {
+        m_buffer = const_cast<char*>(buffer); // NOLINT(cppcoreguidelines-pro-type-const-cast)
+    }
+
+    // typed views over the single buffer pointer; the bytes of a send are read-only by contract
+    [[nodiscard]] const char* SendBuffer() const noexcept
+    {
+        CTS_FAIL_FAST_IF_MSG(
+            ctsTaskAction::Send != m_ioAction,
+            "ctsTask::SendBuffer called on a task that is not a Send (action %d)", static_cast<int>(m_ioAction));
+        return m_buffer;
+    }
+
+    [[nodiscard]] char* RecvBuffer() noexcept
+    {
+        CTS_FAIL_FAST_IF_MSG(
+            ctsTaskAction::Recv != m_ioAction,
+            "ctsTask::RecvBuffer called on a task that is not a Recv (action %d)", static_cast<int>(m_ioAction));
+        return m_buffer;
+    }
 
     static PCWSTR PrintTaskAction(const ctsTaskAction& action) noexcept
     {

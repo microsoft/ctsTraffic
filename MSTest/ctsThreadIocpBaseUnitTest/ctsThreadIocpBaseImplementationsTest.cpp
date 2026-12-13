@@ -80,7 +80,7 @@ public:
 
             // buffer for receive
             char buf[128] = {};
-            WSABUF wbuf{static_cast<ULONG>(sizeof buf - 1), buf};
+            WSABUF wbuf{.len = static_cast<ULONG>(sizeof buf - 1), .buf = buf};
             sockaddr_in from{};
             int fromlen = sizeof from;
             DWORD flags = 0;
