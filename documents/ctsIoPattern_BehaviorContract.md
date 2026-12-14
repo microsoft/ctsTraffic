@@ -1367,7 +1367,7 @@ Layer key:
 | UDP server pattern | `ctsMediaStreamServerConnectedSocketUnitTest` (:316-504) covers the connected socket, not pattern accounting | Frame offsets; consumed ID buffer | CE |
 | UDP client pattern | **none** | Abort/FatalAbort status; teardown with an armed timer (P6) | CE / LI |
 | Lock domain | source inspection only | Bounded reentry fixture with an external timeout | CE |
-| Peer interoperability | **none in repo** | legacy ↔ template matrix | LI |
+| Same-engine live traffic | Phase G TCP acceptance | Complete the live comparison on matched legacy/legacy and template/template workloads; no mixed-engine tests | LI |
 
 ---
 
@@ -1696,9 +1696,9 @@ decided; the UDP engine reproduces legacy until each is decided):
   `ctsMediaStreamProtocol.hpp:228-241`), but the legacy client reads QPC and
   QPF at offsets 8 and 16 (`ctsIOPatternMediaStream.cpp:~222-223`). The values
   it stores are shifted by two bytes, so legacy's sender-side time in flight
-  and jitter log are wrong. The UDP framing policy decodes 10 and 18, so the new
-  client interoperates with legacy servers and its jitter log differs from
-  legacy's. Tests: `LegacySenderHeaderDecodesWithTheNewFraming` (layout) and
+  and jitter log are wrong. The UDP framing policy decodes 10 and 18, so
+  the template jitter log differs from legacy's. Tests:
+  `LegacySenderHeaderDecodesWithTheNewFraming` (layout) and
   `JitterUsesTheSenderTimestampsTheLegacySenderWrites` (a known 20 ms jitter).
   The lockstep differential compares those two fields separately.
 - **Q23.** *(Decided 2026-12-13: reproduce.)* The server numbers frames from 1 (`m_currentFrame{1}`,

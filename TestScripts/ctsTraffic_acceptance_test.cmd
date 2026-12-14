@@ -13,6 +13,14 @@ REM
 
 @echo off
 
+if /i not "%~1" == "overnight" goto :baseline
+setlocal
+set "ERRORLEVEL="
+set "PSModulePath=%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File "%~dp0ctsTraffic_AcceptanceOvernight.ps1" %*
+exit /b %ERRORLEVEL%
+
+:baseline
 if '%1' == '' (
   echo Must specify server or client as the first argument
   goto :exit
