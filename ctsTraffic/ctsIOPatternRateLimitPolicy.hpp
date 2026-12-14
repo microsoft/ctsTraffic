@@ -60,7 +60,7 @@ public:
 ///
 /// Reproduces the legacy ctsIoPattern rate limiting (ctsIOPattern.cpp ctor and the
 /// RateLimit branch of CreateNewTask) exactly, including its quirks.
-/// post-parity PP14: the exact legacy algorithm was chosen for parity (Q1)
+/// PP14 decision: kept; the exact legacy algorithm stays so that -RateLimit paces identically on both engines (Q1)
 ///
 /// Overflow: the arithmetic below is plain int64_t, with no run-time checks. Legacy's identical
 /// arithmetic has signed overflow (undefined behavior, colloquially "wraps") for extreme rates; the

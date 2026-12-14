@@ -32,11 +32,14 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctsTraffic
 {
-    struct IoImplStatus
+    namespace
     {
-        int m_errorCode = 0;
-        bool m_continueIo = false;
-    };
+        struct IoImplStatus
+        {
+            int m_errorCode = 0;
+            bool m_continueIo = false;
+        };
+    }
 
     // Internal implementation functions
     static IoImplStatus ctsMediaStreamClientIoImpl(

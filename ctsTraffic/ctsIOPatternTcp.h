@@ -45,8 +45,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // - composes the Protocol, Pattern, Buffer, Verification and rate-limit (pacing) policies
 // - every public method requires the caller to hold the parent socket's lock (section 9.11)
 // - the product path for -PatternEngine:template (TCP); -PatternEngine:legacy keeps the legacy ctsIoPattern
-// - "post-parity PPn" comments mark code that exists only for parity with legacy; each may be
-//   removed or simplified once parity is proven (ctsIoPatternT_RefactorPlan.md, post-parity cleanup)
+// - "PPn decision" comments mark code that began as parity with legacy and was kept deliberately
+//   (ctsIoPatternT_RefactorPlan.md, post-parity cleanup)
 //
 namespace ctsTraffic
 {
@@ -58,7 +58,7 @@ template <
     typename Verification,
     typename RateLimitTag,
     // test seam: lets tests inject a protocol double to reach states the real protocol cannot
-    // (post-parity PP15: test scaffolding; keep while tests use it)
+    // (PP15: test scaffolding; keep while tests use it)
     typename ProtocolPolicy = ctsIoPatternProtocolPolicy<ProtocolTag>>
 class ctsIoPatternTcp final : public ctsIoPatternInterface
 {
@@ -90,14 +90,10 @@ public:
     void SetIdealSendBacklog(uint32_t newIsb) noexcept override;
 
     // 0 under heap buffers; constant for the object's life under RIO
-    // post-parity PP3: size_t only because legacy returns size_t
+    // PP3 decision: size_t is kept; it is a count used to size a std::vector in the RIO executor
     [[nodiscard]] size_t GetRioBufferIdCount() const noexcept override;
 
-    // post-parity PP1: legacy uses the parent only to take the socket lock; this engine never locks
-    void SetParent(const std::shared_ptr<ctsSocket>& parentSocket) noexcept override;
-
-    // post-parity PP2: no TCP pattern uses the callback (UDP MediaStream only); kept for the common interface (batch 5)
-    void RegisterCallback(std::function<void(const ctsTask&)> callback) noexcept override;
+    // PP1/PP2: this engine neither locks nor calls back, so it keeps the interface's no-op SetParent and RegisterCallback
 
     // unlike legacy, a zero-byte success is not rewritten to TooFewBytes: legacy's rewrite never takes
     // effect (P5) and mirroring it would change the protocol state (V2E-6)
@@ -105,18 +101,16 @@ public:
 
     void PrintTcpInfo(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr, SOCKET socket) noexcept override;
 
-    // post-parity PP15: test visibility only
+    // PP15: test visibility only
     [[nodiscard]] const Stats& Statistics() const noexcept;
     [[nodiscard]] const ProtocolPolicy& Protocol() const noexcept;
 
 private:
     // the order of these members is load-bearing (contract section 9.2):
     // - the Protocol samples GetTransferSize() before the pacing policy samples GetTcpBytesPerSecond() (U4)
-    //   (post-parity PP4: that sampling order only keeps the lockstep differential deterministic)
+    //   (PP4 decision: kept; the order is unobservable in the product but keeps the lockstep differential deterministic)
     // - the Pattern needs the Protocol's total; the Buffer needs the Pattern's receive-slot count
     //   and borrows the connection ID from the statistics
-    std::weak_ptr<ctsSocket> m_parentSocket; // post-parity PP1
-    std::function<void(const ctsTask&)> m_callback; // post-parity PP2
     Stats m_stats;
     // D1: true from returning a delayed Send until CompleteIo for it (legacy ctsIoPattern::m_delayedSendPending)
     bool m_delayedSendPending = false;
@@ -173,7 +167,7 @@ ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, Rate
     m_protocol.SetMaxTransfer(m_pattern.TotalTransfer());
     // servers generate the unique connection ID after the policies sampled their settings,
     // as legacy (ctsIOPattern.h:423-427); the Buffer policy only borrows its address
-    // post-parity PP6: the position only matters for the lockstep differential
+    // PP6 decision: kept; the Buffer policy only borrows the ID's address, so the position is unobservable in the product
     if constexpr (c_listening)
     {
         ctsStatistics::GenerateConnectionId(m_stats);
@@ -255,7 +249,8 @@ ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verifi
     const ctsTask& task, uint32_t completedBytes, uint32_t statusCode) noexcept
 {
     // the state the task was issued in decides whether it is returned to the Pattern policy (L3)
-    // post-parity PP7: legacy queries the protocol state; the task's buffer type carries the same information
+    // PP7 decision: kept; the protocol state at completion also reflects an error that already ended the transfer, which the
+    // task's buffer type cannot, so switching would change which late completions are counted in the statistics
     const bool wasMoreIo = m_protocol.IsCurrentStateMoreIo();
 
     // every lease is returned on every outcome; a task without a buffer is a no-op
@@ -300,7 +295,7 @@ ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verifi
     if (task.m_ioAction != ctsTaskAction::None && NO_ERROR == statusCode)
     {
         // the process-wide counters include control bytes, as legacy (P8)
-        // post-parity PP9: user-visible (status output); changing it needs its own decision
+        // PP9 decision: kept; user-visible (status output), see contract section 11 "PP9"
         if (ctsTaskAction::Send == task.m_ioAction)
         {
             ctsConfig::g_configSettings->TcpStatusDetails.m_bytesSent.Add(completedBytes);
@@ -359,20 +354,6 @@ template <typename Stats, typename ProtocolTag, typename PatternTag, typename Bu
 size_t ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::GetRioBufferIdCount() const noexcept
 {
     return m_buffer.Capacity();
-}
-
-template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
-void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::SetParent(
-    const std::shared_ptr<ctsSocket>& parentSocket) noexcept
-{
-    m_parentSocket = parentSocket;
-}
-
-template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
-void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::RegisterCallback(
-    std::function<void(const ctsTask&)> callback) noexcept
-{
-    m_callback = std::move(callback);
 }
 
 template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
@@ -457,7 +438,8 @@ ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verificati
     }
 
     // the buffer size is sampled before any resource check, as legacy
-    // post-parity PP5: that order only keeps the lockstep differential deterministic
+    // PP5 decision: kept; the sample must precede the Buffer acquire, and moving the delayed-Send hold ahead of it would change the number of
+    // random draws under -Buffer ranges
     const uint64_t remainingTransfer = m_protocol.GetRemainingTransfer();
     const uint64_t nextBufferSize = ctsConfig::GetBufferSize();
     uint64_t length = (std::min)(remainingTransfer, nextBufferSize);
@@ -528,7 +510,7 @@ void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification,
     if (statusCode != NO_ERROR)
     {
         // an extra receive canceled after the transfer completed is not a failure
-        // post-parity PP8: as legacy, CompletedTask below still runs for it
+        // PP8 decision: kept; CompletedTask below must still run for it, because it releases the receive's in-flight bytes
         if (ctsTaskAction::Recv == task.m_ioAction && m_protocol.IsCompleted())
         {
             PRINT_DEBUG_INFO(L"\t\tctsIoPatternTcp : Recv failed after the pattern completed (error %u)\n", statusCode);

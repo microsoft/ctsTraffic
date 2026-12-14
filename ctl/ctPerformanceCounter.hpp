@@ -300,7 +300,7 @@ namespace ctl
 		class ctPerformanceCounterDataAccessor
 		{
 		public:
-			using ctAccessIterator = typename std::vector<TAccess*>::const_iterator;
+			using ctAccessIterator = std::vector<TAccess*>::const_iterator;
 
 			ctPerformanceCounterDataAccessor(
 				ctWmiService wmi,
@@ -343,6 +343,13 @@ namespace ctl
 
 			ctPerformanceCounterDataAccessor& operator=(ctPerformanceCounterDataAccessor&& rhs) noexcept
 			{
+				if (this == &rhs)
+				{
+					return *this;
+				}
+
+				// release any objects currently held before taking ownership of rhs's
+				clear();
 				m_enumerationObject = std::move(rhs.m_enumerationObject);
 				m_accessorObjects = std::move(rhs.m_accessorObjects);
 				m_currentIterator = std::move(rhs.m_currentIterator);
@@ -539,7 +546,7 @@ namespace ctl
 				}
 			}
 
-			typename std::vector<T>::const_iterator access_begin() noexcept
+            std::vector<T>::const_iterator access_begin() noexcept
 			{
 				const auto lock = m_guardData.lock();
 				// when accessing data, calculate the mean
@@ -550,7 +557,7 @@ namespace ctl
 				return m_counterData.cbegin();
 			}
 
-			typename std::vector<T>::const_iterator access_end() const noexcept
+            std::vector<T>::const_iterator access_end() const noexcept
 			{
 				const auto lock = m_guardData.lock();
 				return m_counterData.cend();
@@ -628,13 +635,13 @@ namespace ctl
 				}
 			}
 
-			typename std::vector<T>::const_iterator begin() noexcept
+            std::vector<T>::const_iterator begin() noexcept
 			{
 				const auto lock = m_guardData.lock();
 				return access_begin();
 			}
 
-			typename std::vector<T>::const_iterator end() const noexcept
+            std::vector<T>::const_iterator end() const noexcept
 			{
 				const auto lock = m_guardData.lock();
 				return access_end();
@@ -715,7 +722,7 @@ namespace ctl
 			using pointer = T*;
 			using reference = T&;
 
-			explicit iterator(typename std::vector<T>::const_iterator&& instance) noexcept :
+			explicit iterator(std::vector<T>::const_iterator&& instance) noexcept :
 				m_current(std::move(instance)), m_isEmpty(false)
 			{
 			}
@@ -814,7 +821,7 @@ namespace ctl
 			}
 
 		private:
-			typename std::vector<T>::const_iterator m_current;
+            std::vector<T>::const_iterator m_current;
 			bool m_isEmpty = true;
 		};
 

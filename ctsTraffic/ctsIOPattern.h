@@ -43,7 +43,7 @@ public:
     // Making available the shared buffer used for sends and recvs
     static char* AccessSharedBuffer() noexcept;
     // destructor must be virtual as this is a base pure virtual class
-    virtual ~ctsIoPattern() noexcept = default;
+    ~ctsIoPattern() noexcept override = default;
 
     // Exposing statistics members publicly to ctsSocket
     void PrintStatistics(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr) noexcept override = 0;

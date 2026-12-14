@@ -98,6 +98,10 @@ namespace ctsTraffic::ctsConfig
 	static const wchar_t* g_ioFunctionName = nullptr;
 	// ReadFile/WriteFile cannot pass MSG_WAITALL: -MsgWaitAll:on is rejected with it under -PatternEngine:template
 	static bool g_ioFunctionIsReadWrite = false;
+	// the template engine turned MsgWaitAll off because the user did not specify it and the IO function is ReadWriteFile (banner note)
+	static bool g_msgWaitAllDefaultedOff = false;
+	// -MsgWaitAll was given on the command line (the template default is applied only when it was not)
+	static bool g_msgWaitAllSpecified = false;
 
 	// connection info + error info
 	static uint32_t g_consoleVerbosity = 4;
@@ -830,6 +834,7 @@ namespace ctsTraffic::ctsConfig
 			});
 		auto explicitOn = false;
 		auto explicitOff = false;
+		g_msgWaitAllDefaultedOff = false;
 		if (foundArgument != end(args))
 		{
 			const auto* const value = ParseArgument(*foundArgument, L"-msgwaitall");
@@ -868,10 +873,33 @@ namespace ctsTraffic::ctsConfig
 		}
 		if (!explicitOn && !explicitOff)
 		{
-			// default: on, unless the IO function cannot honor it
+			// the default depends on -Verify and -PrePostRecvs, which are parsed later: ApplyMsgWaitAllDefault finishes it
+			g_msgWaitAllSpecified = false;
+			g_configSettings->Options &= ~MsgWaitAll;
+		}
+		else
+		{
+			g_msgWaitAllSpecified = true;
+		}
+	}
+
+	//
+	// -PatternEngine:template, -MsgWaitAll not specified: the default is on only with -Verify:data, -PrePostRecvs > 1 and an IO function
+	// that can pass MSG_WAITALL (then the WaitAll verification policy avoids the 2 x -PrePostRecvs receive buffers of the queued
+	// policy); otherwise off. Called after -Verify, -io and -PrePostRecvs are parsed, so argument order does not matter.
+	//
+	static void ApplyMsgWaitAllDefault()
+	{
+		if (PatternEngineType::Legacy == g_configSettings->PatternEngine || g_msgWaitAllSpecified)
+		{
+			return;
+		}
+
+		if (g_configSettings->ShouldVerifyBuffers && g_configSettings->PrePostRecvs > 1)
+		{
 			if (g_ioFunctionIsReadWrite)
 			{
-				g_configSettings->Options &= ~MsgWaitAll;
+				g_msgWaitAllDefaultedOff = true;
 			}
 			else
 			{
@@ -2834,7 +2862,8 @@ namespace ctsTraffic::ctsConfig
 				L"   - data : the integrity of every received data buffer is verified against the an expected bit-pattern\n"
 				L"     note : data is a super-set of connection for the level of validation provided\n"
 				L"     note : -PatternEngine:template with data and -PrePostRecvs > 1 uses more receive memory per connection:\n"
-				L"            2 x -PrePostRecvs buffers (-MsgWaitAll:off) or -PrePostRecvs buffers (-MsgWaitAll:on); see -PrePostRecvs\n"
+				L"            2 x -PrePostRecvs buffers (-MsgWaitAll:off) or -PrePostRecvs buffers (-MsgWaitAll:on, the template default\n"
+				L"            with -Verify:data and -PrePostRecvs > 1 unless -io:ReadWriteFile); see -PrePostRecvs\n"
 				L"\n"
 				L"----------------------------------------------------------------------\n"
 				L"                    TCP client-only usage options                     \n"
@@ -3120,14 +3149,16 @@ namespace ctsTraffic::ctsConfig
 				L"-MsgWaitAll:<on,off>\n"
 				L"   - sets the MSG_WAITALL flag when calling WSARecv for receiving data over TCP connections\n"
 				L"     this flag instructs TCP to not complete the receive request until the entire buffer is full\n"
-				L"     <default> == on\n"
+				L"     <default> == off for -PatternEngine:template, except on when -Verify:data and -PrePostRecvs > 1 are\n"
+				L"                  both in effect and the IO function can pass it (not -io:ReadWriteFile); always on for legacy\n"
 				L"     note : the default behavior when not specified is for TCP to indicate data up to the app per RFC\n"
 				L"            thus apps generally only set this when they know precisely the number of bytes they are expecting\n"
 				L"     note : with -PatternEngine:template, -MsgWaitAll:on cannot be combined with -io:ReadWriteFile (ReadFile cannot\n"
-				L"            pass MSG_WAITALL: the option is rejected; unspecified, it defaults to off with -io:ReadWriteFile),\n"
-				L"            and -MsgWaitAll:off is honored. With -Verify:data, -MsgWaitAll:on verifies each receive on completion\n"
-				L"            at its own offset (-PrePostRecvs receive buffers); -MsgWaitAll:off holds out-of-order receives\n"
-				L"            until verified (2 x -PrePostRecvs receive buffers). With -PatternEngine:legacy the flag is always on.\n"
+				L"            pass MSG_WAITALL: the option is rejected; with -io:ReadWriteFile it is never on by default),\n"
+				L"            and an explicit -MsgWaitAll:on or off is always honored. With -Verify:data, -MsgWaitAll:on verifies each\n"
+				L"            receive on completion at its own offset (-PrePostRecvs receive buffers); -MsgWaitAll:off holds\n"
+				L"            out-of-order receives until verified (2 x -PrePostRecvs receive buffers). With -PatternEngine:legacy\n"
+				L"            the flag is always on, even after -MsgWaitAll:off. Specify -MsgWaitAll explicitly when comparing engines.\n"
 				L"-OnError:<log,break>\n"
 				L"   - policy to control how errors are handled at runtime\n"
 				L"     <default> == log \n"
@@ -3162,12 +3193,14 @@ namespace ctsTraffic::ctsConfig
 				L"            more than one -PrePostRecvs (UDP can always support any number)\n"
 				L"            (this -Verify:data limit applies to the legacy pattern engine only; the template\n"
 				L"            pattern engine accepts -Verify:data with more than one -PrePostRecvs)\n"
-				L"     note : the template engine with -Verify:data and without -MsgWaitAll allocates 2 x -PrePostRecvs receive\n"
+				L"     note : the template engine with -Verify:data and with MsgWaitAll off allocates 2 x -PrePostRecvs receive\n"
 				L"            buffers per connection (a receive that completes out of order keeps its buffer until it is\n"
 				L"            verified); e.g. -Buffer:1048576 -PrePostRecvs:8 -Verify:data -MsgWaitAll:off uses 16 MB of\n"
 				L"            receive buffers per connection. If all are in use, fewer than -PrePostRecvs receives are\n"
-				L"            posted until some are verified. With -MsgWaitAll:on (the default for the template engine\n"
-				L"            with -io:iocp and -io:rioiocp) or without -Verify:data it allocates -PrePostRecvs buffers.\n"
+				L"            posted until some are verified. -MsgWaitAll defaults to on for the template engine with -Verify:data\n"
+				L"            and -PrePostRecvs > 1 unless -io:ReadWriteFile (it cannot pass MSG_WAITALL, so it defaults to off and\n"
+				L"            uses 2 x -PrePostRecvs buffers); with -MsgWaitAll:on or without -Verify:data it allocates\n"
+				L"            -PrePostRecvs buffers.\n"
 				L"-PrePostSends:#####\n"
 				L"   - specifies the number of send requests to issue concurrently within an IO Pattern\n"
 				L"   - for example, with the default -pattern:pull, the servers will post send calls \n"
@@ -3622,6 +3655,7 @@ namespace ctsTraffic::ctsConfig
 		}
 
 		ParseForPrePostRecvs(args);
+		ApplyMsgWaitAllDefault();
 		// the template engine verifies each receive at its own offset, so only legacy is limited to one pended receive
 		if (ProtocolType::TCP == g_configSettings->Protocol &&
 			PatternEngineType::Legacy == g_configSettings->PatternEngine &&
@@ -3924,9 +3958,7 @@ namespace ctsTraffic::ctsConfig
 					GetStatusTimeStamp(), text).c_str());
 		}
 	}
-	catch (...)
-	{
-	}
+	CATCH_LOG()
 
 	void PrintErrorIfFailed(_In_ PCSTR what, uint32_t why) noexcept try
 	{
@@ -3997,9 +4029,7 @@ namespace ctsTraffic::ctsConfig
 				wil::str_printf<std::wstring>(L"%ws\r\n", errorString.c_str()).c_str());
 		}
 	}
-	catch (...)
-	{
-	}
+	CATCH_LOG()
 
 	void PrintStatusUpdate() noexcept
 	{
@@ -4181,9 +4211,7 @@ namespace ctsTraffic::ctsConfig
 					wsaRemoteAddress).c_str());
 		}
 	}
-	catch (...)
-	{
-	}
+	CATCH_LOG()
 
 	void PrintConnectionResults(uint32_t error) noexcept try
 	{
@@ -4316,9 +4344,7 @@ namespace ctsTraffic::ctsConfig
 			}
 		}
 	}
-	catch (...)
-	{
-	}
+	CATCH_LOG()
 
 	void PrintConnectionResults(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr, uint32_t error,
 		const ctsTcpStatistics& stats) noexcept try
@@ -4492,9 +4518,7 @@ namespace ctsTraffic::ctsConfig
 			}
 		}
 	}
-	catch (...)
-	{
-	}
+	CATCH_LOG()
 
 	void PrintConnectionResults(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr, uint32_t error,
 		const ctsUdpStatistics& stats) noexcept try
@@ -4667,9 +4691,7 @@ namespace ctsTraffic::ctsConfig
 			}
 		}
 	}
-	catch (...)
-	{
-	}
+	CATCH_LOG()
 
 	void PrintTcpDetails(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr, SOCKET socket,
 		const ctsTcpStatistics& stats) noexcept try
@@ -4759,9 +4781,7 @@ namespace ctsTraffic::ctsConfig
 			}
 		}
 	}
-	catch (...)
-	{
-	}
+	CATCH_LOG()
 
 	void __cdecl PrintSummary(_In_ _Printf_format_string_ PCWSTR text, ...) noexcept
 	{
@@ -4787,9 +4807,7 @@ namespace ctsTraffic::ctsConfig
 					ctString::replace_all_copy(formattedString, L"\n", L"\r\n").c_str());
 			}
 		}
-		catch (...)
-		{
-		}
+		CATCH_LOG()
 		va_end(argptr);
 	}
 
@@ -4852,9 +4870,7 @@ namespace ctsTraffic::ctsConfig
 				}
 			}
 		}
-		catch (...)
-		{
-		}
+		CATCH_LOG()
 		va_end(argptr);
 	}
 
@@ -5543,8 +5559,11 @@ namespace ctsTraffic::ctsConfig
 				}
 				else
 				{
-					formula = L"max buffer size x PrePostRecvs x 2: -Verify:data without -MsgWaitAll";
-					policy = L"template engine, queued verification (out-of-order receives held until verified)";
+					formula = L"max buffer size x PrePostRecvs x 2: -Verify:data with MsgWaitAll off";
+					policy = g_msgWaitAllDefaultedOff
+						? L"template engine, queued verification (out-of-order receives held until verified) "
+						  L"(MsgWaitAll defaulted off: ReadFile cannot pass MSG_WAITALL)"
+						: L"template engine, queued verification (out-of-order receives held until verified)";
 				}
 			}
 			settingString.append(wil::str_printf<std::wstring>(

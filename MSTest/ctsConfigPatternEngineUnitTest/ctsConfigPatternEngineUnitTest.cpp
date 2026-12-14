@@ -525,7 +525,75 @@ public:
         Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:template", L"-msgwaitall:off", L"-io:iocp"}));
         Assert::IsFalse(MsgWaitAllIsSet(), L"an explicit off is honored by the template engine");
         Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:template", L"-io:iocp"}));
-        Assert::IsTrue(MsgWaitAllIsSet(), L"the default is on");
+        Assert::IsFalse(MsgWaitAllIsSet(), L"the template default is off unless -Verify:data and -PrePostRecvs > 1");
+    }
+
+    TEST_METHOD(MsgWaitAll_TemplateDefaultMatrix)
+    {
+        // default on only with -Verify:data, -PrePostRecvs > 1 and an IO function that can pass MSG_WAITALL; explicit values always win
+        for (const auto* io : {L"-io:iocp", L"-io:rioiocp", L"-io:ReadWriteFile"})
+        {
+            const bool readWrite = std::wstring(io) == L"-io:ReadWriteFile";
+            for (const auto* verify : {L"-verify:data", L"-verify:connection"})
+            {
+                const bool verifyData = std::wstring(verify) == L"-verify:data";
+                for (const auto* recvs : {L"-prepostrecvs:1", L"-prepostrecvs:4"})
+                {
+                    const bool manyRecvs = std::wstring(recvs) == L"-prepostrecvs:4";
+                    for (const auto* waitAll : {static_cast<const wchar_t*>(nullptr), L"-msgwaitall:on", L"-msgwaitall:off"})
+                    {
+                        const bool specified = waitAll != nullptr;
+                        if (specified && readWrite && std::wstring(waitAll) == L"-msgwaitall:on")
+                        {
+                            continue; // rejected: see MsgWaitAll_TemplateRejectsOnWithReadWriteFileInEitherArgumentOrder
+                        }
+
+                        // the banner only prints the receive-memory and policy lines with -PrePostRecvs > 1
+                        std::vector<std::wstring> arguments{
+                            L"-listen:127.0.0.1", L"-patternengine:template", L"-buffer:65536", io, verify, recvs};
+                        if (specified)
+                        {
+                            arguments.emplace_back(waitAll);
+                        }
+                        const bool expectedOn = specified ? std::wstring(waitAll) == L"-msgwaitall:on"
+                                                          : (verifyData && manyRecvs && !readWrite);
+                        const auto description = std::wstring(io) + L" " + verify + L" " + recvs + L" " + (specified ? waitAll : L"(default)");
+
+                        const auto banner = BannerFor(arguments);
+                        Assert::AreEqual(expectedOn, s_bannerStartMsgWaitAll, description.c_str());
+                        if (manyRecvs)
+                        {
+                            const char* policy = !verifyData ? "no data verification"
+                                               : expectedOn  ? "MsgWaitAll verification"
+                                                             : "queued verification";
+                            Assert::IsTrue(banner.find(policy) != std::string::npos, description.c_str());
+                            const bool expectedNote = !specified && readWrite && verifyData;
+                            Assert::AreEqual(expectedNote, banner.find("MsgWaitAll defaulted off") != std::string::npos, description.c_str());
+                        }
+                        else
+                        {
+                            Assert::IsTrue(banner.find("receive buffers per connection") == std::string::npos, description.c_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    TEST_METHOD(MsgWaitAll_TemplateDefaultDoesNotDependOnArgumentOrder)
+    {
+        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:template", L"-prepostrecvs:4", L"-verify:data", L"-io:iocp"}));
+        Assert::IsTrue(MsgWaitAllIsSet());
+        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-io:rioiocp", L"-verify:data", L"-prepostrecvs:4", L"-patternengine:template"}));
+        Assert::IsTrue(MsgWaitAllIsSet());
+    }
+
+    TEST_METHOD(MsgWaitAll_LegacyDefaultIsStillAlwaysOn)
+    {
+        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:legacy", L"-verify:connection", L"-prepostrecvs:1", L"-io:iocp"}));
+        Assert::IsTrue(MsgWaitAllIsSet());
+        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:legacy", L"-verify:connection", L"-prepostrecvs:4", L"-io:ReadWriteFile"}));
+        Assert::IsTrue(MsgWaitAllIsSet());
     }
 
     TEST_METHOD(MsgWaitAll_LegacyIsUnchanged)
@@ -587,8 +655,11 @@ public:
         // omitting -Buffer resets a range left in the process-wide config by an earlier test (a single -Buffer value keeps the old range's high end)
         Assert::IsTrue(MustStart({L"-target:127.0.0.1"}));
         Assert::IsTrue(MustStart(arguments));
+        // the state restorer reverts the options when this function returns, so record the started configuration here
+        s_bannerStartMsgWaitAll = MsgWaitAllIsSet();
         return CaptureBanner();
     }
+    static inline bool s_bannerStartMsgWaitAll{};
 
     static void AssertBanner(
         const std::vector<std::wstring>& arguments, const char* expectedBytes, const char* expectedPolicy, const wchar_t* message)
@@ -622,6 +693,28 @@ public:
         AssertBanner(
             {L"-listen:127.0.0.1", L"-patternengine:legacy", L"-verify:connection", L"-prepostrecvs:4", L"-buffer:65536"},
             "262144", "legacy engine", L"legacy");
+    }
+
+    TEST_METHOD(Banner_NotesMsgWaitAllDefaultedOffOnlyForUnspecifiedReadWriteFile)
+    {
+        const char* note = "MsgWaitAll defaulted off";
+        const auto bannerFor = [](const wchar_t* io, const wchar_t* waitAll) {
+            std::vector<std::wstring> args{
+                L"-listen:127.0.0.1", L"-patternengine:template", L"-verify:data", L"-prepostrecvs:4", L"-buffer:65536", io};
+            if (waitAll != nullptr)
+            {
+                args.emplace_back(waitAll);
+            }
+            return BannerFor(args);
+        };
+        const auto defaulted = bannerFor(L"-io:ReadWriteFile", nullptr);
+        Assert::IsTrue(defaulted.find("queued verification") != std::string::npos);
+        Assert::IsTrue(defaulted.find(note) != std::string::npos, L"unspecified MsgWaitAll with ReadWriteFile");
+        Assert::IsTrue(bannerFor(L"-io:ReadWriteFile", L"-msgwaitall:off").find(note) == std::string::npos, L"explicit off");
+        Assert::IsTrue(bannerFor(L"-io:iocp", nullptr).find(note) == std::string::npos, L"iocp default is on");
+        const auto iocpOff = bannerFor(L"-io:iocp", L"-msgwaitall:off");
+        Assert::IsTrue(iocpOff.find("queued verification") != std::string::npos);
+        Assert::IsTrue(iocpOff.find(note) == std::string::npos, L"iocp explicit off");
     }
 
     TEST_METHOD(Banner_UsesTheLargestBufferOfARange)

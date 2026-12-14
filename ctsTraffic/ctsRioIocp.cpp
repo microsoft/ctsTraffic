@@ -53,7 +53,6 @@ namespace ctsTraffic { namespace Rioiocp
         // Management of the CQ and its corresponding threadpool implemented in this unnamed namespace
         // - initialized with InitOneExecuteOnce
         // 
-        static BOOL CALLBACK InitOnceRioiocp(PINIT_ONCE, PVOID, PVOID*) noexcept;
         // ReSharper disable once CppZeroConstantCanBeReplacedWithNullptr
         static INIT_ONCE g_sharedBufferInitializer = INIT_ONCE_STATIC_INIT;
 
@@ -350,43 +349,45 @@ namespace ctsTraffic { namespace Rioiocp
         }
     }
 
-    //
-    // RioSocketContext
-    //
-    // This ptr is passed through RIO APIs as the SOCKET context for that IO operation
-    // 
-    // This stores all relevant information regarding the RIO SOCKET
-    // Including encapsulating the RIO_RQ associated with the socket
-    // 
-    class RioSocketContext
+    namespace
     {
-        wil::critical_section m_lock{ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock};
-        std::weak_ptr<ctsSocket> m_weakSocket;
-        wil::network::socket_address m_remoteSockaddr;
-        RIO_BUF m_rioRemoteAddress{};
-        RIO_RQ m_rioRequestQueue = RIO_INVALID_RQ;
-
-        const uint32_t m_rioRqGrowthFactor = 4;
-        uint32_t m_requestQueueSendSize = m_rioRqGrowthFactor / 2;
-        uint32_t m_requestQueueRecvSize = m_rioRqGrowthFactor / 2;
-        uint32_t m_outstandingSends = 0;
-        uint32_t m_outstandingRecvs = 0;
-        // delayed tasks scheduled with ctsSocket::SetTimer whose callback has not run yet
-        // - each holds an IO count on the socket, and keeps this context alive until its callback runs
-        uint32_t m_pendingTimers = 0;
-        // pre-allocate all ctsTasks needed, so we don't alloc/free with each IO request
-        std::vector<ctsTask> m_tasks;
-
-        // Guarantees that there is room in the RQ for the next IO request
-        // Returns NO_ERROR for success, or a Win32 error on failure
-        // Requires m_lock to be held
-        std::tuple<DWORD, ctsTask*> MakeRoomInRequestQueue(const ctsTask& nextTask) noexcept
+        //
+        // RioSocketContext
+        //
+        // This ptr is passed through RIO APIs as the SOCKET context for that IO operation
+        // 
+        // This stores all relevant information regarding the RIO SOCKET
+        // Including encapsulating the RIO_RQ associated with the socket
+        // 
+        class RioSocketContext
         {
-            auto newSendSize = m_requestQueueSendSize;
-            auto newRecvSize = m_requestQueueRecvSize;
+            wil::critical_section m_lock{ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock};
+            std::weak_ptr<ctsSocket> m_weakSocket;
+            wil::network::socket_address m_remoteSockaddr;
+            RIO_BUF m_rioRemoteAddress{};
+            RIO_RQ m_rioRequestQueue = RIO_INVALID_RQ;
 
-            switch (nextTask.m_ioAction)
+            const uint32_t m_rioRqGrowthFactor = 4;
+            uint32_t m_requestQueueSendSize = m_rioRqGrowthFactor / 2;
+            uint32_t m_requestQueueRecvSize = m_rioRqGrowthFactor / 2;
+            uint32_t m_outstandingSends = 0;
+            uint32_t m_outstandingRecvs = 0;
+            // delayed tasks scheduled with ctsSocket::SetTimer whose callback has not run yet
+            // - each holds an IO count on the socket, and keeps this context alive until its callback runs
+            uint32_t m_pendingTimers = 0;
+            // pre-allocate all ctsTasks needed, so we don't alloc/free with each IO request
+            std::vector<ctsTask> m_tasks;
+
+            // Guarantees that there is room in the RQ for the next IO request
+            // Returns NO_ERROR for success, or a Win32 error on failure
+            // Requires m_lock to be held
+            std::tuple<DWORD, ctsTask*> MakeRoomInRequestQueue(const ctsTask& nextTask) noexcept
             {
+                auto newSendSize = m_requestQueueSendSize;
+                auto newRecvSize = m_requestQueueRecvSize;
+
+                switch (nextTask.m_ioAction)
+                {
                 case ctsTaskAction::Send:
                     if (m_outstandingSends >= m_requestQueueSendSize)
                     {
@@ -401,35 +402,35 @@ namespace ctsTraffic { namespace Rioiocp
                     break;
                 default:
                     FAIL_FAST();
-            }
-
-            // guarantee room in the RQ for this next IO
-            if (newSendSize > m_requestQueueSendSize || newRecvSize > m_requestQueueRecvSize)
-            {
-                const auto makeRoomError = Rioiocp::MakeRoomInCq(m_rioRqGrowthFactor);
-                if (makeRoomError != NO_ERROR)
-                {
-                    return std::make_tuple(makeRoomError, nullptr);
                 }
 
-                if (!g_configSettings->rioFunctions->RIOResizeRequestQueue(
-                    m_rioRequestQueue,
-                    newRecvSize,
-                    newSendSize))
+                // guarantee room in the RQ for this next IO
+                if (newSendSize > m_requestQueueSendSize || newRecvSize > m_requestQueueRecvSize)
                 {
-                    const auto gle = WSAGetLastError();
-                    ctsConfig::PrintErrorIfFailed("RIOResizeRequestQueue", gle);
-                    Rioiocp::ReleaseRoomInCompletionQueue(m_rioRqGrowthFactor);
-                    return std::make_tuple(gle, nullptr);
+                    const auto makeRoomError = Rioiocp::MakeRoomInCq(m_rioRqGrowthFactor);
+                    if (makeRoomError != NO_ERROR)
+                    {
+                        return std::make_tuple(makeRoomError, nullptr);
+                    }
+
+                    if (!g_configSettings->rioFunctions->RIOResizeRequestQueue(
+                        m_rioRequestQueue,
+                        newRecvSize,
+                        newSendSize))
+                    {
+                        const auto gle = WSAGetLastError();
+                        ctsConfig::PrintErrorIfFailed("RIOResizeRequestQueue", gle);
+                        Rioiocp::ReleaseRoomInCompletionQueue(m_rioRqGrowthFactor);
+                        return std::make_tuple(gle, nullptr);
+                    }
+
+                    // since it succeeded, update members with the new sizes
+                    m_requestQueueSendSize = newSendSize;
+                    m_requestQueueRecvSize = newRecvSize;
                 }
 
-                // since it succeeded, update members with the new sizes
-                m_requestQueueSendSize = newSendSize;
-                m_requestQueueRecvSize = newRecvSize;
-            }
-
-            switch (nextTask.m_ioAction)
-            {
+                switch (nextTask.m_ioAction)
+                {
                 case ctsTaskAction::Send:
                     ++m_outstandingSends;
                     break;
@@ -438,38 +439,38 @@ namespace ctsTraffic { namespace Rioiocp
                     break;
                 default:
                     FAIL_FAST();
-            }
-
-            if (m_tasks.empty())
-            {
-                FAIL_FAST();
-            }
-
-            ctsTask* pReturnTask{nullptr};
-            for (auto& possibleTask : m_tasks)
-            {
-                if (possibleTask.m_rioBufferid == RIO_INVALID_BUFFERID)
-                {
-                    FAIL_FAST_IF(nextTask.m_rioBufferid == RIO_INVALID_BUFFERID); // NOLINT(performance-no-int-to-ptr, cppcoreguidelines-pro-type-cstyle-cast)
-                    // populate the task with the new task value
-                    possibleTask = nextTask;
-                    // return to the caller the address of this task to use for the request context
-                    // possibleTask is now tracked as in-use because m_rioBufferid is set to a valid id
-                    pReturnTask = &possibleTask;
-                    break;
                 }
+
+                if (m_tasks.empty())
+                {
+                    FAIL_FAST();
+                }
+
+                ctsTask* pReturnTask{nullptr};
+                for (auto& possibleTask : m_tasks)
+                {
+                    if (possibleTask.m_rioBufferid == RIO_INVALID_BUFFERID)
+                    {
+                        FAIL_FAST_IF(nextTask.m_rioBufferid == RIO_INVALID_BUFFERID); // NOLINT(performance-no-int-to-ptr, cppcoreguidelines-pro-type-cstyle-cast)
+                        // populate the task with the new task value
+                        possibleTask = nextTask;
+                        // return to the caller the address of this task to use for the request context
+                        // possibleTask is now tracked as in-use because m_rioBufferid is set to a valid id
+                        pReturnTask = &possibleTask;
+                        break;
+                    }
+                }
+
+                FAIL_FAST_IF(pReturnTask == nullptr);
+                return std::make_tuple(NO_ERROR, pReturnTask);
             }
 
-            FAIL_FAST_IF(pReturnTask == nullptr);
-            return std::make_tuple(NO_ERROR, pReturnTask);
-        }
-
-        // Guarantees that there is room in the RQ for the next IO request
-        // Requires m_lock to be held
-        void ReleaseRoomInRequestQueue(ctsTask* const pCompletedTask) noexcept
-        {
-            switch (pCompletedTask->m_ioAction)
+            // Guarantees that there is room in the RQ for the next IO request
+            // Requires m_lock to be held
+            void ReleaseRoomInRequestQueue(ctsTask* const pCompletedTask) noexcept
             {
+                switch (pCompletedTask->m_ioAction)
+                {
                 case ctsTaskAction::Send:
                     --m_outstandingSends;
                     break;
@@ -478,149 +479,149 @@ namespace ctsTraffic { namespace Rioiocp
                     break;
                 default:
                     FAIL_FAST();
+                }
+
+                // pCompletedTask is pointing to a ctsTask in m_tasks
+                // update the task, so it's now available to be used for future IO
+                pCompletedTask->m_rioBufferid = RIO_INVALID_BUFFERID;
             }
 
-            // pCompletedTask is pointing to a ctsTask in m_tasks
-            // update the task, so it's now available to be used for future IO
-            pCompletedTask->m_rioBufferid = RIO_INVALID_BUFFERID;
-        }
-
-    public:
-        explicit RioSocketContext(std::weak_ptr<ctsSocket> weakSocket) :
-            m_weakSocket(std::move(weakSocket))
-        {
-            m_rioRemoteAddress.BufferId = RIO_INVALID_BUFFERID;
-            m_rioRemoteAddress.Length = 0;
-            m_rioRemoteAddress.Offset = 0;
-
-            const auto sharedSocket = m_weakSocket.lock();
-            if (!sharedSocket)
+        public:
+            explicit RioSocketContext(std::weak_ptr<ctsSocket> weakSocket) :
+                m_weakSocket(std::move(weakSocket))
             {
-                THROW_WIN32_MSG(WSAECONNABORTED, "ctsRioIocp: null socket given to RioSocketContext");
-            }
+                m_rioRemoteAddress.BufferId = RIO_INVALID_BUFFERID;
+                m_rioRemoteAddress.Length = 0;
+                m_rioRemoteAddress.Offset = 0;
 
-            // lock the socket when doing IO on it
-            const auto lockedSocket(sharedSocket->AcquireSocketLock());
-            const auto socket = lockedSocket.GetSocket();
-            if (INVALID_SOCKET == socket)
-            {
-                THROW_WIN32_MSG(WSAECONNABORTED, "ctsRioIocp: invalid socket given to RioSocketContext");
-            }
-
-            // hold a reference on the ioPattern to ask for the RIO IO count
-            auto lockedPattern(lockedSocket.GetPattern());
-            if (!lockedPattern)
-            {
-                THROW_WIN32_MSG(WSAECONNABORTED, "ctsRioIocp: failed to get a lock on the ctsIoPatter");
-            }
-
-            // guarantee we have the maximum number of possible IOs that could be sent or received
-            m_tasks.resize(lockedPattern->GetRioBufferIdCount());
-
-            if (Rioiocp::MakeRoomInCq(m_rioRqGrowthFactor) != NO_ERROR)
-            {
-                THROW_WIN32_MSG(WSAENOBUFS, "ctsRioIocp: failed to make room in the cq");
-            }
-            auto releaseRoomInCqOnFailure = wil::scope_exit([&]() noexcept { Rioiocp::ReleaseRoomInCompletionQueue(m_rioRqGrowthFactor); });
-
-            constexpr uint32_t rioMaxDataBuffers = 1; // this is the only value accepted as of Win8
-            // create the RQ for this socket
-            // don't need a scope guard to close the RQ on error - the RQ is freed when the RIO socket is closed
-            m_rioRequestQueue = g_configSettings->rioFunctions->RIOCreateRequestQueue(
-                socket,
-                m_requestQueueRecvSize, rioMaxDataBuffers,
-                m_requestQueueSendSize, rioMaxDataBuffers,
-                Rioiocp::g_rioCompletionQueue,
-                Rioiocp::g_rioCompletionQueue,
-                this);
-            // ReSharper disable once CppZeroConstantCanBeReplacedWithNullptr
-            if (RIO_INVALID_RQ == m_rioRequestQueue)
-            {
-                THROW_WIN32_MSG(WSAGetLastError(), "RIOCreateRequestQueue");
-            }
-
-            // now register the target remote address for UDP for RIOSendTo
-            if (ctsConfig::ProtocolType::UDP == g_configSettings->Protocol)
-            {
-                m_remoteSockaddr = sharedSocket->GetRemoteSockaddr();
-                m_rioRemoteAddress.Length = static_cast<ULONG>(sizeof SOCKADDR_INET);
-                m_rioRemoteAddress.BufferId =
-                    g_configSettings->rioFunctions->RIORegisterBuffer(
-                        reinterpret_cast<PCHAR>(m_remoteSockaddr.sockaddr_inet()),
-                        static_cast<DWORD>(sizeof SOCKADDR_INET));
-                if (RIO_INVALID_BUFFERID == m_rioRemoteAddress.BufferId)
+                const auto sharedSocket = m_weakSocket.lock();
+                if (!sharedSocket)
                 {
-                    THROW_WIN32_MSG(WSAGetLastError(), "RIORegisterBuffer");
+                    THROW_WIN32_MSG(WSAECONNABORTED, "ctsRioIocp: null socket given to RioSocketContext");
+                }
+
+                // lock the socket when doing IO on it
+                const auto lockedSocket(sharedSocket->AcquireSocketLock());
+                const auto socket = lockedSocket.GetSocket();
+                if (INVALID_SOCKET == socket)
+                {
+                    THROW_WIN32_MSG(WSAECONNABORTED, "ctsRioIocp: invalid socket given to RioSocketContext");
+                }
+
+                // hold a reference on the ioPattern to ask for the RIO IO count
+                auto lockedPattern(lockedSocket.GetPattern());
+                if (!lockedPattern)
+                {
+                    THROW_WIN32_MSG(WSAECONNABORTED, "ctsRioIocp: failed to get a lock on the ctsIoPatter");
+                }
+
+                // guarantee we have the maximum number of possible IOs that could be sent or received
+                m_tasks.resize(lockedPattern->GetRioBufferIdCount());
+
+                if (Rioiocp::MakeRoomInCq(m_rioRqGrowthFactor) != NO_ERROR)
+                {
+                    THROW_WIN32_MSG(WSAENOBUFS, "ctsRioIocp: failed to make room in the cq");
+                }
+                auto releaseRoomInCqOnFailure = wil::scope_exit([&]() noexcept { Rioiocp::ReleaseRoomInCompletionQueue(m_rioRqGrowthFactor); });
+
+                constexpr uint32_t rioMaxDataBuffers = 1; // this is the only value accepted as of Win8
+                // create the RQ for this socket
+                // don't need a scope guard to close the RQ on error - the RQ is freed when the RIO socket is closed
+                m_rioRequestQueue = g_configSettings->rioFunctions->RIOCreateRequestQueue(
+                    socket,
+                    m_requestQueueRecvSize, rioMaxDataBuffers,
+                    m_requestQueueSendSize, rioMaxDataBuffers,
+                    Rioiocp::g_rioCompletionQueue,
+                    Rioiocp::g_rioCompletionQueue,
+                    this);
+                // ReSharper disable once CppZeroConstantCanBeReplacedWithNullptr
+                if (RIO_INVALID_RQ == m_rioRequestQueue)
+                {
+                    THROW_WIN32_MSG(WSAGetLastError(), "RIOCreateRequestQueue");
+                }
+
+                // now register the target remote address for UDP for RIOSendTo
+                if (ctsConfig::ProtocolType::UDP == g_configSettings->Protocol)
+                {
+                    m_remoteSockaddr = sharedSocket->GetRemoteSockaddr();
+                    m_rioRemoteAddress.Length = static_cast<ULONG>(sizeof SOCKADDR_INET);
+                    m_rioRemoteAddress.BufferId =
+                        g_configSettings->rioFunctions->RIORegisterBuffer(
+                            reinterpret_cast<PCHAR>(m_remoteSockaddr.sockaddr_inet()),
+                            static_cast<DWORD>(sizeof SOCKADDR_INET));
+                    if (RIO_INVALID_BUFFERID == m_rioRemoteAddress.BufferId)
+                    {
+                        THROW_WIN32_MSG(WSAGetLastError(), "RIORegisterBuffer");
+                    }
+                }
+
+                // no failures
+                releaseRoomInCqOnFailure.release();
+            }
+
+            ~RioSocketContext() noexcept
+            {
+                // release all the space in the CQ for this RQ
+                Rioiocp::ReleaseRoomInCompletionQueue(m_requestQueueSendSize + m_requestQueueRecvSize);
+
+                if (m_rioRemoteAddress.BufferId != RIO_INVALID_BUFFERID)
+                {
+                    g_configSettings->rioFunctions->RIODeregisterBuffer(m_rioRemoteAddress.BufferId);
                 }
             }
 
-            // no failures
-            releaseRoomInCqOnFailure.release();
-        }
+            RioSocketContext(const RioSocketContext&) = delete;
+            RioSocketContext(RioSocketContext&&) = delete;
+            RioSocketContext& operator=(const RioSocketContext&) = delete;
+            RioSocketContext& operator=(RioSocketContext&&) = delete;
 
-        ~RioSocketContext() noexcept
-        {
-            // release all the space in the CQ for this RQ
-            Rioiocp::ReleaseRoomInCompletionQueue(m_requestQueueSendSize + m_requestQueueRecvSize);
-
-            if (m_rioRemoteAddress.BufferId != RIO_INVALID_BUFFERID)
+            // 
+            // Should be called once for every IO that was completed
+            // Returns the current # of outstanding IO on the socket
+            //
+            uint32_t CompleteRequest(ctsTask* const pTask, ULONG transferred, LONG status) noexcept
             {
-                g_configSettings->rioFunctions->RIODeregisterBuffer(m_rioRemoteAddress.BufferId);
-            }
-        }
+                // get a reference on the ctsSocket and IOPattern
+                const auto sharedSocket(m_weakSocket.lock());
+                if (!sharedSocket)
+                {
+                    const auto lock = m_lock.lock();
+                    // release the RQ and the ctsTask back to the RioSocketContext object before returning
+                    ReleaseRoomInRequestQueue(pTask);
+                    return m_outstandingRecvs + m_outstandingSends + m_pendingTimers;
+                }
 
-        RioSocketContext(const RioSocketContext&) = delete;
-        RioSocketContext(RioSocketContext&&) = delete;
-        RioSocketContext& operator=(const RioSocketContext&) = delete;
-        RioSocketContext& operator=(RioSocketContext&&) = delete;
+                // Must lock the socket before doing anything on it
+                const auto lockedSocket(sharedSocket->AcquireSocketLock());
+                const auto lockedPattern(lockedSocket.GetPattern());
+                if (!lockedPattern)
+                {
+                    const auto lock = m_lock.lock();
+                    // release the RQ and the ctsTask back to the RioSocketContext object before returning
+                    ReleaseRoomInRequestQueue(pTask);
+                    return m_outstandingRecvs + m_outstandingSends + m_pendingTimers;
+                }
 
-        // 
-        // Should be called once for every IO that was completed
-        // Returns the current # of outstanding IO on the socket
-        //
-        uint32_t CompleteRequest(ctsTask* const pTask, ULONG transferred, LONG status) noexcept
-        {
-            // get a reference on the ctsSocket and IOPattern
-            const auto sharedSocket(m_weakSocket.lock());
-            if (!sharedSocket)
-            {
+                // take a lock on our RioSocketContext before evaluating changes
                 const auto lock = m_lock.lock();
-                // release the RQ and the ctsTask back to the RioSocketContext object before returning
-                ReleaseRoomInRequestQueue(pTask);
-                return m_outstandingRecvs + m_outstandingSends + m_pendingTimers;
-            }
 
-            // Must lock the socket before doing anything on it
-            const auto lockedSocket(sharedSocket->AcquireSocketLock());
-            const auto lockedPattern(lockedSocket.GetPattern());
-            if (!lockedPattern)
-            {
-                const auto lock = m_lock.lock();
-                // release the RQ and the ctsTask back to the RioSocketContext object before returning
-                ReleaseRoomInRequestQueue(pTask);
-                return m_outstandingRecvs + m_outstandingSends + m_pendingTimers;
-            }
+                // decrement the counter in our RQ for the completed IO
+                const auto* const functionName = pTask->m_ioAction == ctsTaskAction::Recv ?
+                                                     "RIOReceive" : "RIOSend";
 
-            // take a lock on our RioSocketContext before evaluating changes
-            const auto lock = m_lock.lock();
+                if (status != NO_ERROR)
+                {
+                    PRINT_DEBUG_INFO(
+                        L"\t\tctsRioIocp Failed: %hs (%ld) [ctsRioIocp]\n", functionName, status);
+                }
 
-            // decrement the counter in our RQ for the completed IO
-            const auto* const functionName = pTask->m_ioAction == ctsTaskAction::Recv ?
-                                             "RIOReceive" : "RIOSend";
-
-            if (status != NO_ERROR)
-            {
-                PRINT_DEBUG_INFO(
-                    L"\t\tctsRioIocp Failed: %hs (%ld) [ctsRioIocp]\n", functionName, status);
-            }
-
-            // CompleteIo() to see if the protocol needs to issue more IO
-            // - will return this error unless the protocol wants more IO 
-            // - if the protocol wants more IO even though this failed, 
-            //   will return the error from the next IO
-            DWORD error{};
-            switch (const auto protocolStatus = lockedPattern->CompleteIo(*pTask, transferred, status))
-            {
+                // CompleteIo() to see if the protocol needs to issue more IO
+                // - will return this error unless the protocol wants more IO 
+                // - if the protocol wants more IO even though this failed, 
+                //   will return the error from the next IO
+                DWORD error{};
+                switch (const auto protocolStatus = lockedPattern->CompleteIo(*pTask, transferred, status))
+                {
                 case ctsIoStatus::ContinueIo:
                     // more IO is requested from the protocol
                     // launch the next IO while holding the socket lock in complete_io
@@ -636,223 +637,224 @@ namespace ctsTraffic { namespace Rioiocp
                     // write out the error
                     ctsConfig::PrintErrorIfFailed(functionName, status);
 
-                // protocol sees this as a failure - capture the error the protocol recorded
+                    // protocol sees this as a failure - capture the error the protocol recorded
                     error = lockedPattern->GetLastPatternError();
                     break;
 
                 default:
                     FAIL_FAST_MSG("ctsSendRecvIocp: unknown ctsSocket::IOStatus - %d\n", protocolStatus);
+                }
+
+                // release the RQ and the ctsTask back to the RioSocketContext object before returning
+                ReleaseRoomInRequestQueue(pTask);
+
+                // finally decrement the IO counter for the completed IO that triggered this complete_io function call
+                const auto currentIo = sharedSocket->DecrementIo();
+                if (0 == currentIo)
+                {
+                    sharedSocket->CompleteState(error);
+                }
+
+                FAIL_FAST_IF(currentIo != m_outstandingRecvs + m_outstandingSends + m_pendingTimers);
+                return currentIo;
             }
 
-            // release the RQ and the ctsTask back to the RioSocketContext object before returning
-            ReleaseRoomInRequestQueue(pTask);
-
-            // finally decrement the IO counter for the completed IO that triggered this complete_io function call
-            const auto currentIo = sharedSocket->DecrementIo();
-            if (0 == currentIo)
+            //
+            // The ctsSocket timer callback for a delayed task
+            // - releases the IO count and the context reference the task held, on every path
+            // - deletes this context if nothing else references it
+            //
+            void RunTimerTask(const std::weak_ptr<ctsSocket>& weakSocket, const ctsTask& task) noexcept
             {
-                sharedSocket->CompleteState(error);
-            }
+                uint32_t remaining{};
+                const auto sharedSocket(weakSocket.lock());
+                if (!sharedSocket)
+                {
+                    // the socket is being destroyed: the task can't be issued, and its IO count went with the socket
+                    const auto lock = m_lock.lock();
+                    --m_pendingTimers;
+                    remaining = m_outstandingRecvs + m_outstandingSends + m_pendingTimers;
+                }
+                else
+                {
+                    const auto lockedSocket(sharedSocket->AcquireSocketLock());
+                    // issues the task as is (it is never delayed again), then continues requesting IO
+                    InitiateRequest(&task);
 
-            FAIL_FAST_IF(currentIo != m_outstandingRecvs + m_outstandingSends + m_pendingTimers);
-            return currentIo;
-        }
+                    const auto lock = m_lock.lock();
+                    --m_pendingTimers;
+                    // release the IO count taken when the task was scheduled
+                    remaining = sharedSocket->DecrementIo();
+                    if (0 == remaining)
+                    {
+                        // CompleteState reports the pattern's error when there is a pattern
+                        const bool aborted = INVALID_SOCKET == lockedSocket.GetSocket() || !lockedSocket.GetPattern();
+                        sharedSocket->CompleteState(aborted ? WSAECONNABORTED : NO_ERROR);
+                    }
+                    FAIL_FAST_IF(remaining != m_outstandingRecvs + m_outstandingSends + m_pendingTimers);
+                }
 
-        //
-        // The ctsSocket timer callback for a delayed task
-        // - releases the IO count and the context reference the task held, on every path
-        // - deletes this context if nothing else references it
-        //
-        void RunTimerTask(const std::weak_ptr<ctsSocket>& weakSocket, const ctsTask& task) noexcept
-        {
-            uint32_t remaining{};
-            const auto sharedSocket(weakSocket.lock());
-            if (!sharedSocket)
-            {
-                // the socket is being destroyed: the task can't be issued, and its IO count went with the socket
-                const auto lock = m_lock.lock();
-                --m_pendingTimers;
-                remaining = m_outstandingRecvs + m_outstandingSends + m_pendingTimers;
-            }
-            else
-            {
-                const auto lockedSocket(sharedSocket->AcquireSocketLock());
-                // issues the task as is (it is never delayed again), then continues requesting IO
-                InitiateRequest(&task);
-
-                const auto lock = m_lock.lock();
-                --m_pendingTimers;
-                // release the IO count taken when the task was scheduled
-                remaining = sharedSocket->DecrementIo();
                 if (0 == remaining)
                 {
-                    // CompleteState reports the pattern's error when there is a pattern
-                    const bool aborted = INVALID_SOCKET == lockedSocket.GetSocket() || !lockedSocket.GetPattern();
-                    sharedSocket->CompleteState(aborted ? WSAECONNABORTED : NO_ERROR);
+                    delete this;
                 }
-                FAIL_FAST_IF(remaining != m_outstandingRecvs + m_outstandingSends + m_pendingTimers);
             }
 
-            if (0 == remaining)
+            // Attempts to send/recv IO on the socket
+            // - pResumedTask: a delayed task whose delay has elapsed; it is issued first, as is (it is never delayed again)
+            // Returns the counter of pended IO on the socket
+            int32_t InitiateRequest(_In_opt_ const ctsTask* pResumedTask = nullptr) noexcept
             {
-                delete this;
-            }
-        }
+                const auto sharedSocket(m_weakSocket.lock());
+                CTS_FAIL_FAST_IF_MSG(
+                    !sharedSocket,
+                    "RioSocketContext::execute_io (this == %p): the ctsSocket should always be valid - it's now null, get() should always return a valid ptr", this);
 
-        // Attempts to send/recv IO on the socket
-        // - pResumedTask: a delayed task whose delay has elapsed; it is issued first, as is (it is never delayed again)
-        // Returns the counter of pended IO on the socket
-        int32_t InitiateRequest(_In_opt_ const ctsTask* pResumedTask = nullptr) noexcept
-        {
-            const auto sharedSocket(m_weakSocket.lock());
-            CTS_FAIL_FAST_IF_MSG(
-                !sharedSocket,
-                "RioSocketContext::execute_io (this == %p): the ctsSocket should always be valid - it's now null, get() should always return a valid ptr", this);
-
-            // hold onto the RIO socket lock while posting IO on it
-            const auto lockedSocket(sharedSocket->AcquireSocketLock());
-            auto rioSocket = lockedSocket.GetSocket();
-            const auto lockedPattern(lockedSocket.GetPattern());
-            if (INVALID_SOCKET == rioSocket || !lockedPattern)
-            {
-                if (pResumedTask && lockedPattern)
+                // hold onto the RIO socket lock while posting IO on it
+                const auto lockedSocket(sharedSocket->AcquireSocketLock());
+                auto rioSocket = lockedSocket.GetSocket();
+                const auto lockedPattern(lockedSocket.GetPattern());
+                if (INVALID_SOCKET == rioSocket || !lockedPattern)
                 {
-                    // the socket was closed while the task was delayed: return it to the pattern
-                    lockedPattern->CompleteIo(*pResumedTask, 0, WSAECONNABORTED);
-                }
-                return WSAECONNABORTED;
-            }
-
-            // can't initialize to zero - zero indicates to complete_state()
-            int32_t ioRefCount = -1;
-            // loop until complete_io() doesn't offer IO
-            auto continueIo = true;
-            // take a lock on our RioSocketContext before evaluating changes
-            const auto lock = m_lock.lock();
-            while (continueIo)
-            {
-                // push IO until None is returned, after the resumed task (if any) is issued
-                const bool resumed = pResumedTask != nullptr;
-                const ctsTask nextTask = resumed ? *pResumedTask : lockedPattern->InitiateIo();
-                pResumedTask = nullptr;
-                if (ctsTaskAction::None == nextTask.m_ioAction)
-                {
-                    break;
-                }
-
-                if (ctsTaskAction::GracefulShutdown == nextTask.m_ioAction)
-                {
-                    auto error = NO_ERROR;
-                    if (0 != shutdown(rioSocket, SD_SEND))
+                    if (pResumedTask && lockedPattern)
                     {
-                        error = WSAGetLastError();
-                        PRINT_DEBUG_INFO(L"\t\tctsRioIocp Failed: shutdown(SD_SEND) (%lu)\n", error);
+                        // the socket was closed while the task was delayed: return it to the pattern
+                        lockedPattern->CompleteIo(*pResumedTask, 0, WSAECONNABORTED);
                     }
-                    else
-                    {
-                        PRINT_DEBUG_INFO(L"\t\tctsRioIocp initiated shutdown(SD_SEND) (%lu)\n", error);
-                    }
-                    continueIo = lockedPattern->CompleteIo(nextTask, 0, error) == ctsIoStatus::ContinueIo;
-                    continue;
+                    return WSAECONNABORTED;
                 }
 
-                if (ctsTaskAction::HardShutdown == nextTask.m_ioAction)
+                // can't initialize to zero - zero indicates to complete_state()
+                int32_t ioRefCount = -1;
+                // loop until complete_io() doesn't offer IO
+                auto continueIo = true;
+                // take a lock on our RioSocketContext before evaluating changes
+                const auto lock = m_lock.lock();
+                while (continueIo)
                 {
-                    // pass through -1 to force an RST with the closesocket
-                    const auto error = sharedSocket->CloseSocket(static_cast<uint32_t>(SOCKET_ERROR));
-                    rioSocket = INVALID_SOCKET;
-
-                    continueIo = lockedPattern->CompleteIo(nextTask, 0, error) == ctsIoStatus::ContinueIo;
-                    continue;
-                }
-
-                // if we're here, we're attempting IO
-                // pre-increment IO tracking on the socket before issuing the IO
-                ioRefCount = sharedSocket->IncrementIo();
-
-                if (!resumed && nextTask.m_timeOffsetMilliseconds > 0)
-                {
-                    // the IO count and a reference on this context are held until RunTimerTask runs
-                    ++m_pendingTimers;
-                    try
+                    // push IO until None is returned, after the resumed task (if any) is issued
+                    const bool resumed = pResumedTask != nullptr;
+                    const ctsTask nextTask = resumed ? *pResumedTask : lockedPattern->InitiateIo();
+                    pResumedTask = nullptr;
+                    if (ctsTaskAction::None == nextTask.m_ioAction)
                     {
-                        sharedSocket->SetTimer(
-                            nextTask,
-                            [this](const std::weak_ptr<ctsSocket>& weakSocket, const ctsTask& task) noexcept { RunTimerTask(weakSocket, task); });
-                        // RunTimerTask continues requesting IO, as ctsSendRecvIocp
                         break;
                     }
-                    catch (...)
+
+                    if (ctsTaskAction::GracefulShutdown == nextTask.m_ioAction)
                     {
-                        // the task was not scheduled: release what it held, and return it to the pattern
-                        const auto error = ctsConfig::PrintThrownException();
-                        --m_pendingTimers;
-                        ioRefCount = sharedSocket->DecrementIo();
+                        auto error = NO_ERROR;
+                        if (0 != shutdown(rioSocket, SD_SEND))
+                        {
+                            error = WSAGetLastError();
+                            PRINT_DEBUG_INFO(L"\t\tctsRioIocp Failed: shutdown(SD_SEND) (%lu)\n", error);
+                        }
+                        else
+                        {
+                            PRINT_DEBUG_INFO(L"\t\tctsRioIocp initiated shutdown(SD_SEND) (%lu)\n", error);
+                        }
                         continueIo = lockedPattern->CompleteIo(nextTask, 0, error) == ctsIoStatus::ContinueIo;
                         continue;
                     }
-                }
 
-                // must ensure we have room in the RQ & CQ before initiating the IO
-                // as well as getting a ctsTask* that we'll be using for this IO
-                // it can't be nextTask because that's on the stack, and the ctsTask
-                // is used for the per-Request context pointer for each IO request
-                const auto* pRioFunction = "RIOResizeRequestQueue";
-                auto [error, pNextTask] = MakeRoomInRequestQueue(nextTask);
-
-                if (NO_ERROR == error)
-                {
-                    // with the IOTask, we can construct the RIO_BUF to send/recv
-                    RIO_BUF rioBuffer{};
-                    rioBuffer.BufferId = pNextTask->m_rioBufferid;
-                    rioBuffer.Length = pNextTask->m_bufferLength;
-                    rioBuffer.Offset = pNextTask->m_bufferOffset;
-
-                    // invoke the requested IO now that we have room in our queues
-                    switch (pNextTask->m_ioAction)
+                    if (ctsTaskAction::HardShutdown == nextTask.m_ioAction)
                     {
-                        case ctsTaskAction::Recv:
-                        {
-                            pRioFunction = "RIOReceive";
-                            const DWORD flags = g_configSettings->Options & ctsConfig::OptionType::MsgWaitAll ? RIO_MSG_WAITALL : 0;
-                            if (!g_configSettings->rioFunctions->RIOReceive(m_rioRequestQueue, &rioBuffer, 1, flags, pNextTask))
-                            {
-                                error = WSAGetLastError();
-                            }
-                            break;
-                        }
-                        case ctsTaskAction::Send:
-                        {
-                            pRioFunction = "RIOSend";
-                            if (!g_configSettings->rioFunctions->RIOSend(m_rioRequestQueue, &rioBuffer, 1, 0, pNextTask))
-                            {
-                                error = WSAGetLastError();
-                            }
-                            break;
-                        }
-                        default: FAIL_FAST();
+                        // pass through -1 to force an RST with the closesocket
+                        const auto error = sharedSocket->CloseSocket(static_cast<uint32_t>(SOCKET_ERROR));
+                        rioSocket = INVALID_SOCKET;
+
+                        continueIo = lockedPattern->CompleteIo(nextTask, 0, error) == ctsIoStatus::ContinueIo;
+                        continue;
                     }
 
+                    // if we're here, we're attempting IO
+                    // pre-increment IO tracking on the socket before issuing the IO
+                    ioRefCount = sharedSocket->IncrementIo();
+
+                    if (!resumed && nextTask.m_timeOffsetMilliseconds > 0)
+                    {
+                        // the IO count and a reference on this context are held until RunTimerTask runs
+                        ++m_pendingTimers;
+                        try
+                        {
+                            sharedSocket->SetTimer(
+                                nextTask,
+                                [this](const std::weak_ptr<ctsSocket>& weakSocket, const ctsTask& task) noexcept { RunTimerTask(weakSocket, task); });
+                            // RunTimerTask continues requesting IO, as ctsSendRecvIocp
+                            break;
+                        }
+                        catch (...)
+                        {
+                            // the task was not scheduled: release what it held, and return it to the pattern
+                            const auto error = ctsConfig::PrintThrownException();
+                            --m_pendingTimers;
+                            ioRefCount = sharedSocket->DecrementIo();
+                            continueIo = lockedPattern->CompleteIo(nextTask, 0, error) == ctsIoStatus::ContinueIo;
+                            continue;
+                        }
+                    }
+
+                    // must ensure we have room in the RQ & CQ before initiating the IO
+                    // as well as getting a ctsTask* that we'll be using for this IO
+                    // it can't be nextTask because that's on the stack, and the ctsTask
+                    // is used for the per-Request context pointer for each IO request
+                    const auto* pRioFunction = "RIOResizeRequestQueue";
+                    auto [error, pNextTask] = MakeRoomInRequestQueue(nextTask);
+
+                    if (NO_ERROR == error)
+                    {
+                        // with the IOTask, we can construct the RIO_BUF to send/recv
+                        RIO_BUF rioBuffer{};
+                        rioBuffer.BufferId = pNextTask->m_rioBufferid;
+                        rioBuffer.Length = pNextTask->m_bufferLength;
+                        rioBuffer.Offset = pNextTask->m_bufferOffset;
+
+                        // invoke the requested IO now that we have room in our queues
+                        switch (pNextTask->m_ioAction)
+                        {
+                        case ctsTaskAction::Recv:
+                            {
+                                pRioFunction = "RIOReceive";
+                                const DWORD flags = g_configSettings->Options & ctsConfig::OptionType::MsgWaitAll ? RIO_MSG_WAITALL : 0;
+                                if (!g_configSettings->rioFunctions->RIOReceive(m_rioRequestQueue, &rioBuffer, 1, flags, pNextTask))
+                                {
+                                    error = WSAGetLastError();
+                                }
+                                break;
+                            }
+                        case ctsTaskAction::Send:
+                            {
+                                pRioFunction = "RIOSend";
+                                if (!g_configSettings->rioFunctions->RIOSend(m_rioRequestQueue, &rioBuffer, 1, 0, pNextTask))
+                                {
+                                    error = WSAGetLastError();
+                                }
+                                break;
+                            }
+                        default: FAIL_FAST();
+                        }
+
+                        if (error != NO_ERROR)
+                        {
+                            // IO failed so release the task back to the RQ
+                            ReleaseRoomInRequestQueue(pNextTask);
+                        }
+                    }
+
+                    // if IO was not initiated, complete the IO back the IO pattern
                     if (error != NO_ERROR)
                     {
-                        // IO failed so release the task back to the RQ
-                        ReleaseRoomInRequestQueue(pNextTask);
+                        ctsConfig::PrintErrorIfFailed(pRioFunction, error);
+
+                        continueIo = lockedPattern->CompleteIo(nextTask, 0, error) == ctsIoStatus::ContinueIo;
+                        ioRefCount = sharedSocket->DecrementIo();
                     }
-                }
+                } // while (...)
 
-                // if IO was not initiated, complete the IO back the IO pattern
-                if (error != NO_ERROR)
-                {
-                    ctsConfig::PrintErrorIfFailed(pRioFunction, error);
-
-                    continueIo = lockedPattern->CompleteIo(nextTask, 0, error) == ctsIoStatus::ContinueIo;
-                    ioRefCount = sharedSocket->DecrementIo();
-                }
-            } // while (...)
-
-            return ioRefCount;
-        }
-    };
+                return ioRefCount;
+            }
+        };
+    }
 
 
     //

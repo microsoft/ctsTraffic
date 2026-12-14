@@ -588,6 +588,11 @@ row T teardown stress, live-traffic comparison or performance measurement
 begins. Unit tests and the lockstep differential do not replace it: none of
 them has run the product over live sockets.
 
+**When to run it.** The full 12-run matrix takes hours, so run it only at
+significant milestones (for example, before stage T, and after a batch of
+changes that affects runtime behavior). Between milestones, each fix gets the
+unit tests plus a short targeted smoke run when it touches runtime behavior.
+
 1. **Prerequisite.** The user commits and pushes the current work (the waves,
    PP10, PP11 and the config rules). Every flavor is built from that commit.
 2. **Each run** is the complete `TestScripts\ctsTraffic_acceptance_test.cmd`
@@ -702,7 +707,7 @@ decision.
 | --- | --- |
 | Patterns and IO | `push`, `pull`, `pushpull`, `duplex` with `-io:iocp` and `-conn:ConnectEx`; `duplex` also with `Connect` and `ConnectByName` (6 combinations; 100 connections each, 1 with `debug`) |
 | Cases per combination (10) | data verification with one pended send (`-PrePostSends:1`); `-PrePostSends:0` (ISB-controlled sends); `-verify:connection -PrePostRecvs:3`; randomized buffers `-Buffer:[32768,98304]`; `-RateLimit:10000` at console verbosity 6; `-shutdown:rude` (RST); `-BurstCount:2 -BurstDelay:150`; one 10 GB transfer with `-MsgWaitAll:on`; one 10 GB transfer with `-verify:connection -MsgWaitAll:off -PrePostRecvs:3`; the mismatched-transfer-size case that must fail (expected failure codes 1 and 2 per pattern) |
-| Template-specific paths this exercises | per-receive verification offsets with MsgWaitAll on (the WaitAll policy) and off, the queued policy with `-PrePostRecvs:3` (the `-verify:connection` cases do not use the 2N pool), `-RateLimit` and `-BurstDelay` pacing, the RST path, mismatch errors (contract §11 ERR rows), randomized buffer sizes |
+| Template-specific paths this exercises | per-receive verification offsets with MsgWaitAll on (the WaitAll policy; only the explicit `-MsgWaitAll:on` case) and off (the queued policy with `-PrePostRecvs:3`; the `-verify:connection` cases do not use the 2N pool), `-RateLimit` and `-BurstDelay` pacing, the RST path, mismatch errors (contract §11 ERR rows), randomized buffer sizes |
 
 | Not in scope | Detail |
 | --- | --- |
@@ -714,7 +719,11 @@ decision.
 Nothing in this script is expected to fail or be skipped under the template
 engine: all cases are TCP, and none uses an option the template rejects
 (`-MsgWaitAll:on` is used only with `iocp`, and the rate and delay values are
-far inside the config ceilings).
+far inside the config ceilings). Cases that do not give `-MsgWaitAll` run with it
+on under legacy (always) and off under template (its default is on only with
+`-verify:data` and `-PrePostRecvs` > 1; the script's data cases use one receive), so
+the two engines differ in that flag for those cases; the explicit `on` and `off`
+cases pin it.
 
 **What pass means.** Every case prints `PASSED` and none prints `TEST FAILED`
 or stops at `PAUSE`. The script itself only inspects exit codes: in the last case, `EXPECTED_ERROR=1` (the client for every pattern, and the server for push) requires the exit code to equal the connection count, and `EXPECTED_ERROR=2` (the server for pull, pushpull and duplex) requires any non-zero exit code. Also read each case's `*_errors.log` and `cdb` output: no
@@ -729,20 +738,22 @@ rely on the PASSED/FAILED line and the logs, not the printed number.
 
 | # | Flavor | Engine | Date | Result | Failures | Notes (cdb path/version, verifier confirmed) |
 | --- | --- | --- | --- | --- | --- | --- |
-| G0 | Step 0: Win32 Debug and Release build, all unit tests `/Platform:x86` | n/a | | | | must pass before G1 |
-| G1 | F2 Release x64 | legacy | | | | |
-| G2 | F1 Debug x64 | legacy | | | | |
-| G3 | F4 Release x86 | legacy | | | | |
-| G4 | F3 Debug x86 | legacy | | | | |
-| G5 | F5 Release x64 + AppVerifier | legacy | | | | |
-| G6 | F6 Release x86 + AppVerifier | legacy | | | | |
-| G7 | F2 Release x64 | template | | | | |
-| G8 | F1 Debug x64 | template | | | | |
-| G9 | F4 Release x86 | template | | | | |
-| G10 | F3 Debug x86 | template | | | | |
-| G11 | F5 Release x64 + AppVerifier | template | | | | |
-| G12 | F6 Release x86 + AppVerifier | template | | | | |
-| G13 (optional) | RIO block enabled, either engine | | | | | |
+| G0 | Step 0: Win32 Debug and Release build, all unit tests `/Platform:x86` | n/a | 2026-12-12 | PASS | none | Win32 Release and Debug solution builds succeeded; `vstest /Platform:x86`: Release 641/641, Debug 641/641. Exes built from the tree at 869fb45 plus two small uncommitted edits (`ctsIOPatternVerificationPolicy.hpp` 1 line, `ctsRioIocp.cpp` 1 line) |
+| G1 | F2 Release x64 | legacy | 2026-12-12 | PASS | none | 60/60 PASSED server, 60/60 client, 0 TEST FAILED, 15:48. cdb `C:\debuggers\cdb.exe` 10.0.29547.1002 AMD64 |
+| G2 | F1 Debug x64 | legacy | 2026-12-12 | PASS | none | 60/60 + 60/60, 16:04 |
+| G3 | F4 Release x86 | legacy | 2026-12-12 | PASS | none | 60/60 + 60/60, 16:07 |
+| G4 | F3 Debug x86 | legacy | 2026-12-12 | PASS | none | 60/60 + 60/60, 16:02 |
+| G5 | F5 Release x64 + AppVerifier | legacy | 2026-12-12 | PASS | none | 60/60 + 60/60, 22:02. verifier.dll confirmed: `ModLoad: ... C:\WINDOWS\System32\verifier.dll` and `AVRF: ctstraffic_verifier.exe: ... flags 0x816431E7: application verifier enabled` in every one of the 120 cdb launches; no VERIFIER STOP |
+| G6 | F6 Release x86 + AppVerifier | legacy | 2026-12-12 | PASS | none | 60/60 + 60/60, 23:26. verifier.dll and the AVRF enabled line in all 120 launches (WOW64 loads it twice, 240 AVRF lines); no VERIFIER STOP |
+| G7 | F2 Release x64 | template | 2026-12-12 | PASS | none | final binaries (HEAD 869fb45 + uncommitted working tree, new MsgWaitAll default); 60/60 + 60/60, 15:36; `PatternEngine: template` in all 120 launches |
+| G8 | F1 Debug x64 | template | 2026-12-12 | PASS | none | same build state; 60/60 + 60/60, 15:58 |
+| G9 | F4 Release x86 | template | 2026-12-12 | PASS | none | same build state; 60/60 + 60/60, 16:18 |
+| G10 | F3 Debug x86 | template | 2026-12-12 | PASS | none | same build state; 60/60 + 60/60, 16:05 |
+| G11 | F5 Release x64 + AppVerifier | template | 2026-12-12 | PASS | none | same build state; 60/60 + 60/60, 22:10; verifier.dll and AVRF enabled in all 120 launches; no VERIFIER STOP |
+| G12 | F6 Release x86 + AppVerifier | template | 2026-12-12 | PASS | none | same build state; 60/60 + 60/60, 22:19; verifier.dll and AVRF enabled in all 120 launches (240 AVRF lines under WOW64); no VERIFIER STOP |
+| G13 (optional) | RIO block enabled, either engine | | | | | not run (RIO block is unreachable in the script; needs its own decision) |
+
+Run notes (2026-12-12). G1-G6 (legacy) ran on the earlier build of the same tree; G7-G12 (template) ran on the final binaries (HEAD 869fb45 plus the uncommitted working tree), with the template engine's `-MsgWaitAll` default now off unless `-Verify:data` and `-PrePostRecvs>1` and the IO function is not `readwritefile`; explicit values are honored (the script's `-msgwaitall:on` and `-msgwaitall:off` cases pass them explicitly). Server and client ran together, hidden, one run at a time, from fresh directories under `%TEMP%\ctsG\Gn-engine` (outside the tree) with script copies (template copy: `-PatternEngine:template` added to every `ctsTraffic.exe` line; verifier copies use `ctstraffic_verifier.exe`); every server and client exit code was 0 and no `cdb` exception, break-in or verifier stop was seen. **The directory holding the exe must be on `PATH`**: with the exe only in the current directory, `cdb.exe ... ctsTraffic.exe` fails with Win32 error 2, so the first attempt was discarded and the runs put the run directory on `PATH`. **Elevation:** this session was already elevated, so whether the script needs elevation was not determined. On the failure `PAUSE` the runs would not hang (stdin was empty). In the last (mismatch) case the template server reports `Protocol Error: Too Much Data Transferred` where legacy prints `ErrorTooMuchDataTransferred`; the counts and error classes match (a cosmetic text difference).
 
 Do not start row T, live-traffic comparison or performance work until G1-G12
 all pass; a failure in a template run that its legacy twin does not show is a
@@ -786,11 +797,154 @@ refactor defect to fix first, not a script defect to work around.
 | Per-IO OVERLAPPED allocation in `ctThreadIocp` | Every IOCP request allocates a `ctThreadIocpCallbackInfo` (OVERLAPPED plus `std::function`) under the socket lock (`ctl\ctThreadIocp.hpp:147-157`, `ctl\ctThreadIocp_shard.hpp:74-79`) and frees it on the completion thread after the callback (`ctThreadIocp.hpp:197-199`), in both engines. Consider options that avoid the per-IO allocation and free, for example reusing the OVERLAPPED of an IO that just completed for the next request on the same socket, or a fixed per-socket pool sized to the pattern's maximum outstanding IO; keep `cancel_request` and the inline-failure paths correct, and avoid a `std::function` heap allocation. Measure first; this is an executor change outside the policy batches, decided separately (contract §14 Q9). |
 | RIO send-ID lookup | `ReturnSendId` binary-searches the sorted RIO send pool on every RIO send return. Consider carrying the pool index in the task, or a pre-sized hash map. Measure first (contract §14 Q10). |
 | `FAIL_FAST_IF_MSG` on hot paths, solution-wide | In this WIL version, `FAIL_FAST_IF_MSG` tests its condition inside a non-inlined call. Every passing check therefore costs a call that evaluates the message arguments and blocks optimization; `FAIL_FAST_MSG` and `FAIL_FAST_IF` do not. Batch 1 adds an inline replacement macro and uses it in the buffer policy. The Release x64 disassembly of the test DLL confirms the gain: `FailFast_IfMsg` calls fell from 784 to 0, each passing check is now a compare and branch, and `.text` shrank by 944 bytes (static evidence; no runtime benchmark was run). **Done 2026-12-08:** the macro is `CTS_FAIL_FAST_IF_MSG` in `ctl\ctFailfast.hpp`. At `RESULT_DIAGNOSTICS_LEVEL_FAIL_FAST >= 5` (Debug) it forwards to WIL, so Debug keeps the condition text; Release uses the inline form. 83 sites were converted (72 in `ctsTraffic`, 11 in `ctl`). `ctThreadIocp` has no fail-fast checks, and the SendRecv/ReadWrite IOCP functors use only `FAIL_FAST_MSG`, so none of them needed a change; `ctsRioIocp.cpp` did. By decision, the 5 conditional `THROW_*_MSG` uses (4 `THROW_HR_IF_MSG`, 1 `THROW_IF_WIN32_BOOL_FALSE_MSG`; all cold) are unchanged. Release x64 `FailFast_IfMsg` call sites across `ctsTraffic.exe`, `ctsPerf.exe` and the 17 MSTest DLLs: 262 at `4fa7a1c`, then 129, 69, 23 and 0 after the four commits in turn; total `.text` is 3,744 bytes smaller (static evidence; no runtime benchmark). Each check stays; only its form changes. |
-| `ctPerformanceCounterDataAccessor` move assignment (ctsPerf only) | The move-assignment operator in `ctl\ctPerformanceCounter.hpp` (about lines 343-353) overwrites `m_accessorObjects` without first releasing the pointers it holds. For the `IWbemHiPerfEnum`/`IWbemObjectAccess` specialization, whose `clear()` calls `Release()` on each object, that would leak references if a populated accessor were ever move-assigned into. Unverified: no caller has been checked for such an assignment. Outside the refactor; confirm reachability before deciding on a fix. |
+| `ctPerformanceCounterDataAccessor` move assignment (ctsPerf only) | Not reachable today: the only user is the `m_accessor` member of `ctPerformanceCounterCounterImpl`, which is constructed in place and never move-assigned. Fixed defensively in `ctl\ctPerformanceCounter.hpp`: the move-assignment operator now returns early on self-assignment and calls `clear()` (which releases held `IWbemObjectAccess` pointers) before taking over `rhs`'s members, leaving `rhs` empty. The copy operations are deleted and the move constructor starts from empty members, so no other special member needed a change. No unit test: no test project covers `ctPerformanceCounter`, and the class needs live WMI. Not yet compile-checked. |
+| Default `-MsgWaitAll` with `-Verify:data` and `-PrePostRecvs` > 1 (template) | **Status: implemented; built and unit-tested (Debug and Release, x64 and Win32: 645 of 645 each).** Design (template engine only): `-MsgWaitAll` defaults to OFF; the default is ON only when ALL of `-Verify:data`, `-PrePostRecvs` > 1 and an IO function other than `-io:ReadWriteFile` hold; an explicit `:on`/`:off` is always honored (`:on` with ReadWriteFile stays rejected). Code: `ParseForMsgWaitAll` records whether the option was given and does the rejection; `ApplyMsgWaitAllDefault()` runs right after `ParseForPrePostRecvs` (the values it needs are parsed by then, so argument order does not matter). Banner: the `(MsgWaitAll defaulted off: ReadFile cannot pass MSG_WAITALL)` note appears only when MsgWaitAll was unspecified, template, ReadWriteFile, `-Verify:data` and `-PrePostRecvs` > 1 (the case where the default would otherwise be on); no default-versus-explicit marker. Help text (`-MsgWaitAll`, `-PrePostRecvs`, `-Verify`), contract §11 rows and the architecture doc state the rule. Tests (`ctsConfigPatternEngineUnitTest`): `MsgWaitAll_TemplateDefaultMatrix` (template x iocp/rioiocp/ReadWriteFile x verify data/connection x `-PrePostRecvs` 1/4 x unspecified/on/off: option, banner policy line, note), `MsgWaitAll_TemplateDefaultDoesNotDependOnArgumentOrder`, `MsgWaitAll_LegacyDefaultIsStillAlwaysOn`, `MsgWaitAll_TemplateHonorsOffAndDefaultsOffForReadWriteFileOnOtherwise`, `Banner_NotesMsgWaitAllDefaultedOffOnlyForUnspecifiedReadWriteFile`. A template run with `-io:iocp` and no `-MsgWaitAll` does not pass MSG_WAITALL unless the rule applies; legacy always does, so **cross-engine performance and acceptance comparisons must give `-MsgWaitAll` explicitly**. **Decided 2026-12-13: legacy is not changed.** Legacy's `MsgWaitAll` (always on, even after `:off`, regardless of verify or receive depth) differs from this design; legacy is the Phase G baseline and is being replaced, and legacy rejects `-Verify:data` with `-PrePostRecvs` > 1, so the default-on case never reaches it. Code: `g_msgWaitAllDefaultedOff` and `g_msgWaitAllSpecified` in `ctsConfig.cpp`; the banner is in `PrintSettings`. |
 | Default TCP keep-alive (stage K, existing legacy behavior) | **Decided 2026-12-09:** a separate stage, independent of the policy batches, scheduled after the 2e commit and before slice 3ab. Today keep-alive is off unless `-Options:keepalive` (system default timers) or `-KeepAliveValue:<ms>` is given (`ctsTraffic\ctsConfig.cpp:902`, `:976-992`, `:5061-5097` at `89603a9`); with neither, a TCP connection whose only outstanding IO is a Recv waits forever if the peer's RST is lost (TCP never retransmits an RST). This is the leading explanation for the rarely reported Duplex "hang" (no `-RateLimit` or burst; not reproduced). Keep-alive probes are answered by any live peer, so idle periods from `-RateLimit` or burst never end a healthy connection; only an unresponsive peer is detected. Change: default `KeepAliveValue` to 60000 ms for TCP on both client and server (the existing code sets a 1-second probe interval, so a dead peer is detected after about 60 s plus the system's probe count); keep `-Options:keepalive` meaning system defaults; add an explicit way to turn keep-alive off: both `-KeepAliveValue:0` and `-KeepAliveValue:off` (decided 2026-12-09, consistent with the existing options; `:0` is rejected today); accepted server sockets already get the setting, because both accept paths call `SetPreBindOptions` on the accepted socket, which applies keep-alive (`ctsSimpleAccept.cpp:220`, `ctsAcceptEx.cpp:299-301`, `ctsConfig.cpp:4949` at `89603a9`), so tests confirm the new default reaches them; update the help text and settings printout. Process: forge plans, rubber-duck reviews, tester writes tests first, full review. Applies to both engines alike, so it doesn't affect their comparison. **Implemented (`4b30278`) and validated 2026-12-10:** Debug and Release x64 build; all 409 unit tests pass in each; `TestScripts\ctsTraffic_KeepAliveConfigTest.ps1` passes 44/44 (22 cases × 2 builds); `TestScripts\ctsTraffic_KeepAliveRuntimeTest.ps1` (Release, ETW-corroborated loopback probes, elevated) passes 18/18, including the 60000 ms default on ConnectEx, ConnectByName, AcceptEx and accept, and no probes with `:off`/`:0`; code review found no defects. Changes: default 60000 ms for TCP client and server, the implicit server `-Options:keepalive` default removed; `:0`/`:off` (any case) disable keep-alive and are rejected together with `-Options:keepalive`; `-conn:ConnectByName` now sets `SO_UPDATE_CONNECT_CONTEXT` after connecting, as the `WSAConnectByName` documentation requires (keep-alive already took effect there in testing; this follows the documented contract); help text, settings printout and README updated. |
-| Post-parity cleanup of `ctsIoPatternTcp` | **Recorded 2026-12-10.** Some template code exists only for parity with legacy, either to share legacy's interface or to keep the lockstep differential deterministic. Each item is marked in the code with `post-parity PPn`. Change an item only after engine equivalence is proven, and each item needs its own decision and tests. Items marked *behavior* also need a contract §11 entry. Not on this list because they are user-visible: the legacy error codes and text (Q3/U1, covered by the row below) and the MAXINT running-state convention. **Interface kept only to match legacy:** PP1 `SetParent`/`m_parentSocket` (legacy uses the parent only for `AcquireIoPatternLock`, and the template takes no lock); PP2 `RegisterCallback`/`m_callback` (only the UDP MediaStream client uses it); PP3 `GetRioBufferIdCount` returns `size_t`. **Ordering kept only for differential determinism:** PP4 member order (`GetTransferSize` sampled before `GetTcpBytesPerSecond`, U4); PP5 `GetBufferSize()` sampled before the RIO resource check; PP6 the server's `GenerateConnectionId` runs after the policies sample their settings. **Legacy quirks kept on purpose (U7):** PP7 `wasMoreIo` via `Protocol::IsCurrentStateMoreIo` (the task's buffer type carries the same information); PP8 a failed Recv after completion still calls `CompletedTask` (*behavior*); PP9 the process-wide `TcpStatusDetails` counters include control bytes (P8; *behavior*, user-visible); PP10 **done 2026-12-13 for the template engine:** removed the two redundant calls, the engine destructor's `EndStatistics` (`m_stats` is destroyed with the engine, so ending it was unobservable) and the `m_started` guard (`SetConditionally` already keeps the first start); kept: the stage calls in `InitiateIo` (SendCompletion/RecvCompletion/Graceful/Hard/RequestFin: they end the statistics as early as possible and the first call wins), the end in `CompleteIo` when the protocol completes or fails, and `PrintTcpInfo`'s end (guards a connection that never completed); no observable behavior change, legacy untouched; two Tester pins changed because they asserted the destructor's end (`PP10_DestructorEndsStatisticsThatWereNotEnded` -> `PP10_DestructorDoesNotEndStatistics`, `PP10_DestructorOfAnEngineThatNeverStartedEndsButDoesNotStart` -> `PP10_DestructorOfAnEngineThatNeverStartedChangesNothing`; they observe the member from inside its destructor); formerly **deferred 2026-12-12:** existing tests pin start-once, end at SendCompletion, end on failure and `PrintTcpInfo` ending, but not the destructor, the individual RecvCompletion/Graceful/Hard/RequestFin stage calls, the Abort/FatalAbort paths, or `PrintStatistics` output when the connection never completed; Tester must add those pins first, and the plan must say which calls are redundant). **Legacy limitations that could be lifted (*behavior*):** PP11 **done 2026-12-12 for the template engine** (per-receive verification offsets, config gated on `-PatternEngine`; contract §11 "PP11"; legacy keeps the limit; `ctsIOPatternVerificationPolicy.hpp`, `ctsConfig.cpp`; **revised 2026-12-13:** no byte copy of out-of-order completions: a held receive keeps its slot leased until resolved, the receive pool is 2 x `-PrePostRecvs` with `-Verify:data` (e.g. 16 MB for `-Buffer:1048576 -PrePostRecvs:8`), a ring of that capacity replaces the deque, and an exhausted pool posts fewer receives until a resolution lets the executor's `InitiateIo` loop catch up; **2026-12-13 addenda:** with `-MsgWaitAll` on (IOCP/RIO) a second policy `ctsIoPatternVerifyDataWaitAll` stamps offsets at post time and verifies each completion at once, with no queue and no 2N pool; the queued policy remains for `-MsgWaitAll:off`; the template engine rejects `-MsgWaitAll:on` with `-io:ReadWriteFile` (ReadFile cannot pass MSG_WAITALL; legacy accepts and ignores it); the banner prints receive-buffer bytes and the policy via `ctsIoPatternReceivePoolSlots` in `ctsIOPatternInterface.h`; contract §11 rows "-MsgWaitAll verification policy", "-MsgWaitAll:on with -io:ReadWriteFile" and "Start-of-test banner"; Release x64 `BrowseInformation` was turned off in `ctsTraffic.vcxproj` because BSCMAKE hit its internal limit with the extra engine instantiation); PP12 the Duplex `MAXLONG` per-IO cap (`ctsIOPatternPatternPolicy.hpp`, `CapAtMaxLong`); PP13 the row S shared-buffer and RIO send-ID sizing formulas (`ctsIOPatternBufferPolicy.hpp`); PP14 the exact legacy rate algorithm (Q1; see also the burst row above). **Test scaffolding:** PP15 the `ProtocolPolicy` template-parameter seam and the `Statistics()`/`Protocol()` accessors; keep them while tests use them. |
+| Post-parity cleanup of `ctsIoPatternTcp` | **Recorded 2026-12-10.** Items PP1-PP14 were each decided 2026-12-13 for the template engine only (legacy untouched); the code comments say `PPn decision`. Contract §11 row "Post-parity decisions PP1-PP9, PP12-PP14". Not on this list because they are user-visible: the legacy error codes and text (Q3/U1, covered by the row below) and the MAXINT running-state convention. **Interface:** PP1 and PP2 **done:** `SetParent` and `RegisterCallback` are non-pure no-ops in `ctsIoPatternInterface`, and the template engine no longer stores `m_parentSocket`/`m_callback`; PP3 **kept:** `GetRioBufferIdCount` stays `size_t` (it sizes a `std::vector` in the RIO executor). **Ordering, all kept as invariants (unobservable in the product, they keep the lockstep differential deterministic):** PP4 member order (`GetTransferSize` before `GetTcpBytesPerSecond`, U4); PP5 `GetBufferSize()` before the RIO resource check (moving the delayed-Send hold ahead would change the random draws under `-Buffer` ranges); PP6 the server's `GenerateConnectionId` after the policies sample their settings. **Legacy quirks, all kept (U7):** PP7 `wasMoreIo` via `Protocol::IsCurrentStateMoreIo` (the protocol state also reflects an error that already ended the transfer, which the task's buffer type cannot; switching would change which late completions are counted in the statistics); PP8 a failed Recv after completion still calls `CompletedTask` (it releases the receive's in-flight bytes); PP9 the process-wide `TcpStatusDetails` counters include control bytes (P8; user-visible; kept as the conservative option and **flagged to the user**); PP10 **done 2026-12-13 for the template engine:** removed the two redundant calls, the engine destructor's `EndStatistics` (`m_stats` is destroyed with the engine, so ending it was unobservable) and the `m_started` guard (`SetConditionally` already keeps the first start); kept: the stage calls in `InitiateIo` (SendCompletion/RecvCompletion/Graceful/Hard/RequestFin: they end the statistics as early as possible and the first call wins), the end in `CompleteIo` when the protocol completes or fails, and `PrintTcpInfo`'s end (guards a connection that never completed); no observable behavior change, legacy untouched; two Tester pins changed because they asserted the destructor's end (`PP10_DestructorEndsStatisticsThatWereNotEnded` -> `PP10_DestructorDoesNotEndStatistics`, `PP10_DestructorOfAnEngineThatNeverStartedEndsButDoesNotStart` -> `PP10_DestructorOfAnEngineThatNeverStartedChangesNothing`; they observe the member from inside its destructor); formerly **deferred 2026-12-12:** existing tests pin start-once, end at SendCompletion, end on failure and `PrintTcpInfo` ending, but not the destructor, the individual RecvCompletion/Graceful/Hard/RequestFin stage calls, the Abort/FatalAbort paths, or `PrintStatistics` output when the connection never completed; Tester must add those pins first, and the plan must say which calls are redundant). **Legacy limitations that could be lifted (*behavior*):** PP11 **done 2026-12-12 for the template engine** (per-receive verification offsets, config gated on `-PatternEngine`; contract §11 "PP11"; legacy keeps the limit; `ctsIOPatternVerificationPolicy.hpp`, `ctsConfig.cpp`; **revised 2026-12-13:** no byte copy of out-of-order completions: a held receive keeps its slot leased until resolved, the receive pool is 2 x `-PrePostRecvs` with `-Verify:data` (e.g. 16 MB for `-Buffer:1048576 -PrePostRecvs:8`), a ring of that capacity replaces the deque, and an exhausted pool posts fewer receives until a resolution lets the executor's `InitiateIo` loop catch up; **2026-12-13 addenda:** with `-MsgWaitAll` on (explicit, or the template default: on only with `-Verify:data`, `-PrePostRecvs` > 1 and an io function other than `-io:ReadWriteFile`) a second policy `ctsIoPatternVerifyDataWaitAll` stamps offsets at post time and verifies each completion at once, with no queue and no 2N pool; the queued policy remains for `-MsgWaitAll:off`; the template engine rejects `-MsgWaitAll:on` with `-io:ReadWriteFile` (ReadFile cannot pass MSG_WAITALL; legacy accepts and ignores it); the banner prints receive-buffer bytes and the policy via `ctsIoPatternReceivePoolSlots` in `ctsIOPatternInterface.h`; contract §11 rows "-MsgWaitAll verification policy", "-MsgWaitAll:on with -io:ReadWriteFile" and "Start-of-test banner"; Release x64 `BrowseInformation` was turned off in `ctsTraffic.vcxproj` because BSCMAKE hit its internal limit with the extra engine instantiation); PP12 **kept:** the Duplex `MAXLONG` per-IO cap (`ctsIOPatternPatternPolicy.hpp`, `CapAtMaxLong`; the signed range Winsock and file-IO lengths must respect; lifting it only matters for buffers above 2 GB); PP13 **kept:** the row S shared-buffer and RIO send-ID sizing formulas (`ctsIOPatternBufferPolicy.hpp`; the process-wide buffers are shared by both engines); PP14 **kept:** the exact legacy rate algorithm (Q1), so `-RateLimit` paces identically on both engines (**flagged to the user**; see also the burst row above). **Test scaffolding:** PP15 the `ProtocolPolicy` template-parameter seam and the `Statistics()`/`Protocol()` accessors; keep them while tests use them. |
 | Default switch and removal | Decide only after comparison evidence, UDP coverage, and a separately agreed rollout/rollback plan. |
 | Restore UDP to the template Protocol policy | **Decided 2026-12-09 (U2):** batch 2 removes the draft's UDP specialization of `ctsIoPatternProtocolPolicy` and its unit tests, because the first milestone is TCP-only and that draft was not aligned with legacy. Add UDP back later as part of the UDP migration row above: a legacy-aligned UDP Protocol specialization, with unit tests that compare it against compiled legacy as the TCP tests do. |
 | `-BurstCount`/`-BurstDelay` one-send offset (existing legacy behavior) | **Decided 2026-12-09 (U5, option A):** legacy counts down from BurstCount and delays the send that brings the counter to 0 (`ctsTraffic\ctsIOPattern.cpp:657-674`), so with BurstCount N the delayed sends are N, 2N, 3N… The first burst therefore has N-1 sends, and with N = 1 even the first send waits. The help text (`ctsTraffic\ctsConfig.cpp:2944-2952`) describes N sends and then a delay. Batch 2 makes the template's burst behavior match legacy so tests can compare the two. Afterwards, a separate commit fixes the offset in the template only, so the delayed sends are N+1, 2N+1…; it records the intentional difference in contract §11 and changes the matching tests to expect it. Legacy stays unchanged. The same change corrects the help text, which also says the delay follows "completing" the sends, while both engines start it when the send is requested; the help text is shared, so it should state legacy's behavior as well as the template's. **Implemented 2026-12-12 (batch 5+6 wave 2):** template policy, help text, tests and contract §11.
 | Restore the template's own protocol error codes | **Done 2026-12-12 (user-approved).** The template again has its own `ctsTraffic::details::pattern::ctsIoPatternError` (`NotProtocolError`, `NoConnectionGuid`, `ZeroByteXfer`, `TooManyBytes`, `TooFewBytes`, `CorruptedXfer`), distinct new MAXUINT-based status codes, and its own error-text and classification helpers in `ctsIOPatternInterface.h`; `ctsIOPatternProtocolPolicy.hpp` no longer includes `ctsIOPattern.h` (it still takes the CompletedTask result enum from `ctsIOPatternState.hpp`; a fully independent outcome type is a possible follow-up of about 140 test edits). Decision on the value relationship: the new codes are new values; the shared `IsProtocolError` accepts both the legacy MAXINT range and the new range, and `BuildProtocolErrorString` renders both. Legacy stays unchanged. See contract §11 "Template error codes (ERR)". **Also done 2026-12-12 (LEG), revised 2026-12-13:** the template Throttle policy no longer saturates at run time; `-PatternEngine:template` rejects `-RateLimit` above 2^40 bytes/second at config time (`c_templateMaxBytesPerSecond`), which with the 1-hour delay ceiling makes the policy's plain `int64_t` arithmetic overflow free (legacy accepts any rate and has signed-overflow UB; contract §11 "Pacing overflow"). **Also done 2026-12-12 (user-approved):** template-only config-time ceiling of 1 hour on a single send delay (`-BurstDelay`, and the worst-case `-RateLimit` send delay); no run-time clamp (contract §11 "Send delay ceiling"). |
 | `-RateLimit:[low,high]` range is broken (existing legacy bug) | **Done 2026-12-08 (commit `7804dc5`).** `ParseForRateLimit` calls `ReadRangeValues(value, g_rateLimitLow, g_rateLimitLow)` (`ctsTraffic\ctsConfig.cpp:1845` at `e31b57c`, before the fix), so the high value overwrites the low one and `g_rateLimitHigh` stays 0. The effects: every connection runs at the high value instead of a random rate in the range (`GetTcpBytesPerSecond`, about `:4714`); the range check `high < low` in `ReadRangeValues` compares the variable with itself, so an inverted range is accepted; and the settings printout reports a single rate (about `:5390`). The fix passes `g_rateLimitHigh` as the second output; `TestScripts\ctsTraffic_RateLimitConfigTest.ps1` runs `ctsTraffic.exe` once per case (24 cases) to check the accepted and rejected forms. It changes the rate that legacy uses for range inputs, so it is a separate, independently reviewed commit. It is not part of a policy batch; legacy and the template read the same config, so the fix doesn't affect their comparison. The fix also rejects a range whose low value is negative and whose high value is positive (only some connections would be paced while the checks that need a positive low value are skipped), and rejects any configured rate whose product with `-RateLimitPeriod` would overflow a 64-bit integer. A range entirely at or below zero and single negative values are still accepted. Remaining known issue (not fixed; `ctsTraffic\ctsIOPattern.cpp` is outside this change): the legacy pacing code multiplies by the number of skipped quanta (`quantumsSkippedSinceLastSend * TcpBytesPerSecondPeriod` and `m_bytesSendingPerQuantum * quantumsSkippedSinceLastSend`, about `:611-616`) without an overflow check, and the template rate policy reproduces the same multiplies (`ctsIOPatternRateLimitPolicy.hpp`, about `:91-94`). A near-limit rate can therefore overflow at run time in both engines alike, which doesn't affect comparing them. For example, `-RateLimit:92233720368547758` with the default 100 ms period overflows after 1,001 skipped quanta (about 100 seconds without a send). |
+
+## UDP engine plan
+
+Decision of record (2026-12-10, "UDP migration" row above): UDP gets its own
+engine, separate from `ctsIoPatternTcp`. Evidence and open questions Q11-Q21
+are in the behavior contract, §8 "Detailed legacy UDP behavior" and §14.
+UDP stays legacy-only at runtime: `-PatternEngine:template` with UDP is still
+rejected at config (`ctsConfig.cpp:3420-3441`), and nothing in this plan
+touches the factory or config until its final phase.
+
+### Engine classes and interfaces
+
+- **Decision (Forge, 2026-12-13): two classes, `ctsIoPatternUdpClient<Clock>` and
+  `ctsIoPatternUdpServer<Clock>`**, both `final`, both implementing
+  `ctsIoPatternInterface` through a shared non-template base
+  `ctsIoPatternUdpBase` (`ctsIOPatternUdpBase.h`: statistics, status, Buffer
+  policy, completion preamble, parent and callback). The roles share almost no
+  behavior (the client receives, renders and re-sends START; the server paces
+  sends), so a role template parameter as in `ctsIoPatternTcp` would add
+  branches without sharing code. `Clock` defaults to the production QPC clock;
+  tests inject a fake clock. Constructors take a `ctsIoPatternUdpServices&`
+  (timers, socket lock, counters, printers) and the shared buffers, so no
+  engine code reads `ctsConfig`; the hookup phase supplies the production
+  services. Flagged to the user as a design choice.
+- Interface use: `InitiateIo`/`CompleteIo` as in TCP;
+  `RegisterCallback` and `SetParent` are **used** (the client's timers send
+  START, Abort and FatalAbort out of band, and lock through the parent);
+  `SetIdealSendBacklog` and `GetRioBufferIdCount` are trivial (UDP ignores
+  ISB and RIO); `PrintStatistics` prints UDP statistics, `PrintTcpInfo` is a
+  no-op. The wording in `ctsIOPatternInterface.h` that says only legacy uses
+  the callback and parent is updated in the hookup phase (comment only).
+- Status codes: the UDP engine reuses the legacy `c_statusError*` codes and
+  text (U1) rather than adding values.
+
+### Policy decomposition
+
+Shared with TCP (reused as is):
+
+- Interface `ctsIOPatternInterface.h` and its error text helpers.
+- Buffer: `ctsIoPatternSharedBuffers`/`ctsIoPatternBufferRole` for the receive
+  slots and the server's frame payload buffer (the verification pattern is
+  the same). UDP uses no RIO and no send-ID pool.
+- Statistics: `ctsUdpStatistics` through the shared statistics wrapper
+  (start/end-once semantics).
+- Verification of payload (`VerifyBuffer` equivalent): the connection-ID
+  verification of TCP does not apply; payload verification is a UDP-owned
+  adapter over the shared pattern generator (Q15 aside).
+
+UDP-only (new headers under `ctsTraffic\`, all in
+`ctsTraffic::details::pattern` unless noted):
+
+| Policy / header | Responsibility | Pure? |
+|---|---|---|
+| `ctsIOPatternUdpFramingPolicy.hpp` (`ctsIoPatternUdpFraming`) | Header constants; encode and parse of Data and ID headers; datagram validation; START recognition; frame-to-datagram splitter that reproduces `ctsMediaStreamSendRequests` sizing | yes |
+| `ctsIOPatternUdpFrameAccountingPolicy.hpp` (`ctsIoPatternUdpFrameQueue`) | Circular frame queue, `FindSequenceNumber`, per-datagram recording, `RenderHead` outcome (success, dropped, duplicate), time in flight and jitter | yes |
+| `ctsIOPatternUdpTimerPolicy.hpp` (`ctsIoPatternUdpSchedule<Clock>`) | Renderer wheel offset, due-time computation, the "schedule only when more than 2 ms away" rule, start-timer period; injectable clock | yes |
+| `ctsIOPatternUdp.h` | Seams: `ctsIoPatternUdpTimer`, `ctsIoPatternUdpCallbackSink`, `ctsIoPatternUdpFrameObserver`, `ctsIoPatternUdpServices` | declarations |
+| `ctsIOPatternUdpStatusPolicy.hpp` (`ctsIoPatternUdpStatus`, `ctsIoPatternUdpTransferTotals`) | First-status-wins completion state, legacy action-status table, in-flight/confirmed byte totals | yes |
+| `ctsIOPatternUdpClientPolicy.hpp` (`ctsIoPatternUdpClientMedia<Clock>`) | START resend, renderer timer loop, receive classification, frame recording, Abort and FatalAbort generation, `Stop` (closes P6/Q20) | needs seams |
+| `ctsIOPatternUdpServerPolicy.hpp` (`ctsIoPatternUdpServerMedia<Clock>`) | NotStarted/IdSent/IoStarted machine and frame offsets | yes, given a clock |
+| `ctsIOPatternUdpBase.h`, `ctsIOPatternUdpClient.h`, `ctsIOPatternUdpServer.h` | Engine classes composing the policies behind `ctsIoPatternInterface` | needs seams |
+| production `ctsIoPatternUdpServices` and `ctsIoPatternUdpTimer` (hookup phase) | Threadpool timer whose `CancelAndWait` leaves nothing pending; weak-parent lock guard with the legacy empty-guard behavior; `ctsConfig` counters and printers | no |
+
+### Phases
+
+1. **Study and contract** (done): contract §8 and Q11-Q21.
+2. **Interfaces and pure policies** (framing, frame accounting, schedule with
+   injectable clock, seams), with MSTest unit tests. Not reachable from the
+   factory, config or any legacy or TCP file.
+3. **Client media policy and server media policy** (implemented, unbuilt)
+   against fake clock and fake timer; unit tests for every legacy path
+   (all-lost stream, late timers, out-of-range sequence numbers, duplicate
+   frames, final frame, Stop).
+4. **Engine classes** `ctsIoPatternUdpClient`/`ctsIoPatternUdpServer`
+   (implemented, unbuilt) over fake services; the production timer and
+   services belong to the hookup phase; interface comment updates likewise.
+5. **Lockstep differential** against compiled legacy
+   `ctsIOPatternMediaStream.cpp`/`ctsIOPattern.cpp`: the same scripted
+   `InitiateIo`/`CompleteIo` sequence and a fake clock drive both, comparing
+   tasks, errors, global counters and jitter entries.
+6. **Hookup** (needs explicit approval): factory and config acceptance of
+   `-PatternEngine:template` for UDP, help text, banner, Q13/Q14 decisions
+   applied. The UDP executors (`ctsMediaStream*`) are shared and unchanged.
+7. **Peer compatibility and live acceptance** (Tester): legacy client against
+   the new server and the new client against a legacy server, both directions,
+   at loopback and across machines; jitter-log comparison; stress with
+   many frames and lossy links.
+
+### Test strategy
+
+- **Unit tests** (phase 2-3): MSTest project `ctsIOPatternUdpUnitTest`; the
+  pure policies need no sockets and no legacy sources. Fail-fast paths are
+  not exercised (they end the process); validation returns booleans.
+- **Lockstep differential** (phase 5): as for TCP, the unchanged legacy
+  sources are compiled in the test project as the oracle.
+- **Peer compatibility** (phase 7): wire bytes are produced and parsed only
+  through `ctsIoPatternUdpFraming`, which is pinned against
+  `ctsMediaStreamSendRequests` and `ctsMediaStreamMessage` byte for byte in
+  phase 2 tests (the legacy header is compiled in the test project).
+- **Live acceptance**: Tester runs on the shipped binaries after hookup.
+
+### Risks
+
+- Timers racing destruction (P6): the engine owns the timer; cancel sets a
+  stop flag under the pattern lock and waits; verify with a stress test.
+- QPC parity (Q16): jitter and time-in-flight differ if the arithmetic
+  order changes; the policy keeps legacy's multiply-then-divide order in
+  double and tests pin the values.
+- Loopback-dependent quirks (Q17): a zero-byte receive after finish is
+  kept; real networks are not covered by unit tests.
+- Rate and burst (Q13) and global TCP counters (Q14): decided; the UDP engines
+  apply neither.
+- Global counter parity: `UdpStatusDetails` must be updated at the same
+  points as legacy (error frames, bits received, duplicate frames);
+  differential tests compare them.
+- Shared executors: UDP executors call pattern methods from several
+  threads (IOCP, timer); the engine keeps legacy's lock discipline.
+- Wire compatibility: the 26-byte header, 1400-byte default and last-datagram
+  shortening must stay identical; a change breaks legacy peers.
+- Q22 (the legacy client reads the sender QPC/QPF at the wrong offsets): the
+  new client decodes the correct offsets (an intended difference); its jitter
+  log differs from legacy's, and the differential test treats those two fields
+  separately.
+- Destructor deadlock (Q25): the engine destructor waits for timer callbacks
+  that may wait for the socket lock; the hookup must destroy the engine
+  outside that lock.
+
+### Phase 2 deliverables (implemented 2026-12-13, unbuilt)
+
+`ctsIOPatternUdpFramingPolicy.hpp`, `ctsIOPatternUdpFrameAccountingPolicy.hpp`,
+`ctsIOPatternUdpTimerPolicy.hpp`, `ctsIOPatternUdp.h` (seams only) and
+`MSTest\ctsIOPatternUdpUnitTest`. Not built or run: Tester holds the binaries.
+
+### Phase 3-4 deliverables (implemented 2026-12-13, syntax-checked only)
+
+`ctsIOPatternUdpStatusPolicy.hpp`, `ctsIOPatternUdpClientPolicy.hpp`,
+`ctsIOPatternUdpServerPolicy.hpp`, `ctsIOPatternUdpBase.h`,
+`ctsIOPatternUdpClient.h`, `ctsIOPatternUdpServer.h`, and the tests in
+`MSTest\ctsIOPatternUdpUnitTest\ctsIOPatternUdpEngineUnitTest.cpp`. The headers
+are not in `ctsTraffic.vcxproj` and nothing includes them from the factory or
+config. `/Zs` compiles (x64 and x86, `/W4 /WX`) pass; the tests and the link
+of the test project have not been built or run.

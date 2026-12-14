@@ -133,7 +133,7 @@ public:
 
     // true while payload IO is being scheduled (legacy ctsIoPatternState::IsCurrentStateMoreIo);
     // the engine captures it before a completion changes the state (contract section 1, L3)
-    // post-parity PP7: removable if the engine uses the task's buffer type instead
+    // PP7: see CompleteIo
     bool IsCurrentStateMoreIo() const noexcept
     {
         return m_internalState == InternalPatternState::MoreIo;
@@ -552,7 +552,6 @@ inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClien
                     PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::completedTask : CompletedTransfer\n");
                     m_internalState = InternalPatternState::CompletedTransfer;
                     return ctsIoPatternError::SuccessfullyCompleted;
-                    break;
 
                 default:
                     CTS_FAIL_FAST_MSG(
@@ -619,7 +618,6 @@ inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServe
                     PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::completedTask : CompletedTransfer\n");
                     m_internalState = InternalPatternState::CompletedTransfer;
                     return ctsIoPatternError::SuccessfullyCompleted;
-                    break;
 
                 default:
                     CTS_FAIL_FAST_MSG(

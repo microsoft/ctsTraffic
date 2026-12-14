@@ -826,8 +826,8 @@ namespace ctsTraffic
 	//
 	ctsIoPatternPull::ctsIoPatternPull() :
 		ctsIoPatternStatistics(ctsConfig::IsListening() ? 0 : g_configSettings->PrePostRecvs),
-		m_ioAction(ctsConfig::IsListening() ? ctsTaskAction::Send : ctsTaskAction::Recv),
-		m_recvNeeded(ctsConfig::IsListening() ? 0 : g_configSettings->PrePostRecvs)
+		m_recvNeeded(ctsConfig::IsListening() ? 0 : g_configSettings->PrePostRecvs),
+		m_ioAction(ctsConfig::IsListening() ? ctsTaskAction::Send : ctsTaskAction::Recv)
 	{}
 
 	//
@@ -879,8 +879,8 @@ namespace ctsTraffic
 	//
 	ctsIoPatternPush::ctsIoPatternPush() :
 		ctsIoPatternStatistics(ctsConfig::IsListening() ? g_configSettings->PrePostRecvs : 0),
-		m_ioAction(ctsConfig::IsListening() ? ctsTaskAction::Recv : ctsTaskAction::Send),
-		m_recvNeeded(ctsConfig::IsListening() ? g_configSettings->PrePostRecvs : 0)
+		m_recvNeeded(ctsConfig::IsListening() ? g_configSettings->PrePostRecvs : 0),
+		m_ioAction(ctsConfig::IsListening() ? ctsTaskAction::Recv : ctsTaskAction::Send)
 	{}
 
 	//

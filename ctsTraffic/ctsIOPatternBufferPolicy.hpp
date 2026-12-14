@@ -58,7 +58,8 @@ struct ctsIoPatternSharedBuffers
 
 // size of each process-wide shared buffer: one full pattern plus the largest buffer
 // so any send offset below c_patternOffsetLimit has room for a full-size send
-// post-parity PP13: this formula and ctsIoPatternRioSendIdCount are fixed legacy constants
+// PP13 decision: kept; the process-wide shared buffers are created once for both engines,
+// so this formula and ctsIoPatternRioSendIdCount are shared constants
 constexpr uint32_t ctsIoPatternSharedBufferSize(uint32_t maxBufferSize) noexcept
 {
     return ctsIoPatternSharedBuffers::c_patternOffsetLimit + maxBufferSize;

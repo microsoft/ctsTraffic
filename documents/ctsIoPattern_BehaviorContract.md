@@ -787,6 +787,146 @@ initiated:
   - A callback can re-arm between cancel and wait, so a timer can be closed
     while armed (P6).
 
+### Detailed legacy UDP behavior (recovered for the UDP engine)
+
+Layers. UDP has no single owner of its behavior; the UDP engine must
+reproduce the sum of these layers:
+
+- Client pattern `ctsIoPatternMediaStreamClient` (`ctsIOPattern.h:624-684`,
+  `ctsIOPatternMediaStream.cpp`), derived from
+  `ctsIoPatternStatistics<ctsUdpStatistics>` (`ctsIOPattern.h:383-455`).
+- Server pattern `ctsIoPatternMediaStreamServer` (`ctsIOPattern.h:584-614`,
+  `ctsIOPattern.cpp:1133-1205`).
+- Client executor `ctsMediaStreamClient.cpp` (START send, receive loop, the
+  out-of-band callback).
+- Server executor `ctsMediaStreamServer.cpp`,
+  `ctsMediaStreamServerConnectedSocket.cpp` (paced sends by threadpool
+  timer) and `ctsMediaStreamServerListeningSocket.cpp` (receives START
+  datagrams and pairs the sender with an accepting socket).
+- Framing `ctsMediaStreamProtocol.hpp`; base class `ctsIoPattern`
+  (`InitiateIo`/`CompleteIo`, `SendTaskToCallback`, `AcquireIoPatternLock`).
+
+**Wire protocol** (`ctsMediaStreamProtocol.hpp`):
+
+- The client's only message is the 5 bytes `START`
+  (`c_udpDatagramStartStringLength`). `ctsMediaStreamMessage::Extract` throws
+  `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)` for anything else. No DONE and no
+  RESEND message exists in code (Q11).
+- Datagram header: a `uint16` flag, Data = 0x0000, Id = 0x1000.
+  - Connection-ID datagram: flag + 37-byte ID = 39 bytes.
+  - Data datagram: flag (2) + sequence number (8) + sender QPC (8) + sender
+    QPF (8) = 26 bytes (`c_udpDatagramDataHeaderLength`), then payload.
+- `ValidateBufferLengthFromTask` rejects a length below 2, a Data datagram
+  below 26 bytes, an Id datagram below 39 bytes and any other flag.
+- `ctsMediaStreamSendRequests` splits one frame into datagrams of at most
+  `DatagramMaxSize` (default 1400, `ctsConfig.cpp:118`). If the remainder
+  would be 1..26 bytes, the current datagram is shortened so that the last
+  one still has a header and at least 1 payload byte. It fail-fasts when a
+  frame is 26 bytes or fewer. The sender QPC is refreshed each time the
+  iterator is dereferenced. The datagram sizes of a frame sum to the frame
+  size, header bytes included.
+- Frame size must be at least 40 bytes at the transfer-size calculation and
+  at least 20 bytes in `ctsConfig.cpp` (about 3570); the two limits differ
+  (Q12).
+
+**Handshake and session flow:**
+
+- The client's first `GetNextTaskFromPattern` records the base time, arms the
+  start timer and the renderer timer, and returns untracked Recvs of
+  min(frame size, max datagram) with the first 8 bytes zeroed while
+  `m_recvNeeded` is positive.
+- The client executor sends START; the start timer re-sends START (a static,
+  untracked Send through `SendTaskToCallback`) every `frame period + 500` ms
+  until any frame data has been received (`ReceivedBufferedFrames`).
+- The server listener pairs a START with an accepting `ctsSocket` (most
+  recently queued first: `rbegin`/`pop_back`) or queues it. A repeated START
+  from a remote address already connected or queued increments the global
+  `UdpStatusDetails.m_duplicateFrames`.
+- The server pattern is NotStarted, IdSent, IoStarted:
+  - NotStarted returns an untracked connection-ID Send built in the borrowed
+    receive buffer; IdSent records the base time and falls through to
+    IoStarted.
+  - IoStarted returns tracked Sends of the frame size, one per frame, with
+    `m_timeOffsetMilliseconds` = base + frame × 1000 / fps − now. A frame
+    completes when its completed bytes reach the frame size; then the frame
+    counter advances.
+- The client validates the ID datagram, copies the ID and increments
+  `m_recvNeeded`.
+
+**Client frame accounting** (`ctsIOPatternMediaStream.cpp`):
+
+- The frame queue holds 2 × min(final frame, `BufferedFrames`) entries
+  (fewer than 2 throws `ERROR_INVALID_DATA`), pre-populated with sequence
+  numbers 1..N. `FindSequenceNumber` locates a datagram's slot inside the
+  head/tail window of the circular vector and returns `end()` when out of
+  range.
+- A data completion (`:141-260`) verifies the payload after the 26-byte
+  header (`CorruptedBytes` on mismatch), adds `bytes × 8` to the global
+  `UdpStatusDetails.m_bitsReceived` and the instance statistics, then:
+  - sequence number above the final frame: `errorFrames`++ (global and
+    instance);
+  - slot found: overwrite sender and receiver QPC/QPF, add the bytes to the
+    slot (`:227`), and call `EndStatistics` when the sequence number is the
+    final frame;
+  - slot not found: `errorFrames`++;
+  - always `++m_recvNeeded`.
+- A zero-byte receive is NoError after the stream finished (a loopback
+  quirk, marked TODO in source) and `TooFewBytes` otherwise (`:157`). A
+  failed header validation is `TooFewBytes` (`:170`).
+- `RenderFrame` (`:384-431`) runs on the renderer timer. Time in flight is
+  the receiver's milliseconds since the first frame minus the sender's, using
+  `qpc × 1000.0f / qpf` in double (the `1000.0f` literal is exact; Q16). Bytes equal to the
+  frame size: `successfulFrames`++, jitter print against the previous frame,
+  remember the first frame once. Fewer: `droppedFrames`++ with an empty
+  jitter entry. More: `duplicateFrames`++. The head then advances, its
+  sequence number grows by the queue size, and its bytes reset to 0.
+- The renderer timer (`TimerCallback`) loops under the pattern lock:
+  increments the wheel offset; once the offset reaches the initial buffer
+  depth and the head sequence number is within the stream, renders (or, if no
+  frame was ever received, prints an error, counts the whole stream as
+  dropped, sets finished and sends a FatalAbort through the callback); then
+  re-arms until the head passes the final frame, when it sets finished and
+  sends an Abort through the callback. `SetNextTimer` schedules only when the
+  next due time is more than 2 ms away (or on the first call), so a late
+  timer runs several frames in a row.
+- Abort completion fail-fasts unless finished and returns
+  SuccessfullyCompleted. FatalAbort completion records
+  `c_statusErrorNotAllDataTransferred` (`ctsIOPattern.cpp:397-400`).
+- `PrintStatistics` sets `TooFewBytes` when the pattern error is 0 and
+  `bitsReceived / 8` is 0 (`ctsIoPatternStatistics`), then prints UDP
+  statistics only; `PrintTcpInfo` prints nothing for UDP.
+
+**Executors:**
+
+- Client IO (`ctsMediaStreamClient.cpp`): the callback registered with
+  `RegisterCallback` locks the socket through a weak reference and requires
+  `IncrementIo() > 1`. Abort and FatalAbort run `CompleteIo(task, 0, 0)`
+  then `CloseSocket`; FatalAbort returns `GetLastPatternError`. In the IOCP
+  completion an already closed socket ignores errors, `WSAEMSGSIZE` is
+  logged and treated as success, and a missing pattern ends the connection
+  with `WSAECONNABORTED`. `ctsSocket::CompleteState` clears the callback
+  (`RegisterCallback(nullptr)`) before notifying the parent and fail-fasts
+  if the IO count is not zero.
+- Server IO: `ConnectedSocketIo` sends the ID datagram or a whole frame's
+  datagrams synchronously; a send error mid-frame is recorded and the loop
+  continues (Q18). The timer callback runs `CompleteIo`, then loops
+  `InitiateIo` while the result is ContinueIo.
+- Base class effects on UDP: `CompleteIo` adds bytes to the global
+  `TcpStatusDetails` (P8); `CreateNewTask` applies the rate-limit and burst
+  logic to the server's tracked Sends (Q13); `SetIdealSendBacklog` is stored
+  and unobservable.
+- Global counters: `UdpStatusDetails` bitsReceived, successfulFrames,
+  droppedFrames, duplicateFrames, errorFrames. The server's sent bytes are
+  counted as `bitsReceived` (naming oddity above).
+
+**UDP open questions** (full text in §14): Q11 stale DONE/RESEND comments;
+Q12 frame size minimum; Q13 rate/burst on UDP sends; Q14 global TCP counters
+counting UDP bytes; Q15 framing getter offsets; Q16 float arithmetic in time
+in flight; Q17 zero-byte receive after finish; Q18 mid-frame send errors;
+Q19 LIFO pairing; Q20 destructor and timer race (P6); Q21 the unreachable
+default case in the listener; Q22 the client reads the sender QPC/QPF at the
+wrong offsets (a legacy defect).
+
 ### Contracts that common interfaces must accommodate now
 
 - Out-of-band tasks (`RegisterCallback`/`SendTaskToCallback`).
@@ -1237,11 +1377,12 @@ Layer key:
 | Template error codes (ERR) | Template only (2026-12-12): `ctsTraffic::details::pattern::ctsIoPatternError` has `NotProtocolError`, `NoConnectionGuid`, `ZeroByteXfer`, `TooManyBytes`, `TooFewBytes`, `CorruptedXfer`. The last-error values are new and distinct: `c_statusErrorNoConnectionGuid` MAXUINT-1, `c_statusErrorNoDataTransferred` MAXUINT-2, `c_statusErrorNotAllDataTransferred` MAXUINT-3, `c_statusErrorTooMuchDataTransferred` MAXUINT-4, `c_statusErrorDataDidNotMatchBitPattern` MAXUINT-5, in `ctsIOPatternInterface.h`. A connection ID of fewer than `ConnectionIdLength` bytes (including 0 bytes) reports NoConnectionGuid; a 0-byte payload completion with no bytes yet transferred reports NoDataTransferred; any other short transfer reports NotAllDataTransferred. The status texts are "Protocol Error: ..." (the draft strings). The running value stays `MAXINT` and success stays 0. The shared `ctsIoPatternInterface::IsProtocolError` accepts both the legacy MAXINT-3..MAXINT-1 range and the new range, and `BuildProtocolErrorString` renders both, so `ctsSocketState` and `ctsConfig` handle either engine. `ctsIOPatternProtocolPolicy.hpp` no longer includes `ctsIOPattern.h` | Legacy `ctsIoPatternError`, MAXINT-1..MAXINT-3 and text ("ErrorNotAllDataTransferred"...). A short connection ID and a 0-byte transfer both become TooFew. Unchanged | Intentional difference (user-approved 2026-12-12; plan row "Restore the template's own protocol error codes"). Still shared: the CompletedTask result enum (`ctsTraffic::ctsIoPatternError`: NoError, TooManyBytes, TooFewBytes, CorruptedBytes...) from `ctsIOPatternState.hpp`, so the template is not yet independent of that header. The enum now also carries `TooFewBytesNoData` and `NoConnectionGuid` (appended, legacy never produces them; legacy values and outcomes unchanged), so `UpdateLastPatternError` maps each value directly to its status code with no out-parameter; the public `CompletedTask` still reports both new values to its callers as `TooFewBytes`. Tests: the lockstep differentials compare legacy codes to the mapped template codes |
 | Pacing overflow (LEG) | Template only (2026-12-12, revised 2026-12-13): the template Throttle policy uses plain `int64_t` arithmetic with no run-time checks. Instead of saturating at run time, `ctsConfig.cpp` rejects, with `-PatternEngine:template`, any `-RateLimit` (or either end of a range) above `c_templateMaxBytesPerSecond` = 2^40 = 1,099,511,627,776 bytes/second, with an `invalid_argument` naming `-RateLimit` and the cap. Together with the 1-hour send delay ceiling (period at most 3,600,000 ms) this makes every product in `ctsIOPatternRateLimitPolicy.hpp` overflow free (the invariants are in the policy's comment block; `rate * elapsed / 1000` stays below 2^63 for about 266 years of elapsed time at the cap). The saturating helpers are removed. Normal rates and delays, the unpaced zero budget and legacy are unchanged | Legacy accepts any rate; its `int64_t` arithmetic has signed overflow (undefined behavior, colloquially "wraps") for extreme rates after an idle gap | Intentional difference; legacy is unchanged. Burst and DontThrottle are unchanged |
 | Send delay ceiling (LEG) | Template only (2026-12-12, config time, `ctsConfig.cpp`, constant `c_templateMaxSendDelayMs` = 3,600,000 ms): with `-PatternEngine:template`, `-BurstDelay` greater than 1 hour is rejected, and `-RateLimit` (TCP) is rejected when the worst-case delay of one send exceeds 1 hour: `ceil(max -buffer / budgetPerQuantum) * -RateLimitPeriod`, with `budgetPerQuantum = lowest -RateLimit * period / 1000` (the low end of a range); a budget of 0 stays unpaced and is not rejected. Nothing is clamped at run time; the 2^40 rate cap (row above) and this ceiling are what keep the Throttle arithmetic overflow free | Legacy accepts any `-BurstDelay` and `-RateLimit` | Intentional difference; legacy is unchanged (`invalid_argument` only for the template engine) |
-| Multiple pended receives with `-Verify:data` (PP11) | Template only (2026-12-12): `-PrePostRecvs` greater than 1 is allowed with `-Verify:data` when `-PatternEngine:template` is selected (`ctsConfig.cpp`). The verification policy registers each posted receive (`RegisterReceive`, called from `NextPayloadTask`) and resolves completions in posting order against the actual running stream offset, so partial receives and out-of-order IOCP completion verify correctly. A receive that completes before an earlier one is held and verified when the earlier receives complete; its bytes are not copied: it keeps its receive slot leased until it is resolved (verified, `SkipReceive`d or abandoned), and the pending entry holds only key/length/bytes/completed (a fixed-capacity ring allocated at construction; overflow is a `CTS_FAIL_FAST_IF_MSG`). A failed or canceled receive resolves as 0 bytes (`SkipReceive`). With `-Verify:data` and without `-MsgWaitAll` the template engine allocates (and under RIO registers) 2 x `-PrePostRecvs` receive slots in one shared pool at construction; without verify it keeps `-PrePostRecvs`. When no slot is free the engine posts fewer than `-PrePostRecvs` receives (`AcquireDataBuffer` returns nullopt; no fail-fast), and the `CompleteIo` that resolves held receives returns `ContinueIo`, so every executor's `InitiateIo` loop (IOCP, ReadWrite, RIO) catches back up to `-PrePostRecvs`. The oldest unresolved receive is always in flight (a held one has an earlier unfinished one), so its completion always arrives: no deadlock. `task.m_expectedPatternOffset` is the prediction assuming all earlier receives complete in full; it is informational. Corruption found when held completions drain fails the connection (U8), unless the connection has already failed: then the first recorded error is kept. When the engine records a failure (any `CompleteIo`), the verification policy abandons (`Abandon`) every pending and held receive without verifying it (held slots are returned at once; receives still in flight return theirs when they complete), so a receive that never completes cannot leave later ones pending, and later completions of those receives are accepted unverified. Memory: receive buffers = max buffer size x `-PrePostRecvs` x 2 only with `-Verify:data` and without `-MsgWaitAll` (the queued policy; with `-MsgWaitAll` the WaitAll policy keeps `-PrePostRecvs`; e.g. `-Buffer:1048576 -PrePostRecvs:8 -Verify:data -MsgWaitAll:off` = 16 MB); no allocation after construction | One running offset; `-PrePostRecvs` greater than 1 requires `-Verify:connection` (error otherwise), and legacy keeps that restriction | Intentional (design revised 2026-12-13: slot lease instead of copy-on-reorder, 2N pool). Depth 1 behaves as before apart from the doubled pool with `-Verify:data` |
-| `-MsgWaitAll` verification policy (template only, 2026-12-13) | Template engine with `-Verify:data`: when `-MsgWaitAll` is on (the default for `-io:iocp` and `-io:rioiocp`) the factory selects `ctsIoPatternVerifyDataWaitAll`: the offset is stamped at post time (running posted total mod 0x10000), each completion is verified at once against its stamped offset in any completion order; no pending queue, no held state, the slot is released at completion, the pool stays `-PrePostRecvs` (no doubling). A completion shorter than its posted length (end of stream, failure) is verified for the bytes it has (nothing arrives after it); a zero-byte completion verifies trivially; after the engine fails, `Abandon` makes later completions accepted unverified. With `-MsgWaitAll:off` the queued policy (PP11 row) applies. Receive buffers = max buffer size x `-PrePostRecvs` (x 2 only for the queued policy) | Legacy verifies one receive at a time | Intentional |
-| `-MsgWaitAll:on` with `-io:ReadWriteFile` (template only, 2026-12-13) | `-PatternEngine:template` rejects the combination at the command line (`ctsConfig.cpp`, checked after all arguments are parsed, so argument order does not matter) with `std::invalid_argument` naming `-MsgWaitAll` and `ReadWriteFile`: `ReadFile` cannot pass MSG_WAITALL (honored only by `ctsSendRecvIocp.cpp` and `ctsRioIocp.cpp`). Template also honors `-MsgWaitAll:off` and defaults to off for `-io:ReadWriteFile`, on otherwise | Legacy accepts `-MsgWaitAll:on` with `-io:ReadWriteFile` silently, and always forces the flag on (even after `-MsgWaitAll:off`, a pre-existing quirk of `ParseForMsgWaitAll`); `ReadFile` ignores it. Legacy unchanged | Intentional; the user may decide to extend the rejection to legacy |
-| Start-of-test banner and help for receive memory (template, 2026-12-13) | With TCP and `-PrePostRecvs` greater than 1 the settings banner prints `receive buffers per connection: <bytes> (= max buffer size x PrePostRecvs [x 2: -Verify:data without -MsgWaitAll])` and the verification policy in effect (legacy, none, MsgWaitAll, or queued). The bytes use `ctsIoPatternReceivePoolSlots` (`ctsIOPatternInterface.h`), the function the engine allocates with, applied to the Pattern policy's slot count (Push client and Pull server 0, PushPull 1, otherwise `-PrePostRecvs`) so the figure matches the allocation. Help text for `-PrePostRecvs`, `-Verify` and `-MsgWaitAll` states the memory impact and the ReadWriteFile rule | Banner did not report it | Visibility only; no behavior change |
+| Multiple pended receives with `-Verify:data` (PP11) | Template only (2026-12-12): `-PrePostRecvs` greater than 1 is allowed with `-Verify:data` when `-PatternEngine:template` is selected (`ctsConfig.cpp`). The verification policy registers each posted receive (`RegisterReceive`, called from `NextPayloadTask`) and resolves completions in posting order against the actual running stream offset, so partial receives and out-of-order IOCP completion verify correctly. A receive that completes before an earlier one is held and verified when the earlier receives complete; its bytes are not copied: it keeps its receive slot leased until it is resolved (verified, `SkipReceive`d or abandoned), and the pending entry holds only key/length/bytes/completed (a fixed-capacity ring allocated at construction; overflow is a `CTS_FAIL_FAST_IF_MSG`). A failed or canceled receive resolves as 0 bytes (`SkipReceive`). With `-Verify:data` and `-MsgWaitAll` off the template engine allocates (and under RIO registers) 2 x `-PrePostRecvs` receive slots in one shared pool at construction; without verify it keeps `-PrePostRecvs`. When no slot is free the engine posts fewer than `-PrePostRecvs` receives (`AcquireDataBuffer` returns nullopt; no fail-fast), and the `CompleteIo` that resolves held receives returns `ContinueIo`, so every executor's `InitiateIo` loop (IOCP, ReadWrite, RIO) catches back up to `-PrePostRecvs`. The oldest unresolved receive is always in flight (a held one has an earlier unfinished one), so its completion always arrives: no deadlock. `task.m_expectedPatternOffset` is the prediction assuming all earlier receives complete in full; it is informational. Corruption found when held completions drain fails the connection (U8), unless the connection has already failed: then the first recorded error is kept. When the engine records a failure (any `CompleteIo`), the verification policy abandons (`Abandon`) every pending and held receive without verifying it (held slots are returned at once; receives still in flight return theirs when they complete), so a receive that never completes cannot leave later ones pending, and later completions of those receives are accepted unverified. Memory: receive buffers = max buffer size x `-PrePostRecvs` x 2 only with `-Verify:data` and `-MsgWaitAll` off (the queued policy; with `-MsgWaitAll` the WaitAll policy keeps `-PrePostRecvs`; e.g. `-Buffer:1048576 -PrePostRecvs:8 -Verify:data -MsgWaitAll:off` = 16 MB); no allocation after construction | One running offset; `-PrePostRecvs` greater than 1 requires `-Verify:connection` (error otherwise), and legacy keeps that restriction | Intentional (design revised 2026-12-13: slot lease instead of copy-on-reorder, 2N pool). Depth 1 behaves as before apart from the doubled pool with `-Verify:data` |
+| `-MsgWaitAll` verification policy (template only, 2026-12-13) | Template engine with `-Verify:data`: when `-MsgWaitAll` is on (explicitly, or by the template default: on only with `-Verify:data`, `-PrePostRecvs` greater than 1 and an io function other than `-io:ReadWriteFile`; otherwise off, and an explicit value is always honored; see the next row) the factory selects `ctsIoPatternVerifyDataWaitAll`: the offset is stamped at post time (running posted total mod 0x10000), each completion is verified at once against its stamped offset in any completion order; no pending queue, no held state, the slot is released at completion, the pool stays `-PrePostRecvs` (no doubling). A completion shorter than its posted length (end of stream, failure) is verified for the bytes it has (nothing arrives after it); a zero-byte completion verifies trivially; after the engine fails, `Abandon` makes later completions accepted unverified. With `-MsgWaitAll:off` the queued policy (PP11 row) applies. Receive buffers = max buffer size x `-PrePostRecvs` (x 2 only for the queued policy) | Legacy verifies one receive at a time | Intentional |
+| `-MsgWaitAll:on` with `-io:ReadWriteFile` (template only, 2026-12-13) | `-PatternEngine:template` rejects the combination at the command line (`ctsConfig.cpp`, checked after all arguments are parsed, so argument order does not matter) with `std::invalid_argument` naming `-MsgWaitAll` and `ReadWriteFile`: `ReadFile` cannot pass MSG_WAITALL (honored only by `ctsSendRecvIocp.cpp` and `ctsRioIocp.cpp`). Template also always honors an explicit `-MsgWaitAll:on` or `:off`. When `-MsgWaitAll` is not specified, the template default (`ApplyMsgWaitAllDefault` in `ctsConfig.cpp`, run after `-Verify`, `-io` and `-PrePostRecvs` are parsed, so argument order does not matter) is off, except on when ALL of: `-Verify:data`, `-PrePostRecvs` greater than 1, and an IO function that can pass the flag (not `-io:ReadWriteFile`); the on default avoids the 2 x `-PrePostRecvs` pool of the queued policy. With `-io:ReadWriteFile`, `-Verify:data` and `-PrePostRecvs` greater than 1 the default is off (queued policy, 2N pool) and the banner says `(MsgWaitAll defaulted off: ReadFile cannot pass MSG_WAITALL)`. A template run of `-io:iocp` or `-io:rioiocp` without `-MsgWaitAll` does not pass MSG_WAITALL unless that rule applies | Legacy accepts `-MsgWaitAll:on` with `-io:ReadWriteFile` silently, and always forces the flag on (even after `-MsgWaitAll:off`, a pre-existing quirk of `ParseForMsgWaitAll`, and with no verify or receive-depth condition); `ReadFile` ignores it. Legacy unchanged, so its default differs from the template's; cross-engine comparisons must give `-MsgWaitAll` explicitly | Intentional; the user may decide to extend the rejection to legacy |
+| Start-of-test banner and help for receive memory (template, 2026-12-13) | With TCP and `-PrePostRecvs` greater than 1 the settings banner prints `receive buffers per connection: <bytes> (= max buffer size x PrePostRecvs [x 2: -Verify:data with MsgWaitAll off])` and the verification policy in effect (legacy, none, MsgWaitAll, or queued). The bytes use `ctsIoPatternReceivePoolSlots` (`ctsIOPatternInterface.h`), the function the engine allocates with, applied to the Pattern policy's slot count (Push client and Pull server 0, PushPull 1, otherwise `-PrePostRecvs`) so the figure matches the allocation. Help text for `-PrePostRecvs`, `-Verify` and `-MsgWaitAll` states the memory impact and the ReadWriteFile rule | Banner did not report it | Visibility only; no behavior change |
 | Statistics end/start bookkeeping (PP10, template, 2026-12-13) | The template engine no longer calls `EndStatistics` from its destructor (the statistics are a member destroyed with it, so the call was unobservable) and no longer keeps an `m_started` flag (`SetConditionally` keeps the first start). Unchanged: the stage ends in `InitiateIo` (SendCompletion, RecvCompletion, GracefulShutdown, HardShutdown, RequestFin), the end in `CompleteIo` on completion or failure, and the end in `PrintTcpInfo`; first end wins | Legacy keeps the destructor call and `m_started` | No observable behavior change |
+| Post-parity decisions PP1-PP9, PP12-PP14 (template, 2026-12-13) | PP1/PP2: `ctsIoPatternInterface::SetParent` and `RegisterCallback` are non-pure no-ops; the template engine no longer stores a parent or callback (it never locked or called back), legacy overrides both unchanged. PP3: `GetRioBufferIdCount` stays `size_t`. PP4-PP6: the sampling and connection-ID order stay, as invariants. PP7: `wasMoreIo` stays the protocol state at completion. PP8: a failed Recv after completion still runs `CompletedTask`, which releases its in-flight bytes. PP9: the process-wide `TcpStatusDetails` counters keep counting control bytes (status output unchanged). PP12: the Duplex `MAXLONG` per-IO cap stays. PP13: the shared-buffer and RIO send-ID formulas stay (shared by both engines). PP14: the exact legacy rate algorithm stays | Legacy unchanged | PP1/PP2 are no observable change (the template's methods were stores that nothing read); every other item is a kept decision with no behavior change |
 | Running versus success | `GetLastError()` returns 0 while unset (:242-250) | `MAXINT` = running | Resolved 2026-12-09 (batch 2d, U1): `MAXINT` while running, 0 on success (see §7, §10) |
 | ID failure | NoConnectionGuid (:365) | TooFewBytes / `NotAllDataTransferred` | Resolved 2026-12-09 (batch 2d, U1) with legacy's TooFewBytes; superseded 2026-12-12 by the ERR row (NoConnectionGuid) |
 | TCP zero-byte with total 0 | ZeroByteXfer (:557, :660) | TooFewBytes | Resolved 2026-12-09 (batch 2d, U1) with TooFewBytes; superseded 2026-12-12 by the ERR row (NoDataTransferred) |
@@ -1493,6 +1634,81 @@ this also changes legacy.
   send's checks combined (an estimate, not a measurement). Options include
   carrying the pool index in the task, or a pre-sized hash map. Measure
   before deciding.
+
+UDP questions (legacy evidence in §8 "Detailed legacy UDP behavior"; none is
+decided; the UDP engine reproduces legacy until each is decided):
+
+- **Q11.** The comments at `ctsIOPattern.h:581-582, 619-622` describe DONE and
+  resend messages that no code sends or parses. Remove them, or is a message
+  missing? Default: stale; the engine implements only START.
+- **Q12.** The frame size minimum is 40 bytes in the transfer-size
+  calculation and 20 in `ctsConfig.cpp`; the send-request splitter needs more
+  than 26. Which is authoritative? Default: reproduce both.
+- **Q13.** *(Decided 2026-12-13: no rate or burst in the UDP engine.)* Legacy
+  applies `-RateLimit`/`-BurstCount` in `CreateNewTask` (`ctsIOPattern.cpp:571`),
+  but the config rejects both for UDP (`ctsConfig.cpp:1219`, `:1958`), so they
+  are unreachable, and the server unconditionally overwrites the base's
+  `m_timeOffsetMilliseconds` (`ctsIOPattern.cpp:~1174`). Latent legacy hazard,
+  unreachable for UDP: `m_delayedSendPending` set by the base would never clear
+  if the overwritten offset were not positive. The UDP server engine sets the
+  frame offset only.
+- **Q14.** *(Decided 2026-12-13.)* The global `TcpStatusDetails` counts UDP
+  bytes (P8). The UDP engines do not touch it. User-visible in status output.
+- **Q15.** `GetQueryPerfCounterFromTask` and `GetQueryPerfFrequencyFromTask`
+  read at the sequence-number offset, and `GetProtocolHeaderFromTask` ignores
+  `m_bufferOffset`. Nothing calls the first two. Default: the UDP framing
+  policy uses the correct offsets and a unit test pins the layout.
+- **Q16.** Time in flight multiplies a double by the literal `1000.0f`. The
+  literal is exactly representable, so the result equals double arithmetic;
+  the order (multiply, then divide, per frame) is what matters. Default:
+  reproduce the order in the frame accounting policy for jitter-log parity.
+  Also: the first frame is captured only after a complete frame renders, and
+  time in flight is computed only when the head and the first frame both have
+  a nonzero receiver QPF (`ctsIOPatternMediaStream.cpp:~360`).
+- **Q17.** A zero-byte receive after finish is NoError "TODO verify
+  non-loopback". Default: reproduce.
+- **Q18.** A send error mid-frame is recorded and the loop continues.
+  Default: reproduce.
+- **Q19.** START pairing is last-in first-out. Default: reproduce (executor
+  detail, outside the pattern engine).
+- **Q20.** The client destructor can race a re-arming timer (P6). The UDP
+  engine closes this by design: timer cancellation sets a stop flag under the
+  pattern lock before waiting, and callbacks check it. Default: yes.
+- **Q21.** The listener's non-START `FAIL_FAST` branch is unreachable because
+  `Extract` throws first. Default: out of scope.
+- **Q22.** *(Decided 2026-12-13: intended difference from legacy.)* Legacy
+  defect, source-verified: the sender writes the 5-buffer layout (flag at 0,
+  sequence number at 2, QPC at 10, QPF at 18:
+  `ctsMediaStreamProtocol.hpp:228-241`), but the legacy client reads QPC and
+  QPF at offsets 8 and 16 (`ctsIOPatternMediaStream.cpp:~222-223`). The values
+  it stores are shifted by two bytes, so legacy's sender-side time in flight
+  and jitter log are wrong. The UDP framing policy decodes 10 and 18, so the new
+  client interoperates with legacy servers and its jitter log differs from
+  legacy's. Tests: `LegacySenderHeaderDecodesWithTheNewFraming` (layout) and
+  `JitterUsesTheSenderTimestampsTheLegacySenderWrites` (a known 20 ms jitter).
+  The lockstep differential compares those two fields separately.
+- **Q23.** The server numbers frames from 1 (`m_currentFrame{1}`,
+  `ctsIOPattern.h:605`), so the first frame's offset is one frame period
+  (`ctsIOPattern.cpp:1174-1177`) and the stream is one period late. Default:
+  reproduce; `ctsIoPatternUdpServerSchedule::FrameOffsetMs` takes the legacy
+  frame number.
+- **Q24.** Legacy `PrintStatistics` rewrites a zero-byte success to
+  `TooFewBytes` through `UpdateLastPatternError`, but `UpdateLastError` ignores
+  updates once the status is no longer running, and a success has already
+  stored 0. The rewrite never takes effect. The UDP engines print the status as
+  it is (`ctsIoPatternUdpBase::PrintStatistics`).
+- **Q25.** When the parent socket has expired, legacy timer callbacks proceed
+  with an empty lock guard. The UDP client engine keeps this
+  (`ctsIoPatternUdpServices::AcquireSocketLock` returns the empty guard).
+  Combined with Q20, a timer callback that waits for the socket lock while the
+  engine destructor waits in `CancelAndWait` can deadlock if the destructor runs
+  under that lock; the hookup phase must destroy the engine outside the socket
+  lock or make the production timer cancel non-blocking for the calling thread.
+- **Q26.** Legacy verified payloads with `ComparePatternBytes`
+  (`ctsConfig`-dependent). The UDP client engine compares `bytes - 26`
+  payload bytes with the send pattern at offset 0 itself and reports through
+  `ctsIoPatternUdpFrameObserver::PrintError`, so it needs no configuration
+  access.
 
 **Recommended decision timing** (a recommendation, not a decision):
 

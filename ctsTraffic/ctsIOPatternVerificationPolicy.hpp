@@ -356,7 +356,7 @@ public:
     }
 
     // verifies 'bytes' at the offset stamped on the task; returns false on a mismatch (after printing the corruption message)
-    [[nodiscard]] bool Verify(const ctsTask& task, uint32_t bytes) noexcept
+    [[nodiscard]] bool Verify(const ctsTask& task, uint32_t bytes) const noexcept
     {
         if (ctsTaskAction::Recv != task.m_ioAction || !task.m_trackIo || m_abandoned || 0 == bytes)
         {

@@ -32,15 +32,18 @@ namespace ctsTraffic
     // forward declaration
     void ctsSendRecvIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 
-    struct ctsSendRecvStatus
+    namespace
     {
-        // Winsock error code
-        uint32_t m_ioErrorCode = NO_ERROR;
-        // flag if to request another ctsIOTask
-        bool m_ioDone = false;
-        // returns if IO was started (since can return !io_done, but I/O wasn't started yet)
-        bool m_ioStarted = false;
-    };
+        struct ctsSendRecvStatus
+        {
+            // Winsock error code
+            uint32_t m_ioErrorCode = NO_ERROR;
+            // flag if to request another ctsIOTask
+            bool m_ioDone = false;
+            // returns if IO was started (since can return !io_done, but I/O wasn't started yet)
+            bool m_ioStarted = false;
+        };
+    }
 
     // IO Threadpool completion callback 
     static void ctsSendRecvCompletionCallback(

@@ -286,7 +286,8 @@ private:
     static uint32_t CapAtMaxLong(uint64_t value) noexcept
     {
         // ctsIOPattern.cpp:1037-1040, :1053-1055
-        // post-parity PP12: the length is already capped at MAXDWORD; this cap exists only for parity
+        // PP12 decision: kept; no single IO exceeds MAXLONG bytes,
+        // the signed range that Winsock and ReadFile/WriteFile lengths must respect
         return value > MAXLONG ? MAXLONG : static_cast<uint32_t>(value);
     }
 

@@ -179,9 +179,15 @@ public:
     virtual void PrintStatistics(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr) noexcept = 0;
     virtual void PrintTcpInfo(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr, SOCKET socket) noexcept = 0;
 
-    virtual void RegisterCallback(std::function<void(const ctsTask&)> callback) noexcept = 0;
+    // only the legacy engine uses a callback (the UDP MediaStream client); engines that never call it keep this no-op
+    virtual void RegisterCallback([[maybe_unused]] std::function<void(const ctsTask&)> callback) noexcept
+    {
+    }
     [[nodiscard]] virtual uint32_t GetLastPatternError() const noexcept = 0;
-    virtual void SetParent(const std::shared_ptr<ctsSocket>& parentSocket) noexcept = 0;
+    // only the legacy engine uses the parent (to take the socket lock); engines that never lock keep this no-op
+    virtual void SetParent([[maybe_unused]] const std::shared_ptr<ctsSocket>& parentSocket) noexcept
+    {
+    }
     virtual void SetIdealSendBacklog(uint32_t newIsb) noexcept = 0;
     [[nodiscard]] virtual size_t GetRioBufferIdCount() const noexcept = 0;
 

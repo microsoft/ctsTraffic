@@ -71,68 +71,71 @@ namespace ctsTraffic
 
 		static void ctsAcceptExIoCompletionCallback(OVERLAPPED*, _In_ ctsAcceptSocketInfo* acceptInfo) noexcept;
 
-		// struct to capture relevant details of an accepted connection
-		struct ctsAcceptedConnection
-		{
-			wil::unique_socket m_acceptSocket;
-			wil::network::socket_address m_localAddr;
-			wil::network::socket_address m_remoteAddr;
-			DWORD m_lastError = 0;
-		};
+        namespace
+        {
+            // struct to capture relevant details of an accepted connection
+            struct ctsAcceptedConnection
+            {
+                wil::unique_socket m_acceptSocket;
+                wil::network::socket_address m_localAddr;
+                wil::network::socket_address m_remoteAddr;
+                DWORD m_lastError = 0;
+            };
 
-		// Struct to track listening sockets
-		// - must have a unique IOCP class for each listener
-		struct ctsListenSocketInfo
-		{
-			// constructor throws a wil::ResultException or bad_alloc on failure
-			explicit ctsListenSocketInfo(const wil::network::socket_address& addr) : m_sockaddr(addr)
-			{
-				wil::unique_socket tempSocket(
-					ctsConfig::CreateSocket(m_sockaddr.family(), SOCK_STREAM, IPPROTO_TCP, g_configSettings->SocketFlags));
+            // Struct to track listening sockets
+            // - must have a unique IOCP class for each listener
+            struct ctsListenSocketInfo
+            {
+                // constructor throws a wil::ResultException or bad_alloc on failure
+                explicit ctsListenSocketInfo(const wil::network::socket_address& addr) : m_sockaddr(addr)
+                {
+                    wil::unique_socket tempSocket(
+                        ctsConfig::CreateSocket(m_sockaddr.family(), SOCK_STREAM, IPPROTO_TCP, g_configSettings->SocketFlags));
 
-				auto error = ctsConfig::SetPreBindOptions(tempSocket.get(), m_sockaddr);
-				if (error != 0)
-				{
-					THROW_WIN32_MSG(error, "ctsConfig::SetPreBindOptions (ctsAcceptEx)");
-				}
+                    auto error = ctsConfig::SetPreBindOptions(tempSocket.get(), m_sockaddr);
+                    if (error != 0)
+                    {
+                        THROW_WIN32_MSG(error, "ctsConfig::SetPreBindOptions (ctsAcceptEx)");
+                    }
 
-				if (SOCKET_ERROR == bind(tempSocket.get(), m_sockaddr.sockaddr(), m_sockaddr.size()))
-				{
-					error = WSAGetLastError();
-					wil::network::socket_address_string addrBuffer{};
-					m_sockaddr.format_complete_address_nothrow(addrBuffer);
-					THROW_WIN32_MSG(error, "bind %hs (ctsAcceptEx)", addrBuffer);
-				}
+                    if (SOCKET_ERROR == bind(tempSocket.get(), m_sockaddr.sockaddr(), m_sockaddr.size()))
+                    {
+                        error = WSAGetLastError();
+                        wil::network::socket_address_string addrBuffer{};
+                        m_sockaddr.format_complete_address_nothrow(addrBuffer);
+                        THROW_WIN32_MSG(error, "bind %hs (ctsAcceptEx)", addrBuffer);
+                    }
 
-				if (SOCKET_ERROR == listen(tempSocket.get(), ctsConfig::GetListenBacklog()))
-				{
-					error = WSAGetLastError();
-					THROW_WIN32_MSG(error, "listen (ctsAcceptEx)");
-				}
+                    if (SOCKET_ERROR == listen(tempSocket.get(), ctsConfig::GetListenBacklog()))
+                    {
+                        error = WSAGetLastError();
+                        THROW_WIN32_MSG(error, "listen (ctsAcceptEx)");
+                    }
 
-				m_iocp = std::make_unique<ctl::ctThreadIocp>(tempSocket.get(), g_configSettings->pTpEnvironment);
+                    m_iocp = std::make_unique<ctl::ctThreadIocp>(tempSocket.get(), g_configSettings->pTpEnvironment);
 
-				// now save the socket after everything succeeded
-				m_listenSocket = std::move(tempSocket);
-			}
+                    // now save the socket after everything succeeded
+                    m_listenSocket = std::move(tempSocket);
+                }
 
-			~ctsListenSocketInfo() noexcept
-			{
-				// close the socket then wait for all IO to stop
-				m_listenSocket.reset();
-				m_iocp.reset();
-			}
+                ~ctsListenSocketInfo() noexcept
+                {
+                    // close the socket then wait for all IO to stop
+                    m_listenSocket.reset();
+                    m_iocp.reset();
+                }
 
-			ctsListenSocketInfo(const ctsListenSocketInfo&) = delete;
-			ctsListenSocketInfo& operator=(const ctsListenSocketInfo&) = delete;
-			ctsListenSocketInfo(ctsListenSocketInfo&&) = delete;
-			ctsListenSocketInfo& operator=(ctsListenSocketInfo&&) = delete;
+                ctsListenSocketInfo(const ctsListenSocketInfo&) = delete;
+                ctsListenSocketInfo& operator=(const ctsListenSocketInfo&) = delete;
+                ctsListenSocketInfo(ctsListenSocketInfo&&) = delete;
+                ctsListenSocketInfo& operator=(ctsListenSocketInfo&&) = delete;
 
-			wil::unique_socket m_listenSocket;
-			std::unique_ptr<ctl::ctThreadIocp> m_iocp;
-			std::vector<std::shared_ptr<ctsAcceptSocketInfo>> m_acceptSocketInfo;
-			wil::network::socket_address m_sockaddr;
-		};
+                wil::unique_socket m_listenSocket;
+                std::unique_ptr<ctl::ctThreadIocp> m_iocp;
+                std::vector<std::shared_ptr<ctsAcceptSocketInfo>> m_acceptSocketInfo;
+                wil::network::socket_address m_sockaddr;
+            };
+        }
 
 		// struct to track accepted sockets
 		// - tracks the 'parent' listen socket structure
