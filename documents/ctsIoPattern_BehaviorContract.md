@@ -11,10 +11,14 @@
 - **Inference.** A behavior derived from source but not directly stated there
   is marked *(inference)*.
 - **Runtime-needed.** Hazards that need execution to prove are marked
-  *(runtime-unproven)*. Nothing in this document was built, executed or run on
-  a network.
-- **Open.** Open decisions are listed in the final section. None of them is
-  resolved here.
+  *(runtime-unproven)*.
+- **Open.** Open and decided questions are listed in the final section (§14).
+  Questions marked decided there are implemented as stated; the remaining
+  ones need the user's agreement before the work they gate.
+- **Status.** The template TCP engine and the UDP engine classes (unhooked
+  from the factory and config) are implemented; the refactor plan's "Current
+  state and next action" owns the status. Statements in the legacy
+  subsections describe the unchanged legacy code at the pinned revision.
 - **Separation of legacy and proposal.** Each area has a **Legacy (current)**
   subsection and, where relevant, a **Proposed contract** subsection.
   Pre-existing legacy defects are listed separately (§13) and are not folded
@@ -825,9 +829,10 @@ reproduce the sum of these layers:
   frame is 26 bytes or fewer. The sender QPC is refreshed each time the
   iterator is dereferenced. The datagram sizes of a frame sum to the frame
   size, header bytes included.
-- Frame size must be at least 40 bytes at the transfer-size calculation and
-  at least 20 bytes in `ctsConfig.cpp` (about 3570); the two limits differ
-  (Q12).
+- Frame size is derived as `-BitsPerSecond / 8 / -FrameRate` and must be at
+  least 40 bytes (decided; Q12). `ctsConfig.h:361` rejects a smaller derived
+  size, and the check at `ctsConfig.cpp:~3561` also requires 40; both messages
+  say "at least 40 bytes", and the help text for `-BitsPerSecond` states it.
 
 **Handshake and session flow:**
 
@@ -919,8 +924,9 @@ reproduce the sum of these layers:
   droppedFrames, duplicateFrames, errorFrames. The server's sent bytes are
   counted as `bitsReceived` (naming oddity above).
 
-**UDP open questions** (full text in §14): Q11 stale DONE/RESEND comments;
-Q12 frame size minimum; Q13 rate/burst on UDP sends; Q14 global TCP counters
+**UDP questions** (full text in §14): Q11 and Q12 are decided (Q11 stale
+comments removed; Q12 the 40-byte minimum frame size is enforced at config);
+Q13 rate/burst on UDP sends; Q14 global TCP counters
 counting UDP bytes; Q15 framing getter offsets; Q16 float arithmetic in time
 in flight; Q17 zero-byte receive after finish; Q18 mid-frame send errors;
 Q19 LIFO pairing; Q20 destructor and timer race (P6); Q21 the unreachable
@@ -1383,6 +1389,7 @@ Layer key:
 | Start-of-test banner and help for receive memory (template, 2026-12-13) | With TCP and `-PrePostRecvs` greater than 1 the settings banner prints `receive buffers per connection: <bytes> (= max buffer size x PrePostRecvs [x 2: -Verify:data with MsgWaitAll off])` and the verification policy in effect (legacy, none, MsgWaitAll, or queued). The bytes use `ctsIoPatternReceivePoolSlots` (`ctsIOPatternInterface.h`), the function the engine allocates with, applied to the Pattern policy's slot count (Push client and Pull server 0, PushPull 1, otherwise `-PrePostRecvs`) so the figure matches the allocation. Help text for `-PrePostRecvs`, `-Verify` and `-MsgWaitAll` states the memory impact and the ReadWriteFile rule | Banner did not report it | Visibility only; no behavior change |
 | Statistics end/start bookkeeping (PP10, template, 2026-12-13) | The template engine no longer calls `EndStatistics` from its destructor (the statistics are a member destroyed with it, so the call was unobservable) and no longer keeps an `m_started` flag (`SetConditionally` keeps the first start). Unchanged: the stage ends in `InitiateIo` (SendCompletion, RecvCompletion, GracefulShutdown, HardShutdown, RequestFin), the end in `CompleteIo` on completion or failure, and the end in `PrintTcpInfo`; first end wins | Legacy keeps the destructor call and `m_started` | No observable behavior change |
 | Post-parity decisions PP1-PP9, PP12-PP14 (template, 2026-12-13) | PP1/PP2: `ctsIoPatternInterface::SetParent` and `RegisterCallback` are non-pure no-ops; the template engine no longer stores a parent or callback (it never locked or called back), legacy overrides both unchanged. PP3: `GetRioBufferIdCount` stays `size_t`. PP4-PP6: the sampling and connection-ID order stay, as invariants. PP7: `wasMoreIo` stays the protocol state at completion. PP8: a failed Recv after completion still runs `CompletedTask`, which releases its in-flight bytes. PP9: the process-wide `TcpStatusDetails` counters keep counting control bytes (status output unchanged). PP12: the Duplex `MAXLONG` per-IO cap stays. PP13: the shared-buffer and RIO send-ID formulas stay (shared by both engines). PP14: the exact legacy rate algorithm stays | Legacy unchanged | PP1/PP2 are no observable change (the template's methods were stores that nothing read); every other item is a kept decision with no behavior change |
+| Zero-byte success (Q24) | Template TCP and UDP only (2026-12-13): a connection that completes successfully with zero bytes transferred is reported as a failure, and an earlier error always wins. TCP: the success recording in `ctsIOPatternTcp.h` calls `UpdateLastPatternError(TooFewBytesNoData)` (reported as `c_statusErrorNoDataTransferred`, callers see TooFewBytes) when the statistics hold no bytes. UDP: `ctsIoPatternUdpStatus::UpdateResult` records `c_statusErrorNotAllDataTransferred` for a success with no bytes (bytes are the server's confirmed totals or the recorded statistics). No configuration has a legitimate zero-byte transfer (Q24), so nothing valid is affected | Legacy's `PrintStatistics` check never takes effect, and zero-byte success is unreachable through config | Intentional difference (user-decided 2026-12-13); legacy unchanged. Tests: `Q24_*` in `ctsIOPatternTcpUnitTest`, `ZeroByteSuccessIsReportedAsNotAllDataTransferred` in `ctsIOPatternUdpEngineUnitTest` |
 | Running versus success | `GetLastError()` returns 0 while unset (:242-250) | `MAXINT` = running | Resolved 2026-12-09 (batch 2d, U1): `MAXINT` while running, 0 on success (see §7, §10) |
 | ID failure | NoConnectionGuid (:365) | TooFewBytes / `NotAllDataTransferred` | Resolved 2026-12-09 (batch 2d, U1) with legacy's TooFewBytes; superseded 2026-12-12 by the ERR row (NoConnectionGuid) |
 | TCP zero-byte with total 0 | ZeroByteXfer (:557, :660) | TooFewBytes | Resolved 2026-12-09 (batch 2d, U1) with TooFewBytes; superseded 2026-12-12 by the ERR row (NoDataTransferred) |
@@ -1638,12 +1645,19 @@ this also changes legacy.
 UDP questions (legacy evidence in §8 "Detailed legacy UDP behavior"; none is
 decided; the UDP engine reproduces legacy until each is decided):
 
-- **Q11.** The comments at `ctsIOPattern.h:581-582, 619-622` describe DONE and
-  resend messages that no code sends or parses. Remove them, or is a message
-  missing? Default: stale; the engine implements only START.
-- **Q12.** The frame size minimum is 40 bytes in the transfer-size
-  calculation and 20 in `ctsConfig.cpp`; the send-request splitter needs more
-  than 26. Which is authoritative? Default: reproduce both.
+- **Q11.** *(Decided 2026-12-13: stale.)* No UDP code sends or parses DONE or
+  RESEND (the DONE message is TCP's, `ctsIOPatternState.hpp:26`). The stale
+  UDP comments in `ctsIOPattern.h` were deleted; the engine implements only
+  START.
+- **Q12.** *(Decided 2026-12-13: intended config behavior change.)* The
+  minimum UDP frame size is 40 bytes: it holds the 39-byte connection-ID
+  datagram and the 26-byte data header plus payload. Legacy's second check
+  required only 20; it is now 40, so 20..39 are rejected at config for the
+  legacy engine (the only engine that can run UDP) and any later UDP engine.
+  The frame size is only ever derived from `-BitsPerSecond`, `-FrameRate` and
+  `-StreamLength`. Tests:
+  `MediaStream_FrameSizeMinimumIs40BytesForBothRoles` (39 rejected, 40 accepted,
+  client and server).
 - **Q13.** *(Decided 2026-12-13: no rate or burst in the UDP engine.)* Legacy
   applies `-RateLimit`/`-BurstCount` in `CreateNewTask` (`ctsIOPattern.cpp:571`),
   but the config rejects both for UDP (`ctsConfig.cpp:1219`, `:1958`), so they
@@ -1687,23 +1701,38 @@ decided; the UDP engine reproduces legacy until each is decided):
   legacy's. Tests: `LegacySenderHeaderDecodesWithTheNewFraming` (layout) and
   `JitterUsesTheSenderTimestampsTheLegacySenderWrites` (a known 20 ms jitter).
   The lockstep differential compares those two fields separately.
-- **Q23.** The server numbers frames from 1 (`m_currentFrame{1}`,
+- **Q23.** *(Decided 2026-12-13: reproduce.)* The server numbers frames from 1 (`m_currentFrame{1}`,
   `ctsIOPattern.h:605`), so the first frame's offset is one frame period
-  (`ctsIOPattern.cpp:1174-1177`) and the stream is one period late. Default:
-  reproduce; `ctsIoPatternUdpServerSchedule::FrameOffsetMs` takes the legacy
-  frame number.
-- **Q24.** Legacy `PrintStatistics` rewrites a zero-byte success to
-  `TooFewBytes` through `UpdateLastPatternError`, but `UpdateLastError` ignores
-  updates once the status is no longer running, and a success has already
-  stored 0. The rewrite never takes effect. The UDP engines print the status as
-  it is (`ctsIoPatternUdpBase::PrintStatistics`).
-- **Q25.** When the parent socket has expired, legacy timer callbacks proceed
-  with an empty lock guard. The UDP client engine keeps this
-  (`ctsIoPatternUdpServices::AcquireSocketLock` returns the empty guard).
-  Combined with Q20, a timer callback that waits for the socket lock while the
-  engine destructor waits in `CancelAndWait` can deadlock if the destructor runs
-  under that lock; the hookup phase must destroy the engine outside the socket
-  lock or make the production timer cancel non-blocking for the calling thread.
+  (`ctsIOPattern.cpp:1174-1177`) and the stream is one period late.
+  `ctsIoPatternUdpServerSchedule::FrameOffsetMs` takes the legacy frame number.
+- **Q24.** *(Decided 2026-12-13: intended difference in the template engines; legacy unchanged.)*
+  Legacy `PrintStatistics` (`ctsIOPattern.h:412-418`, in the statistics base
+  shared by TCP and UDP) rewrites a zero-byte success to `TooFewBytes` through
+  `UpdateLastPatternError`, but `UpdateLastError` ignores updates once the
+  status is no longer running (`:310`), and a success has already stored 0. The
+  rewrite never takes effect, so a zero-byte success would print as success. In
+  practice it is unreachable in legacy: the TCP state machine fails a premature
+  zero-byte completion with TooFewBytes (`ctsIOPatternState.hpp:369-374`),
+  config rejects `-transfer:0` and ranges whose low end is 0
+  (`ctsConfig.cpp:1869`), and a UDP frame is at least 40 bytes (Q12). No
+  configuration has a legitimate zero-byte transfer. The template engines add
+  a net: a connection that completes successfully with zero bytes transferred
+  is a failure (see the §11 row "Zero-byte success (Q24)").
+- **Q25.** *(Design requirement.)* The UDP engines rely on the socket lock the
+  way the TCP engine does. Every call from the executors and from
+  `ctsSocket` arrives with the lock held (`ctsSocket::AcquireSocketLock`, the
+  `m_lock` guard). The UDP client's two timer callbacks run on timer threads,
+  take the lock through `ctsIoPatternUdpServices::AcquireSocketLock` with the
+  weak parent stored by `SetParent`, and proceed with an empty guard when the
+  parent has expired (as legacy, `ctsIOPattern.cpp:808-818`). The server has no
+  timers. Legacy avoids the timer-versus-destructor deadlock by construction:
+  the pattern is destroyed only in `~ctsSocket` (`ctsSocket.cpp:65`), after the
+  weak parent has expired, so timers never wait on a live lock. The new engine's
+  destructor cancels its timers and waits for running callbacks (Q20), so a
+  callback waiting for the socket lock while the destructor runs under that
+  lock would deadlock. Hookup must guarantee that the engine is destroyed
+  outside the socket lock (preferably from `~ctsSocket`, as legacy), or use a
+  timer cancel that does not block the calling thread.
 - **Q26.** Legacy verified payloads with `ComparePatternBytes`
   (`ctsConfig`-dependent). The UDP client engine compares `bytes - 26`
   payload bytes with the send pattern at offset 0 itself and reports through

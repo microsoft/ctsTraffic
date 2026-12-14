@@ -578,8 +578,6 @@ private:
 // UDP Media server
 //  - Receives a START message from a client to establish a 'connection'
 //  - Streams datagrams at the specified BitRate and FrameRate
-//  - Responds to RESEND requests out-of-band from the normal stream
-//  - Remains alive until the DONE message is sent from the client
 //
 class ctsIoPatternMediaStreamServer final : public ctsIoPatternStatistics<ctsUdpStatistics>
 {
@@ -616,10 +614,7 @@ private:
 // UDP Media client
 //  - Sends a START message to the server to establish a 'connection'
 //  - Receives a stream of datagrams at the specified BitRate and FrameRate
-//  - Sends a RESEND requests out-of-band from the normal stream if peeks ahead 
-//    and sees a missing frame
 //  - Processes frames after a Buffering period of time
-//  - Sends a DONE message to the server after processing all frames
 //
 class ctsIoPatternMediaStreamClient final : public ctsIoPatternStatistics<ctsUdpStatistics>
 {

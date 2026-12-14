@@ -2915,6 +2915,7 @@ namespace ctsTraffic::ctsConfig
 				L"-BitsPerSecond:####\n"
 				L"   - the number of bits per second to stream split across '-FrameRate' # of frames\n"
 				L"   - <required>\n"
+				L"     note : the resulting frame size (bits per second / 8 / frame rate) must be at least 40 bytes\n"
 				L"-FrameRate:####\n"
 				L"   - the number of frames per second being streamed\n"
 				L"   - <required>\n"
@@ -3558,9 +3559,9 @@ namespace ctsTraffic::ctsConfig
 			// the bufferSize is now effectively the frame size
 			g_bufferSizeHigh = 0;
 			g_bufferSizeLow = g_mediaStreamSettings.FrameSizeBytes;
-			if (g_bufferSizeLow < 20)
+			if (g_bufferSizeLow < 40)
 			{
-				throw invalid_argument("The media stream frame size (buffer) must be at least 20 bytes");
+				throw invalid_argument("The media stream frame size (buffer) must be at least 40 bytes");
 			}
 		}
 

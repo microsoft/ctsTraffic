@@ -66,7 +66,10 @@ public:
         m_failed = error != NO_ERROR;
     }
 
-    void UpdateResult(ctsIoPatternUdpResult result) noexcept
+    // A success with no bytes transferred is recorded as TooFewBytes instead: a connection that moved nothing never
+    // reports success (Q24; an intended difference from legacy, whose equivalent check in PrintStatistics never takes
+    // effect). An earlier error still wins.
+    void UpdateResult(ctsIoPatternUdpResult result, bool anyBytesTransferred) noexcept
     {
         switch (result)
         {
@@ -79,7 +82,7 @@ public:
                 break;
 
             case ctsIoPatternUdpResult::SuccessfullyCompleted:
-                UpdateError(NO_ERROR);
+                UpdateError(anyBytesTransferred ? NO_ERROR : static_cast<uint32_t>(ctsTraffic::c_statusErrorNotAllDataTransferred));
                 break;
 
             case ctsIoPatternUdpResult::NoError:

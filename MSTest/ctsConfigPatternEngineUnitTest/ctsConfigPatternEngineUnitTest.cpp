@@ -226,6 +226,43 @@ public:
         }
     }
 
+    // the media stream frame size is derived from -BitsPerSecond / 8 / -FrameRate; 40 bytes is the minimum
+    static void ExpectFrameSizeRejection(const std::vector<std::wstring>& arguments)
+    {
+        try
+        {
+            StartupWith(arguments);
+        }
+        catch (const std::invalid_argument& e)
+        {
+            Assert::IsNotNull(strstr(e.what(), "at least 40 bytes"), std::wstring(L"the rejection must name the 40 byte minimum: ")
+                .append(std::wstring(e.what(), e.what() + strlen(e.what()))).c_str());
+            return;
+        }
+        Assert::Fail(L"expected std::invalid_argument");
+    }
+
+    // template is rejected for UDP at config, so only the legacy engine can reach the frame size rule
+    TEST_METHOD(MediaStream_FrameSizeMinimumIs40BytesForBothRoles)
+    {
+        const auto* engine = L"-patternengine:legacy";
+        {
+            for (const auto* role : {L"-target:127.0.0.1", L"-listen:127.0.0.1"})
+            {
+                // 3120 bits/second at 10 frames/second is 39 bytes per frame; 3200 is 40
+                for (const auto* belowMinimum : {L"-bitspersecond:3120", L"-bitspersecond:80", L"-bitspersecond:2400"})
+                {
+                    ExpectFrameSizeRejection({role, L"-protocol:udp", belowMinimum, L"-framerate:10", L"-streamlength:5", engine});
+                }
+                Assert::IsTrue(MustStart({role, L"-protocol:udp", L"-bitspersecond:3200", L"-framerate:10", L"-streamlength:5", engine}), role);
+                Assert::AreEqual(40u, ctsConfig::GetMediaStream().FrameSizeBytes);
+                Assert::IsTrue(MustStart({role, L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5", engine}), role);
+            }
+        }
+        // leave no media stream frame size behind in the process-wide config
+        const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
+    }
+
     TEST_METHOD(PatternEngine_LegacyWithUdpIsNotRejectedByTheEngineCheck)
     {
         // legacy + UDP must not fail on the engine rule; it may still fail on other UDP argument rules,

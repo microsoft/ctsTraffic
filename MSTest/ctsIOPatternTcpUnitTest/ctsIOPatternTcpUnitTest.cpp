@@ -1580,8 +1580,46 @@ public:
 
         engine.CompleteIo(task, 0, WSAECONNRESET);
         Assert::AreEqual(1u, g_script.m_completedTaskCalls);
-        Assert::AreEqual(size_t{1}, g_script.m_updateLastErrorArgs.size(), L"only the completion tail calls UpdateLastError");
+        // no payload bytes were transferred, so the completion tail records NoDataTransferred instead of success (Q24)
+        Assert::IsTrue(g_script.m_updateLastErrorArgs.empty(), L"a zero-byte completion never records success");
+        Assert::IsTrue(g_script.ReceivedPatternError(ctsIoPatternError::TooFewBytesNoData));
+    }
+
+    // Q24: a completed connection that transferred zero bytes is a failure, never a success (legacy's equivalent check
+    // in PrintStatistics never takes effect)
+    TEST_METHOD(Q24_ZeroByteCompletionRecordsNoDataTransferredNotSuccess)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        Engine<Client, Pull, VerifyNone, Private, DontThrottle, Heap, ScriptedProtocol> engine(ctsIoPatternAccessSharedBuffers());
+        g_script.m_isCompleted = true;
+        engine.CompleteIo(ctsTask{}, 0, NO_ERROR);
+        Assert::IsTrue(g_script.m_updateLastErrorArgs.empty(), L"UpdateLastError(NO_ERROR) is never called");
+        Assert::IsTrue(g_script.ReceivedPatternError(ctsIoPatternError::TooFewBytesNoData));
+    }
+
+    TEST_METHOD(Q24_CompletionAfterPayloadBytesStillRecordsSuccess)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        g_script.m_nextType = PType::MoreIo;
+        g_script.m_moreIo = true;
+        Engine<Client, Pull, VerifyNone, Private, DontThrottle, Heap, ScriptedProtocol> engine(ctsIoPatternAccessSharedBuffers());
+        const ctsTask task = engine.InitiateIo();
+        g_script.m_isCompleted = true;
+        engine.CompleteIo(task, 100, NO_ERROR);
+        Assert::AreEqual(size_t{1}, g_script.m_updateLastErrorArgs.size());
         Assert::AreEqual(static_cast<uint32_t>(NO_ERROR), g_script.m_updateLastErrorArgs[0]);
+        Assert::IsFalse(g_script.ReceivedPatternError(ctsIoPatternError::TooFewBytesNoData));
+    }
+
+    // Q24 with the real protocol: an earlier error is kept (first error wins) and a zero-byte stream reports the protocol's own error
+    TEST_METHOD(Q24_RealProtocolKeepsTheFirstErrorOnAZeroByteConnection)
+    {
+        Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
+        EngineLockstep<Client, Pull> lockstep;
+        CompleteConnectionId(lockstep);
+        const auto payload = lockstep.Post(ctsTaskAction::Recv, L"payload");
+        lockstep.Complete(payload, WSAECONNRESET, 0, L"reset payload");
+        Assert::AreEqual(static_cast<uint32_t>(WSAECONNRESET), lockstep.Composed().GetLastPatternError());
     }
 
     TEST_METHOD(D12_FailedConnectionIdIsRecordedAsTheIoError)

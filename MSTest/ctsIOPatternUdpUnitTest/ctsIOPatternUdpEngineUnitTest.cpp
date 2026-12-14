@@ -313,22 +313,41 @@ public:
         ctsIoPatternUdpStatus status;
         Assert::IsTrue(ctsIoStatus::ContinueIo == status.Current());
 
-        status.UpdateResult(ctsIoPatternUdpResult::TooFewBytes);
-        status.UpdateResult(ctsIoPatternUdpResult::SuccessfullyCompleted);
-        status.UpdateResult(ctsIoPatternUdpResult::CorruptedBytes);
+        status.UpdateResult(ctsIoPatternUdpResult::TooFewBytes, true);
+        status.UpdateResult(ctsIoPatternUdpResult::SuccessfullyCompleted, true);
+        status.UpdateResult(ctsIoPatternUdpResult::CorruptedBytes, true);
         Assert::IsTrue(c_notAllData == status.LastError());
         Assert::IsTrue(status.Failed());
         Assert::IsTrue(ctsIoStatus::FailedIo == status.Current());
     }
 
+    // Q24: a success with no bytes transferred is a failure; an earlier error is kept
+    TEST_METHOD(ZeroByteSuccessIsReportedAsNotAllDataTransferred)
+    {
+        ctsIoPatternUdpStatus status;
+        status.UpdateResult(ctsIoPatternUdpResult::SuccessfullyCompleted, false);
+        Assert::IsTrue(c_notAllData == status.LastError());
+        Assert::IsTrue(status.Failed());
+
+        ctsIoPatternUdpStatus withError;
+        withError.UpdateResult(ctsIoPatternUdpResult::CorruptedBytes, true);
+        withError.UpdateResult(ctsIoPatternUdpResult::SuccessfullyCompleted, false);
+        Assert::IsTrue(c_badPattern == withError.LastError());
+
+        ctsIoPatternUdpStatus withBytes;
+        withBytes.UpdateResult(ctsIoPatternUdpResult::SuccessfullyCompleted, true);
+        Assert::IsTrue(NO_ERROR == withBytes.LastError());
+        Assert::IsFalse(withBytes.Failed());
+    }
+
     TEST_METHOD(SuccessIsAlsoFinal)
     {
         ctsIoPatternUdpStatus status;
-        status.UpdateResult(ctsIoPatternUdpResult::NoError);
+        status.UpdateResult(ctsIoPatternUdpResult::NoError, true);
         Assert::IsTrue(ctsIoStatus::ContinueIo == status.Current());
 
-        status.UpdateResult(ctsIoPatternUdpResult::SuccessfullyCompleted);
-        status.UpdateResult(ctsIoPatternUdpResult::CorruptedBytes);
+        status.UpdateResult(ctsIoPatternUdpResult::SuccessfullyCompleted, true);
+        status.UpdateResult(ctsIoPatternUdpResult::CorruptedBytes, true);
         Assert::IsTrue(ctsIoStatus::CompletedIo == status.Current());
         Assert::IsFalse(status.Failed());
     }
@@ -711,6 +730,26 @@ public:
         Assert::IsTrue(ctsIoStatus::CompletedIo == client.CompleteIo(callbackTasks[0], 0, NO_ERROR));
         Assert::IsTrue(NO_ERROR == client.GetLastPatternError());
         Assert::IsTrue(IsEmpty(client.InitiateIo()));
+    }
+
+    // Q25: every timer callback takes the socket lock through the services seam before touching the engine
+    TEST_METHOD(EachTimerCallbackAcquiresTheSocketLock)
+    {
+        FakeServices services;
+        SharedBuffers buffers;
+        TestTime time;
+        ctsIoPatternUdpClient<FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+        client.SetParent(std::shared_ptr<ctsSocket>{});
+        client.RegisterCallback([](const ctsTask&) {});
+        std::ignore = client.InitiateIo();
+
+        const auto before = services.m_lockCount;
+        services.m_timers[1]->m_onFire();
+        Assert::IsTrue(before < services.m_lockCount, L"the START timer takes the lock");
+        const auto afterStart = services.m_lockCount;
+        time.m_nowMs = 100;
+        services.m_timers[0]->m_onFire();
+        Assert::IsTrue(afterStart < services.m_lockCount, L"the renderer timer takes the lock");
     }
 
     TEST_METHOD(StartTimerSendsAStaticStartTask)

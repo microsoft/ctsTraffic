@@ -95,8 +95,7 @@ public:
 
     // PP1/PP2: this engine neither locks nor calls back, so it keeps the interface's no-op SetParent and RegisterCallback
 
-    // unlike legacy, a zero-byte success is not rewritten to TooFewBytes: legacy's rewrite never takes
-    // effect (P5) and mirroring it would change the protocol state (V2E-6)
+    // a zero-byte completion is recorded as a failure when the success would be recorded (Q24), so this prints the status as it is
     void PrintStatistics(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr) noexcept override;
 
     void PrintTcpInfo(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr, SOCKET socket) noexcept override;
@@ -320,10 +319,18 @@ ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verifi
         }
     }
 
-    // record success only after every other failure point was checked
+    // record success only after every other failure point was checked; a connection that transferred nothing never
+    // succeeds (Q24, an intended difference from legacy): it records NoDataTransferred, reported as TooFewBytes
     if (m_protocol.IsCompleted())
     {
-        m_protocol.UpdateLastError(NO_ERROR);
+        if (0 == m_stats.GetBytesTransferred())
+        {
+            m_protocol.UpdateLastPatternError(ctsIoPatternError::TooFewBytesNoData);
+        }
+        else
+        {
+            m_protocol.UpdateLastError(NO_ERROR);
+        }
         EndStatistics();
     }
 

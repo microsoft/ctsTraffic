@@ -2,122 +2,83 @@
 
 ## Current state and next action
 
-**Batches 1, 2 and 3+4 (with row S), stage K and stage E are complete; the
-remaining work is batch 5+6 (consolidated 2026-12-10).** Planning baseline:
-commit `4468b8085b6ac58c531596216f10e812287174ea`, inspected 2026-12-06.
-The work is in `C:\Users\khorton\source\repos\ctsTraffic_refactor` (branch
-`user/khorton/iopattern_refactor`). Source file:line
-citations in this document refer to commit `4fa7a1c`.
+**Status (2026-12-13).** The template TCP engine `ctsIoPatternTcp` is
+complete and selectable with `-PatternEngine:template`; legacy `ctsIoPattern`
+stays the default and the comparison baseline. The work is in
+`C:\Users\khorton\source\repos\ctsTraffic_refactor` (branch
+`user/khorton/iopattern_refactor`). The user has committed and pushed everything
+through the MsgWaitAll work, PP1/PP2 and UDP plan phases 1-4; the Q12, Q11 and
+Q24/Q25 work described below is uncommitted. Source file:line citations in
+this document refer to commit `4fa7a1c` unless stated otherwise.
 
-Batch 1 (Buffer and Verification policies and their MSTest projects) is
-committed at `66c2e9a`. On 2026-12-07 the solution built in Debug and Release
-x64, and all 316 unit tests passed in each configuration. Commit `7caa93f`
-then fixed two C++ conformance errors in `ctl\ctPerformanceCounter.hpp`
-(ctsPerf only) that clang-cl rejects and MSVC accepts. No network testing has
-been run. Nothing reaches the product yet: legacy is still the only engine.
+**Done:**
 
-The immediate deliverable is an opt-in, policy-composed `ctsIoPatternTcp` that
-coexists with the legacy engine in one executable. Legacy remains the default
-and the comparison baseline. Replacing or deleting the legacy implementation
-is a later decision, not part of this milestone.
+- Batches 1-6: Buffer, Verification, Rate-limit, Protocol and Pattern
+  policies, the composed engine, the common interface and factory, and
+  `ctsConfig` handling (contract §9 and §11).
+- Stage K (default 60 s TCP keep-alive), stage E (executor repairs Q4a/Q4b,
+  ReadWrite/RIO pacing Q2, D1), the `-RateLimit` range fix, the
+  `CTS_FAIL_FAST_*` rollout, and the `ctPerformanceCounter` move-assignment fix.
+- Phase G functional acceptance gate: G0-G12 passed; G13 (RIO) is unreachable
+  in the test environment.
+- Post-parity items PP1-PP14 decided for the template engine only (see the
+  table below); PP1 and PP2 are done, PP10 is done, PP11 (per-receive
+  verification offsets) is done.
+- UDP engine plan phases 1-4: contract §8 and Q11-Q26, the UDP framing,
+  frame-accounting, schedule, status, client-media and server-media policies,
+  and the `ctsIoPatternUdpClient`/`ctsIoPatternUdpServer` engines over fake
+  services, with `MSTest\ctsIOPatternUdpUnitTest`. Unhooked: nothing in the
+  factory, config or `ctsTraffic.vcxproj` references them.
+- Decided with code changes: Q12 (40 bytes is the minimum UDP frame size,
+  enforced at config for both engines), Q11 (stale UDP comments deleted),
+  Q24 (the template TCP and UDP engines report a zero-byte success as a
+  failure; legacy unchanged), Q25 (design requirement: destroy a UDP engine
+  outside the socket lock; legacy avoids the hazard by construction).
+- Decided with no code change: Q13 (no rate or burst on UDP server sends),
+  Q14 (no global `TcpStatusDetails` for UDP), Q17-Q21 (reproduce legacy), Q22
+  (decode the offsets the legacy sender writes; an intended difference), Q23
+  (keep the one-period first-frame delay), Q26.
 
-The [behavior contract](ctsIoPattern_BehaviorContract.md) required by the
-[behavior-specification prerequisite](ctsIoPatternT_BehaviorSpecificationPlan.md)
-is complete (source inspection only; nothing built or run), independently
-challenged, and this roadmap is reconciled with it. Decided 2026-12-06: Q3
-(map new internal errors to the existing external codes and text) and Q7
-(TCP-first milestone; UDP stays legacy-only). Also decided 2026-12-06: build
-and test every policy and the composed engine first, and extract the common
-interface, socket change and factory last (batch 5); the traffic-direction
-policy is called the Pattern policy, after `-Pattern`. The solution-wide
-`FAIL_FAST_IF_MSG` rollout is done in four commits (`2ba69f3`, `9d3f7c5`,
-`bbf7685`, and the `ctl` commit that follows them; see "Subsequent product
-work and decisions"). Decided 2026-12-08: Q1 (exact legacy rate algorithm,
-with legacy code left untouched as the comparison baseline), Q5 (fail fast
-after CompletedTransfer, like legacy) and Q6 (compile-time role selection).
-Batch 2 has started. Commit `e31b57c` rewrote the rate-limit
-policy to the legacy algorithm. In `ctsIOPatternRateLimitPolicyUnitTest` it
-matches the unchanged legacy code on 17 scripted differential cases, and all 64
-tests pass in Debug and Release x64. These are scripted cases, not a general
-proof. Before the rewrite, 15 tests failed and 4 zero-budget tests crashed
-with a divide-by-zero. Batch 2 slice 2a (commit `8fc604a`) moved
-the Protocol policy's names that collide with legacy into
-`ctsTraffic::details::pattern` (no behavior change), so
-`ctsIOPatternProtocolPolicyUnitTest` now includes the policy and the legacy
-`ctsIOPatternState.hpp` and `ctsIOPattern.h` in one translation unit. Slice 2b
-(commit `c91e526`) added the burst policy,
-`ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitBurst>`, which reproduces
-legacy `-BurstCount`/`-BurstDelay` pacing (U5, U6 in contract §14). It matches
-the unchanged legacy code on 6 scripted differential cases; a 7th differential
-case shows that legacy and the Throttle policy ignore burst settings when the
-rate is positive. The burst policy itself does not check the rate: choosing it
-only when the rate budget is 0 or less is left to the batch 5 factory, which
-is not yet tested. 82/82 tests in
-`ctsIOPatternRateLimitPolicyUnitTest` pass in Debug and Release x64. Slice 2c
-(commit `8475e78`) removed the draft's UDP specialization of
-`ctsIoPatternProtocolPolicy` and its 22 UDP unit tests (U2; restoring it is
-tracked in "Subsequent product work and decisions"). Slice 2d (commit
-`89603a9`) made the Protocol policy report the legacy error contract
-directly (U1): it includes `ctsIOPattern.h` and uses the legacy
-`ctsIoPatternError` and MAXINT-based codes; `GetLastError` is `MAXINT` while
-running and 0 on success; `CompletedTask` returns the legacy result; a short
-connection ID and a 0-byte payload report TooFewBytes, as legacy does.
-`ctsIOPatternProtocolPolicyUnitTest` now also compiles the unchanged legacy
-`ctsIOPattern.cpp` and adds 19 tests; the policy matches legacy on 17 scripted
-differential cases (all but D11 and the D9 routing test), and D11 and
-`D9_FailedCompletedTaskSkipsBufferVerification` check only the test
-driver's routing (contract §10). 68/68 tests pass in Debug and Release x64.
-Slice 2e (the commit that adds this text) fixes the TCP state transitions
-where their observable behavior differed from legacy `ctsIoPatternState`,
-keeping the draft's design otherwise (U7): the client checks the "DONE"
-content as well as its length; on the server, a reset, abort or timeout while
-waiting for the FIN ends the connection and records success, so the caller
-does not also complete the FIN request; a failing `CompletedTask` result
-always ends the transfer, even after success was recorded; the TCP tag fixes
-the role at compile time (Q6); a `static_assert` limits the policy to the
-TCP tags; and data corruption always fails the connection (U8):
-`UpdateLastPatternError(CorruptedBytes)` ends the transfer in any state and
-records the corruption code, replacing any earlier success or error. Late
-completions match legacy exactly (U3), so no extra fail-fast guard was added,
-except after CorruptedBytes in CompletedTransfer: a later completion then
-returns ErrorIoFailed where legacy fails fast (U8). Batch 2e adds 33 tests. The policy matches legacy on 27
-scripted differential cases (all but the two compile-time role tests and the four policy-only U8 CorruptedBytes tests); 101/101 tests in
-`ctsIOPatternProtocolPolicyUnitTest` pass in Debug and Release x64. This
-completes batch 2. Decided 2026-12-09: U1-U8 and T5b (contract §14). Stage K (default TCP keep-alive; see "Subsequent product work and decisions") is committed at `4b30278` and validated 2026-12-10. Decided 2026-12-10: Q2
-(implement pacing in ReadWrite/RIO), Q4a/Q4b (repair the SendRecv executor
-before batch 5), Q4c (the template corrects P4), Q8 (an ISB update triggers
-no IO, as in legacy), and the consolidated order below (batches 3 and 4 as one
-pass, the INIT_ONCE extraction hoisted to row S, executor stage E, batches 5
-and 6 as one pass, one plan review and one code review per batch). Batch 3+4, with row S folded in, is complete (2026-12-10): the Pattern
-policies (`ctsIOPatternPatternPolicy.hpp`), `IsCurrentStateMoreIo` in the
-Protocol policy, the shared-buffer accessor and its formulas (row S), and the
-composed engine `ctsIoPatternTcp` (`ctsIOPatternTcp.h`), which takes the Protocol
-policy as a defaulted last template parameter so tests can inject a double.
-New projects `ctsIOPatternPatternPolicyUnitTest` (33 tests) and
-`ctsIOPatternTcpUnitTest` (64 tests, including the lockstep differential against
-legacy for every pattern, role and verification mode); the
-`DispatchCompletion` routing tests moved from the protocol project into the
-engine project (`ctsIOPatternProtocolPolicyUnitTest` now has 88 tests). All 493
-tests in 19 test DLLs pass in Debug and Release x64. Decided in this batch: V2E-6
-(no TooFewBytes rewrite in `PrintStatistics`) and the RIO send-ID exhaustion
-behavior (contract §11). Stage E is complete (2026-12-10): the executor
-repairs Q4a/Q4b, ReadWrite/RIO pacing Q2, and D1 (no further Send while a
-delayed Send is outstanding, in both IO patterns), with `ctsSocket` holding one
-pending timer task. New project `ctsIoExecutorUnitTest` and script
-`TestScripts\ctsTraffic_PacingRuntimeTest.ps1`; all 20 test DLLs pass in Debug
-and Release x64 and the pacing script passes 12/12 in each. Next: batch 5+6,
-then **Phase G, the functional acceptance gate** (after the user commits and
-pushes, and a Win32 build plus unit-test pass: `TestScripts\ctsTraffic_acceptance_test.cmd`
-run completely on 6 flavors, Debug and Release x64, Debug and Release x86, and
-Application Verifier on Release x64 and x86, each for legacy and then template
-with `-PatternEngine:template`, 12 runs; see "Phase G"; all 12 are a hard gate before any
-stress, live-traffic or performance work), then the teardown stress stage T last. The other open questions are decided before the batches that
-depend on them (contract §14). The contract owns recovered legacy behavior and policy
-contracts; this document owns the proposed design,
-implementation sequence, coverage requirements, and future product work.
-The existing [architecture](ctsTraffic_Architecture.md) and
-[code flow](ctsTraffic_CodeFlow.md) remain descriptions of the current product;
-update their affected sections when implementation changes those facts.
+**Rules:** run the full Phase G gate (12 runs) only at milestones, not per
+change. Process: never build or test per item; finish all edits of a batch
+first (syntax-only `/Zs` checks between edits if needed), then run ONE
+four-config build and unit-test cycle (Debug and Release, x64 and Win32, one
+configuration at a time) at the end of the batch. That cycle is only the build
+plus unit tests (vstest); never run the acceptance or functional script
+(`ctsTraffic_acceptance_test.cmd`, the G runs) unless khorton or the
+coordinator asks Tester, at a significant milestone. Legacy is not modified except where a decision says so
+(Q12 config minimum, Q11 comments).
+
+**Deferred:** the remaining post-parity items (PP3-PP9, PP12-PP15 kept as
+recorded) are revisited after legacy removal.
+
+**UDP plan status** ("UDP engine plan" below): phases 1-4 done; phase 5
+(lockstep differential against compiled legacy) is next; phase 6 (hookup)
+needs explicit user approval; phase 7 is peer compatibility and live
+acceptance.
+
+**Remaining work, in order:**
+
+1. Stage T: teardown stress.
+2. Live-traffic and performance comparison (hardware, workloads and
+   tolerances are still to be agreed with the user).
+3. UDP phases 5-7.
+4. Q9 and Q10 (per-IO OVERLAPPED allocation, RIO send-ID lookup): measure
+   first, then decide.
+5. Default switch and legacy removal, last, after comparison evidence, UDP
+   coverage and an agreed rollout and rollback plan.
+6. Deferred post-parity items.
+
+**Open user questions:** none beyond the items above that need agreement
+(the performance hardware, workloads and tolerances; explicit approval for
+UDP hookup; the default switch and legacy removal).
+
+The [behavior contract](ctsIoPattern_BehaviorContract.md) owns recovered
+legacy behavior and policy contracts; this document owns the design,
+implementation sequence, coverage requirements and future product work. The
+[architecture](ctsTraffic_Architecture.md) and
+[code flow](ctsTraffic_CodeFlow.md) describe the current product; update their
+affected sections when implementation changes those facts.
 
 ## Architecture findings
 
@@ -871,22 +832,25 @@ UDP-only (new headers under `ctsTraffic\`, all in
 
 ### Phases
 
-1. **Study and contract** (done): contract §8 and Q11-Q21.
+1. **Study and contract** (done): contract §8 and Q11-Q26. Decided: Q11 (stale
+   UDP comments deleted from `ctsIOPattern.h`) and Q12 (the minimum UDP frame
+   size is 40 bytes, enforced at config with help text and tests; an
+   intended config behavior change that applies to the legacy engine too).
 2. **Interfaces and pure policies** (framing, frame accounting, schedule with
    injectable clock, seams), with MSTest unit tests. Not reachable from the
    factory, config or any legacy or TCP file.
-3. **Client media policy and server media policy** (implemented, unbuilt)
+3. **Client media policy and server media policy** (done)
    against fake clock and fake timer; unit tests for every legacy path
    (all-lost stream, late timers, out-of-range sequence numbers, duplicate
    frames, final frame, Stop).
 4. **Engine classes** `ctsIoPatternUdpClient`/`ctsIoPatternUdpServer`
-   (implemented, unbuilt) over fake services; the production timer and
+   (done) over fake services; the production timer and
    services belong to the hookup phase; interface comment updates likewise.
-5. **Lockstep differential** against compiled legacy
+5. **Lockstep differential** (next) against compiled legacy
    `ctsIOPatternMediaStream.cpp`/`ctsIOPattern.cpp`: the same scripted
    `InitiateIo`/`CompleteIo` sequence and a fake clock drive both, comparing
    tasks, errors, global counters and jitter entries.
-6. **Hookup** (needs explicit approval): factory and config acceptance of
+6. **Hookup** (needs explicit user approval): factory and config acceptance of
    `-PatternEngine:template` for UDP, help text, banner, Q13/Q14 decisions
    applied. The UDP executors (`ctsMediaStream*`) are shared and unchanged.
 7. **Peer compatibility and live acceptance** (Tester): legacy client against
@@ -933,18 +897,31 @@ UDP-only (new headers under `ctsTraffic\`, all in
   that may wait for the socket lock; the hookup must destroy the engine
   outside that lock.
 
-### Phase 2 deliverables (implemented 2026-12-13, unbuilt)
+### Phase 2 deliverables (done)
 
 `ctsIOPatternUdpFramingPolicy.hpp`, `ctsIOPatternUdpFrameAccountingPolicy.hpp`,
 `ctsIOPatternUdpTimerPolicy.hpp`, `ctsIOPatternUdp.h` (seams only) and
-`MSTest\ctsIOPatternUdpUnitTest`. Not built or run: Tester holds the binaries.
+`MSTest\ctsIOPatternUdpUnitTest`.
 
-### Phase 3-4 deliverables (implemented 2026-12-13, syntax-checked only)
+### Phase 3-4 deliverables (done)
 
 `ctsIOPatternUdpStatusPolicy.hpp`, `ctsIOPatternUdpClientPolicy.hpp`,
 `ctsIOPatternUdpServerPolicy.hpp`, `ctsIOPatternUdpBase.h`,
 `ctsIOPatternUdpClient.h`, `ctsIOPatternUdpServer.h`, and the tests in
 `MSTest\ctsIOPatternUdpUnitTest\ctsIOPatternUdpEngineUnitTest.cpp`. The headers
 are not in `ctsTraffic.vcxproj` and nothing includes them from the factory or
-config. `/Zs` compiles (x64 and x86, `/W4 /WX`) pass; the tests and the link
-of the test project have not been built or run.
+config. The test project builds and passes in Debug and Release, x64 and Win32.
+
+### Zero-byte success and socket lock (design requirements)
+
+- Q24: `ctsIoPatternUdpStatus::UpdateResult(result, anyBytesTransferred)`
+  records `c_statusErrorNotAllDataTransferred` for a success with no bytes
+  transferred; an earlier error wins. The template TCP engine does the same
+  with `TooFewBytesNoData`. Legacy is unchanged (contract §11, Q24).
+- Q25: the UDP engines override `SetParent` (weak parent) and every client
+  timer callback takes the socket lock through
+  `ctsIoPatternUdpServices::AcquireSocketLock`. Legacy avoids the
+  timer-versus-destructor deadlock by construction (the pattern is destroyed
+  only in `~ctsSocket`, after the weak parent expired). The hookup must
+  destroy a UDP engine outside the socket lock, preferably from `~ctsSocket`,
+  or use a timer cancel that does not block the calling thread.

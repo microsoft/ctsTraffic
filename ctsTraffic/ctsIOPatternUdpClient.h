@@ -96,7 +96,7 @@ public:
     {
         if (BeginCompletion(originalTask, currentTransfer, statusCode))
         {
-            m_status.UpdateResult(CompleteTask(originalTask, currentTransfer));
+            m_status.UpdateResult(CompleteTask(originalTask, currentTransfer), AnyBytesTransferred());
         }
         return EndCompletion();
     }

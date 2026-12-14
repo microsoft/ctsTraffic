@@ -41,8 +41,7 @@ public:
     ctsIoPatternUdpBase(ctsIoPatternUdpBase&&) = delete;
     ctsIoPatternUdpBase& operator=(ctsIoPatternUdpBase&&) = delete;
 
-    // legacy applies a zero-byte success rewrite here that never takes effect (the status is no longer running), so
-    // this prints the status as it is
+    // a zero-byte success is rewritten to a failure when the success is recorded (Q24), so this prints the status as it is
     void PrintStatistics(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr) noexcept override
     {
         m_services.PrintConnectionResults(localAddr, remoteAddr, m_status.LastError(), m_statistics);
@@ -143,10 +142,17 @@ protected:
 
         if (m_status.ApplyActionStatus(task.m_ioAction, statusCode) && !m_status.Failed())
         {
-            m_status.UpdateResult(m_totals.TaskCompleted(task, completedBytes));
+            m_status.UpdateResult(m_totals.TaskCompleted(task, completedBytes), AnyBytesTransferred());
         }
 
         return ctsTaskAction::None != task.m_ioAction && NO_ERROR == statusCode && wasIoRequestedFromPattern;
+    }
+
+    // the server's confirmed bytes are updated before its derived step records the statistics, and the client's receives are
+    // untracked, so either source counts
+    [[nodiscard]] bool AnyBytesTransferred() const noexcept
+    {
+        return m_totals.ConfirmedBytes() > 0 || m_statistics.GetBytesTransferred() > 0;
     }
 
     // legacy GetNextPatternType for UDP: no IO once failed or once the transfer's bytes are all issued

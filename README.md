@@ -770,6 +770,8 @@ the streaming parameters were turned into datagram rates.
         -   For example, in the above session where we're streaming
             25Mbps at 60 frames per second, the server will be sending
             52,083 bytes split evenly across 60 times per second.
+        -   The calculated FrameSize must be at least 40 bytes; a smaller
+            frame size is rejected at startup.
 -   Shows all resolved addresses which will be used in a round-robin
     fashion as connections are made.
     -   *Target IP addresses is configurable using one or more -Target
