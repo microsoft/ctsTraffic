@@ -382,7 +382,8 @@ function Get-CtsClockOffsetMeasurement {
         [Parameter(Mandatory)][DateTimeOffset]$GuestSendUtc,
         [Parameter(Mandatory)][DateTimeOffset]$HostReceiveUtc,
         [double]$MonotonicHostMilliseconds = -1,
-        [double]$MonotonicGuestMilliseconds = -1
+        [double]$MonotonicGuestMilliseconds = -1,
+        [ValidateSet('Legacy', 'Baseline')][string]$Policy = 'Legacy'
     )
     $hostElapsed = ($HostReceiveUtc - $HostSendUtc).TotalMilliseconds
     $guestElapsed = ($GuestSendUtc - $GuestReceiveUtc).TotalMilliseconds
@@ -396,13 +397,19 @@ function Get-CtsClockOffsetMeasurement {
                 $MonotonicGuestMilliseconds -lt 0 -or
                 [Math]::Abs($guestElapsed - $MonotonicGuestMilliseconds) -gt
                     $script:CtsClockMaxWallMonotonicDiscrepancyMilliseconds))) {
+        if ($Policy -eq 'Baseline') {
+            return [pscustomobject]@{
+                OffsetMilliseconds = $null; UncertaintyMilliseconds = $null; NetworkDelayMilliseconds = $networkDelay
+                MeasurementStatus = 'Unavailable'; reason = 'Clock sample timestamps are inconsistent; offset is unknown.'
+            }
+        }
         throw 'Clock sample timestamps are inconsistent; offset is unknown.'
     }
     $networkDelay = [Math]::Max(0, $networkDelay)
     $offset = (($GuestReceiveUtc - $HostSendUtc).TotalMilliseconds +
         ($GuestSendUtc - $HostReceiveUtc).TotalMilliseconds) / 2
     [pscustomobject]@{
-        OffsetMilliseconds = [Math]::Round($offset, 3)
+        OffsetMilliseconds = if ($Policy -eq 'Baseline') { $offset } else { [Math]::Round($offset, 3) }
         UncertaintyMilliseconds = [Math]::Ceiling(($networkDelay / 2) +
             (2 * $script:CtsClockMaxWallMonotonicDiscrepancyMilliseconds))
         NetworkDelayMilliseconds = [Math]::Round($networkDelay, 3)
@@ -465,7 +472,32 @@ function Assert-CtsClockHostHealthFresh($Health, [long]$QueryStarted) {
 
 function Get-CtsClockHostHealth {
     [CmdletBinding()]
-    param([switch]$RequireHealthy, [ref]$QueryStarted)
+    param([switch]$RequireHealthy, [ref]$QueryStarted,
+        [ValidateSet('Legacy', 'Baseline')][string]$Policy = 'Legacy')
+
+    if ($Policy -eq 'Baseline') {
+        # External synchronization is diagnostic only for host-relative baseline alignment.
+        $diagnostic = [ordered]@{
+            capturedUtc = [DateTimeOffset]::UtcNow.ToString('o')
+            synchronizationState = 'NotRequired'; source = $null; status = $null
+            sourceExitCode = $null; statusExitCode = $null; reason = $null; externalAccuracyProven = $false
+        }
+        try {
+            $diagnostic.source = (@(& w32tm.exe /query /source 2>&1) -join [Environment]::NewLine).Trim()
+            $diagnostic.sourceExitCode = $LASTEXITCODE
+            $diagnostic.status = (@(& w32tm.exe /query /status /verbose 2>&1) -join [Environment]::NewLine).Trim()
+            $diagnostic.statusExitCode = $LASTEXITCODE
+            if ($diagnostic.sourceExitCode -ne 0 -or $diagnostic.statusExitCode -ne 0 -or
+                -not $diagnostic.source -or -not $diagnostic.status) {
+                $diagnostic.synchronizationState = 'Unavailable'
+                $diagnostic.reason = 'External time-health diagnostics are unavailable; external synchronization is not required.'
+            }
+        } catch {
+            $diagnostic.synchronizationState = 'Unavailable'
+            $diagnostic.reason = 'External time-health diagnostics could not be queried; external synchronization is not required.'
+        }
+        return [pscustomobject]$diagnostic
+    }
 
     # Charge the entire query interval to the reported age to avoid underestimating it.
     $started = [Diagnostics.Stopwatch]::GetTimestamp()
@@ -752,8 +784,10 @@ function Invoke-CtsClockGuestOperation {
         [switch]$SetClock,
         [long]$TargetUtcTicks,
         [switch]$VerifyTimeSourceRuntime,
-        [ValidateRange(1, 600)][int]$TimeoutSeconds = 60
+        [ValidateRange(1, 600)][int]$TimeoutSeconds = 60,
+        [ValidateSet('Legacy', 'Baseline')][string]$Policy = 'Legacy'
     )
+    if ($SetClock -and $Policy -ne 'Legacy') { throw 'Baseline policy cannot set a guest clock.' }
     $job = $null
     try {
         $arguments = @(
@@ -790,7 +824,8 @@ function Invoke-CtsClockGuestOperation {
             throw "Guest clock observation failed: $detail"
         }
         $data = @(Receive-Job -Job $job -ErrorAction Stop)
-        if ($data.Count -ne 1 -or -not $data[0].before -or -not $data[0].after) {
+        if ($data.Count -ne 1 -or -not (Get-CtsTsProp $data[0] 'after') -or
+            ($Policy -ne 'Baseline' -and -not (Get-CtsTsProp $data[0] 'before'))) {
             if ($SetClock) {
                 return [pscustomobject]@{ outcome = 'Unknown'; reason = 'Clock command returned incomplete evidence; guest clock outcome is unknown.' }
             }
@@ -815,7 +850,8 @@ function Get-CtsClockObservationCandidate {
         [Parameter(Mandatory)][string]$ExpectedComputerName,
         [string]$ExpectedMachineGuid,
         [ValidateRange(1, 600)][int]$TimeoutSeconds = 60,
-        [switch]$VerifyTimeSourceRuntime
+        [switch]$VerifyTimeSourceRuntime,
+        [ValidateSet('Legacy', 'Baseline')][string]$Policy = 'Legacy'
     )
     $stopwatch = [Diagnostics.Stopwatch]::StartNew()
     $hostSendMonotonicTimestamp = [Diagnostics.Stopwatch]::GetTimestamp()
@@ -825,6 +861,7 @@ function Get-CtsClockObservationCandidate {
         ExpectedMachineGuid = $ExpectedMachineGuid; TimeoutSeconds = $TimeoutSeconds
     }
     if ($VerifyTimeSourceRuntime) { $operation.VerifyTimeSourceRuntime = $true }
+    if ($Policy -eq 'Baseline') { $operation.Policy = $Policy }
     $result = Invoke-CtsClockGuestOperation @operation
     $hostReceiveMonotonicTimestamp = [Diagnostics.Stopwatch]::GetTimestamp()
     $hostReceive = [DateTimeOffset]::UtcNow
@@ -833,6 +870,46 @@ function Get-CtsClockObservationCandidate {
     $state = $result.data.after
     if ($state.computerName -cne $ExpectedComputerName) { throw "Guest identity mismatch for '$ExpectedComputerName'." }
     if ($ExpectedMachineGuid -and $state.machineGuid -cne $ExpectedMachineGuid) { throw "Guest machine identity mismatch for '$ExpectedComputerName'." }
+    if ($Policy -eq 'Baseline') {
+        $sample = [pscustomobject]@{
+            hostSendUtc = $hostSend.ToString('o'); hostReceiveUtc = $hostReceive.ToString('o')
+            hostSendMonotonicTimestamp = $hostSendMonotonicTimestamp
+            hostReceiveMonotonicTimestamp = $hostReceiveMonotonicTimestamp
+            guestReceiveUtc = Get-CtsTsProp (Get-CtsTsProp $result.data 'before') 'utc'
+            guestSendUtc = Get-CtsTsProp $result.data.after 'utc'
+            monotonicHostMilliseconds = $stopwatch.Elapsed.TotalMilliseconds
+            monotonicGuestMilliseconds = Get-CtsTsProp $result.data 'monotonicGuestMilliseconds'
+            guestState = $state; measurementStatus = 'Unavailable'
+            offsetMilliseconds = $null; uncertaintyMilliseconds = $null; networkDelayMilliseconds = $null
+            reason = 'Clock timing is missing or invalid; offset is unknown.'
+        }
+        $receive = [DateTimeOffset]::MinValue
+        $send = [DateTimeOffset]::MinValue
+        $elapsed = [double]::NaN
+        if ([DateTimeOffset]::TryParse([string]$sample.guestReceiveUtc, [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::RoundtripKind, [ref]$receive) -and
+            [DateTimeOffset]::TryParse([string]$sample.guestSendUtc, [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::RoundtripKind, [ref]$send) -and
+            $null -ne $sample.monotonicGuestMilliseconds -and
+            [double]::TryParse([string]$sample.monotonicGuestMilliseconds, [Globalization.NumberStyles]::Float,
+                [Globalization.CultureInfo]::InvariantCulture, [ref]$elapsed)) {
+            $measurement = Get-CtsClockOffsetMeasurement -HostSendUtc $hostSend -HostReceiveUtc $hostReceive `
+                -GuestReceiveUtc $receive -GuestSendUtc $send -MonotonicHostMilliseconds $stopwatch.Elapsed.TotalMilliseconds `
+                -MonotonicGuestMilliseconds $elapsed -Policy Baseline
+            $sample.offsetMilliseconds = $measurement.OffsetMilliseconds
+            $sample.uncertaintyMilliseconds = $measurement.UncertaintyMilliseconds
+            $sample.networkDelayMilliseconds = $measurement.NetworkDelayMilliseconds
+            if ((Get-CtsTsProp $measurement 'MeasurementStatus') -eq 'Unavailable') {
+                $sample.reason = $measurement.reason
+            } else {
+                $sample.measurementStatus = 'Available'
+                $sample.reason = $null
+            }
+        }
+        return [pscustomobject]@{
+            Observation = $sample; TimeSourceRuntime = Get-CtsTsProp $result.data 'timeSourceRuntime'
+        }
+    }
     $monotonicGuestProperty = $result.data.PSObject.Properties['monotonicGuestMilliseconds']
     if (-not $monotonicGuestProperty) {
         throw "Guest monotonic elapsed time is missing for '$ExpectedComputerName'; clock offset is unknown."
@@ -886,15 +963,18 @@ function Get-CtsClockObservation {
         [Parameter(Mandatory)][string]$ExpectedComputerName,
         [string]$ExpectedMachineGuid,
         [ValidateRange(1, 600)][int]$TimeoutSeconds = 60,
-        [switch]$VerifyTimeSourceRuntime
+        [switch]$VerifyTimeSourceRuntime,
+        [ValidateSet('Legacy', 'Baseline')][string]$Policy = 'Legacy'
     )
     $candidates = [System.Collections.Generic.List[object]]::new()
     $policyKey = $null
     $runtime = $null
+    $policyOptions = @{}
+    if ($Policy -eq 'Baseline') { $policyOptions.Policy = $Policy }
     for ($i = 0; $i -lt $script:CtsClockObservationSampleCount; $i++) {
         $verify = $VerifyTimeSourceRuntime -and $i -eq 0
         $candidate = Get-CtsClockObservationCandidate -GuestSession $GuestSession -ExpectedComputerName $ExpectedComputerName `
-            -ExpectedMachineGuid $ExpectedMachineGuid -TimeoutSeconds $TimeoutSeconds -VerifyTimeSourceRuntime:$verify
+            -ExpectedMachineGuid $ExpectedMachineGuid -TimeoutSeconds $TimeoutSeconds -VerifyTimeSourceRuntime:$verify @policyOptions
         $sample = $candidate.Observation
         if ($verify) {
             # Validated before selection and kept apart from the timing sample, so selection cannot drop it.
@@ -916,11 +996,20 @@ function Get-CtsClockObservation {
     }
     $selected = $candidates[0]
     foreach ($candidate in $candidates) {
+        if ($Policy -eq 'Baseline') {
+            if ($candidate.measurementStatus -ne 'Available') { continue }
+            if ($selected.measurementStatus -ne 'Available') { $selected = $candidate; continue }
+        }
         if ($candidate.uncertaintyMilliseconds -lt $selected.uncertaintyMilliseconds -or
             ($candidate.uncertaintyMilliseconds -eq $selected.uncertaintyMilliseconds -and
                 $candidate.hostSendMonotonicTimestamp -gt $selected.hostSendMonotonicTimestamp)) {
             $selected = $candidate
         }
+    }
+    if ($Policy -eq 'Baseline') {
+        # Keep separate objects: adding the burst to the selected candidate would create a JSON cycle.
+        $selected = $selected.PSObject.Copy()
+        $selected | Add-Member -NotePropertyName candidates -NotePropertyValue $candidates.ToArray() -Force
     }
     $selected | Add-Member -NotePropertyName sampleCount -NotePropertyValue $candidates.Count -Force
     $selected | Add-Member -NotePropertyName candidateNetworkDelaysMilliseconds `
@@ -1141,16 +1230,42 @@ function Get-CtsClockValidationTargets {
     }
 }
 
+function Close-CtsBaselineClockSessions {
+    param(
+        [AllowEmptyCollection()][object[]]$Targets,
+        [AllowEmptyCollection()][System.Collections.Generic.List[string]]$Failures
+    )
+    foreach ($target in $Targets) {
+        if ($target.Session -and $target.Session.Session) {
+            $prefix = "Guest session cleanup failed for '$($target.Vm.Name)'"
+            try {
+                Remove-PSSession -Session $target.Session.Session -ErrorAction Stop 2>&1 | ForEach-Object {
+                    if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                        $Failures.Add("${prefix}: $($_.Exception.Message)")
+                    }
+                }
+            } catch {
+                $Failures.Add("${prefix}: $($_.Exception.Message)")
+            }
+        }
+    }
+}
+
 function Open-CtsClockTargets {
     param(
         $Approved,
         [Parameter(Mandatory)]$Definition,
         [ValidateRange(1, 600)][int]$TimeoutSeconds = 60,
-        [ValidateNotNull()][pscredential]$Credential
+        [ValidateNotNull()][pscredential]$Credential,
+        [ValidateSet('Legacy', 'Baseline')][string]$Policy = 'Legacy',
+        [AllowEmptyCollection()][System.Collections.Generic.List[string]]$CleanupFailures = [System.Collections.Generic.List[string]]::new()
     )
+    if ($Approved -and $Policy -ne 'Legacy') { throw 'Approved clock plans require Legacy policy.' }
+    $policyOptions = @{}
+    if ($Policy -eq 'Baseline') { $policyOptions.Policy = $Policy }
     $hostIdentity = Get-CtsClockHostIdentity
     if ($Approved) { Assert-CtsClockHostPolicy -Current $hostIdentity -Approved $Approved.Plan.host }
-    $hostHealth = Get-CtsClockHostHealth -RequireHealthy
+    $hostHealth = Get-CtsClockHostHealth -RequireHealthy @policyOptions
     if ($Approved -and $hostHealth.source -cne $Approved.Plan.hostTimeHealth.source) {
         throw 'Current host time source differs from the approved plan.'
     }
@@ -1192,7 +1307,7 @@ function Open-CtsClockTargets {
             $opened.Add($item)
             $expectedGuid = if ($baseline) { $baseline.guestMachineGuid }
             $observation = Get-CtsClockObservation -GuestSession $guestSession -ExpectedComputerName $vm.ComputerName `
-                -ExpectedMachineGuid $expectedGuid -TimeoutSeconds $TimeoutSeconds -VerifyTimeSourceRuntime
+                -ExpectedMachineGuid $expectedGuid -TimeoutSeconds $TimeoutSeconds -VerifyTimeSourceRuntime @policyOptions
             $state = $observation.guestState
             if (-not $baseline) {
                 if (-not $state.machineGuid -or -not $state.timeZoneId) {
@@ -1221,13 +1336,17 @@ function Open-CtsClockTargets {
             throw 'Not every declared guest was reached.'
         }
         Assert-CtsClockHostPolicy -Current (Get-CtsClockHostIdentity) -Approved $hostIdentity
-        $finalHostHealth = Get-CtsClockHostHealth -RequireHealthy
-        if ($finalHostHealth.source -cne $hostHealth.source) { throw 'Host time source changed while validating guests.' }
+        $finalHostHealth = Get-CtsClockHostHealth -RequireHealthy @policyOptions
+        if ($Policy -ne 'Baseline' -and $finalHostHealth.source -cne $hostHealth.source) { throw 'Host time source changed while validating guests.' }
         [pscustomobject]@{ HostIdentity = $hostIdentity; HostHealth = $finalHostHealth; Targets = @($opened.ToArray()) }
     }
     catch {
-        foreach ($item in $opened) {
-            if ($item.Session -and $item.Session.Session) { Remove-PSSession -Session $item.Session.Session -ErrorAction SilentlyContinue }
+        if ($Policy -eq 'Baseline') {
+            Close-CtsBaselineClockSessions -Targets $opened.ToArray() -Failures $CleanupFailures
+        } else {
+            foreach ($item in $opened) {
+                if ($item.Session -and $item.Session.Session) { Remove-PSSession -Session $item.Session.Session -ErrorAction SilentlyContinue }
+            }
         }
         throw
     }
@@ -1711,17 +1830,27 @@ function Set-CtsGuestClock {
 function Get-CtsClockPreTrafficSample {
     param(
         [Parameter(Mandatory)][object[]]$Targets,
-        [ValidateRange(1, 600)][int]$TimeoutSeconds = 60
+        [ValidateRange(1, 600)][int]$TimeoutSeconds = 60,
+        [ValidateSet('Legacy', 'Baseline')][string]$Policy = 'Legacy'
     )
     # Sessions were opened and warmed during setup, so only guest round trips separate host sends.
     # This rechecks guest name, MachineGuid and time policy, not the Hyper-V VM ID or time-sync setting.
+    $policyOptions = @{}
+    if ($Policy -eq 'Baseline') { $policyOptions.Policy = $Policy }
     $samples = foreach ($target in $Targets) {
         $sample = Get-CtsClockObservation -GuestSession $target.Session `
             -ExpectedComputerName $target.Approved.guestComputerName `
-            -ExpectedMachineGuid $target.Approved.guestMachineGuid -TimeoutSeconds $TimeoutSeconds
+            -ExpectedMachineGuid $target.Approved.guestMachineGuid -TimeoutSeconds $TimeoutSeconds @policyOptions
         Assert-CtsClockGuestPolicy -State $sample.guestState -ApprovedTarget $target.Approved
-        $sample
+        if ($Policy -eq 'Baseline') {
+            # Mark each complete burst before a later guest can fail.
+            $target | Add-Member -NotePropertyName SetupObservation -NotePropertyValue $target.Observation -Force
+            $target.Observation = $sample
+        } else {
+            $sample
+        }
     }
+    if ($Policy -eq 'Baseline') { return }
     $samples = @($samples)
     if ($samples.Count -ne $Targets.Count) { throw 'Not every declared guest returned a pre-traffic sample.' }
     for ($i = 0; $i -lt $Targets.Count; $i++) {
@@ -1827,6 +1956,210 @@ function Set-CtsClockReadinessFromFreshness {
     [pscustomobject]@{ passed = $passed; freshness = $Evidence.freshness; reason = $reason }
 }
 
+function Update-CtsBaselineClockDecision {
+    param($Evidence, [object[]]$Targets, [switch]$OnlyIfChanged)
+
+    $freshness = Test-CtsClockSampleFreshness -Targets $Targets `
+        -MaxSampleAgeMilliseconds $script:CtsClockPreTrafficMaxDecisionAgeMilliseconds
+    $warnings = @()
+    if (-not $freshness.sampleSpanPassed) {
+        $warnings += "Decision freshness: $($freshness.reason)"
+    }
+    $diagnostics = foreach ($record in $Evidence.targets) {
+        $decision = $freshness.targets | Where-Object vmName -CEQ $record.vmName
+        $budget = Get-CtsClockDriftBudget -Sample $record.sample `
+            -DecisionAgeMilliseconds $decision.sampleAgeMilliseconds -ToleranceMilliseconds $Evidence.toleranceMilliseconds
+        $targetWarnings = @()
+        if (-not $decision.passed) { $targetWarnings += "Decision freshness: $($decision.reason)" }
+        if (-not $budget.passed) {
+            $targetWarnings += 'Decision drift budget did not pass; baseline policy does not enforce this budget.'
+        }
+        foreach ($warning in $targetWarnings) { $warnings += "$($record.vmName): $warning" }
+        [pscustomobject]@{ Record = $record; Freshness = $decision; DriftBudget = $budget; Warnings = $targetWarnings }
+    }
+    $newWarnings = @($warnings | Where-Object { $_ -notin $Evidence.warnings })
+    if ($OnlyIfChanged -and $newWarnings.Count -eq 0) { return $false }
+
+    $Evidence.freshness = $freshness
+    foreach ($diagnostic in $diagnostics) {
+        $record = $diagnostic.Record
+        $record.freshness = $diagnostic.Freshness
+        $record.driftBudget = $diagnostic.DriftBudget
+        $record.warnings += @($diagnostic.Warnings | Where-Object { $_ -notin $record.warnings })
+    }
+    $Evidence.warnings += $newWarnings
+    if ($Evidence.warnings.Count -gt 0) { $Evidence.status = 'ReadyWithWarnings' }
+    return $true
+}
+
+function Test-CtsBaselineGuestClock {
+    param(
+        [Parameter(Mandatory)]$Definition,
+        [Parameter(Mandatory)][int]$ToleranceMilliseconds,
+        [Parameter(Mandatory)][string]$EvidencePath,
+        [ValidateRange(1, 600)][int]$TimeoutSeconds = 60,
+        [ValidateNotNull()][pscredential]$Credential
+    )
+    $ErrorActionPreference = 'Stop'
+    if ($ToleranceMilliseconds -ne 1000) { throw 'Baseline clock policy requires a 1000 ms tolerance.' }
+    $EvidencePath = Assert-CtsClockValidationEvidencePath -Path $EvidencePath -Definition $Definition
+    $evidence = [ordered]@{
+        schema = 'ctsReliability.clockAlignmentEvidence/1'; operation = 'validatePreTraffic'
+        policy = 'Baseline'; toleranceMilliseconds = 1000
+        createdUtc = [DateTimeOffset]::UtcNow.ToString('o'); status = 'Checking'
+        hostIdentity = $null; hostTimeHealth = $null; targets = @(); warnings = @(); failure = $null
+        freshnessPolicy = [ordered]@{
+            enforced = $false
+            basis = 'Host-relative reported offset only: abs(offset) <= 1000 ms. Uncertainty, sample age/span, monotonic diagnostics and drift budgets do not gate baseline readiness. Missing or inconsistent timing is unavailable, not proof of alignment.'
+        }
+        measurementFreshness = $null; freshness = $null
+    }
+    try { Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence -Create -ValidationDefinition $Definition }
+    catch {
+        $evidence.status = 'Unknown'
+        $evidence.failure = "Initial clock evidence write failed; evidence persistence is incomplete: $($_.Exception.Message)"
+        return $evidence
+    }
+    $context = $null
+    $operationLock = $null
+    $cleanupFailures = [System.Collections.Generic.List[string]]::new()
+    $options = @{}
+    if ($PSBoundParameters.ContainsKey('Credential')) { $options.Credential = $Credential }
+    try {
+        $operationLock = Enter-CtsClockOperation -LabRoot $Definition.labRoot -Validation
+        $context = Open-CtsClockTargets -Definition $Definition -TimeoutSeconds $TimeoutSeconds -Policy Baseline `
+            -CleanupFailures $cleanupFailures @options
+        $evidence.hostIdentity = $context.HostIdentity
+        $evidence.hostTimeHealth = $context.HostHealth
+        $burstAndHostVerified = $false
+        try {
+            Get-CtsClockPreTrafficSample -Targets $context.Targets -TimeoutSeconds $TimeoutSeconds -Policy Baseline
+            Assert-CtsClockHostPolicy -Current (Get-CtsClockHostIdentity) -Approved $context.HostIdentity
+            $burstAndHostVerified = $true
+        } catch {
+            $evidence.failure = $_.Exception.Message
+        }
+        foreach ($target in $context.Targets) {
+            if (-not $target.PSObject.Properties['SetupObservation']) { continue }
+            # VM ownership/session identity remains required even if no timing candidate is usable.
+            $identityVerified = $false
+            $recheckFailure = $null
+            try {
+                $live = Get-CtsClockHyperVTarget -Vm $target.Vm -ExpectedVmName $target.Vm.Name
+                if ($live.id -cne $target.Live.id -or -not $live.timeSyncEnabled) {
+                    throw "Hyper-V identity or time-synchronization policy changed for '$($target.Vm.Name)'."
+                }
+                $identityVerified = $true
+            } catch {
+                $recheckFailure = $_.Exception.Message
+                $evidence.failure = (@($evidence.failure, $recheckFailure) | Where-Object { $_ }) -join ' '
+            }
+            $available = 0
+            $outside = $false
+            $warnings = @()
+            foreach ($observation in @($target.SetupObservation, $target.Observation)) {
+                $candidates = @(Get-CtsTsProp $observation 'candidates' | Where-Object { $null -ne $_ })
+                if ($candidates.Count -eq 0) { $candidates = @($observation) }
+                foreach ($candidate in $candidates) {
+                    $value = Get-CtsTsProp $candidate 'offsetMilliseconds'
+                    $offset = [double]::NaN
+                    $usable = (Get-CtsTsProp $candidate 'measurementStatus') -ne 'Unavailable' -and
+                        $null -ne $value -and [double]::TryParse([string]$value, [Globalization.NumberStyles]::Float,
+                            [Globalization.CultureInfo]::InvariantCulture, [ref]$offset) -and
+                        -not [double]::IsNaN($offset) -and -not [double]::IsInfinity($offset)
+                    if ($usable) {
+                        if ($observation -eq $target.Observation) { $available++ }
+                        if ([Math]::Abs($offset) -gt 1000) { $outside = $true }
+                    } else {
+                        $warnings += 'A clock timing candidate is unavailable; alignment was not established by that candidate.'
+                    }
+                }
+            }
+            if ($available -eq 0) { $warnings += 'Current guest offset is unavailable; this is not successful alignment.' }
+            $reason = $recheckFailure
+            if ($outside) {
+                $reason = (@($reason, 'A confirmed reported offset exceeds the 1000 ms baseline tolerance.') |
+                    Where-Object { $_ }) -join ' '
+            }
+            $evidence.targets += [pscustomobject]@{
+                vmName = $target.Vm.Name; vmId = $target.Live.id; guestComputerName = $target.Approved.guestComputerName
+                identity = [pscustomobject]@{
+                    vmName = $target.Vm.Name; vmId = $target.Live.id
+                    guestComputerName = $target.Approved.guestComputerName
+                    guestMachineGuid = $target.Approved.guestMachineGuid; verified = $identityVerified
+                }
+                setupSample = $target.SetupObservation; sample = $target.Observation
+                measurementStatus = if ($available -gt 0) { 'Available' } else { 'Unavailable' }
+                passed = if (-not $identityVerified -or $outside) { $false } elseif ($available -gt 0) { $true } else { $null }
+                reason = $reason
+                warnings = $warnings
+                freshness = $null; driftBudget = $null
+            }
+            $evidence.warnings += $warnings
+        }
+        $allVerified = $burstAndHostVerified -and -not $evidence.failure -and
+            $evidence.targets.Count -eq $Definition.vm.count -and
+            @($evidence.targets | Where-Object { -not $_.identity.verified }).Count -eq 0
+        if ($allVerified) {
+            $evidence.measurementFreshness = Test-CtsClockSampleFreshness -Targets $context.Targets
+            if (-not $evidence.measurementFreshness.passed) {
+                $evidence.warnings += 'Timing freshness diagnostics did not pass; baseline policy does not enforce the precision bounds.'
+            }
+        } elseif (-not $evidence.failure) {
+            $evidence.failure = 'Not every declared guest and the host passed baseline validation.'
+        }
+        $evidence.status = if (-not $allVerified -or @($evidence.targets | Where-Object { $_.passed -eq $false }).Count -gt 0) {
+            'Blocked'
+        } elseif ($evidence.warnings.Count -gt 0) { 'ReadyWithWarnings' } else { 'Ready' }
+    } catch {
+        $evidence.status = 'Blocked'
+        $evidence.failure = (@($evidence.failure, $_.Exception.Message) | Where-Object { $_ }) -join ' '
+    } finally {
+        if ($context) {
+            Close-CtsBaselineClockSessions -Targets $context.Targets -Failures $cleanupFailures
+        }
+    }
+    if ($cleanupFailures.Count -gt 0) {
+        $evidence.status = 'Unknown'
+        $evidence.failure = (@($evidence.failure) + $cleanupFailures.ToArray() | Where-Object { $_ }) -join ' '
+    }
+    $readyStates = @('Ready', 'ReadyWithWarnings')
+    $writeIncomplete = $false
+    try {
+        if ($evidence.status -in $readyStates) {
+            $null = Update-CtsBaselineClockDecision -Evidence $evidence -Targets $context.Targets
+        }
+        $writeIncomplete = $true
+        Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence -ValidationDefinition $Definition
+        $writeIncomplete = $false
+        if ($evidence.status -in $readyStates -and
+            (Update-CtsBaselineClockDecision -Evidence $evidence -Targets $context.Targets -OnlyIfChanged)) {
+            $writeIncomplete = $true
+            Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence -ValidationDefinition $Definition
+            $writeIncomplete = $false
+        }
+    } catch {
+        $evidence.status = 'Unknown'
+        $failure = if ($writeIncomplete) { 'Clock evidence write failed; evidence persistence is incomplete' }
+            else { 'Clock decision diagnostics failed; final evidence is incomplete' }
+        $evidence.failure = (@($evidence.failure, "${failure}: $($_.Exception.Message)") | Where-Object { $_ }) -join ' '
+    } finally {
+        if ($operationLock) {
+            try { $operationLock.Dispose() }
+            catch {
+                $evidence.status = 'Unknown'
+                $evidence.failure += " Could not release the lab operation lock: $($_.Exception.Message)"
+                # Do not retry an uncertain atomic write; its artifact is evidence too.
+                if (-not $writeIncomplete) {
+                    try { Write-CtsClockEvidence -Path $EvidencePath -Evidence $evidence -ValidationDefinition $Definition }
+                    catch { $evidence.failure += " Unknown evidence replacement failed; evidence persistence is incomplete: $($_.Exception.Message)" }
+                }
+            }
+        }
+    }
+    return $evidence
+}
+
 function Test-CtsGuestClock {
     [CmdletBinding()]
     param(
@@ -1836,8 +2169,18 @@ function Test-CtsGuestClock {
         [Parameter(Mandatory)][ValidateRange(1, 300000)][int]$ToleranceMilliseconds,
         [Parameter(Mandatory)][string]$EvidencePath,
         [ValidateRange(1, 600)][int]$TimeoutSeconds = 60,
-        [ValidateNotNull()][pscredential]$Credential
+        [ValidateNotNull()][pscredential]$Credential,
+        [ValidateSet('Legacy', 'Baseline')][string]$Policy = 'Legacy'
     )
+    if ($Policy -eq 'Baseline') {
+        if ($PSBoundParameters.ContainsKey('PlanPath') -or $PSBoundParameters.ContainsKey('ApprovedPlanSha256')) {
+            throw 'Baseline policy cannot use legacy clock plans or apply claims.'
+        }
+        $baselineOptions = @{}
+        if ($PSBoundParameters.ContainsKey('Credential')) { $baselineOptions.Credential = $Credential }
+        return Test-CtsBaselineGuestClock -Definition $Definition -ToleranceMilliseconds $ToleranceMilliseconds `
+            -EvidencePath $EvidencePath -TimeoutSeconds $TimeoutSeconds @baselineOptions
+    }
     $ErrorActionPreference = 'Stop'
     $approved = $null
     $evidencePathOptions = @{}

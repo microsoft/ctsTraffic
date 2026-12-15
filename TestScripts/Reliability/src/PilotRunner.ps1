@@ -206,7 +206,7 @@ function Invoke-CtsFinitePilotRun {
         $beforeServerDispatch = {
             param($Context)
 
-            $clockResults = @(Test-CtsGuestClock -Definition $Context.Definition -ToleranceMilliseconds 100 `
+            $clockResults = @(Test-CtsGuestClock -Definition $Context.Definition -ToleranceMilliseconds 1000 -Policy Baseline `
                 -EvidencePath $Context.ClockEvidencePath -Credential $Context.Credential -ErrorAction Stop)
             if ($clockResults.Count -ne 1 -or $null -eq $clockResults[0]) {
                 throw 'Pre-dispatch clock validation returned no unique current result.'
@@ -214,9 +214,9 @@ function Invoke-CtsFinitePilotRun {
             $clock = $clockResults[0]
             $status = Get-CtsPropValue $clock 'status'
             if ($status -is [string]) { $Context.ClockStatus = $status }
-            if ($status -isnot [string] -or $status -cne 'Ready') {
+            if ($status -isnot [string] -or $status -cnotin @('Ready', 'ReadyWithWarnings')) {
                 $reason = Get-CtsPropValue $clock 'failure'
-                throw "Pre-dispatch clock validation did not return Ready. $reason"
+                throw "Pre-dispatch clock validation did not return Ready or ReadyWithWarnings. $reason"
             }
             $targets = Get-CtsPropValue $clock 'targets'
             $declared = $Context.DeclaredVmNames
@@ -231,6 +231,14 @@ function Invoke-CtsFinitePilotRun {
                     throw 'Clock validation returned an invalid, undeclared, or duplicate lab VM name.'
                 }
                 $seen[$name] = $true
+                $identity = Get-CtsPropValue $target 'identity'
+                if ((Get-CtsPropValue $identity 'verified') -ne $true -or
+                    (Get-CtsPropValue $identity 'vmName') -cne $name -or
+                    -not (Get-CtsPropValue $identity 'guestComputerName') -or
+                    -not (Get-CtsPropValue $identity 'guestMachineGuid') -or
+                    (Get-CtsPropValue $identity 'vmId') -ne (Get-CtsPropValue $target 'vmId')) {
+                    throw 'Clock validation has no independent verified guest identity for a declared VM.'
+                }
                 if (-not $expected.ContainsKey($name)) { continue }
                 $id = Get-CtsPropValue $target 'vmId'
                 $vmId = [guid]::Empty

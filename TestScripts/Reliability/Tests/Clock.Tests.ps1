@@ -1760,6 +1760,7 @@ Describe 'Pre-traffic readiness over a sample burst' {
                     [ValidateSet('Ready', 'None', 'Unknown')][string]$LegacyClaim = 'Ready',
                     [ValidateSet('Valid', 'Missing', 'Malformed', 'Mismatch')][string]$Ownership = 'Valid',
                     [int]$ToleranceMilliseconds = 250,
+                    [ValidateSet('Legacy', 'Baseline')][string]$Policy = 'Legacy',
                     [hashtable]$SessionDelay = @{},
                     # VM name -> per-candidate send-leg delays (ms), slept before the guest edges, so they
                     # raise that candidate's uncertainty. Setup is calls 1..N, the burst is calls N+1..2N.
@@ -1769,6 +1770,7 @@ Describe 'Pre-traffic readiness over a sample burst' {
                     # VM name -> fault applied to every burst call (or setup call for SetupFault).
                     [hashtable]$BurstFault = @{},
                     [hashtable]$SetupFault = @{},
+                    [hashtable]$BurstOffset = @{},
                     [string]$CleanupFailVm,
                     [string]$HostChange,
                     [string]$HostHealthFault,
@@ -1801,6 +1803,10 @@ Describe 'Pre-traffic readiness over a sample burst' {
                 $invoke = @{
                     Definition = $fixtureDefinition; ToleranceMilliseconds = $ToleranceMilliseconds
                     EvidencePath = $evidencePath; TimeoutSeconds = 5
+                }
+                # Exercise the original read-only behavior on a pre-fix checkout, not a missing-switch error.
+                if ($Policy -eq 'Baseline' -and (Get-Command Test-CtsGuestClock).Parameters.ContainsKey('Policy')) {
+                    $invoke.Policy = $Policy
                 }
                 if ($LegacyClaim -ne 'Ready' -and $Ownership -ne 'Missing') {
                     foreach ($target in $planTargets) {
@@ -1836,6 +1842,7 @@ Describe 'Pre-traffic readiness over a sample burst' {
                     Approved = $approvedByVm; HostIdentity = $hostIdentity
                     SessionDelay = $SessionDelay; SetupDelay = $SetupDelay; BurstDelay = $BurstDelay
                     CleanupDelay = $CleanupDelay; BurstFault = $BurstFault; SetupFault = $SetupFault
+                    BurstOffset = $BurstOffset
                     CleanupFailVm = $CleanupFailVm; HostChange = $HostChange; HostHealthFault = $HostHealthFault; FixedSample = $FixedSample
                     WriteDelay = $WriteDelay; WriteDelayOn = $WriteDelayOn
                     GuestCalls = @{}; CallLog = [System.Collections.Generic.List[string]]::new()
@@ -1935,12 +1942,18 @@ Describe 'Pre-traffic readiness over a sample burst' {
                     $delays = if ($phase -eq 'setup') { $f.SetupDelay[$vmName] } else { $f.BurstDelay[$vmName] }
                     if ($delays -and $delays[$index]) { Start-Sleep -Milliseconds $delays[$index] }
                     $fault = if ($phase -eq 'burst') { $f.BurstFault[$vmName] } else { $f.SetupFault[$vmName] }
+                    if ($fault -is [array]) { $fault = $fault[$index] }
                     if ($fault -eq 'broken') { throw "simulated broken PowerShell Direct session for '$vmName'" }
                     $approved = $f.Approved[$vmName]
                     $beforeTick = [Diagnostics.Stopwatch]::GetTimestamp()
                     $beforeUtc = [DateTimeOffset]::UtcNow
                     $afterTick = [Diagnostics.Stopwatch]::GetTimestamp()
                     $afterUtc = [DateTimeOffset]::UtcNow
+                    if ($phase -eq 'burst' -and $f.BurstOffset[$vmName]) {
+                        $offset = $f.BurstOffset[$vmName][$index]
+                        $beforeUtc = $beforeUtc.AddMilliseconds($offset)
+                        $afterUtc = $afterUtc.AddMilliseconds($offset)
+                    }
                     $guestMonotonic = ($afterTick - $beforeTick) * 1000.0 / [Diagnostics.Stopwatch]::Frequency
                     if ($fault -eq 'restarted') { $guestMonotonic += 1000 }
                     $activation = if ($fault -like 'Pending*') { $fault } else { 'None' }
@@ -1960,6 +1973,7 @@ Describe 'Pre-traffic readiness over a sample burst' {
                         before = (& $state $beforeUtc); after = (& $state $afterUtc)
                         monotonicGuestMilliseconds = $guestMonotonic
                     }
+                    if ($fault -eq 'missingMonotonic') { $data.PSObject.Properties.Remove('monotonicGuestMilliseconds') }
                     if ($VerifyTimeSourceRuntime) {
                         $runtime = & $script:ClockTestRuntime
                         if ($fault -eq 'runtimeFailed') {
@@ -2032,6 +2046,482 @@ Describe 'Pre-traffic readiness over a sample burst' {
             $script:ClockBurstTarget = {
                 param($Evidence, [string]$VmName)
                 @($Evidence.targets | Where-Object vmName -CEQ $VmName)[0]
+            }
+        }
+    }
+
+    It 'baseline accepts inclusive <Offset> ms without adding uncertainty, drift or decision age' -ForEach @(
+        @{ Offset = 1000 }, @{ Offset = -1000 }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive; Offset = $Offset } {
+            param($D, $Root, $Offset)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name "baseline-boundary-$Offset" `
+                -LegacyClaim None -Policy Baseline -ToleranceMilliseconds 1000 -HostHealthFault hold `
+                -CaptureWrites -CleanupDelay 2600 -FixedSample @{
+                    'ctsRel-A' = @{ Offset = $Offset; Uncertainty = 9000 }
+                    'ctsRel-B' = @{ Offset = 0; Uncertainty = 9000 }
+                }
+            Mock Set-CtsGuestClock { throw 'Baseline must never set a clock' }
+            Mock New-CtsClockApplyClaim { throw 'Baseline must never create an apply claim' }
+            $invoke = $script:ClockBurst.Invoke
+            $result = Test-CtsGuestClock @invoke
+            $result.status | Should -BeIn @('Ready', 'ReadyWithWarnings')
+            @($result.targets | Where-Object { $_.passed -eq $false }).Count | Should -Be 0
+            @($result.targets | Where-Object measurementStatus -EQ Available).Count | Should -Be 2
+            $result.targets[0].sample.offsetMilliseconds | Should -Be $Offset
+            $result.targets[0].identity.verified | Should -BeTrue
+            Should -Invoke Set-CtsGuestClock -Times 0
+            Should -Invoke New-CtsClockApplyClaim -Times 0
+        }
+    }
+
+    It 'baseline blocks a confirmed <Offset> ms offset even when another candidate is aligned' -ForEach @(
+        @{ Offset = 1200 }, @{ Offset = -1200 }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive; Offset = $Offset } {
+            param($D, $Root, $Offset)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name "baseline-exceeded-$Offset" `
+                -LegacyClaim None -Policy Baseline -ToleranceMilliseconds 1000 -CaptureWrites `
+                -BurstDelay @{ 'ctsRel-A' = @(150, 0, 0) } `
+                -BurstOffset @{ 'ctsRel-A' = @($Offset, 0, 0) }
+            $invoke = $script:ClockBurst.Invoke
+            $result = Test-CtsGuestClock @invoke
+            $result.status | Should -Be 'Blocked'
+            $target = & $script:ClockBurstTarget $result 'ctsRel-A'
+            $target.passed | Should -BeFalse
+            @($target.sample.candidates | Where-Object {
+                [math]::Abs($_.offsetMilliseconds) -gt 1000
+            }).Count | Should -BeGreaterThan 0
+        }
+    }
+
+    It 'baseline rejects the first fractional value outside the boundary: <Offset> ms' -ForEach @(
+        @{ Offset = 1000.001 }, @{ Offset = -1000.001 }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive; Offset = $Offset } {
+            param($D, $Root, $Offset)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name "baseline-fraction-$Offset" `
+                -LegacyClaim None -Policy Baseline -ToleranceMilliseconds 1000 -CaptureWrites -FixedSample @{
+                    'ctsRel-A' = @{ Offset = $Offset; Uncertainty = 0 }
+                    'ctsRel-B' = @{ Offset = 0; Uncertainty = 0 }
+                }
+            $invoke = $script:ClockBurst.Invoke
+            $result = Test-CtsGuestClock @invoke
+            $result.status | Should -Be 'Blocked'
+            $result.targets[0].passed | Should -BeFalse
+        }
+    }
+
+    It 'baseline does not require successful external host NTP diagnostics' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name baseline-host-query-unavailable `
+                -LegacyClaim None -Policy Baseline -ToleranceMilliseconds 1000 -CaptureWrites -HostHealthFault status-exit
+            $invoke = $script:ClockBurst.Invoke
+            $result = Test-CtsGuestClock @invoke
+            $result.status | Should -BeIn @('Ready', 'ReadyWithWarnings')
+            $result.hostTimeHealth.synchronizationState | Should -Be 'Unavailable'
+            @($result.targets | Where-Object measurementStatus -EQ Available).Count | Should -Be 2
+        }
+    }
+
+    It 'baseline keeps slow but usable observations instead of enforcing the legacy 510 ms span' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name baseline-slow `
+                -LegacyClaim None -Policy Baseline -ToleranceMilliseconds 1000 -CaptureWrites `
+                -BurstDelay @{ 'ctsRel-A' = @(220, 220, 220); 'ctsRel-B' = @(220, 220, 220) }
+            $invoke = $script:ClockBurst.Invoke
+            $result = Test-CtsGuestClock @invoke
+            $result.status | Should -BeIn @('Ready', 'ReadyWithWarnings')
+            @($result.targets | Where-Object measurementStatus -EQ Available).Count | Should -Be 2
+            @($result.targets | Where-Object { $_.passed -eq $false }).Count | Should -Be 0
+        }
+    }
+
+    It 'baseline treats <Case> timing inconsistency as warning without inventing alignment' -ForEach @(
+        @{ Case = 'one inconsistent candidate'; Faults = @('restarted', '', ''); Available = $true }
+        @{ Case = 'all unavailable candidates'; Faults = @('restarted', 'restarted', 'restarted'); Available = $false }
+        @{ Case = 'missing monotonic evidence'; Faults = @('missingMonotonic', 'missingMonotonic', 'missingMonotonic'); Available = $false }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            D = $script:Definition; Root = $TestDrive; Case = $Case; Faults = $Faults; Available = $Available
+        } {
+            param($D, $Root, $Case, $Faults, $Available)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name ($Case -replace ' ', '-') `
+                -LegacyClaim None -Policy Baseline -ToleranceMilliseconds 1000 -CaptureWrites `
+                -BurstFault @{ 'ctsRel-A' = $Faults; 'ctsRel-B' = $Faults }
+            $invoke = $script:ClockBurst.Invoke
+            $result = Test-CtsGuestClock @invoke
+            $result.status | Should -Be 'ReadyWithWarnings'
+            foreach ($target in $result.targets) {
+                $target.identity.verified | Should -BeTrue
+                $target.identity.vmId | Should -Be $script:ClockBurst.Approved[$target.vmName].vmId
+                if ($Available) {
+                    $target.measurementStatus | Should -Be 'Available'
+                } else {
+                    $target.measurementStatus | Should -Be 'Unavailable'
+                    $target.passed | Should -Not -BeTrue
+                    $target.sample.offsetMilliseconds | Should -BeNullOrEmpty
+                }
+            }
+        }
+    }
+
+    It 'baseline retains all raw candidates and warnings through real evidence replacement: <Case>' -ForEach @(
+        @{ Case = 'only first available'; Faults = @('', 'restarted', 'missingMonotonic'); AvailableIndex = 0 }
+        @{ Case = 'only middle available'; Faults = @('restarted', '', 'missingMonotonic'); AvailableIndex = 1 }
+        @{ Case = 'only last available'; Faults = @('restarted', 'missingMonotonic', ''); AvailableIndex = 2 }
+        @{ Case = 'none available'; Faults = @('restarted', 'missingMonotonic', 'restarted'); AvailableIndex = -1 }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            D = $script:Definition; Root = $TestDrive; Case = $Case; Faults = $Faults; AvailableIndex = $AvailableIndex
+        } {
+            param($D, $Root, $Case, $Faults, $AvailableIndex)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name ($Case -replace ' ', '-') `
+                -LegacyClaim None -Policy Baseline -ToleranceMilliseconds 1000 `
+                -BurstFault @{ 'ctsRel-A' = $Faults; 'ctsRel-B' = $Faults }
+            $invoke = $script:ClockBurst.Invoke
+            $result = Test-CtsGuestClock @invoke
+            $persisted = Get-Content -LiteralPath $script:ClockBurst.EvidencePath -Raw | ConvertFrom-Json
+
+            foreach ($evidence in @($result, $persisted)) {
+                $evidence.status | Should -Be 'ReadyWithWarnings'
+                @($evidence.warnings).Count | Should -BeGreaterThan 0
+                @($evidence.targets).Count | Should -Be 2
+                foreach ($target in $evidence.targets) {
+                    $target.identity.verified | Should -BeTrue
+                    $raw = @(Get-CtsTsProp $target.sample 'candidates')
+                    $raw.Count | Should -Be 3 -Because 'selection must retain every raw timing candidate'
+                    @($target.warnings).Count | Should -BeGreaterThan 0
+                    for ($index = 0; $index -lt 3; $index++) {
+                        $candidate = $raw[$index]
+                        $candidate.guestReceiveUtc | Should -Not -BeNullOrEmpty
+                        $candidate.guestSendUtc | Should -Not -BeNullOrEmpty
+                        $candidate.guestState.computerName | Should -Be $target.guestComputerName
+                        if ($index -eq $AvailableIndex) {
+                            $candidate.measurementStatus | Should -Be 'Available'
+                            $candidate.offsetMilliseconds | Should -Not -BeNullOrEmpty
+                        } else {
+                            $candidate.measurementStatus | Should -Be 'Unavailable'
+                            $candidate.offsetMilliseconds | Should -BeNullOrEmpty
+                            $candidate.reason | Should -Not -BeNullOrEmpty
+                            if ($Faults[$index] -eq 'missingMonotonic') {
+                                $candidate.monotonicGuestMilliseconds | Should -BeNullOrEmpty
+                            } else {
+                                $candidate.monotonicGuestMilliseconds | Should -BeGreaterThan 999
+                            }
+                        }
+                    }
+                    if ($AvailableIndex -lt 0) {
+                        $target.measurementStatus | Should -Be 'Unavailable'
+                        $target.passed | Should -BeNullOrEmpty
+                        $target.sample.offsetMilliseconds | Should -BeNullOrEmpty
+                    } else {
+                        $target.measurementStatus | Should -Be 'Available'
+                        $target.passed | Should -BeTrue
+                        $target.sample.guestReceiveUtc | Should -Be $raw[$AvailableIndex].guestReceiveUtc
+                    }
+                }
+            }
+            $result.policy | Should -Be 'Baseline'
+            $persisted.policy | Should -Be 'Baseline'
+            ([DateTimeOffset]$persisted.createdUtc).UtcDateTime.Ticks | Should -Be ([DateTimeOffset]$result.createdUtc).UtcDateTime.Ticks
+            $persisted.targets[0].identity.vmId | Should -Be $result.targets[0].identity.vmId
+            @(Get-ChildItem -LiteralPath $Root -Filter '*.writing' -File).Count | Should -Be 0
+        }
+    }
+
+    It 'baseline does not downgrade <Fault> to a timing warning' -ForEach @(
+        @{ Fault = 'computerName' }, @{ Fault = 'machineGuid' }, @{ Fault = 'timeZone' },
+        @{ Fault = 'ntp' }, @{ Fault = 'runtimeFailed' }, @{ Fault = 'broken' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive; Fault = $Fault } {
+            param($D, $Root, $Fault)
+            $setupFault = @{}
+            if ($Fault -eq 'runtimeFailed') { $setupFault['ctsRel-A'] = $Fault }
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name "baseline-failure-$Fault" `
+                -LegacyClaim None -Policy Baseline -ToleranceMilliseconds 1000 -CaptureWrites `
+                -BurstFault @{ 'ctsRel-A' = $Fault } -SetupFault $setupFault
+            $invoke = $script:ClockBurst.Invoke
+            $result = Test-CtsGuestClock @invoke
+            $result.status | Should -BeIn @('Blocked', 'Unknown')
+            $result.failure | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    It 'baseline preserves Unknown when evidence persistence fails' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name baseline-evidence-write `
+                -LegacyClaim None -Policy Baseline -ToleranceMilliseconds 1000 -CaptureWrites
+            Mock Write-CtsClockEvidence {
+                param($Path, $Evidence, $Create)
+                if (-not $Create) { throw 'simulated evidence persistence failure' }
+            }
+            $invoke = $script:ClockBurst.Invoke
+            $result = Test-CtsGuestClock @invoke
+            $result.status | Should -Be 'Unknown'
+            $result.failure | Should -Match 'evidence persistence failure'
+        }
+    }
+
+    It 'baseline round-three retains the completed A burst when the B burst fails' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name partial-burst `
+                -LegacyClaim None -Policy Baseline -ToleranceMilliseconds 1000 `
+                -BurstFault @{ 'ctsRel-A' = @('', 'restarted', ''); 'ctsRel-B' = 'broken' }
+            $invoke = $script:ClockBurst.Invoke
+            $result = Test-CtsGuestClock @invoke
+            $persisted = Get-Content -LiteralPath $invoke.EvidencePath -Raw | ConvertFrom-Json
+
+            @($script:ClockBurst.CallLog) | Should -Be (@(& $script:ClockBurstExpectedLog)[0..9])
+            @($script:ClockBurst.RemovedSessions | Sort-Object) | Should -Be @('ctsRel-A', 'ctsRel-B')
+            foreach ($evidence in @($result, $persisted)) {
+                $evidence.status | Should -Be 'Blocked'
+                $evidence.failure | Should -Match "simulated broken PowerShell Direct session for 'ctsRel-B'"
+                $a = & $script:ClockBurstTarget $evidence 'ctsRel-A'
+                $a.identity.verified | Should -BeTrue
+                $a.identity.vmId | Should -Be $script:ClockBurst.Approved['ctsRel-A'].vmId
+                $a.measurementStatus | Should -Be 'Available'
+                $candidates = @(Get-CtsTsProp $a.sample 'candidates')
+                $candidates.Count | Should -Be 3
+                $candidates[1].measurementStatus | Should -Be 'Unavailable'
+                $candidates[1].monotonicGuestMilliseconds | Should -BeGreaterOrEqual 1000
+                $candidates[1].guestReceiveUtc | Should -Not -BeNullOrEmpty
+                $candidates[1].guestSendUtc | Should -Not -BeNullOrEmpty
+                $candidates[1].offsetMilliseconds | Should -BeNullOrEmpty
+                $candidates[1].reason | Should -Match 'inconsistent'
+                @($a.warnings).Count | Should -BeGreaterThan 0
+                @($evidence.warnings) | Should -Contain $a.warnings[0]
+                foreach ($b in @($evidence.targets | Where-Object vmName -CEQ 'ctsRel-B')) {
+                    $b.sample | Should -BeNullOrEmpty
+                    $b.identity.verified | Should -Not -BeTrue
+                }
+            }
+        }
+    }
+
+    It 'baseline retains the blocked target burst when its final Hyper-V recheck fails' {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive } {
+            param($D, $Root)
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name final-hyperv-recheck `
+                -LegacyClaim None -Policy Baseline -ToleranceMilliseconds 1000 -VmCount 3 `
+                -BurstFault @{ 'ctsRel-B' = @('', 'restarted', '') }
+            # Leave ownership preflight and both neighboring VM lookups healthy.
+            Mock Get-CtsClockHyperVTarget {
+                $script:ClockBurst.CallLog.Add('ctsRel-B:recheck')
+                throw "simulated final Hyper-V recheck failure for 'ctsRel-B'"
+            } -ParameterFilter {
+                $ExpectedVmName -ceq 'ctsRel-B' -and
+                    @($script:ClockBurst.CallLog -ceq 'ctsRel-C:burst').Count -eq 3
+            }
+
+            $invoke = $script:ClockBurst.Invoke
+            $result = Test-CtsGuestClock @invoke
+            $persisted = Get-Content -LiteralPath $invoke.EvidencePath -Raw | ConvertFrom-Json
+
+            $vms = @('ctsRel-A', 'ctsRel-B', 'ctsRel-C')
+            @($script:ClockBurst.CallLog) | Should -Be (@(& $script:ClockBurstExpectedLog -Vms $vms) + 'ctsRel-B:recheck')
+            @($script:ClockBurst.RemovedSessions | Sort-Object) | Should -Be $vms
+            $expected = $script:ClockBurst.Approved['ctsRel-B']
+            foreach ($evidence in @($result, $persisted)) {
+                $evidence.status | Should -Be 'Blocked'
+                $evidence.failure | Should -Match "simulated final Hyper-V recheck failure for 'ctsRel-B'"
+                $matchesForVm = @($evidence.targets | Where-Object vmName -CEQ 'ctsRel-B')
+                $matchesForVm.Count | Should -Be 1 -Because 'a failed recheck must not discard a completed burst'
+                $target = $matchesForVm[0]
+                $target.vmId | Should -Be $expected.vmId
+                $target.guestComputerName | Should -Be $expected.guestComputerName
+                $target.identity.vmName | Should -Be 'ctsRel-B'
+                $target.identity.vmId | Should -Be $expected.vmId
+                $target.identity.guestComputerName | Should -Be $expected.guestComputerName
+                $target.identity.guestMachineGuid | Should -Be $expected.guestMachineGuid
+                $target.identity.verified | Should -BeOfType ([bool])
+                $target.identity.verified | Should -BeFalse
+                $target.passed | Should -BeOfType ([bool])
+                $target.passed | Should -BeFalse
+                $target.reason | Should -Match "simulated final Hyper-V recheck failure for 'ctsRel-B'"
+
+                $raw = @($target.sample.candidates)
+                $raw.Count | Should -Be 3
+                @($raw.measurementStatus) | Should -Be @('Available', 'Unavailable', 'Available')
+                foreach ($candidate in $raw) {
+                    $candidate.guestReceiveUtc | Should -Not -BeNullOrEmpty
+                    $candidate.guestSendUtc | Should -Not -BeNullOrEmpty
+                    $candidate.guestState.computerName | Should -Be $expected.guestComputerName
+                    $candidate.guestState.machineGuid | Should -Be $expected.guestMachineGuid
+                }
+                $raw[1].monotonicGuestMilliseconds | Should -BeGreaterOrEqual 1000
+                $raw[1].offsetMilliseconds | Should -BeNullOrEmpty
+                $raw[1].reason | Should -Match 'inconsistent'
+                $timingWarnings = @($target.warnings | Where-Object { $_ -match 'timing candidate.*unavailable' })
+                $timingWarnings.Count | Should -BeGreaterThan 0
+                foreach ($warning in $timingWarnings) { @($evidence.warnings) | Should -Contain $warning }
+            }
+        }
+    }
+
+    It 'baseline round-three classifies session cleanup: <Case>' -ForEach @(
+        @{ Case = 'teardown terminating'; Phase = 'none'; Close = 'throw'; Expected = 'Unknown' }
+        @{ Case = 'teardown nonterminating after a failed burst'; Phase = 'burst'; Close = 'writeError'; Expected = 'Unknown' }
+        @{ Case = 'setup rollback terminating'; Phase = 'setup'; Close = 'throw'; Expected = 'Unknown' }
+        @{ Case = 'setup rollback nonterminating'; Phase = 'setup'; Close = 'writeError'; Expected = 'Unknown' }
+        @{ Case = 'setup rollback succeeds after a definite failure'; Phase = 'setup'; Close = 'ok'; Expected = 'Blocked' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            D = $script:Definition; Root = $TestDrive; Phase = $Phase; Close = $Close; Expected = $Expected
+        } {
+            param($D, $Root, $Phase, $Close, $Expected)
+            $setupFault = @{}
+            $burstFault = @{}
+            if ($Phase -eq 'setup') { $setupFault['ctsRel-B'] = 'broken' }
+            if ($Phase -eq 'burst') { $burstFault['ctsRel-B'] = 'broken' }
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name "close-$Phase-$Close" `
+                -LegacyClaim None -Policy Baseline -ToleranceMilliseconds 1000 -SetupFault $setupFault -BurstFault $burstFault
+            $script:ClockBurst.CloseMode = $Close
+            Mock Remove-PSSession {
+                param($Session)
+                $f = $script:ClockBurst
+                $f.RemovedSessions.Add([string]$Session.VmName)
+                if ($Session.VmName -cne 'ctsRel-A') { return }
+                if ($f.CloseMode -eq 'throw') { throw 'injected close error for ctsRel-A' }
+                if ($f.CloseMode -eq 'writeError') {
+                    $action = $PesterBoundParameters['ErrorAction']
+                    if ($null -eq $action) { $action = $ErrorActionPreference }
+                    Write-Error 'injected close error for ctsRel-A' -ErrorAction $action
+                }
+            } -RemoveParameterType Session
+            $invoke = $script:ClockBurst.Invoke
+            $result = Test-CtsGuestClock @invoke
+            $persisted = Get-Content -LiteralPath $invoke.EvidencePath -Raw | ConvertFrom-Json
+
+            @($script:ClockBurst.OpenedSessions | Sort-Object) | Should -Be @('ctsRel-A', 'ctsRel-B')
+            @($script:ClockBurst.RemovedSessions | Sort-Object) | Should -Be @('ctsRel-A', 'ctsRel-B')
+            if ($Phase -eq 'setup') { @($script:ClockBurst.CallLog -like '*:burst').Count | Should -Be 0 }
+            foreach ($evidence in @($result, $persisted)) {
+                $evidence.status | Should -Be $Expected
+                if ($Phase -ne 'none') {
+                    $evidence.failure | Should -Match "simulated broken PowerShell Direct session for 'ctsRel-B'"
+                }
+                if ($Close -ne 'ok') { $evidence.failure | Should -Match 'injected close error for ctsRel-A' }
+            }
+        }
+    }
+
+    It 'baseline round-three persists only new decision warnings: <Case>' -ForEach @(
+        @{ Case = 'slow cleanup'; DelayOn = 'cleanup'; InitialWarning = $false; RejectReplacement = $false }
+        @{ Case = 'slow first Ready write'; DelayOn = 'write'; InitialWarning = $false; RejectReplacement = $false }
+        @{ Case = 'slow first ReadyWithWarnings write'; DelayOn = 'write'; InitialWarning = $true; RejectReplacement = $false }
+        @{ Case = 'unchanged warnings as time advances'; DelayOn = 'none'; InitialWarning = $true; RejectReplacement = $false }
+        @{ Case = 'failed warning replacement'; DelayOn = 'write'; InitialWarning = $false; RejectReplacement = $true }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            D = $script:Definition; Root = $TestDrive; DelayOn = $DelayOn
+            InitialWarning = $InitialWarning; RejectReplacement = $RejectReplacement
+        } {
+            param($D, $Root, $DelayOn, $InitialWarning, $RejectReplacement)
+            $sample = @{ Offset = 935.5; Uncertainty = 64 }
+            . $script:ClockBurstFixture -Definition $D -Root $Root -Name "decision-$DelayOn-$InitialWarning-$RejectReplacement" `
+                -LegacyClaim None -Policy Baseline -ToleranceMilliseconds 1000 `
+                -FixedSample @{ 'ctsRel-A' = $sample; 'ctsRel-B' = $sample }
+            $script:ClockBurst.DecisionTest = @{
+                Elapsed = 0; WallStep = 0; DelayOn = $DelayOn; InitialWarning = $InitialWarning
+                RejectReplacement = $RejectReplacement; ReadyWrites = 0; Persisted = $null
+            }
+            Mock Remove-PSSession {
+                param($Session)
+                $f = $script:ClockBurst
+                $f.RemovedSessions.Add([string]$Session.VmName)
+                if ($f.DecisionTest.DelayOn -eq 'cleanup' -and $f.RemovedSessions.Count -eq 1) {
+                    $f.DecisionTest.Elapsed = 6500
+                    $f.DecisionTest.WallStep = 80
+                }
+            } -RemoveParameterType Session
+            # Substitute virtual times at the freshness seam; the caller still makes decisions and computes drift.
+            Mock Test-CtsClockSampleFreshness {
+                param($Targets, $MaxSampleAgeMilliseconds = $script:CtsClockPreTrafficMaxSampleAgeMilliseconds)
+                $clock = $script:ClockBurst.DecisionTest
+                $span = if ($clock.InitialWarning) { 600 } else { 0 }
+                $continuity = $clock.WallStep -le $script:CtsClockMaxWallMonotonicDiscrepancyMilliseconds
+                $details = @(foreach ($target in $Targets) {
+                    $age = 10 + $clock.Elapsed
+                    if ($target.Vm.Name -ceq 'ctsRel-A') { $age += $span }
+                    $reasons = @(if ($age -gt $MaxSampleAgeMilliseconds) { 'Sample age exceeds the freshness bound.' }
+                        if (-not $continuity) { 'Host UTC progression differs from monotonic progression.' })
+                    [pscustomobject]@{
+                        vmName = $target.Vm.Name; sampleAgeMilliseconds = $age
+                        passed = $reasons.Count -eq 0; reason = $reasons -join ' '
+                    }
+                })
+                $spanPassed = $span -le $script:CtsClockPreTrafficMaxSampleSpanMilliseconds
+                $failed = @($details | Where-Object { -not $_.passed })
+                [pscustomobject]@{
+                    checkedUtc = ([DateTimeOffset]'2026-01-01T00:00:00Z').AddMilliseconds($clock.Elapsed + $clock.WallStep).ToString('o')
+                    maxSampleAgeMilliseconds = $MaxSampleAgeMilliseconds
+                    maxSampleSpanMilliseconds = $script:CtsClockPreTrafficMaxSampleSpanMilliseconds
+                    maxHostUtcMonotonicDeviationMilliseconds = $script:CtsClockMaxWallMonotonicDiscrepancyMilliseconds
+                    measuredMaxSampleAgeMilliseconds = 10 + $clock.Elapsed + $span
+                    sampleCount = $details.Count; measuredSampleSpanMilliseconds = $span; sampleSpanPassed = $spanPassed
+                    hostClockContinuityPassed = $continuity; measuredMaxHostUtcMonotonicDeviationMilliseconds = $clock.WallStep
+                    targets = $details; passed = $spanPassed -and $failed.Count -eq 0
+                    reason = if (-not $spanPassed) { 'Sample span exceeds the freshness bound.' }
+                    elseif (-not $continuity) { 'Host UTC progression differs from monotonic progression.' }
+                    elseif ($failed.Count -gt 0) { 'Sample age exceeds the freshness bound.' }
+                }
+            }
+            Mock Write-CtsClockEvidence {
+                param($Path, $Evidence, $Create)
+                $f = $script:ClockBurst
+                $clock = $f.DecisionTest
+                $snapshot = $Evidence | ConvertTo-Json -Depth 14 | ConvertFrom-Json
+                $f.Writes.Add($snapshot)
+                if ($f.Writes.Count -gt 4) { throw 'unexpected evidence rewrite loop' }
+                if ($Evidence.status -in 'Ready', 'ReadyWithWarnings') {
+                    $clock.ReadyWrites++
+                    if ($clock.ReadyWrites -eq 2 -and $clock.RejectReplacement) {
+                        throw 'injected warning replacement failure'
+                    }
+                    if ($clock.ReadyWrites -eq 1 -and $clock.DelayOn -eq 'write') {
+                        $clock.Elapsed = 6500
+                        $clock.WallStep = 80
+                    } else { $clock.Elapsed += 25 }
+                }
+                $clock.Persisted = $snapshot
+            }
+
+            $invoke = $script:ClockBurst.Invoke
+            $result = Test-CtsGuestClock @invoke
+            $writes = @($script:ClockBurst.Writes.ToArray())
+            $readyWrites = @($writes | Where-Object status -In @('Ready', 'ReadyWithWarnings'))
+            $readyWrites.Count | Should -Be $(if ($DelayOn -eq 'write') { 2 } else { 1 })
+            $firstStatus = if ($DelayOn -eq 'cleanup' -or $InitialWarning) { 'ReadyWithWarnings' } else { 'Ready' }
+            $readyWrites[0].status | Should -Be $firstStatus
+            $finalReady = $readyWrites[-1]
+            $finalReady.status | Should -Be 'ReadyWithWarnings'
+            foreach ($warning in $readyWrites[0].warnings) { @($finalReady.warnings) | Should -Contain $warning }
+
+            if ($DelayOn -ne 'none') {
+                $newWarnings = if ($DelayOn -eq 'write') {
+                    $finalReady.warnings | Where-Object { $_ -notin $readyWrites[0].warnings }
+                } else { $finalReady.warnings }
+                $newWarnings -join ' ' | Should -Match 'decision|sample age'
+                $newWarnings -join ' ' | Should -Match 'drift'
+                $newWarnings -join ' ' | Should -Match 'monotonic|continuity'
+            }
+            if ($RejectReplacement) {
+                $result.status | Should -Be 'Unknown'
+                $result.failure | Should -Match 'injected warning replacement failure'
+            } else {
+                $writes.Count | Should -Be ($readyWrites.Count + 1) -Because 'unchanged warnings do not require another write'
+                $persisted = $script:ClockBurst.DecisionTest.Persisted
+                foreach ($evidence in @($result, $persisted)) {
+                    $evidence.status | Should -Be 'ReadyWithWarnings'
+                    $evidence.toleranceMilliseconds | Should -Be 1000
+                    @($evidence.warnings) | Should -Be @($finalReady.warnings)
+                    @($evidence.targets | Where-Object { $_.passed -and $_.sample.offsetMilliseconds -eq 935.5 }).Count | Should -Be 2
+                }
             }
         }
     }

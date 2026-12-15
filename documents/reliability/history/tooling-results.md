@@ -4,6 +4,385 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2026-12-14 - Clock baseline final recheck correction
+
+The final Hyper-V recheck now retains a completed burst, its raw candidates
+and its warnings under the setup-pinned VM ID on failure. The target is
+unverified, `passed` is false, and the result cannot release traffic. The
+clock threshold, cleanup/persistence status and legacy behavior are unchanged.
+
+The same `Clock.Tests.ps1 -ExcludeLive` selection ran with Pester 6.2.0 in
+PowerShell 7.6.11 and Windows PowerShell 5.1.26736.16002. Both editions reported
+**204 passed / 1 failed before**, **205 passed / 0 failed after**. The only
+Before failure was the missing target record in the new three-VM final-recheck
+regression. This round did not rerun the other test files or the full suite.
+
+Evidence: `D:\ctsReliability\validation\clock-policy\tester-round4`,
+`pin-20261215T010701153Z.json`, `Before\20261215T010702Z`,
+`After\20261215T010838Z`. Source base `749d3b36800dbf38c15bd58bb09757905a6e59ea`;
+six-file Git binary diff hash `3526de4e743f22b9dcd8afac9c6415ea2e102c82`.
+
+Security-sdl and Vault passed; the built-in security scan reported no
+vulnerabilities. VLT-004/BH-R3-001 closed. Vault verified that BH-R4-001
+describes omitted derived topology-level freshness metrics on a result whose
+final identity is unverified, not loss of required raw diagnostics or a
+baseline contract violation. No confirmed bug-hunter candidates remain.
+Agency Review was not run because its plugin was unavailable. No live lab
+validation, clock changes, traffic, commit, or push was performed.
+
+## 2026-12-14 - Clock baseline round-three correction and re-review
+
+The grouped baseline-only correction preserves earlier completed bursts if a
+later guest's burst fails, reports uncertain session rollback or teardown as
+`Unknown`, and records warning-only final timing diagnostics after cleanup and
+the first readiness write. A changed warning result triggers at most one
+replacement. The inclusive 1000 ms comparison and legacy apply remain separate.
+
+The same four offline test files ran before and after with Pester 6.2.0 on
+PowerShell 7.6.11 and Windows PowerShell 5.1.26736.16002. Each edition reported
+**316 passed / 10 failed before**, **325 passed / 1 failed after**. Nine new
+cases failed before and passed after; two controls passed in both. After counts:
+Clock 204/204, EntryScripts 56/56, PilotRunner 39/39, PilotCoordinator 26/27.
+The same D: TestDrive versus C: guest guardian path fixture failed in both
+revisions. Older intermittent `File.Replace` failures remain unexplained.
+
+Evidence: `D:\ctsReliability\validation\clock-policy\tester-round3`,
+`pin-20261215T005423393Z.json`, `Before\20261215T005423Z`,
+`After\20261215T005649Z`. Source base `749d3b36800dbf38c15bd58bb09757905a6e59ea`;
+six-file Git binary diff hash `b446a96d6990433dcd5280aa928c13dc1b2dfac6`.
+
+Security-sdl passed; the built-in scan identified no vulnerabilities. Agency
+Review was not run because the required plugin was unavailable. Vault closed
+VLT-001 through VLT-003 and the original BH-R2-001 trigger. Vault blocked
+VLT-004/BH-R3-001: when the final Hyper-V recheck fails, the current result is
+non-dispatchable, but it drops the completed burst and warnings for that
+target. The separately reported loss of an aborted setup observation and
+timing changes during the bounded final evidence replacement were not contract
+violations. No live verification, changes to clock settings, or traffic ran.
+
+## 2026-12-14 - Clock baseline round-two recovery and re-review
+
+The interrupted follow-up revision survived locally. The independent tester
+corrected a regression assertion to compare UTC instants rather than the
+edition-specific JSON timestamp representation. The finalized run used the
+existing `Invoke-CtsReliabilityTests.ps1` with `-ExcludeLive`, the Clock,
+EntryScripts, PilotRunner and PilotCoordinator test files, and D:-backed
+scratch and output. A Windows PowerShell parent exposed the installed Pester
+module to both children without an install or a persistent module-path change.
+
+Both PowerShell 7.6.11 and Windows PowerShell 5.1.26736.16002 with Pester 6.2.0
+reported **311 passed / 4 failed before** (round-one product plus the finalized
+regressions) and **314 passed / 1 failed after**. The middle-only, last-only and
+none-available candidate cases fail before and pass after. The first-only case
+passes both. The unchanged D: TestDrive versus C: guest guardian path fixture
+fails both; the combined selection is not entirely green. An earlier attempt
+with the old assertion also observed one legacy drift-test timing failure;
+the finalized selection did not reproduce it. This does not resolve the older
+intermittent `File.Replace` failure.
+
+Evidence: `D:\ctsReliability\validation\clock-policy\tester-round2`,
+`pin-20261215T001517804Z.json`, `Before\20261215T001538Z`,
+`After\20261215T001801Z`. Source base `749d3b36800dbf38c15bd58bb09757905a6e59ea`;
+six-file Git binary diff hash `05f7f5e382189d4785ba442612b141f68f219b65`.
+
+The built-in security scan reported no confirmed vulnerability. Security-sdl
+passed the static gate after completing previously missing coverage. Agency
+Review was not run: the required plugin was not available. Vault closed
+VLT-001/BH-R1-001, but blocked on VLT-002/BH-R2-002 (uncertain session cleanup
+status, including setup rollback), VLT-003/BH-R2-003 (final age/drift timing
+warnings), and BH-R2-001 (loss of earlier guest evidence after a later guest
+fails). These are evidence-contract defects, not confirmed traffic bypasses.
+No live clock or network check, clock write, resync, or workload was performed
+for this revision.
+
+## 2026-12-14 - Clock baseline policy supersession
+
+Keith Horton approved the read-only **1000 ms reported-offset baseline**:
+compare absolute offset without conservative uncertainty; transient timing
+inconsistency and unavailable measurement warn, but unavailable must not be
+reported as aligned. A confirmed offset above 1000 ms remains a policy block.
+Healthy external NTP is not required for isolated-lab deployment or management.
+Age/span, monotonic and drift diagnostics must not recreate the old precision
+barrier. Identity, guest configuration, transport and atomic evidence-write
+failure semantics, and legacy apply/claim protections, remain in force.
+See [current policy](../deliverables/clock-alignment.md#validation-only-workflow).
+
+This supersedes the earlier baseline requirements and resync-wrapper proposal,
+not the recorded outcomes below. Earlier passes/failures are not reclassified.
+Implementation and validation results will be recorded separately; this
+decision alone is not a new successful observation or workload authorization.
+
+## 2026-12-14 - Clock baseline implementation and focused validation
+
+Implemented on `docs/windows-networking-reliability-plan`, base
+`749d3b36800dbf38c15bd58bb09757905a6e59ea`, without committing or switching.
+The planless entry check and finite-pilot release explicitly select
+`Baseline`/1000 ms. Direct module callers must select `-Policy Baseline`;
+the default and plan-bound/apply operations remain `Legacy`.
+The result distinguishes `ReadyWithWarnings`, unavailable timing with null
+offset/pass fields, confirmed out-of-tolerance blocking, and Unknown write
+failures. Independent verified VM/guest identity evidence remains required even
+without usable timing. Raw timing candidates are retained.
+
+An independent tester authored the regression changes. Final focused results
+were identical in PowerShell **7.6.11** and Windows PowerShell
+**5.1.26736.16002**, using existing Pester **6.2.0**:
+
+| Selection | Before (base product + new tests) | After |
+| --- | --- | --- |
+| Combined four files | 294 passed, 14 failed | 307 passed, 1 failed |
+| `Clock.Tests.ps1` after | — | 189/189 passed |
+| `EntryScripts.Tests.ps1` after | — | 53/53 passed |
+| `PilotRunner.Tests.ps1` after | — | 39/39 passed |
+| `PilotCoordinator.Tests.ps1` after | — | 26/27 passed |
+
+Thirteen discriminating regression failures became passes. The remaining
+failure occurred both before and after: the unchanged coordinator matching-path
+layout fixture places its TestDrive on D:, while guest layout validation
+requires C:. It was not suppressed or fixed as part of this clock change.
+This is a focused result, **not an entirely green suite or a full-suite rerun**.
+It also does not explain the earlier intermittent `File.Replace` failure.
+
+Final evidence:
+`D:\ctsReliability\validation\clock-policy\tester\Before\20261214T232711Z`
+and `...\After\20261214T232909Z`; `final-pin.json` in their parent pins loaded
+source/test hashes. The evidence helpers invoke the existing test runner with
+`-ExcludeLive`, the four combined `-Path` selectors, both `-Edition` values and
+D:-backed `-OutputDirectory`/TEMP/TMP. The first raw evidence rounds are retained:
+their additional new-test failure was an overly strict external-health status
+assertion, corrected to verify accepted readiness and retained Unavailable
+diagnostics. The final before fixture also avoids failing merely because the
+old API lacks the new Policy parameter.
+
+Both-edition parser checks of the three changed product scripts and
+`git diff --check` passed. No live clock check, resync, clock write, VM or host
+configuration change, trace, workload, package installation, commit or push was
+performed for this policy implementation. Required independent reviews are
+reported separately in the implementation handoff, not inferred from tests.
+
+First stable review round: bug-hunter and Vault independently identified the
+same **Medium** correctness/evidence defect (BH-R1-001/VLT-001). Candidate-array
+attachment inside selection could be bypassed by `continue`, losing rejected
+raw samples and warnings when only a non-first sample was usable. A different
+implementation worker owns the correction; the tester adds permutation and
+real-file persistence coverage and corrects a standalone routing fixture to use
+1000 ms. No security vulnerability was reported by the built-in security scan.
+Security-sdl was **INCONCLUSIVE** because its first review did not finish full
+source coverage, not because of a confirmed security defect. Agency Review was
+**not run**: CLI `2026.12.11.10` is installed, but the required review plugin and
+guideline configuration are absent; no installation was authorized/performed.
+These are not passing gates. The corrected frozen diff requires re-review.
+
+## 2026-12-14 - Relative clock alignment measurement
+
+The operator asked how closely the host and guests can align before
+considering a change to the 100 ms goal. The prior readiness failures
+stopped at host NTP health before measuring guests; they did not establish
+that guest offsets exceeded 100 ms.
+
+The existing read-only `Get-CtsGuestClockPlan -Definition <D-drive definition>
+-ToleranceMilliseconds 100` API collected diagnostic observations without
+requiring healthy external synchronization. Its normal best-of-three
+selection, timestamp-consistency checks, guest time-source verification and
+uncertainty calculation were retained. No readiness gate was mocked,
+changed or declared passed, no clocks were set, and no new resync or
+ctsTraffic workload was run.
+
+Ten rounds were planned. Nine complete rounds produced these selected
+observations over approximately 94 seconds:
+
+| Guest | Valid selected observations | Estimated guest-minus-host offset range (ms) | Median offset (ms) | Uncertainty range (ms) | Largest absolute offset plus uncertainty (ms) |
+| --- | --- | --- | --- | --- | --- |
+| ctsRel-A | 9 | -5.461 to +1.691 | -0.053 | 64 to 69 | 72.461 |
+| ctsRel-B | 9 | -10.437 to +2.677 | -2.411 | 65 to 69 | 78.437 |
+
+The tenth round threw "Clock sample timestamps are inconsistent; offset is
+unknown." Collection stopped at that failure, without retries or replacement
+samples. No bound is claimed for that round, and its origin was not
+established. Each valid row reflects the best of three exchanges for its
+guest, not every exchange or a simultaneous guest-to-guest measurement.
+
+All 18 valid selected observations satisfied the existing **host-relative**
+100 ms numerical comparison, including the conservative uncertainty budget.
+The offset estimates themselves were within approximately 11 ms of the
+host. That is evidence that 100 ms relative alignment is feasible in this
+short observation window, not proof of sustained accuracy under workload,
+sub-millisecond actual error, guest-to-guest 100 ms accuracy, or accuracy
+against external UTC. Host synchronization still reported Unsynchronized;
+the actual pre-traffic gate remains blocked.
+
+Raw per-round plans and `relative-clock-summary.json` are under
+`D:\ctsReliability\validation\relative-clock`. The summary explicitly records
+`diagnosticOnly: true`, `workloadApproval: false`, nine completed plans and
+the rejected tenth round. No tolerance or goal was changed.
+
+## 2026-12-14 - Fresh D-drive lab provisioning and verification
+
+The operator selected a fresh lab on the current host and approved the
+existing two-VM configuration, with **all host lab storage on D:** rather
+than C:. The official ISO URL, published SHA-256 and debugger source were
+supplied privately; no token or internal source path is recorded here.
+A host-local definition was created at `D:\ctsReliability\lab.v1.json`.
+Every setup invocation below supplied that definition explicitly. The
+operator stored a new guest credential through the credential entry script.
+
+Media results:
+
+- ISO: `D:\ctsReliability\iso\win11-amd64.iso`, 9,047,330,816 bytes;
+  verified SHA-256
+  `BD4307DF32BC8AF33B39CCECB1174AEB345386630F89A2B86C7A4E36B55EA650`.
+- Debugger: cached under `D:\ctsReliability\cache\dbg`, AMD64 MSI
+  `10.0.29708.1000`; Authenticode status Valid, Microsoft publisher.
+- Golden image: `D:\ctsReliability\vhdx\golden-win11-amd64.vhdx`,
+  16,244,539,392 bytes, read-only, `Test-VHD` True; Windows 11 Pro AMD64
+  `10.0.26300.9457`, image index 6. VHDX SHA-256:
+  `F386CF2686B8B9B8778933A17EF1032BCD785C6E718127DCBB54ECD27E635BB3`.
+
+The existing scripts were exercised, not replaced with manual provisioning:
+
+```powershell
+.\TestScripts\Reliability\New-CtsGoldenImage.ps1 -LabDefinitionPath D:\ctsReliability\lab.v1.json -Apply -LogPath D:\ctsReliability\logs\golden-image\build.jsonl
+.\TestScripts\Reliability\Invoke-CtsLabProvision.ps1 -LabDefinitionPath D:\ctsReliability\lab.v1.json -Apply
+.\TestScripts\Reliability\Invoke-CtsLabProvision.ps1 -LabDefinitionPath D:\ctsReliability\lab.v1.json
+```
+
+Golden-image and provisioning invocations used process-local TEMP/TMP under
+`D:\ctsReliability\scratch`. Caller-side DISM parameter defaults were also
+supplied during image creation, but the expected D: DISM logs were not
+created: the Windows-managed `C:\Windows\Logs\DISM\dism.log` was updated at
+the image-apply time. This does not satisfy complete tool-log redirection;
+explicit parameter plumbing remains a follow-up. No host
+`C:\ctsReliability` directory was created. Shared Windows logs were not
+removed or moved.
+
+Provisioning completed successfully. Evidence directory:
+`D:\ctsReliability\lab\provision-20261214T222445Z`.
+Both VMs are running with 4 vCPU, static 8 GiB and Secure Boot On.
+Each guest was configured, received the debugger, restarted once, verified
+and given a recorded `ctsReliability-clean` checkpoint.
+
+| VM | VM ID | Clean checkpoint ID |
+| --- | --- | --- |
+| ctsRel-A | `3fdb0afb-69cf-4bbd-833b-a328ae0d0ab6` | `ec8bbac1-9304-4b45-bdde-b9a5d89eeb79` |
+| ctsRel-B | `a9b62da3-ae29-410e-933f-3ab8d32754cc` | `fdc1cb45-4de6-4605-9060-b8de8a804d38` |
+
+Fresh read-only verification:
+
+| Check | Result | Evidence under `D:\ctsReliability` |
+| --- | --- | --- |
+| Provisioning idempotence | Unblocked; 9 Keep, 0 Create, 0 Drift, 0 Collision | `lab\fresh-provision-idempotence.json` |
+| Guest configuration | 19/19 Compliant on each guest | `lab\fresh-verify-ctsRel-A.json`, `lab\fresh-verify-ctsRel-B.json` |
+| Unrelated resources | All pre-existing VM/switch IDs retained | `validation\fresh-lab\host-resource-audit.json` |
+| Snapshot | Complete; schema and manifest/hash checks pass | `snapshots`, capture timestamp `20261214T223146Z` |
+| IPv4 isolation/readiness/reachability | Ready, Isolated, both directions Reachable | `validation\fresh-lab\network-IPv4-20261214T224108172Z.json` |
+| IPv6 isolation/readiness/reachability | Ready, Isolated, both directions Reachable | `validation\fresh-lab\network-IPv6-20261214T224124209Z.json` |
+| Initial standalone 100 ms clock gate | Blocked before guest sampling: host Local CMOS Clock | `validation\fresh-lab\clock-100ms-20261214T224153457Z.json` |
+| Clock gate after one approved host resync | Blocked: unhealthy host synchronization | `validation\fresh-lab\clock-after-resync-20261214T224400696Z.json` |
+
+Network verification used `Set-CtsTestNetwork.ps1 -Verify`, separately for
+IPv4 and IPv6, with the D: definition and new evidence files. It applied no
+network changes and performed only the documented route/management/ICMP
+reachability checks, not a ctsTraffic workload.
+
+The operator explicitly approved one `w32tm /resync /rediscover` against the
+already configured `time.windows.com,0x9` peer. The command reported
+"The computer did not resync because no time data was available."
+Its exit code was 0, which was not treated as proof of success.
+Subsequent read-only evidence named the peer and a recent sample but still
+showed leap indicator 3, stratum 0, state Unset and last sync error 1.
+The host remains untrusted for the 100 ms gate. No peer/service settings
+were changed, and no retry was performed.
+
+Separately, later offline Clock-only runs with D: scratch passed 171/171 in
+both editions; selected apply cases passed 7/7 in each. Earlier real atomic
+replacement failures remain unexplained, so these passes do not clear
+intermittency. There was no product/test patch. Diagnostic artifacts live
+under `validation\clock-fix`; the source-probe helper has an unresolved
+diagnostic error-handler finding, not a confirmed product vulnerability.
+The diagnostic security scan reported no vulnerability candidates, while
+broader SDL/Vault review remained incomplete or blocked. No system-wide WPR
+trace started. That investigation did not modify the provisioning code and
+was not used as a claim of workload readiness.
+
+No ctsTraffic workload, deliberate crash, checkpoint restore, legacy guest
+clock apply or source-code change occurred. Further host time remediation,
+system-wide tracing and actual workload execution remain separately gated.
+
+## 2026-12-14 - Documentation assessment and non-live checks
+
+Source revision: `749d3b36800dbf38c15bd58bb09757905a6e59ea`.
+All 32 tracked/nonignored Markdown documents were examined. The current
+execution host differs from the reference lab host in STATUS; none of the
+lab root, local configuration, ownership journal, golden image or
+`ctsRel-*` VMs/switches is present here. Historical approvals were not reused.
+
+The existing test runner was used with `-ExcludeLive`, with results written
+outside the repository to this Copilot session's `files` directory:
+
+| Scope | PowerShell | Pester | Passed | Failed | Skipped | Not run | Evidence directory relative to session files |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| All 53 test files | 7.6.11 | 6.2.0 | 1463 | 1 | 1 | 25 | `cts-tests\20261214T213502Z` |
+| Clock-only recheck | 7.6.11 | 6.2.0 | 169 | 2 | 0 | 0 | `cts-clock-recheck\20261214T214203Z` |
+| All 53 test files | 5.1.26736.16002 | 6.2.0 | 1463 | 1 | 1 | 25 | `cts-tests-winps-local\20261214T214249Z` |
+
+Commands (from the repository root, with `<session-files>` expanded to the
+session's artifact directory):
+
+```powershell
+.\TestScripts\Reliability\Tests\Invoke-CtsReliabilityTests.ps1 -ExcludeLive -OutputDirectory <session-files>\cts-tests
+.\TestScripts\Reliability\Tests\Invoke-CtsReliabilityTests.ps1 -Edition pwsh -ExcludeLive -Path .\TestScripts\Reliability\Tests\Clock.Tests.ps1 -OutputDirectory <session-files>\cts-clock-recheck
+.\TestScripts\Reliability\Tests\Invoke-CtsReliabilityTests.ps1 -Edition powershell -ExcludeLive -OutputDirectory <session-files>\cts-tests-winps-local
+```
+
+Windows PowerShell initially could not discover Pester 5 or later. An
+existing Pester 6.2.0 installation loaded successfully by absolute manifest
+path. For the completed Windows PowerShell run, its module-parent directory
+was prepended to `PSModulePath` inside a Windows PowerShell parent process
+before invoking the runner; setting it only in the PowerShell 7 parent did
+not make the nested Windows PowerShell runner discover the module. No
+machine-wide module path, repository registration or installation was
+changed. A session-local Pester 5.7.1 restore from the configured Microsoft
+feed failed; no replacement package was installed.
+
+The PowerShell 7 full-suite failure was
+`Pre-traffic readiness over a sample burst.blocks an accumulated burst of 5 guests that 2 guests complete in time (2 guests)`:
+`Write-CtsClockEvidence` failed at `Clock.ps1:1282` with
+`File.Replace`: "Unable to remove the file to be replaced." The clock-only
+recheck also failed that scenario and
+`blocks a burst time source change and closes every opened session`, with
+the same replacement error. The Windows PowerShell full-suite failure was
+`UTC clock plan and apply safeguards.handles successful apply evidence safely`,
+which returned `Unknown` instead of `Ready`; its underlying cause is
+unresolved. A separate 100-replacement probe in session-local temporary
+files passed; this does not explain or clear the clock failures. No source
+fix was attempted. The baseline is not green.
+
+Selected non-live cases passed in both full-suite runs: golden image
+21, provisioning 66, guest configuration 109 (1 excluded live case),
+lab/topology 67 and test network 177. All 118 tracked PowerShell files
+parsed without syntax errors in both editions.
+
+Read-only entry-point checks:
+
+```powershell
+.\TestScripts\Reliability\Invoke-CtsLabProvision.ps1
+.\TestScripts\Reliability\New-CtsGoldenImage.ps1
+```
+
+The provisioning plan in both editions reported nine `Create` items,
+zero `Keep`, `Drift` or `Collision`, and blocked on the missing golden image.
+It proposed the Internal management switch, Private AB switch, host
+management address, two disks, two VMs and two clean checkpoints.
+Golden-image planning stopped because no ISO is cached. Evidence:
+`cts-provision-plan.json` and `cts-plan-only-state.json` in session files,
+session `b136e26d-08bd-4a48-8be0-b016ddf2a9cf`.
+
+VM/switch IDs and lab-root presence were unchanged across planning. No
+`-Apply`, live-tagged tests, guest operations, checkpoint restores, host
+configuration changes or ctsTraffic workload were run. Live image creation,
+provisioning, configuration, per-family isolation and clock validation on
+the selected target host remain unverified by this session.
+
 ## G1B offline planner author checks (2026-12-12)
 
 At `8875e8627d61217ad4cd87168b86a69f0bef0bd1` plus the uncommitted planner,

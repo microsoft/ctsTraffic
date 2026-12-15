@@ -1,8 +1,10 @@
 # Guest Clock Alignment
 
-Status: Validation-only command implemented for Phase 5 of the
-[end-to-end readiness plan](../end-to-end-readiness-plan.md); live validation
-is pending.
+Current policy approved **2026-12-14**: read-only isolated-lab baseline,
+**one second (1000 ms)** relative to the host. This supersedes the earlier
+100 ms conservative baseline and host-NTP prerequisite. Legacy clock-setting
+operations below retain their separate safety rules. Implementation and
+validation evidence are recorded in [tooling results](../history/tooling-results.md).
 
 ## Validation-only workflow
 
@@ -11,12 +13,35 @@ Time Synchronization enabled and W32Time running, with the NTP client off.
 After setup and approvals, perform one read-only sample check for every
 declared guest at the coordinated start barrier, immediately before releasing
 the workload (including characterization or warm-up). Verify the time source
-and record the offset and uncertainty. A valid sample must satisfy `abs(offset) + uncertainty <=
-approved tolerance` (100 ms for the current lab). Missing, invalid, or
-out-of-tolerance evidence blocks launch; the workflow never calls `Set-Date`.
+and record the offset, uncertainty and measurement warnings. A usable reported
+offset satisfies **`abs(offsetMilliseconds) <= 1000`**, inclusive at both
+boundaries. Do not add uncertainty, drift allowance or sample age to this
+comparison. This baseline does not promise external UTC accuracy or alignment
+between guests. The workflow never calls `Set-Date`.
 
-Run `Set-CtsGuestClock.ps1 -PreTrafficCheck -ToleranceMilliseconds <ms>
+Transient timing inconsistencies are **warnings**, not deployment failures.
+Keep valid samples when another candidate has inconsistent timing; retain the
+failed timing diagnostics. If no usable measurement exists, report alignment
+as **Unavailable**, not aligned, zero offset, or a successful clock check.
+`ReadyWithWarnings` operation may proceed under this approved baseline when identity,
+guest configuration, transport and evidence persistence are sound. A confirmed
+reported offset **over 1000 ms is Blocked**, not a transient warning; a better
+sample must not conceal a confirmed out-of-tolerance observation.
+
+Sample age/span, wall-versus-monotonic discrepancies, decision age and drift
+estimates are diagnostics for this path, not hidden precision or uncertainty
+gates. Preserve their warnings without reviving the old 510 ms, 32 ms or
+500 ppm acceptance budgets. These are point-in-time guest reports; no check
+guarantees future alignment. Identity/security/configuration/transport failures
+remain blocking; evidence-write or uncertain cleanup failures retain Unknown
+handling. An unavailable timing measurement does not waive identity checks.
+
+Run `Set-CtsGuestClock.ps1 -PreTrafficCheck -ToleranceMilliseconds 1000
 -EvidencePath <new-json>`, omitting both `-PlanPath` and `-ApprovedPlanSha256`.
+For the current host, also pass `-LabDefinitionPath D:\ctsReliability\lab.v1.json`
+and use a new evidence path under `D:\ctsReliability`.
+Direct module callers must explicitly add `-Policy Baseline`; the module's
+default is `Legacy`, and plan-bound checks retain that policy.
 The check verifies the entire declared topology against the existing
 provisioning ownership journal before authenticating to any guest, then opens
 PowerShell Direct sessions by the verified VM IDs. It captures live host and
@@ -28,7 +53,8 @@ A relative path is resolved from the PowerShell location. Validation requires
 FullLanguage mode and blocks if Windows cannot establish the filesystem
 identity. This assumes a trusted local filesystem; it does not protect
 against concurrent adversarial path changes. Release
-the workload only on the command's current `Ready`. If launch is delayed,
+the workload only on the command's current `Ready` or `ReadyWithWarnings` result,
+with warnings and unavailable alignment retained in the run evidence. If launch is delayed,
 repeat the check with a new evidence path; a prior `Ready` or evidence on
 disk is not a launch signal. The operator's 2026-12-10
 decision is to retain the legacy `Unknown` claim unchanged for audit and not
@@ -37,9 +63,18 @@ legacy apply succeeded. The existing per-lab operation lock excludes active
 local clock operations that hold it; it cannot establish whether a guest
 command outlived a terminated or timed-out operation.
 
-### Host Windows Time health
+### Host Windows Time: baseline diagnostics only
 
-Both pre-traffic modes and legacy apply require live Windows Time health.
+Healthy external NTP synchronization is **not required** to deploy or manage
+this isolated lab. Host synchronization state and external-source health are
+diagnostic evidence, not the baseline alignment prerequisite. An unsynchronized
+or unavailable external NTP measurement is not proof of guest misalignment.
+Host identity and the guest's Hyper-V-only time configuration remain required.
+This policy authorizes no resync, time-source change or clock write.
+
+### Host Windows Time health (legacy apply and plan-bound check only)
+
+The legacy plan-bound pre-traffic mode and legacy apply require live Windows Time health.
 `w32tm /query /source` must agree with the `Source` in
 `w32tm /query /status /verbose` and report the approved source
 `time.windows.com,0x9`. The gate requires readable, unambiguous English
@@ -53,7 +88,7 @@ Host health evidence records `stateMachine`, `lastGoodSyncAgeSeconds`,
 The effective sync age (reported age plus monotonic time since before the
 query) must be at most the smaller of twice the reported poll interval and
 2048 seconds. This provisional lab policy does not prove external UTC
-accuracy or change the 100 ms guest tolerance. Pre-traffic checks host health
+accuracy or change the legacy approved guest tolerance. Legacy pre-traffic checks host health
 before guest authentication, after setup and after the sample burst, and
 checks the remaining age budget at both readiness decisions without querying
 again. Legacy apply also checks health before each clock write and at the
@@ -120,7 +155,7 @@ only while `|offset| + round trip / 2` stays at or below about 33 ms (Windows
 PowerShell 5.1 timestamp granularity included). Measurement feasibility (the
 uncertainty is small enough) and alignment (the corrected offset fits) are
 separate criteria: a precisely measured large initial offset is what apply
-corrects, not a measurement failure. The tolerance stays 100 ms.
+corrects, not a measurement failure. This is the historical 100 ms example, not the current read-only baseline.
 
 Immediately after each correction, the utility checks offset plus uncertainty
 before proceeding to the next guest. A failing check records `Unknown` (the
@@ -128,7 +163,8 @@ guest clock was changed but not verified), which leaves an unresolved claim, and
 leaves later guests unchanged. The later stability check still blocks if
 Windows Time or Hyper-V synchronization has reverted a correction.
 
-Both forms of `-PreTrafficCheck` use the same read-only all-guest check.
+The legacy plan-bound `-PreTrafficCheck` retains the following strict checks;
+they do not describe the current planless baseline policy above.
 Run it immediately before traffic. It runs in four stages:
 
 1. **Setup:** open and identity-check a PowerShell Direct session to every
@@ -184,7 +220,7 @@ must not use a different lab root to bypass an unresolved claim.
 Do not blindly retry or make a new plan after an unknown result: independently
 inspect state and obtain fresh operator approval first. Session establishment
 itself is not hard-time-bounded. Local focused tests use mocked guests. See
-[current status](../STATUS.md#open-blockers) for the outcome of the legacy
+[current status](../STATUS.md) for the outcome of the legacy
 lab apply.
 
 ### Trust assumption
@@ -201,7 +237,8 @@ operator; do not use this utility, or treat its evidence as proof, for a guest
 that is not trusted. Accepted by the operator (Keith Horton, 2026-12-05) after
 independent security review.
 
-Between each guest sample and the readiness decision, the check allows only for
+In the legacy strict path, between each guest sample and the readiness decision,
+the check allows only for
 clock drift: 500 ppm of the elapsed time, charged against the tolerance. It
 does not detect a guest clock step in that interval, or after the decision.
 This is acceptable only if the guests' Windows Time service uses no external

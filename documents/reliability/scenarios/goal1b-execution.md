@@ -156,7 +156,7 @@ bound sessions, input/preflight review (`Test-CtsPilotRunReview`), capture
 baselines (WER, system dump, reboot, crash context), server-port-free check,
 exclusive run-directory reservation, before/after pool-tag capture, live
 Windows Update recheck, pinned workers under guardians, server-then-client
-coordination, reboot and crash peer-stop, the 100 ms clock gate at server
+coordination, reboot and crash peer-stop, the read-only 1000 ms baseline clock check at server
 release (`BeforeServerDispatch`), and verified closeout including WER/system
 dump collection. Per STATUS, the integrated clock guard has not passed live,
 and the finite pilot has not run with it.
@@ -169,7 +169,7 @@ and the finite pilot has not run with it.
 | Guest launch, credentials, binary pin, guardian | Reusable (worker/guardian/process helpers; credential target `ctsReliability/guest`) | Split "start server once" from "run client N": the coordinator couples one server and one client |
 | Server readiness, listener check | Reusable | Re-check listener before each client |
 | Reboot and crash watchers, closeout, dump collection | Reusable | Run across the whole series, not one run |
-| Clock gate | `Test-CtsGuestClock -ToleranceMilliseconds 100` | Host resync wrapper (section 4) |
+| Clock gate | Planless `Test-CtsGuestClock -Policy Baseline -ToleranceMilliseconds 1000` | Warning/unavailable evidence follows the approved baseline (section 4); no host resync prerequisite |
 | Pool-tag snapshots | `Get-CtsPoolTagSnapshot` | Full `S` bundle: pool totals, committed/available, handles, server-process private bytes/handles/threads, TCP states, cumulative work |
 | Idle capture (3 x 60 s) | None | Monotonic scheduler plus capture of the same bundle |
 | Warm-up and five clients | Client process spec/worker | Series state machine with six result slots and distinct paths (plan already provides slots) |
@@ -187,9 +187,10 @@ editions; no batch contacts the lab or starts a process on a guest.
    planner exposes watchdog/stop fields and splits the two blockers from
    `ExecutionUnsupported` (which remains). Tests: the arithmetic above,
    invariant failure when any term grows, budget-gate refusals.
-2. **Clock gate wrapper:** section 4 with an injected `w32tm` runner and mocked
-   `Test-CtsGuestClock`. Tests: attempt counting, settle, evidence per attempt,
-   block after 3.
+2. **Clock baseline integration:** section 4 with mocked
+   `Test-CtsGuestClock`. Tests: inclusive 1000 ms boundary, warning and
+   unavailable evidence, confirmed excess blocking, and preserved identity and
+   evidence-write failure handling. No automatic resync or retry.
 3. **Snapshot and quiescence engine:** `S` bundle builder, idle scheduler,
    quiescence evaluator over fake sessions. Tests: missing is missing, timeout
    marks `not quiescent`, no CPU/connection data is never "quiescent".
@@ -204,48 +205,35 @@ editions; no batch contacts the lab or starts a process on a guest.
    `partial` and `missing` markers, approval object, documentation. Review
    gate (code and security review) before any live step.
 7. **One approved live series** (characterization run 1), only after batches
-   1-6 pass and the live clock gate has passed once. Review its evidence
+   1-6 pass and the current live baseline clock result has been reviewed,
+   including any warnings or unavailable alignment. Review its evidence
    before series 2-3 are requested separately.
 
 Remaining blocker after batch 6: `ExecutionUnsupported` clears only when the
 runner exists; calibration blockers stay until approved values exist.
 
-## 4. Clock gate: host guard implemented; resync wrapper pending
+## 4. Clock baseline: approved 2026-12-14
 
-Why: the host's special poll interval is 16,384 s (4.55 h) while the guard
-requires the last good sync age to be at most `min(2 x poll, 2048)` =
-2,048 s. A sample is fresh only about 2,048 / 16,384 = 12.5% of the time, so
-the gate will usually find the host stale. STATUS also records `Hold` about
-12 minutes after a one-time resync. The read-only host guard now accepts
-`Sync` or `Hold` on `time.windows.com,0x9` with error 0, a fresh sample, and
-an absolute phase offset of at most 100 ms. It records the state, age,
-offset and whether `Hold` was accepted.
+The [current baseline policy](../deliverables/clock-alignment.md#validation-only-workflow)
+supersedes the former 100 ms uncertainty/drift budget and proposed host
+resync-with-retry wrapper. Healthy external NTP is not required for this
+isolated lab. Do not implement that wrapper as a prerequisite.
 
-The runner's resync-with-retry wrapper is **not implemented**. Before live
-work, the planned automation (not the operator) runs up to **3 attempts**:
+At server release, run one read-only planless check at **1000 ms** with a new
+evidence path. Compare the absolute reported offset only, without uncertainty
+or drift additions. Current `Ready` or `ReadyWithWarnings` may release work after
+the other gates pass. Preserve warnings and explicitly unavailable alignment;
+unavailable is never a successful measurement. A confirmed offset over 1000 ms
+blocks. Timing inconsistency, age/span or monotonic diagnostics must not revive
+the earlier precision barrier. Identity, guest policy, transport and atomic
+evidence-write failures remain blocking or Unknown as appropriate.
 
-1. Record host `w32tm` source and verbose status (evidence for the attempt).
-2. Run `w32tm /resync` on the host; record output and exit code.
-3. Settle wait: poll host health (no `-RequireHealthy`) until the read-only
-   guard reports healthy (`Sync` or accepted `Hold`), or the settle bound
-   expires. The proposed bound of 120 s per attempt, polled every 10 s, has
-   not been validated. Recommendation below.
-4. If the host is healthy, run the read-only `Test-CtsGuestClock` check at
-   100 ms with a new evidence path (evidence files are create-only), at the
-   release barrier as today.
-5. Pass only on a current `Ready`. Otherwise start the next attempt.
-
-Rules: the guest threshold stays **100 ms** (`abs(offset) + uncertainty +
-500 ppm x decision age`); it is never raised, skipped or retried silently. A
-failure after 3 attempts **blocks the run**, with all attempt evidence kept
-and the reason reported; no traffic is started. The legacy clock apply and its
-`Unknown` claim stay untouched. The wrapper is only for the gate before the
-server is released; a delay between `Ready` and release requires a fresh
-attempt. Resync changes host time state, not configuration, but it is a host
-action and is a live approval item (section 5). Limitation: the gate is
-point-in-time; over a series of up to 100 min the 500 ppm model allows up to
-500e-6 x 6,000 s = 3 s of relative drift. Proposed: an end-of-series
-read-only clock sample (no resync) recorded as evidence only.
+The legacy clock apply and its `Unknown` claim stay untouched. No host resync,
+clock write, retry-until-pass or source/configuration change is authorized by
+this baseline. A delayed release requires a fresh check and new evidence, not
+replay of a saved result. This point-in-time check does not guarantee alignment
+over the series. Proposed: an end-of-series read-only observation, retained as
+evidence rather than retroactively relabeling missing start-time measurements.
 
 ## 5. Live-approval boundaries (Proposed)
 
@@ -256,7 +244,7 @@ inherited from an earlier approval, a prior `Ready`, or a pilot approval.
 | --- | --- |
 | Any lab contact (Hyper-V queries, PowerShell Direct, snapshot recapture) | Per run; read-only still counts |
 | Recapture of the reference snapshot (planner needs a current one with the Application Verifier scan marker) | Separate approval, before the run is planned |
-| Host `w32tm /resync` (up to 3 attempts) | Named in the run approval, with the attempt cap |
+| Host `w32tm /resync` or time-source changes | Not required by baseline; separate explicit approval if ever requested |
 | Starting the server or any client (traffic), including warm-up | Approval of exact argument vectors, binary SHA-256, new run directory, `W` and the stop policy; one series per approval |
 | Forced stop and recovery | Pre-approved inside the run only for the watchdog/stop path; any restore, reboot, or checkpoint use is separate |
 | Retrying an uncertain start or stop | Never automatic; fresh approval and a new run directory |
@@ -275,8 +263,9 @@ inherited from an earlier approval, a prior `Ready`, or a pilot approval.
 3. **Stop ladder and unverified Ctrl-Break.** Recommend accepting forced stop
    as a valid stop (summary `missing`, CSVs and stdout partial retained) and
    rehearsing the graceful request once, separately approved, before series 1.
-4. **Clock settle bound.** Recommend an operator-attended read-only
-   observation of time-to-healthy after one approved resync to fix the settle
-   number; until then keep 120 s x 3 and accept that it may block.
+4. **Clock policy resolved 2026-12-14.** Use the 1000 ms reported-offset
+   baseline and warning/unavailable handling in section 4; no NTP settle bound
+   or resync wrapper is needed.
 5. **First slice order.** Recommend batches 1-6 offline first, then the first
-   live step being a standalone clock gate pass, then series 1.
+   live step being review of a standalone current baseline result, then a
+   separately approved series 1.

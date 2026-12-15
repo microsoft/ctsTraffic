@@ -6,7 +6,10 @@ Checks UTC alignment for all declared lab guests, or plans/applies a legacy corr
 The default operation is read-only and creates a hashed identity-and-tolerance plan.
 Clock changes require -Apply, that plan, its SHA-256, an identical explicit tolerance,
 and an evidence path. For normal use, run -PreTrafficCheck with an explicit tolerance
-and a fresh evidence path immediately before traffic; no plan or apply is required.
+of 1000 ms and a fresh evidence path immediately before traffic; no plan or apply
+is required. This selects the read-only Baseline policy: timing-only unavailable
+measurements warn, confirmed offsets outside +/-1000 ms block, and identity,
+configuration, transport and evidence failures still block or remain unknown.
 Supplying both plan and approval hash selects the legacy check, which requires a
 matching Ready apply claim and blocks on unresolved claims. The normal check
 does not consult apply claims. Both checks use the shared lab operation lock.
@@ -52,11 +55,13 @@ if ($Apply -or $PreTrafficCheck) {
     } else {
         $approval = @{}
         if ($PlanPath) { $approval = @{ PlanPath = $PlanPath; ApprovedPlanSha256 = $ApprovedPlanSha256 } }
+        else { $approval.Policy = 'Baseline' }
         $result = Test-CtsGuestClock @approval -Definition $definition -ToleranceMilliseconds $ToleranceMilliseconds `
             -EvidencePath $EvidencePath -TimeoutSeconds $TimeoutSeconds
     }
     $result
-    if ($result.status -ne 'Ready') { throw "Clock operation is $($result.status); block traffic and inspect '$EvidencePath'." }
+    if ($result.status -notin @('Ready', 'ReadyWithWarnings')) { throw "Clock operation is $($result.status); block traffic and inspect '$EvidencePath'." }
+    if ($result.status -eq 'ReadyWithWarnings') { Write-Warning "Baseline clock timing has warnings; inspect '$EvidencePath'. Unavailable alignment is not successful alignment." }
     return
 }
 if ($ApprovedPlanSha256 -or $EvidencePath) {

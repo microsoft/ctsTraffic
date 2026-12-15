@@ -114,9 +114,14 @@ with missing or changed required configuration.
    [clock sample check](deliverables/clock-alignment.md#validation-only-workflow)
    on every declared guest at the coordinated start barrier. Start the
    workload, including characterization or warm-up, only on the command's
-   current `Ready`. If launch is delayed, rerun with a new evidence path.
-   Record actual start times, time source, guest-to-host offsets, and
-   uncertainty. Do not set clocks as part of the run.
+   current `Ready` or `ReadyWithWarnings` baseline result. The approved 2026-12-14
+   baseline compares reported absolute offset to 1000 ms without adding
+   uncertainty; unavailable timing remains explicitly unavailable and is a
+   warning, while confirmed offsets over 1000 ms block. Healthy external NTP
+   is not required. Identity, guest configuration, transport and evidence-write
+   failures still prevent release. If launch is delayed, rerun with a new
+   evidence path. Record actual start times, time source, available offsets,
+   uncertainty and warnings. Do not set clocks as part of the run.
 2. Execute for the scenario's declared duration or completion condition.
    Preserve the exact command line/configuration, per-process exit code, and
    per-process standard output and standard error files. Record the executable

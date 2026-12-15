@@ -20,7 +20,7 @@ service, or interface filters; the guest configurator detects legacy filters.
 | `Get-CtsWindowsIso.ps1 [-Source <url-or-path>] [-ExpectedSha256 <hash>] [-Apply]` | Plan or cache the Windows ISO under `C:\ctsReliability\iso`, verifying its SHA-256. A cached ISO is reused and only replaced with `-Refresh` | No |
 | `New-CtsGoldenImage.ps1 [-IsoPath <iso>] [-Apply]` | Plan or build the read-only golden VHDX, from the cached ISO by default | For `-Apply` |
 | `Invoke-CtsLabProvision.ps1 [-Apply]` | Plan or create switches, VMs and disks, configure guests, install the debugger, restart each guest once (a guest restart that must produce a new boot, never a hard reset), verify, then take and record the clean checkpoint. A VM whose recorded clean checkpoint exists is only verified, read-only; an unrecorded checkpoint with that name blocks the plan | For `-Apply` |
-| `Set-CtsGuestClock.ps1 -PreTrafficCheck -ToleranceMilliseconds <ms> -EvidencePath <new-json>` | Validate all declared guest clocks before traffic without setting them; legacy plan and approved apply modes are separate | Hyper-V Administrators (all modes) |
+| `Set-CtsGuestClock.ps1 -PreTrafficCheck -ToleranceMilliseconds 1000 -EvidencePath <new-json>` | Read-only baseline clock check for every declared guest; legacy plan and approved apply modes are separate | Hyper-V Administrators (all modes) |
 | `Set-CtsTestNetwork.ps1 -AddressFamily IPv4\|IPv6 [-PlanPath <json>] [-Apply -ApprovedPlanSha256 <hash> -EvidencePath <jsonl>] [-Verify -EvidencePath <json>]` | Plan one family's test-NIC addresses and the external-isolation check; apply only a reviewed, hash-pinned plan (guests only, never the host), or verify read-only before and after each run | Hyper-V Administrators (all modes) |
 | `New-CtsSystemSnapshot.ps1 [-HostOnly]` | Capture a read-only host and guest snapshot. By procedure (the script does not check), capture the reference and every later snapshot from an elevated session over the same guest channel, so Defender exclusions are readable in both | Yes, by procedure |
 | `Invoke-CtsBugcheckCaptureTest.ps1 -VMName <vm> -NotMyFaultPath <exe> -Stage Prepare\|Crash [-Apply]` | Plan, or with `-Apply` run, the deliberate bugcheck and MEMORY.DMP capture test on one guest with NotMyFault `crash 0x01`. `Prepare` stages the exe and verifies its EULA; `Crash` bugchecks the guest once, supervises recovery with a deadline, reads the dump with the host `cdb` and checks the bugcheck events and Defender. Both `-Apply` stages can crash the guest: each needs separate approval and is never retried, and both plans block unless the VM's `ctsReliability-clean` checkpoint is recorded in the ownership journal and the live checkpoint still has the recorded Id. The exe must be Sysinternals-signed AMD64 and sit next to (or one folder below) a `metadata.json` with `exeName`, `exeSha256` and `peMachine`. Evidence goes to `<labRoot>\lab\bugcheck-<time>-<vm>`; an unresolved attempt blocks the next one until `-PreviousAttemptReviewed <folder>` | Yes |
@@ -48,10 +48,26 @@ in `C:\ctsReliability\lab.local.json`, outside it.
 Provisioning configures Hyper-V-only time once. The internal finite-pilot
 runner runs the [read-only clock gate](../../documents/reliability/deliverables/clock-alignment.md#validation-only-workflow)
 at server worker release. For standalone validation, use the approved
-tolerance and a new evidence path, omitting the plan and approval hash.
-Only the current `Ready` permits traffic. The gate uses the existing lab
+tolerance of **1000 ms** and a new evidence path, omitting the plan and approval
+hash. Baseline policy checks the absolute reported guest-to-host offset,
+inclusive of ±1000 ms, without adding uncertainty or drift. A confirmed
+out-of-tolerance candidate blocks even if another candidate is aligned.
+Missing or inconsistent timing produces `ReadyWithWarnings`, with unavailable
+offsets explicitly distinguished from successful alignment and raw candidates
+retained. The former 510 ms sample-age/span, 32 ms monotonic and 5000 ms
+decision-age precision diagnostics cannot block baseline readiness; inconsistent
+timestamps remain unavailable rather than a fabricated offset. Healthy external
+NTP is not required for this host-relative check. VM/guest identity, guest
+time-source configuration, transport, cleanup and evidence-write failures still
+block or return `Unknown`. Only the current `Ready` or `ReadyWithWarnings`,
+with independently verified identities for every declared VM, permits the
+baseline release. This is not a workload authorization. The gate uses the existing lab
 operation lock, not legacy apply claims. Do not rerun apply or alter its
-claims as part of validation.
+claims as part of validation. Legacy hashed plans, clock-setting apply and
+plan-bound checks retain their original conservative tolerance, host-health
+and freshness rules. Direct module callers must explicitly select
+`Test-CtsGuestClock -Policy Baseline -ToleranceMilliseconds 1000`; the module
+default remains `Legacy`.
 
 Test-network setup is another operator-approved step: plan one family,
 approve the plan's SHA-256, apply, then `-Verify` before and after each run.

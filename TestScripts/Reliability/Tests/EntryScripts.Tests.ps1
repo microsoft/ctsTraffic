@@ -205,14 +205,26 @@ Describe 'Set-CtsGuestClock.ps1' {
         $requestedEvidencePath = Join-Path $TestDrive 'clean-clock-evidence.json'
 
         $out = Invoke-Entry 'Set-CtsGuestClock.ps1' @{
-            PreTrafficCheck = $true; ToleranceMilliseconds = 100; EvidencePath = $requestedEvidencePath
+            PreTrafficCheck = $true; ToleranceMilliseconds = 1000; EvidencePath = $requestedEvidencePath
         }
 
         $out.status | Should -BeExactly 'Ready'
         Should -Invoke Test-CtsGuestClock -Times 1 -Exactly -ParameterFilter {
-            $Definition.labId -eq 'ctsrel-v1' -and $ToleranceMilliseconds -eq 100 -and
+            $Definition.labId -eq 'ctsrel-v1' -and $ToleranceMilliseconds -eq 1000 -and $Policy -eq 'Baseline' -and
             $EvidencePath -eq $requestedEvidencePath -and -not $PlanPath -and -not $ApprovedPlanSha256
         }
+        Should -Invoke Set-CtsGuestClock -Times 0
+    }
+
+    It 'rejects planless baseline tolerance <Tolerance> through the real consumer before writing evidence' -ForEach @(
+        @{ Tolerance = 100 }, @{ Tolerance = 999 }, @{ Tolerance = 1001 }
+    ) {
+        Mock Set-CtsGuestClock { throw 'must not apply' }
+        $evidencePath = Join-Path $TestDrive "invalid-baseline-$Tolerance.json"
+        { Invoke-Entry 'Set-CtsGuestClock.ps1' @{
+                PreTrafficCheck = $true; ToleranceMilliseconds = $Tolerance; EvidencePath = $evidencePath
+            } } | Should -Throw '*Baseline clock policy requires a 1000 ms tolerance*'
+        Test-Path -LiteralPath $evidencePath | Should -BeFalse
         Should -Invoke Set-CtsGuestClock -Times 0
     }
 

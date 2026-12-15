@@ -215,21 +215,32 @@ or uncertain reservation, start, or closeout is not retried. After an
 unexpected coordinator exception, it requests shutdown of its own worker jobs
 and treats their outcomes as unknown; shutdown is not proof of child exit.
 After coordinator preparation, the runner takes one validation-only clock
-sample check with a 100 ms tolerance and a new JSON path in the reserved
+sample check with explicit `Baseline` policy, a 1000 ms tolerance and a new JSON path in the reserved
 host run directory. After ownership verification the check uses the runner's
 in-memory guest credential, without falling back to the credential store.
-Standalone validation still uses the credential store. Only the current
-`Ready` for the pinned endpoints
-releases server worker dispatch. This is the coordinated release point,
+Standalone validation still uses the credential store. The baseline uses
+`abs(reported offset) <= 1000 ms`, without uncertainty or drift additions;
+any usable out-of-tolerance candidate blocks, not just the minimum-delay
+selection. Timing-only inconsistencies are retained as unavailable candidates
+and warnings. Sample-age/span, monotonic and decision-age precision diagnostics
+do not block the baseline, and external NTP health is diagnostic only.
+Identity, guest time-source configuration, transport and evidence persistence
+remain hard requirements. Only the current `Ready` or `ReadyWithWarnings`,
+with an independent verified identity record for every declared VM and matching
+pinned endpoint VM IDs, releases server worker dispatch. Timing evidence may be
+unavailable, but is never substituted for identity evidence or reported as
+successful alignment. This is the coordinated release point,
 not the later guest process start; there is no second check for client dispatch.
 The run directory must be trusted and satisfy the clock evidence path rules.
-If dispatch is delayed, discard `Ready` and obtain a fresh check and evidence
+If dispatch is delayed, discard the readiness result and obtain a fresh check and evidence
 path; the runner does not pause, retry, or resume from saved evidence.
 On confirmed no dispatch the runner keeps its diagnostics and skips worker
 closeout; a dispatch exception remains unknown.
 Port and preflight checks are point-in-time, and remoting operations are not
 hard-bounded. This runner is for finite characterization, not an acceptance
 scenario or a traffic pass/fail decision.
+The module default and all legacy plan/apply/claim paths remain `Legacy`;
+baseline policy cannot set clocks or consume legacy plan approvals.
 Internal WER inventories compare dump names and metadata before and after a run,
 flagging changed or missing pre-existing files and guest reboots. New or changed
 files are candidates, not proof of attribution or completed writes; unchanged
