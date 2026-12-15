@@ -91,10 +91,12 @@ contact or evidence writes; plan-only behavior remains available. The
 [offline guard validation](history/tooling-results.md#2026-12-15---finite-pilot-unattended-launch-guard)
 and [local supervisor rehearsal](history/tooling-results.md#2026-12-15---offline-supervisor-rehearsal)
 passed. The [offline admission model](history/tooling-results.md#2026-12-15---offline-supervisor-admission-model)
-also passed. It models journal-gated dispatch and final-start decisions but is
-not wired into the runner. A production host supervisor, durable host-wide
-launch block, and run-bound guardian stop and evidence paths still need
-implementation and rehearsal; these are not staffing requirements.
+also passed. The [standalone host and journal fixture](history/tooling-results.md#2026-12-15---standalone-offline-host-and-journal)
+then exercised that model in a separate process with a real scratch journal.
+Neither is wired into the runner. Authenticated local IPC is next. Production
+process and journal custody, the durable host-wide launch block, and run-bound
+guardian stop and evidence paths still need implementation and rehearsal;
+these are not staffing requirements.
 
 **Clock policy changed by operator approval on 2026-12-14.** The current
 [read-only baseline](deliverables/clock-alignment.md#validation-only-workflow)

@@ -4,6 +4,40 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2026-12-15 - Standalone offline host and journal
+
+The standalone process uses an existing-only scratch journal and keeps
+mock coordinator and journal I/O off the deadline loop. The fixture
+verified flush/readback before mock release, decision and closeout with
+both adapters held, interruption at three write barriers, and refusal
+when a replacement process presented the original pin, including at exact
+genesis. The host checks lease freshness before enqueue and records a mock
+submission only after successful insertion. Deadline reports retain the
+preceding reducer input rather than a later handoff clock sample.
+
+The final Pester 6.2.0 selection passed **37/37 per harness** (18 host and
+19 private supervisor tests) in Windows PowerShell 5.1.26736.16002 and
+PowerShell 7.6.11, with Live and Share excluded. Both harnesses launched
+Windows PowerShell 5.1 host children. Paired probes reproduced an expired
+handoff and incorrect initialization exit on the original revision, then
+reproduced incorrect client stop records and the false previous-step
+sample on the intermediate revision. The corrected cases verify no enqueue
+at the tested expiry, exit `6` with the journal unchanged when initialization
+fails, and truthful submission and deadline evidence.
+
+Evidence: session `offline-host-tranche1-r3-pin.json` pins the five reviewed
+files against `1beea5bf6e298f82b47e97b5442862c6462c60ed`; the linked
+`offline-host-r3-runbook` indexes exact commands, hashes, and reports.
+Vault and bug-hunter closed the fixture findings; both static security
+reviews passed. Agency Review did not run because its plugin was unavailable
+(CLI `2026.12.11.10`).
+
+This is a trusted, VM-free local fixture. The final freshness check is not
+atomic with enqueue, and enqueue is not proof of receipt or execution.
+Neither authenticated IPC nor production custody, guardian enforcement,
+kernel disk stalls, or power-loss durability was tested. No VM contact,
+workload execution, or settings changes occurred. `-Apply` remains disabled.
+
 ## 2026-12-15 - Offline supervisor admission model
 
 The private, manually stepped model exercises mock journal readback before

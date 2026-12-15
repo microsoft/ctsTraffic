@@ -66,6 +66,7 @@ class CtsPilotOfflineEndpoint {
     [guid]$FinalId
     [guid]$DispatchReadyToken
     [guid]$FinalReadyToken
+    [CtsPilotOfflineEffect]$MockReleaseProposal
     [bool]$Submitted
     [bool]$FinalReleased
     [long]$SubmittedAt = -1
@@ -93,6 +94,7 @@ class CtsPilotOfflineOwner {
     [CtsPilotOfflineEffect]$Pending
     [bool]$Armed
     [bool]$Ended
+    [bool]$DeferMockRelease
     [string]$AbortReason
     [string]$Outcome = 'Pending'
     [CtsPilotOfflineEndpoint]$Server = [CtsPilotOfflineEndpoint]::new()
@@ -106,6 +108,20 @@ class CtsPilotOfflineOwner {
 
     CtsPilotOfflineOwner() {
         $null = $this.Control.TryAdd(0, 0)
+    }
+
+    # The sole owner calls this after accepting the release, without a second gate.
+    [void] CommitMockRelease([CtsPilotOfflineEndpoint]$Endpoint, [CtsPilotOfflineEffect]$Effect) {
+        if ($Effect.Kind -eq [CtsPilotOfflineOutput]::SubmitMock) {
+            $Endpoint.SubmittedAt = $Effect.NowMilliseconds
+            $Endpoint.Submitted = $true
+            if ($Effect.Role -eq [CtsPilotOfflineRole]::Server) { $this.DispatchAt = $Effect.NowMilliseconds }
+        }
+        else {
+            $Endpoint.FinalReleasedAt = $Effect.NowMilliseconds
+            $Endpoint.FinalReleased = $true
+        }
+        $Endpoint.MockReleaseProposal = $null
     }
 }
 
@@ -128,7 +144,8 @@ function New-CtsPilotOfflineOwner {
         [Parameter(Mandatory)][CtsPilotOfflineBinding]$Server,
         [Parameter(Mandatory)][CtsPilotOfflineBinding]$Client,
         [Parameter(Mandatory)][ValidateRange(1, 899999)][long]$LeaseMilliseconds,
-        [Parameter(Mandatory)][ValidateRange(1, 899999)][long]$ListenerLeaseMilliseconds
+        [Parameter(Mandatory)][ValidateRange(1, 899999)][long]$ListenerLeaseMilliseconds,
+        [switch]$DeferMockRelease
     )
     foreach ($binding in $Server, $Client) {
         if ($binding.VmId -eq [guid]::Empty -or $binding.BootId -eq [guid]::Empty -or
@@ -139,6 +156,7 @@ function New-CtsPilotOfflineOwner {
     $owner.RunId = $RunId
     $owner.Lease = $LeaseMilliseconds
     $owner.ListenerLease = $ListenerLeaseMilliseconds
+    $owner.DeferMockRelease = $DeferMockRelease.IsPresent
     $owner.Server.Binding = Copy-CtsPilotOfflineBinding $Server
     $owner.Client.Binding = Copy-CtsPilotOfflineBinding $Client
     return $owner
@@ -211,6 +229,16 @@ function Publish-CtsPilotOfflineEffect($Owner, [CtsPilotOfflineEffect]$Effect) {
     if (-not $Owner.Effects.TryAdd($Effect, 0)) { Add-CtsPilotOfflineControlFact $Owner EffectCapacity }
 }
 
+function Publish-CtsPilotOfflineMockRelease($Owner, $Endpoint, [CtsPilotOfflineEffect]$Effect) {
+    if ($Owner.DeferMockRelease) {
+        $Endpoint.MockReleaseProposal = $Effect
+    }
+    else {
+        $Owner.CommitMockRelease($Endpoint, $Effect)
+    }
+    Publish-CtsPilotOfflineEffect $Owner $Effect
+}
+
 function Request-CtsPilotOfflineWrite($Owner, $Kind, $Role, [guid]$ParentId = [guid]::Empty) {
     $id = [guid]::NewGuid()
     $Owner.Pending = New-CtsPilotOfflineEffect $Owner $Kind $Role $id $ParentId
@@ -247,6 +275,7 @@ function Stop-CtsPilotOfflineAdmission($Owner, [string]$Reason = '') {
         $endpoint = $Owner.$role
         $endpoint.DispatchReadyToken = [guid]::Empty
         $endpoint.FinalReadyToken = [guid]::Empty
+        $endpoint.MockReleaseProposal = $null
         if (-not $endpoint.Submitted -or $endpoint.Exited) { continue }
         $endpoint.StopIntended = -not ($facts -band [CtsPilotOfflineControlFact]::RequiredControlLost) -and
             -not ($facts -band [CtsPilotOfflineControlFact]"${role}ControlLost") -and
@@ -381,10 +410,7 @@ function Update-CtsPilotOfflineMessage($Owner, [CtsPilotOfflineMessage]$Message)
             Read-CtsPilotOfflineControl $Owner
             if ($Owner.AbortReason -or ($role -eq 'Client' -and -not (Test-CtsPilotOfflineListener $Owner))) { return }
             $endpoint.DispatchReadyToken = [guid]::Empty
-            $endpoint.Submitted = $true
-            $endpoint.SubmittedAt = $Owner.Now
-            if ($role -eq 'Server') { $Owner.DispatchAt = $Owner.Now }
-            Publish-CtsPilotOfflineEffect $Owner (New-CtsPilotOfflineEffect $Owner SubmitMock $role $Message.Id)
+            Publish-CtsPilotOfflineMockRelease $Owner $endpoint (New-CtsPilotOfflineEffect $Owner SubmitMock $role $Message.Id)
         }
         RequestFinalStart {
             if ($endpoint.Submitted -and $endpoint.FinalId -eq [guid]::Empty -and $null -eq $Owner.Pending -and
@@ -399,9 +425,7 @@ function Update-CtsPilotOfflineMessage($Owner, [CtsPilotOfflineMessage]$Message)
             Read-CtsPilotOfflineControl $Owner
             if ($Owner.AbortReason -or ($role -eq 'Client' -and -not (Test-CtsPilotOfflineListener $Owner))) { return }
             $endpoint.FinalReadyToken = [guid]::Empty
-            $endpoint.FinalReleased = $true
-            $endpoint.FinalReleasedAt = $Owner.Now
-            Publish-CtsPilotOfflineEffect $Owner (New-CtsPilotOfflineEffect $Owner StartMockChild $role `
+            Publish-CtsPilotOfflineMockRelease $Owner $endpoint (New-CtsPilotOfflineEffect $Owner StartMockChild $role `
                 $Message.Id $Message.ParentId)
         }
         { $_ -in 'Progress', 'ListenerReady' } {

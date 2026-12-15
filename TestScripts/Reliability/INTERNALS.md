@@ -320,6 +320,105 @@ In-flight release, guest-side fencing under partition, trusted IPC,
 production store custody/provisioning and power-loss behavior all remain
 unvalidated. The finite runner's `-Apply` refusal is unchanged.
 
+### Standalone offline host fixture (tranche 1)
+
+`offline\Invoke-PilotOfflineHost.ps1` runs the definition-only owner in a
+separate Windows PowerShell process. It is not imported by the module or used
+by the finite runner. Its fixed coordinator can consume the two reservations
+and complete one synthetic listener observation; `SubmitMock` and
+`StartMockChild` are data only. It accepts no commands, workload, or transport
+address. **Authenticated IPC is not implemented or tested.** Ingress to the
+owner is typed `CtsPilotOfflineMessage`; egress is typed
+`CtsPilotOfflineEffect`. Only the local writer supplies journal receipts and
+only the trusted local coordinator timestamps work. A later adapter must
+authorize which messages a peer may send; it must not forward those trusted
+internal inputs verbatim from a wire.
+
+The test provisioner, not the host, creates an exact 512-byte genesis using
+`New-CtsPilotOfflineJournalFrame -FixtureId <guid> -StoreId
+c1556aa3-4431-4ab8-bfc5-def1d0f62526`. Give it a new existing directory in
+session-local scratch on a direct fixed drive. Provision protected DACLs on
+the directory and file with the expected owner and only that SID and
+optionally LocalSystem as allow principals. Pin `-JournalPath`, `-FixtureId`,
+`-Volume` (volume GUID root), `-FileId` (`serial:index`, lowercase hex),
+`-ExpectedSid`, `-ParentAcl`, and `-FileAcl` (canonical owner/group/DACL
+digests). `Initialize-CtsPilotOfflineJournalInterop`,
+`OfflineJournalIdentity.DirectVolume`, `FileId`, `Security`, and
+`Get-CtsPilotOfflineCustodyDigest` also let an independent tester compute
+these pins. Redirect process-local `TEMP`/`TMP` to disposable fixture scratch
+when the PowerShell runtime compiler requires scratch.
+
+Launch with redirected stdin/stdout and a nonempty `-RunId`. The trusted
+provisioner retains the first process handle, captures PID and the process
+creation time converted to UTC Windows file time, and sends one ASCII
+`PID|FileTime` line on that process's inherited stdin before closing it. The
+bootstrap times out without arming; process identity mismatch exits 3 before
+journal access, even if the bytes are pristine. A replacement must receive the
+**original** pin, never a refreshed pin for that fixture. This relies on a
+one-shot trusted provisioner and stable ancestors and volume mapping, not
+isolation from untrusted same-SID processes or administrators. Do not copy a
+genesis over a dirty file or treat reprovisioning as recovery. Use distinct
+fixtures only for independent tests.
+
+The writer checks the parent custody before opening, then validates the
+exclusive existing handle's canonical volume/path, type, reparse/link
+evidence, file ID and custody before reading any journal bytes. Only exact
+genesis can be claimed. Five records at most follow it: Attempt, then one
+dispatch and one final-start reservation per role, with the server preceding
+client admission. Each frame has 480 bytes of ordered versioned ASCII fields
+and zero padding, then a 32-byte SHA-256 digest. The writer validates the
+sequence and correlation before appending, flushes to disk, and compares
+exact bytes and length on the same handle before replying. No missing, dirty,
+torn, or uncertain file is initialized, cleared, adopted or repaired. The
+filesystem checks assume the trusted ancestor chain cannot be changed during
+the check/open window; they do not prove privileged rollback resistance,
+power-loss persistence or production store custody.
+
+The deadline loop never waits for read/write operations or joins the writer
+or coordinator. Bounded queue saturation and adapter failure inhibit admission.
+The host opts into deferred mock release; manually stepped owners retain
+release-on-emission behavior. The owner consumes each token once and retains
+the exact proposal for that role. A step can drain more ingress and abort
+before the host sees the proposal. Only a successful coordinator queue add
+commits that proposal as possibly released; it is not proof of receipt or
+execution. Rejected, dropped, or known-not-queued proposals do not count as
+submissions or final starts. An abort classifies stop and evidence from
+committed submissions only. A withheld final start does not undo an earlier
+submission. Journal reservations are retained, and no release is retried.
+The host uses a monotonic clock with default scale 1; `-FixtureClockScale`
+multiplies elapsed time only for this fixture. Before handing a mock submit
+or start to the coordinator, the host resamples that clock. The first server
+submit must still be within the arming lease; later releases must be within
+the decision cutoff and the progress leases of submitted, unsettled endpoints.
+Client releases also require a fresh server listener observation. Equality
+with a deadline is too late. A rejected release is not enqueued or recorded
+as a handoff. This check is not atomic with enqueue; the owner can still be
+preempted after the final sample.
+
+The bounded report includes decision/closeout input and post-step completion
+samples, fixture hold-entry ticks in the same stopwatch domain, and data-only
+effects. `PreviousMilliseconds` is the preceding reducer input, not a later
+handoff sample used to classify an abort. For a handed-off
+effect, `AtMilliseconds` is the owner's proposal time, not the queue transfer
+time. `DispatchAtMilliseconds` likewise retains the conservative proposal time
+for an admitted server submit. A hold entry
+indicates that the adapter entered the test hold path, not a measured kernel
+stall. Reporting is best effort after the loop, with a bounded 500 ms egress
+budget. Exit 0 means the mock dispatch path completed its observation window,
+not that exit or workload success was confirmed. Exit 4 means admission
+blocked before any server dispatch; 5 means egress failed or timed out; 6
+means host execution failed, including initialization after a valid bootstrap.
+
+`-HoldWriterAt` and `-HoldCoordinatorAt` use named internal stages, not
+supplied code. `ClientDispatch` and `AfterListener` can hold both adapters
+after a server release; `-LoseCoordinatorAt` reports sticky control loss.
+`-CrashWriterAt BeforeAttempt|TornAttempt|AfterAttemptReadBack` terminates
+only the disposable host with exit 7, without cleanup or a receipt, leaving
+genesis, a flushed half-frame, or one complete flushed attempt respectively.
+These exercise process interruption, not media failure. Use independent
+fixtures for contention, invalid pins and bytes, and replay the unchanged
+first-host pin to a new process and run ID for restart checks.
+
 The dormant execution path below retains the recent snapshot and live review,
 VM-bound sessions, port checks, exclusive reservations, pool-tag capture,
 pinned workers, peer controls, and reboot-aware closeout. Caller-supplied
