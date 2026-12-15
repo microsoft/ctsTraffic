@@ -9,7 +9,7 @@ function Invoke-CtsPilotWerCleanup {
         [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
     )
     Assert-CtsPilotGuardianDirectory -Directory $GuestRunDirectory
-    Assert-CtsPilotGuardianDirectory -Directory $HostRunDirectory
+    Assert-CtsPilotHostDirectory -Directory $HostRunDirectory
     Assert-CtsPilotWerInventory -Inventory $Before
     if ((Get-CtsProp $GuestSession 'Target') -ine $Before.Target) {
         throw 'WER baseline does not match the guest session.'

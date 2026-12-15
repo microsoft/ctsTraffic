@@ -16,7 +16,7 @@ function Copy-CtsPilotWerToHost {
         [Parameter(Mandatory)][string]$TransferToken
     )
     Assert-CtsPilotGuardianDirectory -Directory $GuestRunDirectory
-    Assert-CtsPilotGuardianDirectory -Directory $HostRunDirectory
+    Assert-CtsPilotHostDirectory -Directory $HostRunDirectory
     if ($TransferToken -cnotmatch '^[0-9a-f]{32}$') { throw 'Invalid transfer token.' }
     $target = Get-CtsProp $GuestSession 'Target'
     $guest = Get-CtsProp $Receipt 'Guest'
@@ -37,7 +37,7 @@ function Copy-CtsPilotWerToHost {
         $path -ine [IO.Path]::Combine($GuestRunDirectory, $name)) {
         throw 'WER copy receipt does not match the guest run directory.'
     }
-    $hostDirectory = & $script:CtsPilotDirectoryScript $HostRunDirectory $TransferToken
+    $hostDirectory = New-CtsPilotHostRunDirectory -RootPath $HostRunDirectory -Token $TransferToken
     $hostPath = [IO.Path]::Combine($hostDirectory, $name)
     try {
         Copy-CtsPilotGuestFile -GuestSession $GuestSession -SourcePath $path -DestinationDirectory $hostDirectory

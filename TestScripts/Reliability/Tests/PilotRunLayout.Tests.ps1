@@ -57,17 +57,29 @@ Describe 'pilot run layout reservation' {
         }
     }
 
-    It 'retains both earlier reservations if the client reservation fails' {
+    It 'retains the D: host and C: server reservations without retry when the C: client outcome is unknown' {
         $script:FailureTarget = 'B'
         InModuleScope CtsReliability -Parameters @{ Server = $script:Server; Client = $script:Client } {
             param($Server, $Client)
-            $result = New-CtsPilotRunLayout -Server $Server -Client $Client -RootPath 'C:\ctsReliability\runs' -Token ('a' * 32)
+            $token = 'a' * 32
+            $result = New-CtsPilotRunLayout -Server $Server -Client $Client -RootPath 'D:\ctsReliability\runs' `
+                -GuestRootPath 'C:\ctsReliability\runs' -Token $token
             $result.Outcome | Should -Be 'Incomplete'
-            $result.Reservations[0].Outcome | Should -Be 'Reserved'
-            $result.Reservations[1].Outcome | Should -Be 'Reserved'
-            $result.Reservations[2].Outcome | Should -Be 'Unknown'
+            @($result.Reservations.Outcome) | Should -Be @('Reserved', 'Reserved', 'Unknown')
+            @($result.Reservations.Path) | Should -Be @(
+                "D:\ctsReliability\runs\pilot-$token", "C:\ctsReliability\runs\pilot-$token", "C:\ctsReliability\runs\pilot-$token"
+            )
+        }
+        Should -Invoke -ModuleName CtsReliability New-CtsPilotHostRunDirectory -Times 1 -Exactly -ParameterFilter {
+            $RootPath -eq 'D:\ctsReliability\runs' -and $Token -ceq ('a' * 32)
         }
         Should -Invoke -ModuleName CtsReliability New-CtsPilotRunDirectory -Times 2 -Exactly
+        Should -Invoke -ModuleName CtsReliability New-CtsPilotRunDirectory -Times 1 -Exactly -ParameterFilter {
+            $GuestSession.Target -eq 'A' -and $RootPath -eq 'C:\ctsReliability\runs' -and $Token -ceq ('a' * 32)
+        }
+        Should -Invoke -ModuleName CtsReliability New-CtsPilotRunDirectory -Times 1 -Exactly -ParameterFilter {
+            $GuestSession.Target -eq 'B' -and $RootPath -eq 'C:\ctsReliability\runs' -and $Token -ceq ('a' * 32)
+        }
     }
 
     It 'does not contact guests if host reservation is unknown' {

@@ -195,16 +195,13 @@ proof that the client did not start; it must not be blindly retried.
 The internal pilot command resolver produces the documented finite-pilot
 argument vectors and artifact paths without starting traffic. It does not
 create or reserve output directories, verify targets, or authorize a run.
-An internal helper can reserve a new guest run directory exclusively; it does
-not validate the parent directory's access controls or authorize a run. The
-intended run layout retains logs and dumps in a unique directory under
-`C:\ctsReliability` on the host and guests. Complete collection of dumps from
-their configured shared or fixed paths into that directory is not implemented.
-An internal layout helper reserves matching host, server, and client directories
-under a supplied existing root. It records partial or unknown reservations and
-never deletes them or retries. It does not check directory access controls,
-prove guest identity, prevent later modification, bound remote calls, or
-authorize a run.
+The internal layout reserves one new `pilot-<32 lowercase hex digits>` leaf
+under the existing host runs root and under the existing runs root in each
+distinct guest. `New-CtsPilotRunLayout` takes `RootPath` for the host and
+optional `GuestRootPath`; omitting the latter retains the shared C: spelling.
+Reservations proceed host, server, then client, using exclusive creation.
+Partial or unknown reservations are retained, never deleted or retried.
+Missing parent directories are not created.
 
 The internal finite-pilot runner combines approval matching, a recent snapshot
 and live review, VM-bound sessions, port checks, exclusive reservations,
@@ -214,6 +211,33 @@ authentication, and a valid input review alone is not authorization. A failed
 or uncertain reservation, start, or closeout is not retried. After an
 unexpected coordinator exception, it requests shutdown of its own worker jobs
 and treats their outcomes as unknown; shutdown is not proof of child exit.
+
+An unversioned finite approval retains `RunDirectory` for the default C: host
+and both guests. For split paths, supply an explicit `Definition` and an
+approval with integer `SchemaVersion = 2`, `HostRunDirectory` under
+`<Definition.labRoot>\runs`, and `GuestRunDirectory` under
+`C:\ctsReliability\runs`, with the same leaf in both. The definition must
+declare `C:\ctsReliability` as the guest root. V2 also requires the existing
+`ServerVMName`, `ClientVMName`, `ServerAddress`, `ClientAddress`,
+`AddressFamily`, `Link`, `Sha256`, `ServerCommand`, and `ClientCommand` fields;
+it rejects `RunDirectory` and other extra fields. A split approval never
+falls back to the default C: host. The path token labels the reservations; it
+is not the coordinator token or either worker token.
+
+The guest executable, exact argv/output paths, stop marker and original
+dumps stay guest-local. Host capacity is checked on the host runs root.
+The host run directory contains the pool CSVs, coordinator event log, clock
+evidence, and closeout including verified transfers where available. Split
+closeout binds the event source and coordinator token to that run. Planning
+validates path spelling and binding, not filesystem state. Apply requires a
+direct fixed-volume drive mapping and checks the normalized host directory
+and its ancestors for aliases and reparse points; guest reservation also
+rejects reparsed ancestors. These are point-in-time checks. They do not prove
+trusted ACLs, attest physical storage ownership or prevent concurrent
+replacement between a check and a write. Use only dedicated paths protected
+from other writers. The split does not change stop behavior or bound remote
+operations.
+
 After coordinator preparation, the runner takes one validation-only clock
 sample check with explicit `Baseline` policy, a 1000 ms tolerance and a new JSON path in the reserved
 host run directory. After ownership verification the check uses the runner's

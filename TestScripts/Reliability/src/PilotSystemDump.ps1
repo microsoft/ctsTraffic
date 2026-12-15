@@ -288,7 +288,7 @@ function Copy-CtsPilotSystemDumpToHost {
         [Parameter(Mandatory)][string]$TransferToken
     )
     Assert-CtsPilotGuardianDirectory -Directory $GuestRunDirectory
-    Assert-CtsPilotGuardianDirectory -Directory $HostRunDirectory
+    Assert-CtsPilotHostDirectory -Directory $HostRunDirectory
     if ($TransferToken -cnotmatch '^[0-9a-f]{32}$') { throw 'Invalid system-dump transfer token.' }
     $target = Get-CtsProp $GuestSession 'Target'
     $guest = Get-CtsProp $Receipt 'Guest'
@@ -311,7 +311,7 @@ function Copy-CtsPilotSystemDumpToHost {
         $path -ine [IO.Path]::Combine($GuestRunDirectory, $name)) {
         throw 'System-dump copy receipt does not match the guest run directory.'
     }
-    $hostDirectory = & $script:CtsPilotDirectoryScript $HostRunDirectory $TransferToken
+    $hostDirectory = New-CtsPilotHostRunDirectory -RootPath $HostRunDirectory -Token $TransferToken
     $hostPath = [IO.Path]::Combine($hostDirectory, $name)
     try {
         Copy-CtsPilotGuestFile -GuestSession $GuestSession -SourcePath $path -DestinationDirectory $hostDirectory
@@ -345,7 +345,7 @@ function Invoke-CtsPilotSystemDumpCleanup {
         [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
     )
     Assert-CtsPilotGuardianDirectory -Directory $GuestRunDirectory
-    Assert-CtsPilotGuardianDirectory -Directory $HostRunDirectory
+    Assert-CtsPilotHostDirectory -Directory $HostRunDirectory
     Assert-CtsPilotSystemDumpInventory -Inventory $Before
     if ((Get-CtsProp $GuestSession 'Target') -ine $Before.Target) { throw 'System-dump baseline does not match the guest session.' }
     $guestRunPath = [IO.Path]::GetFullPath($GuestRunDirectory).TrimEnd('\')

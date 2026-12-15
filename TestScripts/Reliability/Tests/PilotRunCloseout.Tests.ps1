@@ -39,7 +39,7 @@ BeforeAll {
         }
         $coordinator = [pscustomobject]@{
             Outcome = 'Completed'; RunToken = ('c' * 32)
-            EventLogPath = [IO.Path]::Combine($HostDirectory, 'events.jsonl')
+            EventLogPath = [IO.Path]::Combine($HostDirectory, 'worker-events.jsonl')
             ServerVMName = 'ctsRel-A'; ServerDirectory = $serverDirectory
             ClientVMName = 'ctsRel-B'; ClientDirectory = $clientDirectory
             Server = $serverObservation; Client = $clientObservation
@@ -184,6 +184,57 @@ Describe 'pilot run artifact closeout' {
         Should -Invoke -ModuleName CtsReliability Copy-CtsPilotGuestArtifactToHost -Times 0
         Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotWerCleanup -Times 0
         Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotSystemDumpCleanup -Times 0
+    }
+
+    It 'keeps host diagnostics but does not collect guest artifacts when a stop request has no confirmed exit' {
+        $client = $script:Fixture.Coordinator.Client
+        $client.State = 'Unknown'
+        $stopToken = 'b' * 32
+        $client.Result = [pscustomobject]@{
+            Outcome = 'Unknown'
+            PeerStop = [pscustomobject]@{
+                Outcome = 'Requested'
+                Receipt = [pscustomobject]@{
+                    StopToken = $stopToken; GuardianToken = $client.Launch.Token; GuardianProcessId = $client.Launch.ProcessId
+                    Path = "C:\runs\client\stop-$stopToken.request"
+                }
+            }
+        }
+        InModuleScope CtsReliability -Parameters @{ Fixture = $script:Fixture; Root = $script:HostDirectory } {
+            param($Fixture, $Root)
+            $result = Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                -Endpoints $Fixture.Endpoints -TimeoutSeconds 10
+            $result.Outcome | Should -Be 'Incomplete'
+            $manifest = Get-Content -LiteralPath $result.ManifestPath -Raw | ConvertFrom-Json
+            $manifest.workersCompleted | Should -BeFalse
+            $stopArtifact = @($result.Artifacts | Where-Object Name -eq "stop-$($Fixture.Coordinator.Client.Result.PeerStop.Receipt.StopToken).request")
+            $stopArtifact.Count | Should -Be 1
+            $stopArtifact[0].Outcome | Should -Be 'NotAttempted'
+        }
+        Should -Invoke -ModuleName CtsReliability Copy-CtsPilotHostArtifactToRun -Times 1 -Exactly
+        Should -Invoke -ModuleName CtsReliability Copy-CtsPilotGuestArtifactToHost -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotWerCleanup -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotSystemDumpCleanup -Times 0 -Exactly
+    }
+
+    It 'refuses a bound closeout with <Tampering> before it creates any reservation or copies evidence' -ForEach @(
+        @{ Tampering = 'a different coordinator run token'; ErrorPattern = '*token does not match the dispatched run*' }
+        @{ Tampering = 'an event log redirected to the guest'; ErrorPattern = '*not the bound host run event log*' }
+    ) {
+        $token = $script:Fixture.Coordinator.RunToken
+        $script:Fixture.Coordinator.EventLogPath = Join-Path $script:HostDirectory 'worker-events.jsonl'
+        if ($Tampering -eq 'a different coordinator run token') { $script:Fixture.Coordinator.RunToken = 'd' * 32 }
+        else { $script:Fixture.Coordinator.EventLogPath = 'C:\runs\server\worker-events.jsonl' }
+        InModuleScope CtsReliability -Parameters @{
+            Fixture = $script:Fixture; Root = $script:HostDirectory; Token = $token; ErrorPattern = $ErrorPattern
+        } {
+            param($Fixture, $Root, $Token, $ErrorPattern)
+            { Invoke-CtsPilotRunCloseout -Coordinator $Fixture.Coordinator -HostRunDirectory $Root `
+                    -Endpoints $Fixture.Endpoints -TimeoutSeconds 10 -ExpectedRunToken $Token } | Should -Throw $ErrorPattern
+            Test-Path -LiteralPath (Join-Path $Root 'closeout.started') | Should -BeFalse
+        }
+        Should -Invoke -ModuleName CtsReliability Copy-CtsPilotHostArtifactToRun -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability Copy-CtsPilotGuestArtifactToHost -Times 0 -Exactly
     }
 
     It 'allows collection when the coordinator confirms no client worker was invoked' {

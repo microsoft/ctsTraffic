@@ -2,6 +2,9 @@
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
+    $script:HasHostDirectoryGuard = InModuleScope CtsReliability {
+        $null -ne (Get-Command Assert-CtsPilotHostDirectory -CommandType Function -ErrorAction SilentlyContinue)
+    }
 
     function New-RunnerApproval([string]$ServerAddress = '192.168.1.1', [string]$ClientAddress = '192.168.1.2', [string]$AddressFamily = 'IPv4') {
         $directory = 'C:\ctsReliability\runs\pilot-' + ('a' * 32)
@@ -18,6 +21,31 @@ BeforeAll {
             RunDirectory = $directory; Sha256 = 'A' * 64
             ServerCommand = "$exe $($specs[0].Arguments -join ' ')"
             ClientCommand = "$exe $($specs[1].Arguments -join ' ')"
+        }
+    }
+
+    function New-SplitRunnerApproval {
+        $approval = New-RunnerApproval
+        $approval | Add-Member -NotePropertyMembers @{
+            SchemaVersion = 2
+            HostRunDirectory = $approval.RunDirectory.Replace('C:', 'D:')
+            GuestRunDirectory = $approval.RunDirectory
+        }
+        $approval.PSObject.Properties.Remove('RunDirectory')
+        $approval
+    }
+
+    function Invoke-SplitRunnerFixture($Approval, $Credential, [switch]$Apply,
+        [string]$Executable = 'C:\ctsReliability\tools\ctsTraffic.exe', [string]$GuestRoot = 'C:\ctsReliability') {
+        InModuleScope CtsReliability -Parameters @{
+            Approval = $Approval; Credential = $Credential; Apply = $Apply; Exe = $Executable; GuestRoot = $GuestRoot
+        } {
+            param($Approval, $Credential, $Apply, $Exe, $GuestRoot)
+            $definition = Get-CtsLabDefinition
+            $definition.labRoot = 'D:\ctsReliability'
+            $definition.guest.rootPath = $GuestRoot
+            Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential -Definition $definition -Executable $Exe `
+                -ReferenceSnapshotPath C:\reference -ReferenceSnapshotId reference -CurrentSnapshotPath C:\current -Apply:$Apply
         }
     }
 }
@@ -154,9 +182,14 @@ Describe 'finite pilot runner' {
         Mock -ModuleName CtsReliability Assert-CtsPilotServerPortFree { $script:LaunchSteps.Add('server port') }
         Mock -ModuleName CtsReliability New-CtsPilotRunLayout {
             $script:LaunchSteps.Add('run reservation')
+            $guestRoot = if ($PesterBoundParameters.ContainsKey('GuestRootPath')) { $GuestRootPath } else { $RootPath }
             [pscustomobject]@{
-                Outcome = $script:LayoutOutcome
-                Reservations = @([pscustomobject]@{ Outcome = 'Reserved' }, [pscustomobject]@{ Outcome = $script:LayoutOutcome })
+                Outcome = $script:LayoutOutcome; RootPath = $RootPath; GuestRootPath = $guestRoot; Token = $Token
+                Reservations = @(
+                    [pscustomobject]@{ Endpoint = 'Host'; Target = $env:COMPUTERNAME; Path = [IO.Path]::Combine($RootPath, "pilot-$Token"); Outcome = 'Reserved'; Error = $null }
+                    [pscustomobject]@{ Endpoint = 'Server'; Target = $Server.Target; Path = [IO.Path]::Combine($guestRoot, "pilot-$Token"); Outcome = $script:LayoutOutcome; Error = $null }
+                    [pscustomobject]@{ Endpoint = 'Client'; Target = $Client.Target; Path = [IO.Path]::Combine($guestRoot, "pilot-$Token"); Outcome = 'Reserved'; Error = $null }
+                )
             }
         }
         $script:LaunchPlan = $null
@@ -192,7 +225,11 @@ Describe 'finite pilot runner' {
             $script:LaunchSteps.Add('mocked worker dispatch')
             $script:ReceivedWorkers = @($ServerWorker, $ClientWorker)
             if ($script:CoordinatorFailure) { throw 'coordination failed' }
-            [pscustomobject]@{ Outcome = 'Completed'; RunToken = $RunToken }
+            [pscustomobject]@{
+                Outcome = 'Completed'; RunToken = $RunToken; EventLogPath = $EventLogPath
+                ServerVMName = $ServerWorker.VMName; ClientVMName = $ClientWorker.VMName
+                ServerDirectory = $ServerWorker.Directory; ClientDirectory = $ClientWorker.Directory
+            }
         }
         Mock -ModuleName CtsReliability Invoke-CtsPilotRunCloseout {
             $script:ReceivedCoordinator = $Coordinator
@@ -215,6 +252,32 @@ Describe 'finite pilot runner' {
         Should -Invoke -ModuleName CtsReliability Start-CtsPilotEndpointWorker -Times 0
     }
 
+    It 'plans a legacy C: approval with case-only variation in <Roots> without changing its approved paths or argv' -ForEach @(
+        @{ Roots = 'the host root'; HostRoot = 'c:\CTSRELIABILITY'; GuestRoot = 'C:\ctsReliability' }
+        @{ Roots = 'the guest root'; HostRoot = 'C:\ctsReliability'; GuestRoot = 'c:\CTSRELIABILITY' }
+        @{ Roots = 'both roots'; HostRoot = 'c:\ctsreliability'; GuestRoot = 'C:\CTSRELIABILITY' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{
+            Approval = $script:Approval; Credential = $script:Credential; HostRoot = $HostRoot; GuestRoot = $GuestRoot
+        } {
+            param($Approval, $Credential, $HostRoot, $GuestRoot)
+            $definition = Get-CtsLabDefinition
+            $definition.labRoot = $HostRoot
+            $definition.guest.rootPath = $GuestRoot
+            $result = Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential -Definition $definition `
+                -ReferenceSnapshotPath C:\reference -ReferenceSnapshotId reference -CurrentSnapshotPath C:\current
+            $result.Outcome | Should -Be 'Planned'
+            $result.WorkloadStarted | Should -BeFalse
+            $result.HostRunDirectory | Should -BeExactly $Approval.RunDirectory
+            $result.GuestRunDirectory | Should -BeExactly $Approval.RunDirectory
+            "$($result.ServerSpec.FilePath) $($result.ServerSpec.Arguments -join ' ')" | Should -BeExactly $Approval.ServerCommand
+            "$($result.ClientSpec.FilePath) $($result.ClientSpec.Arguments -join ' ')" | Should -BeExactly $Approval.ClientCommand
+        }
+        Should -Invoke -ModuleName CtsReliability Get-VM -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability New-CtsPilotRunLayout -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers -Times 0 -Exactly
+    }
+
     It 'rejects a changed approved command before connecting' {
         $script:Approval.ClientCommand += ' -Unexpected'
         InModuleScope CtsReliability -Parameters @{ Approval = $script:Approval; Credential = $script:Credential } {
@@ -224,6 +287,158 @@ Describe 'finite pilot runner' {
                 Should -Throw '*Approval ClientCommand*'
         }
         Should -Invoke -ModuleName CtsReliability Get-VM -Times 0
+    }
+
+    It 'rejects <Tampering> before contacting either VM or reserving any path' -ForEach @(
+        @{ Tampering = 'legacy approval on a D: lab' }
+        @{ Tampering = 'mixed legacy and split directory fields' }
+        @{ Tampering = 'missing host path' }
+        @{ Tampering = 'missing guest path' }
+        @{ Tampering = 'unversioned split approval' }
+        @{ Tampering = 'unsupported approval version' }
+        @{ Tampering = 'host path outside the defined runs parent' }
+        @{ Tampering = 'guest path on the host drive' }
+        @{ Tampering = 'host path inserted into the approved client argv' }
+        @{ Tampering = 'matching commands for an alternate binary' }
+        @{ Tampering = 'wrong approved link identity' }
+        @{ Tampering = 'malformed approved binary hash' }
+    ) {
+        $approval = New-SplitRunnerApproval
+        $exe = 'C:\ctsReliability\tools\ctsTraffic.exe'
+        switch ($Tampering) {
+            'legacy approval on a D: lab' { $approval = New-RunnerApproval }
+            'mixed legacy and split directory fields' { $approval | Add-Member -NotePropertyName RunDirectory -NotePropertyValue $approval.GuestRunDirectory }
+            'missing host path' { $approval.PSObject.Properties.Remove('HostRunDirectory') }
+            'missing guest path' { $approval.PSObject.Properties.Remove('GuestRunDirectory') }
+            'unversioned split approval' { $approval.PSObject.Properties.Remove('SchemaVersion') }
+            'unsupported approval version' { $approval.SchemaVersion = 3 }
+            'host path outside the defined runs parent' { $approval.HostRunDirectory = $approval.HostRunDirectory.Replace('\runs\', '\other\runs\') }
+            'guest path on the host drive' { $approval.GuestRunDirectory = $approval.HostRunDirectory }
+            'host path inserted into the approved client argv' { $approval.ClientCommand = $approval.ClientCommand.Replace($approval.GuestRunDirectory, $approval.HostRunDirectory) }
+            'matching commands for an alternate binary' {
+                $alternate = 'C:\ctsReliability\tools\alternate.exe'
+                $approval.ServerCommand = $approval.ServerCommand.Replace($exe, $alternate)
+                $approval.ClientCommand = $approval.ClientCommand.Replace($exe, $alternate)
+                $exe = $alternate
+            }
+            'wrong approved link identity' { $approval.Link = 'AC' }
+            'malformed approved binary hash' { $approval.Sha256 = 'Z' * 64 }
+        }
+        { Invoke-SplitRunnerFixture $approval $script:Credential -Executable $exe -Apply } | Should -Throw
+        Should -Invoke -ModuleName CtsReliability Get-VM -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability New-CtsPilotRunLayout -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers -Times 0 -Exactly
+    }
+
+    It 'rejects different v2 host and guest pilot tokens even when both approved commands match the guest path' {
+        $approval = New-SplitRunnerApproval
+        $originalGuestDirectory = $approval.GuestRunDirectory
+        $approval.GuestRunDirectory = 'C:\ctsReliability\runs\pilot-' + ('b' * 32)
+        $approval.ServerCommand = $approval.ServerCommand.Replace($originalGuestDirectory, $approval.GuestRunDirectory)
+        $approval.ClientCommand = $approval.ClientCommand.Replace($originalGuestDirectory, $approval.GuestRunDirectory)
+
+        { Invoke-SplitRunnerFixture $approval $script:Credential -Apply } |
+            Should -Throw '*Approval HostRunDirectory must match the defined host runs root and approved guest path token*'
+        Should -Invoke -ModuleName CtsReliability Assert-CtsPilotFreshSnapshot -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability Get-VM -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability New-CtsPilotRunLayout -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability Write-CtsPilotRunnerEvidence -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers -Times 0 -Exactly
+    }
+
+    It 'still requires the exact v2 guest lab root casing before planning' {
+        { Invoke-SplitRunnerFixture (New-SplitRunnerApproval) $script:Credential -GuestRoot 'c:\CTSRELIABILITY' } |
+            Should -Throw '*C:\ctsReliability in each guest*'
+        Should -Invoke -ModuleName CtsReliability Get-VM -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability New-CtsPilotRunLayout -Times 0 -Exactly
+    }
+
+    It 'uses only the D: host destination and the approved C: guest paths across runner boundaries' {
+        $script:Approval = New-SplitRunnerApproval
+        if ($script:HasHostDirectoryGuard) { Mock -ModuleName CtsReliability Assert-CtsPilotHostDirectory { } }
+        $result = Invoke-SplitRunnerFixture $script:Approval $script:Credential -Apply
+        $result.Outcome | Should -Be 'EvidenceCollected'
+        $result.HostRunDirectory | Should -BeExactly $script:Approval.HostRunDirectory
+        $result.GuestRunDirectory | Should -BeExactly $script:Approval.GuestRunDirectory
+        $result.PathToken | Should -BeExactly ('a' * 32)
+        Should -Invoke -ModuleName CtsReliability Test-CtsPilotRunReview -Times 1 -Exactly
+        Should -Invoke -ModuleName CtsReliability Test-CtsPilotRunReview -Times 1 -Exactly -ParameterFilter {
+            $OutputDirectory -eq 'D:\ctsReliability\runs' -and
+                $ServerRunDirectory -eq $script:Approval.GuestRunDirectory -and $ClientRunDirectory -eq $script:Approval.GuestRunDirectory -and
+                $Executable -eq 'C:\ctsReliability\tools\ctsTraffic.exe' -and $ExpectedSha256 -eq $script:Approval.Sha256
+        }
+        Should -Invoke -ModuleName CtsReliability New-CtsPilotRunLayout -Times 1 -Exactly
+        Should -Invoke -ModuleName CtsReliability New-CtsPilotRunLayout -Times 1 -Exactly -ParameterFilter {
+            $RootPath -eq 'D:\ctsReliability\runs' -and $GuestRootPath -eq 'C:\ctsReliability\runs' -and $Token -ceq ('a' * 32)
+        }
+        Should -Invoke -ModuleName CtsReliability Test-CtsGuestClock -Times 1 -Exactly -ParameterFilter {
+            [IO.Path]::GetDirectoryName($EvidencePath) -eq $script:Approval.HostRunDirectory -and $Policy -eq 'Baseline'
+        }
+        $evidenceNames = @($script:HostEvidencePaths | ForEach-Object { [IO.Path]::GetFileName($_) })
+        foreach ($name in @('layout.json', 'launch-plan.json', 'runner-result.json', 'pool-host-before.csv', 'pool-host-after.csv')) {
+            $evidenceNames | Should -Contain $name
+        }
+        foreach ($path in $script:HostEvidencePaths) {
+            [IO.Path]::GetDirectoryName($path) | Should -BeExactly $script:Approval.HostRunDirectory
+        }
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers -Times 1 -Exactly -ParameterFilter {
+            $EventLogPath -eq [IO.Path]::Combine($script:Approval.HostRunDirectory, 'worker-events.jsonl') -and
+                $RebootBaselines.Server.VMId -eq $script:Ids['ctsRel-A'] -and $RebootBaselines.Client.VMId -eq $script:Ids['ctsRel-B']
+        }
+        @($script:ReceivedWorkers | ForEach-Object { $_.VMName }) | Should -Be @('ctsRel-A', 'ctsRel-B')
+        @($script:ReceivedWorkers | ForEach-Object { $_.Directory }) | Should -Be @($script:Approval.GuestRunDirectory, $script:Approval.GuestRunDirectory)
+        "$($script:ReceivedWorkers[0].Executable) $($script:ReceivedWorkers[0].Arguments -join ' ')" | Should -BeExactly $script:Approval.ServerCommand
+        "$($script:ReceivedWorkers[1].Executable) $($script:ReceivedWorkers[1].Arguments -join ' ')" | Should -BeExactly $script:Approval.ClientCommand
+        foreach ($worker in $script:ReceivedWorkers) { $worker.ExpectedSha256 | Should -BeExactly $script:Approval.Sha256 }
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotRunCloseout -Times 1 -Exactly -ParameterFilter {
+            $HostRunDirectory -eq $script:Approval.HostRunDirectory -and
+                $Endpoints[0].GuestRunDirectory -eq $script:Approval.GuestRunDirectory -and
+                $Endpoints[1].GuestRunDirectory -eq $script:Approval.GuestRunDirectory -and
+                $Endpoints[0].GuestSession.VMName -eq 'ctsRel-A' -and $Endpoints[1].GuestSession.VMName -eq 'ctsRel-B' -and
+                $ExpectedRunToken -eq $Coordinator.RunToken
+        }
+    }
+
+    It 'does not fall back or reserve when the approved D: runs parent fails its trust check' {
+        if ($script:HasHostDirectoryGuard) {
+            Mock -ModuleName CtsReliability Assert-CtsPilotHostDirectory {
+                if ($Directory -eq 'D:\ctsReliability\runs') { throw 'Approved host parent rejected' }
+            }
+        }
+        $result = Invoke-SplitRunnerFixture (New-SplitRunnerApproval) $script:Credential -Apply
+        $result.Outcome | Should -Be 'Incomplete'
+        $result.WorkloadStarted | Should -Be 'No'
+        $result.Errors | Should -Contain 'Approved host parent rejected'
+        Should -Invoke -ModuleName CtsReliability Assert-CtsPilotHostDirectory -Times 1 -Exactly -ParameterFilter {
+            $Directory -eq 'D:\ctsReliability\runs'
+        }
+        Should -Invoke -ModuleName CtsReliability Get-VM -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability Test-CtsPilotRunReview -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability New-CtsPilotRunLayout -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability Test-CtsGuestClock -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers -Times 0 -Exactly
+    }
+
+    It 'binds one conservative split closeout when dispatch throws and does not retry unknown closeout' {
+        $script:Approval = New-SplitRunnerApproval
+        $script:CoordinatorFailure = $true
+        if ($script:HasHostDirectoryGuard) { Mock -ModuleName CtsReliability Assert-CtsPilotHostDirectory { } }
+        Mock -ModuleName CtsReliability Invoke-CtsPilotRunCloseout { throw 'closeout receipt lost' }
+        $result = Invoke-SplitRunnerFixture $script:Approval $script:Credential -Apply
+        $result.Outcome | Should -Be 'Incomplete'
+        $result.WorkloadStarted | Should -Be 'UnknownOrStarted'
+        $result.Errors -join ';' | Should -Match 'Closeout outcome unknown.*closeout receipt lost'
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotCoordinatedWorkers -Times 1 -Exactly
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotRunCloseout -Times 1 -Exactly
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsPilotRunCloseout -Times 1 -Exactly -ParameterFilter {
+            $HostRunDirectory -eq $script:Approval.HostRunDirectory -and
+                $Coordinator.EventLogPath -eq [IO.Path]::Combine($script:Approval.HostRunDirectory, 'worker-events.jsonl') -and
+                $Coordinator.ServerDirectory -eq $script:Approval.GuestRunDirectory -and
+                $Coordinator.ClientDirectory -eq $script:Approval.GuestRunDirectory -and
+                $Coordinator.Server.State -eq 'Unknown' -and $Coordinator.Client.State -eq 'Unknown' -and
+                $Coordinator.ClientWorkerStartInvoked -and $EnableRebootRecovery
+        }
+        Should -Invoke -ModuleName CtsReliability Get-CtsPoolTagSnapshot -Times 0 -Exactly -ParameterFilter { $Path -like '*-after.csv' }
     }
 
     It 'blocks on a stale snapshot before connecting' {

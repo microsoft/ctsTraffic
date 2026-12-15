@@ -26,9 +26,9 @@ function New-CtsPilotProcessSpec {
     }
 
     $prefix = 'g1b-pilot-' + $Role.ToLowerInvariant()
-    $connection = Join-Path $RunDirectory "$prefix-connection.csv"
-    $errorLog = Join-Path $RunDirectory "$prefix-error.log"
-    $status = Join-Path $RunDirectory "$prefix-status.csv"
+    $connection = [IO.Path]::Combine($RunDirectory, "$prefix-connection.csv")
+    $errorLog = [IO.Path]::Combine($RunDirectory, "$prefix-error.log")
+    $status = [IO.Path]::Combine($RunDirectory, "$prefix-status.csv")
     $arguments = if ($Role -eq 'Server') {
         @("-Listen:$ServerAddress", '-Pattern:duplex', '-ServerExitLimit:1024', '-TimeLimit:810000')
     }
@@ -41,8 +41,8 @@ function New-CtsPilotProcessSpec {
         Role = $Role
         FilePath = $Executable
         Arguments = $arguments
-        StdoutPath = Join-Path $RunDirectory "$prefix-stdout.txt"
-        StderrPath = Join-Path $RunDirectory "$prefix-stderr.txt"
+        StdoutPath = [IO.Path]::Combine($RunDirectory, "$prefix-stdout.txt")
+        StderrPath = [IO.Path]::Combine($RunDirectory, "$prefix-stderr.txt")
         ConnectionPath = $connection
         ErrorPath = $errorLog
         StatusPath = $status
@@ -116,6 +116,71 @@ function Test-CtsPilotCommandTemplate {
     }
 }
 
+function Get-CtsPilotApprovalVersion {
+    param([Parameter(Mandatory)]$Approval)
+
+    if (-not (Test-CtsHasProp $Approval 'SchemaVersion')) {
+        if ((Test-CtsHasProp $Approval 'HostRunDirectory') -or (Test-CtsHasProp $Approval 'GuestRunDirectory')) {
+            throw 'Split pilot paths require approval SchemaVersion 2.'
+        }
+        return 1
+    }
+
+    $version = Get-CtsProp $Approval 'SchemaVersion'
+    if (($version -isnot [int] -and $version -isnot [long]) -or $version -ne 2) {
+        throw 'Unsupported finite pilot approval SchemaVersion.'
+    }
+    $allowed = @('SchemaVersion', 'HostRunDirectory', 'GuestRunDirectory', 'ServerVMName', 'ClientVMName',
+        'ServerAddress', 'ClientAddress', 'AddressFamily', 'Link', 'Sha256', 'ServerCommand', 'ClientCommand')
+    $fields = @(if ($Approval -is [Collections.IDictionary]) { $Approval.psbase.Keys } else { $Approval.PSObject.Properties.Name })
+    if ($fields.Count -ne $allowed.Count -or @($fields | Where-Object { $_ -cnotin $allowed }).Count) {
+        throw 'Finite pilot approval SchemaVersion 2 requires exactly the split-path fields and workload bindings; RunDirectory is not supported.'
+    }
+    return 2
+}
+
+function Get-CtsPilotPlanPaths {
+    param(
+        [Parameter(Mandatory)]$Approval,
+        [Parameter(Mandatory)]$Definition
+    )
+    $version = Get-CtsPilotApprovalVersion -Approval $Approval
+    $labRoot = Get-CtsProp $Definition 'labRoot'
+    $guestLabRoot = Get-CtsProp (Get-CtsProp $Definition 'guest') 'rootPath'
+    $guestRoot = 'C:\ctsReliability\runs'
+    if ($version -eq 1) {
+        if ($labRoot -isnot [string] -or $guestLabRoot -isnot [string] -or
+            -not [string]::Equals($labRoot, 'C:\ctsReliability', [StringComparison]::OrdinalIgnoreCase) -or
+            -not [string]::Equals($guestLabRoot, 'C:\ctsReliability', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Finite pilot requires the defined host lab root and C:\ctsReliability in each guest; legacy approval requires a C: host lab.'
+        }
+        $hostRoot = $guestRoot
+    }
+    else {
+        if ($labRoot -isnot [string] -or $guestLabRoot -isnot [string] -or $guestLabRoot -cne 'C:\ctsReliability') {
+            throw 'Finite pilot requires the defined host lab root and C:\ctsReliability in each guest; legacy approval requires a C: host lab.'
+        }
+        Assert-CtsPilotHostDirectorySyntax -Directory $labRoot
+        $hostRoot = [IO.Path]::Combine($labRoot, 'runs')
+    }
+    $guestDirectory = Get-CtsProp $Approval $(if ($version -eq 2) { 'GuestRunDirectory' } else { 'RunDirectory' })
+    if ($guestDirectory -isnot [string] -or $guestDirectory -cnotmatch '\AC:\\ctsReliability\\runs\\pilot-[0-9a-f]{32}\z') {
+        throw 'Pilot directory must be a run-token path under C:\ctsReliability\runs.'
+    }
+    $token = $guestDirectory.Substring($guestDirectory.Length - 32)
+    $hostDirectory = [IO.Path]::Combine($hostRoot, "pilot-$token")
+    if ($version -eq 2) {
+        $approvedHostDirectory = Get-CtsProp $Approval 'HostRunDirectory'
+        if ($approvedHostDirectory -isnot [string] -or $approvedHostDirectory -cne $hostDirectory) {
+            throw 'Approval HostRunDirectory must match the defined host runs root and approved guest path token.'
+        }
+    }
+    [pscustomobject]@{
+        Version = $version; HostRoot = $hostRoot; GuestRoot = $guestRoot
+        HostRunDirectory = $hostDirectory; GuestRunDirectory = $guestDirectory; PathToken = $token
+    }
+}
+
 function Test-CtsPilotApprovedPlan {
     param(
         [Parameter(Mandatory)]$Approval,
@@ -128,9 +193,14 @@ function Test-CtsPilotApprovedPlan {
         [Parameter(Mandatory)][string]$ServerAddress,
         [Parameter(Mandatory)][string]$ClientAddress,
         [Parameter(Mandatory)][string]$RunDirectory,
-        $Endpoint
+        $Endpoint,
+        [string]$HostRunDirectory
     )
 
+    $version = Get-CtsPilotApprovalVersion -Approval $Approval
+    if (($version -eq 2) -ne $PSBoundParameters.ContainsKey('HostRunDirectory')) {
+        'Approval schema does not match the proposed pilot path contract'
+    }
     foreach ($finding in @(Test-CtsPilotCommandTemplate -Server $Server -Client $Client `
             -Executable $Executable -ExpectedSha256 $ExpectedSha256 -ServerAddress $ServerAddress `
             -ServerRunDirectory $RunDirectory -ClientRunDirectory $RunDirectory -ClientAddress $ClientAddress)) {
@@ -145,9 +215,14 @@ function Test-CtsPilotApprovedPlan {
         (Get-CtsProp $Endpoint 'ServerVmName') -ine $ServerVMName -or (Get-CtsProp $Endpoint 'ClientVmName') -ine $ClientVMName) {
         'Pilot endpoints must be the two ends of one declared test link'
     }
-    if ($RunDirectory -cnotmatch '^C:\\ctsReliability\\runs\\pilot-[0-9a-f]{32}$') {
+    if ($RunDirectory -cnotmatch '\AC:\\ctsReliability\\runs\\pilot-[0-9a-f]{32}\z') {
         'Pilot directory must be a run-token path under C:\ctsReliability\runs'
     }
+    $pathEntries = if ($version -eq 2) {
+        @{ Name = 'HostRunDirectory'; Expected = $HostRunDirectory }
+        @{ Name = 'GuestRunDirectory'; Expected = $RunDirectory }
+    }
+    else { @{ Name = 'RunDirectory'; Expected = $RunDirectory } }
     foreach ($entry in @(
         @{ Name = 'ServerVMName'; Expected = $ServerVMName },
         @{ Name = 'ClientVMName'; Expected = $ClientVMName },
@@ -155,11 +230,10 @@ function Test-CtsPilotApprovedPlan {
         @{ Name = 'ClientAddress'; Expected = $ClientAddress },
         @{ Name = 'AddressFamily'; Expected = [string](Get-CtsProp $Endpoint 'AddressFamily') },
         @{ Name = 'Link'; Expected = [string](Get-CtsProp $Endpoint 'Link') },
-        @{ Name = 'RunDirectory'; Expected = $RunDirectory },
         @{ Name = 'Sha256'; Expected = $ExpectedSha256.ToUpperInvariant() },
         @{ Name = 'ServerCommand'; Expected = "$((Get-CtsProp $Server 'FilePath')) $(@(Get-CtsProp $Server 'Arguments') -join ' ')" },
         @{ Name = 'ClientCommand'; Expected = "$((Get-CtsProp $Client 'FilePath')) $(@(Get-CtsProp $Client 'Arguments') -join ' ')" }
-    )) {
+    ) + @($pathEntries)) {
         $actual = Get-CtsProp $Approval $entry.Name
         if ($actual -isnot [string] -or $actual -cne $entry.Expected) {
             "Approval $($entry.Name) does not match the proposed pilot"

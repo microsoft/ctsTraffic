@@ -69,12 +69,14 @@ versions still report `ExecutionUnsupported`: there is no live adapter,
 durable intent consumption, or capture-bound calibration. The final
 [mock validation and re-review](history/tooling-results.md#2026-12-15---offline-g1b-planner-and-stop-model)
 passed for the pinned code in both PowerShell editions. Agency Review was not
-run because the plugin was unavailable. The batch is uncommitted.
+run because the plugin was unavailable. The batch is published at `254c2e7`.
 
 **Finite IPv4 pilot: blocked, not authorized.** The operator packet is
-`ctsTraffic-ipv4-pilot-draft.md` in the session artifacts. The finite runner
-still needs independently reviewed support for separate D: host and C: guest
-paths. The candidate binary's provenance and runtime option/default behavior
+`ctsTraffic-ipv4-pilot-draft.md` in the session artifacts. The finite runner's
+v2 approval now separates D: host evidence from C: guest paths. The uncommitted
+[offline change](history/tooling-results.md#2026-12-15---finite-ipv4-pilot-split-path-validation)
+passed both PowerShell editions and independent review, but has not run on the
+lab. The candidate binary's provenance and runtime option/default behavior
 have not been established for the pinned bytes. Launch also requires a reviewed
 bounded live stop and escalation procedure, fresh staging/hash, snapshot,
 network and integrated clock evidence, and separate operator approval.
@@ -127,28 +129,27 @@ scratch/log parameters: its Windows-managed DISM log was written to
 `C:\Windows\Logs\DISM\dism.log`. Do not claim that every OS/tool-managed write
 stayed on D:, and do not delete or relocate shared Windows logs.
 
-The G1B planner remains offline/plan-only. Its IPv4 draft preset accepts only
-ARM64 and emits a C: host run path, so it cannot plan for this AMD64/D: lab.
-The general runner, persistent-server watchdog/stop procedure and calibration
-thresholds are unfinished. Insider build expiry must be checked before
-unattended multi-day testing.
+The general G1B runner, live persistent-server stop adapter, and calibration
+thresholds are unfinished. Check Insider build expiry before unattended
+multi-day testing.
 
 ## Next steps
 
-1. Prepare a short pilot for separate approval: pin the binary and SHA-256,
-   exact client/server commands, selected family, and a new run directory.
-   Refresh both-family network checks and take a new clock baseline at
-   release; do not reuse the saved result or retry an uncertain start.
+1. Clear the candidate provenance, runtime behavior, and live stop blockers
+   for the finite pilot. Obtain separate approval for a setup rehearsal and one
+   monitored IPv4 run with pinned binary, commands, definition and fresh
+   paths/evidence. Do not reuse the saved clock result or retry an uncertain
+   start.
 2. Resolve or explicitly disposition the intermittent atomic-evidence
    failure before relying on unattended clock operations. Any system-wide
    trace needs separate bounded privacy/storage authorization.
 3. Implement and validate consistent host-root selection and explicit
    scratch/log routing if approved; preserve the distinction between host
    and guest roots.
-4. Continue the [G1B offline runner work](scenarios/goal1b-execution.md):
-   approve the proposed watchdog and stop contract, and make the offline
-   scenario target this lab's AMD64 guests and D: host root while preserving
-   guest C: paths. Calibration requires separately approved live series.
+4. Continue the [G1B runner work](scenarios/goal1b-execution.md): build the
+   series controller, measurement and quiescence engine, and durable guardian
+   adapter around the offline model. Calibration requires separately approved
+   live series.
 
 Earlier reference-lab work, including successful finite pilots and crash
 capture, remains historical. See [tooling results](history/tooling-results.md)

@@ -19,6 +19,11 @@ BeforeAll {
 
 Describe 'WER endpoint cleanup' {
     BeforeEach {
+        if (InModuleScope CtsReliability { $null -ne (Get-Command Assert-CtsPilotHostDirectory -CommandType Function -ErrorAction SilentlyContinue) }) {
+            Mock -ModuleName CtsReliability Assert-CtsPilotHostDirectory { } -ParameterFilter {
+                $Directory -ceq 'C:\ctsReliability\runs\pilot-a'
+            }
+        }
         $script:Before = New-CleanupInventory @((New-CleanupFile 'old.dmp'), (New-CleanupFile 'removed.dmp')) '2026-01-01T01:00:00Z'
         $script:After = New-CleanupInventory @((New-CleanupFile 'old.dmp' 20), (New-CleanupFile 'new.dmp')) '2026-01-01T02:00:00Z'
         $script:FailCopy = ''

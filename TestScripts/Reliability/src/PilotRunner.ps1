@@ -69,27 +69,42 @@ function Invoke-CtsFinitePilotRun {
         [switch]$Apply
     )
 
-    $directory = [string](Get-CtsProp $Approval 'RunDirectory')
+    if ($null -eq $Definition) {
+        if ((Get-CtsPilotApprovalVersion -Approval $Approval) -ne 1) {
+            throw 'Split pilot approval requires an explicit lab definition.'
+        }
+        $Definition = Get-CtsLabDefinition
+    }
+    $paths = Get-CtsPilotPlanPaths -Approval $Approval -Definition $Definition
+    $splitPaths = $paths.Version -eq 2
+    $hostDirectory = $paths.HostRunDirectory
+    $guestDirectory = $paths.GuestRunDirectory
     $serverName = [string](Get-CtsProp $Approval 'ServerVMName')
     $clientName = [string](Get-CtsProp $Approval 'ClientVMName')
     $serverAddress = [string](Get-CtsProp $Approval 'ServerAddress')
     $clientAddress = [string](Get-CtsProp $Approval 'ClientAddress')
     $hash = [string](Get-CtsProp $Approval 'Sha256')
     $exe = $Executable
-    $root = 'C:\ctsReliability\runs'
-    if ($null -eq $Definition) { $Definition = Get-CtsLabDefinition }
+    if ($splitPaths -and $exe -cne 'C:\ctsReliability\tools\ctsTraffic.exe') {
+        throw 'Split pilot approval requires the guest executable at C:\ctsReliability\tools\ctsTraffic.exe.'
+    }
     $topology = Get-CtsLabTopology -Definition $Definition
     $endpoint = Resolve-CtsTestEndpoint -Topology $topology -ServerVmName $serverName `
         -ClientVmName $clientName -AddressFamily (ConvertTo-CtsTestAddress -Address $serverAddress).AddressFamily
-    $serverSpec = New-CtsPilotProcessSpec -Role Server -Executable $exe -RunDirectory $directory -ServerAddress $serverAddress
-    $clientSpec = New-CtsPilotProcessSpec -Role Client -Executable $exe -RunDirectory $directory -ServerAddress $serverAddress `
+    $serverSpec = New-CtsPilotProcessSpec -Role Server -Executable $exe -RunDirectory $guestDirectory -ServerAddress $serverAddress
+    $clientSpec = New-CtsPilotProcessSpec -Role Client -Executable $exe -RunDirectory $guestDirectory -ServerAddress $serverAddress `
         -ClientAddress $clientAddress
+    $approvalPaths = @{ RunDirectory = $guestDirectory }
+    if ($splitPaths) { $approvalPaths.HostRunDirectory = $hostDirectory }
     $findings = @(Test-CtsPilotApprovedPlan -Approval $Approval -Server $serverSpec -Client $clientSpec `
         -Executable $exe -ExpectedSha256 $hash -ServerVMName $serverName -ClientVMName $clientName `
-        -ServerAddress $serverAddress -ClientAddress $clientAddress -RunDirectory $directory -Endpoint $endpoint)
+        -ServerAddress $serverAddress -ClientAddress $clientAddress -Endpoint $endpoint @approvalPaths)
     if ($findings.Count -gt 0) { throw "Pilot approval mismatch: $($findings -join '; ')" }
     if (-not $Apply) {
-        return [pscustomobject]@{ Outcome = 'Planned'; WorkloadStarted = $false; ServerSpec = $serverSpec; ClientSpec = $clientSpec }
+        return [pscustomobject]@{
+            Outcome = 'Planned'; WorkloadStarted = $false; ServerSpec = $serverSpec; ClientSpec = $clientSpec
+            HostRunDirectory = $hostDirectory; GuestRunDirectory = $guestDirectory; PathToken = $paths.PathToken
+        }
     }
 
     $sessions = [Collections.Generic.List[object]]::new()
@@ -99,11 +114,17 @@ function Invoke-CtsFinitePilotRun {
     $closeout = $null
     $errors = [Collections.Generic.List[string]]::new()
     $coordinatorInvoked = $false
+    $hostReserved = $false
     $dispatch = @{ DispatchState = 'Unknown'; ClockEvidencePath = $null; ClockStatus = $null }
     $runToken = [guid]::NewGuid().ToString('N')
-    $eventPath = [IO.Path]::Combine($directory, 'worker-events.jsonl')
+    $workerTokens = @{ Server = [guid]::NewGuid().ToString('N'); Client = [guid]::NewGuid().ToString('N') }
+    if (@($paths.PathToken, $runToken, $workerTokens.Server, $workerTokens.Client | Select-Object -Unique).Count -ne 4) {
+        throw 'Pilot directory, coordinator and worker tokens must be distinct.'
+    }
+    $eventPath = [IO.Path]::Combine($hostDirectory, 'worker-events.jsonl')
     $endpoints = @()
     try {
+        if ($splitPaths) { Assert-CtsPilotHostDirectory -Directory $paths.HostRoot }
         Assert-CtsPilotFreshSnapshot -Path $CurrentSnapshotPath -Now ([DateTimeOffset]::UtcNow)
         $ids = @{}
         foreach ($name in @($serverName, $clientName)) {
@@ -117,10 +138,10 @@ function Invoke-CtsFinitePilotRun {
         if ($ids[$serverName] -eq $ids[$clientName]) { throw 'Pilot VM identities must be distinct.' }
         $review = Test-CtsPilotRunReview -FinitePilot -ReferenceSnapshotPath $ReferenceSnapshotPath `
             -CurrentSnapshotPath $CurrentSnapshotPath -SnapshotId $ReferenceSnapshotId -SystemClass desktop `
-            -OutputDirectory $root -ServerSession $sessions[0] -ClientSession $sessions[1] `
+            -OutputDirectory $paths.HostRoot -ServerSession $sessions[0] -ClientSession $sessions[1] `
             -ServerSpec $serverSpec -ClientSpec $clientSpec -Executable $exe -ExpectedSha256 $hash `
-            -ServerAddress $serverAddress -ClientAddress $clientAddress -ServerRunDirectory $directory `
-            -ClientRunDirectory $directory -WerDirectory 'C:\ctsReliability\dumps' `
+            -ServerAddress $serverAddress -ClientAddress $clientAddress -ServerRunDirectory $guestDirectory `
+            -ClientRunDirectory $guestDirectory -WerDirectory 'C:\ctsReliability\dumps' `
             -SystemDumpPaths @('C:\Windows\MEMORY.DMP') -Definition $Definition -Credential $Credential -ProbeTimeoutSeconds 10
         if ($review.Outcome -cne 'ReviewInputsValid' -or $review.WorkloadAuthorized -ne $false -or
             $review.CaptureBaselines.Outcome -cne 'Ready') { throw 'Finite-pilot input review did not pass.' }
@@ -137,17 +158,38 @@ function Invoke-CtsFinitePilotRun {
         Assert-CtsPilotServerPortFree -GuestSession $sessions[0] -ExpectedGuest $baselineMap.Server.CrashContext.ExpectedGuest `
             -Port 4444 -TimeoutSeconds 10
         Assert-CtsPilotFreshSnapshot -Path $CurrentSnapshotPath -Now ([DateTimeOffset]::UtcNow)
-        $token = $directory.Substring($directory.Length - 32)
-        $layout = New-CtsPilotRunLayout -Server $sessions[0] -Client $sessions[1] -RootPath $root -Token $token
-        if ($layout.Reservations[0].Outcome -ceq 'Reserved') {
-            Write-CtsPilotRunnerEvidence -Path ([IO.Path]::Combine($directory, 'layout.json')) -Value $layout
+        $layoutOptions = @{}
+        if ($splitPaths) { $layoutOptions.GuestRootPath = $paths.GuestRoot }
+        $layout = New-CtsPilotRunLayout -Server $sessions[0] -Client $sessions[1] -RootPath $paths.HostRoot `
+            -Token $paths.PathToken @layoutOptions
+        $reservations = @(Get-CtsProp $layout 'Reservations')
+        $hostReserved = $reservations.Count -gt 0 -and (Get-CtsProp $reservations[0] 'Outcome') -ceq 'Reserved'
+        if ($splitPaths) {
+            $hostReserved = $hostReserved -and (Get-CtsProp $reservations[0] 'Endpoint') -ceq 'Host' -and
+                (Get-CtsProp $reservations[0] 'Path') -ieq $hostDirectory
+            if ($hostReserved) { Assert-CtsPilotHostDirectory -Directory $hostDirectory }
         }
-        if ($layout.Outcome -cne 'Reserved') { throw 'Run directory reservation is incomplete or unknown; do not retry.' }
-        Write-CtsPilotRunnerEvidence -Path ([IO.Path]::Combine($directory, 'approval.json')) -Value $Approval
-        Write-CtsPilotRunnerEvidence -Path ([IO.Path]::Combine($directory, 'review.json')) -Value $review
-        $null = Get-CtsPoolTagSnapshot -Path ([IO.Path]::Combine($directory, 'pool-host-before.csv'))
-        $null = Get-CtsPoolTagSnapshot -Path ([IO.Path]::Combine($directory, 'pool-server-before.csv')) -GuestSession $sessions[0]
-        $null = Get-CtsPoolTagSnapshot -Path ([IO.Path]::Combine($directory, 'pool-client-before.csv')) -GuestSession $sessions[1]
+        if ($hostReserved) {
+            Write-CtsPilotRunnerEvidence -Path ([IO.Path]::Combine($hostDirectory, 'layout.json')) -Value $layout
+        }
+        if (-not $hostReserved -or (Get-CtsProp $layout 'Outcome') -cne 'Reserved') {
+            throw 'Run directory reservation is incomplete or unknown; do not retry.'
+        }
+        if ($splitPaths -and ((Get-CtsProp $layout 'Token') -cne $paths.PathToken -or
+                (Get-CtsProp $layout 'RootPath') -cne $paths.HostRoot -or
+                (Get-CtsProp $layout 'GuestRootPath') -cne $paths.GuestRoot -or $reservations.Count -ne 3 -or
+                (Get-CtsProp $reservations[1] 'Endpoint') -cne 'Server' -or (Get-CtsProp $reservations[1] 'Target') -ine $serverName -or
+                (Get-CtsProp $reservations[2] 'Endpoint') -cne 'Client' -or (Get-CtsProp $reservations[2] 'Target') -ine $clientName -or
+                @($reservations[1..2] | Where-Object {
+                    (Get-CtsProp $_ 'Path') -ine $guestDirectory -or (Get-CtsProp $_ 'Outcome') -cne 'Reserved'
+                }).Count)) {
+            throw 'Split run directory reservation does not match the approved layout; do not retry.'
+        }
+        Write-CtsPilotRunnerEvidence -Path ([IO.Path]::Combine($hostDirectory, 'approval.json')) -Value $Approval
+        Write-CtsPilotRunnerEvidence -Path ([IO.Path]::Combine($hostDirectory, 'review.json')) -Value $review
+        $null = Get-CtsPoolTagSnapshot -Path ([IO.Path]::Combine($hostDirectory, 'pool-host-before.csv'))
+        $null = Get-CtsPoolTagSnapshot -Path ([IO.Path]::Combine($hostDirectory, 'pool-server-before.csv')) -GuestSession $sessions[0]
+        $null = Get-CtsPoolTagSnapshot -Path ([IO.Path]::Combine($hostDirectory, 'pool-client-before.csv')) -GuestSession $sessions[1]
         Assert-CtsPilotServerPortFree -GuestSession $sessions[0] -ExpectedGuest $baselineMap.Server.CrashContext.ExpectedGuest `
             -Port 4444 -TimeoutSeconds 10
         Assert-CtsPilotFreshSnapshot -Path $CurrentSnapshotPath -Now ([DateTimeOffset]::UtcNow)
@@ -157,8 +199,12 @@ function Invoke-CtsFinitePilotRun {
         }
         $findings = @(Test-CtsPilotApprovedPlan -Approval $Approval -Server $serverSpec -Client $clientSpec `
             -Executable $exe -ExpectedSha256 $hash -ServerVMName $serverName -ClientVMName $clientName `
-            -ServerAddress $serverAddress -ClientAddress $clientAddress -RunDirectory $directory -Endpoint $endpoint)
+            -ServerAddress $serverAddress -ClientAddress $clientAddress -Endpoint $endpoint @approvalPaths)
         if ($findings.Count -gt 0) { throw "Pilot approval changed before launch: $($findings -join '; ')" }
+        $currentPaths = Get-CtsPilotPlanPaths -Approval $Approval -Definition $Definition
+        if ($currentPaths.HostRoot -cne $paths.HostRoot -or $currentPaths.GuestRoot -cne $paths.GuestRoot) {
+            throw 'Pilot definition roots changed before launch.'
+        }
         # Live update recheck immediately before launch; a probe failure propagates and fails closed.
         $launchUpdateChecks = [ordered]@{}
         foreach ($check in @(@{ Role = 'Server'; Session = $sessions[0] }, @{ Role = 'Client'; Session = $sessions[1] })) {
@@ -175,8 +221,8 @@ function Invoke-CtsFinitePilotRun {
         )) {
             $baseline = $baselineMap[$entry.Role]
             $workers += @{
-                VMName = $entry.Name; Credential = $Credential; Directory = $directory
-                Token = [guid]::NewGuid().ToString('N'); Executable = $exe; Arguments = @($entry.Spec.Arguments)
+                VMName = $entry.Name; Credential = $Credential; Directory = $guestDirectory
+                Token = $workerTokens[$entry.Role]; Executable = $exe; Arguments = @($entry.Spec.Arguments)
                 ExpectedSha256 = $hash; PowerShellPath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
                 MinimumFreeMemoryBytes = 104857600L; MinimumFreeDiskBytes = 10737418240L
                 HeartbeatTimeoutSeconds = 120; GuardianPollMilliseconds = 200
@@ -184,7 +230,7 @@ function Invoke-CtsFinitePilotRun {
                 CrashContext = $baseline.CrashContext
             }
             $endpoints += @{
-                Role = $entry.Role; GuestSession = $sessions[$endpoints.Count]; GuestRunDirectory = $directory
+                Role = $entry.Role; GuestSession = $sessions[$endpoints.Count]; GuestRunDirectory = $guestDirectory
                 ProcessSpec = $entry.Spec; WerBefore = $baseline.WerBefore; SystemDumpBefore = $baseline.SystemDumpBefore
                 RebootBaseline = $baseline.RebootBaseline; RecoveryCredential = $Credential
             }
@@ -192,8 +238,10 @@ function Invoke-CtsFinitePilotRun {
         $workers[0].ServerAddress = $serverAddress
         $workers[0].ServerPort = 4444
         $reboots = @{ Server = $baselineMap.Server.RebootBaseline; Client = $baselineMap.Client.RebootBaseline }
-        Write-CtsPilotRunnerEvidence -Path ([IO.Path]::Combine($directory, 'launch-plan.json')) -Value ([pscustomobject]@{
+        if ($splitPaths) { Assert-CtsPilotHostDirectory -Directory $hostDirectory }
+        Write-CtsPilotRunnerEvidence -Path ([IO.Path]::Combine($hostDirectory, 'launch-plan.json')) -Value ([pscustomobject]@{
             RunToken = $runToken; EventLogPath = $eventPath
+            HostRunDirectory = $hostDirectory; GuestRunDirectory = $guestDirectory; PathToken = $paths.PathToken
             ServerWorkerToken = $workers[0].Token; ClientWorkerToken = $workers[1].Token
             ServerCommand = $Approval.ServerCommand; ClientCommand = $Approval.ClientCommand
             Sha256 = $hash; RebootBaselines = $reboots; LaunchUpdateChecks = $launchUpdateChecks
@@ -202,10 +250,14 @@ function Invoke-CtsFinitePilotRun {
         $dispatch.DeclaredVmNames = $topology.Vms.Name
         $dispatch.ExpectedVmIds = $ids
         $dispatch.Credential = $Credential
-        $dispatch.ClockEvidencePath = [IO.Path]::Combine($directory, "clock-validation-$runToken.json")
+        $dispatch.SplitHostDirectory = if ($splitPaths) { $hostDirectory } else { $null }
+        $dispatch.ClockEvidencePath = [IO.Path]::Combine($hostDirectory, "clock-validation-$runToken.json")
         $beforeServerDispatch = {
             param($Context)
 
+            if ($null -ne $Context.SplitHostDirectory) {
+                Assert-CtsPilotHostDirectory -Directory $Context.SplitHostDirectory
+            }
             $clockResults = @(Test-CtsGuestClock -Definition $Context.Definition -ToleranceMilliseconds 1000 -Policy Baseline `
                 -EvidencePath $Context.ClockEvidencePath -Credential $Context.Credential -ErrorAction Stop)
             if ($clockResults.Count -ne 1 -or $null -eq $clockResults[0]) {
@@ -267,21 +319,24 @@ function Invoke-CtsFinitePilotRun {
                 $coordinator = [pscustomobject]@{
                     Outcome = 'Unknown'; RunToken = $runToken; EventLogPath = $eventPath
                     ServerVMName = $serverName; ClientVMName = $clientName
-                    ServerDirectory = $directory; ClientDirectory = $directory
+                    ServerDirectory = $guestDirectory; ClientDirectory = $guestDirectory
                     Server = [pscustomobject]@{ State = 'Unknown' }; Client = [pscustomobject]@{ State = 'Unknown' }
                     ClientStartAttempted = $true; ClientWorkerStartInvoked = $true; ClientStartError = 'Coordinator outcome unknown'
                 }
             }
             try {
-                $closeout = Invoke-CtsPilotRunCloseout -Coordinator $coordinator -HostRunDirectory $directory `
-                    -Endpoints $endpoints -TimeoutSeconds 10 -EnableRebootRecovery -RecoveryWaitSeconds 60
+                $closeoutOptions = @{}
+                if ($splitPaths) { $closeoutOptions.ExpectedRunToken = $runToken }
+                $closeout = Invoke-CtsPilotRunCloseout -Coordinator $coordinator -HostRunDirectory $hostDirectory `
+                    -Endpoints $endpoints -TimeoutSeconds 10 -EnableRebootRecovery -RecoveryWaitSeconds 60 @closeoutOptions
             }
             catch { $errors.Add("Closeout outcome unknown; do not retry: $($_.Exception.Message)") }
             if ($null -ne $closeout -and $closeout.Outcome -ceq 'Completed') {
                 try {
-                    $null = Get-CtsPoolTagSnapshot -Path ([IO.Path]::Combine($directory, 'pool-host-after.csv'))
-                    $null = Get-CtsPoolTagSnapshot -Path ([IO.Path]::Combine($directory, 'pool-server-after.csv')) -GuestSession $sessions[0]
-                    $null = Get-CtsPoolTagSnapshot -Path ([IO.Path]::Combine($directory, 'pool-client-after.csv')) -GuestSession $sessions[1]
+                    if ($splitPaths) { Assert-CtsPilotHostDirectory -Directory $hostDirectory }
+                    $null = Get-CtsPoolTagSnapshot -Path ([IO.Path]::Combine($hostDirectory, 'pool-host-after.csv'))
+                    $null = Get-CtsPoolTagSnapshot -Path ([IO.Path]::Combine($hostDirectory, 'pool-server-after.csv')) -GuestSession $sessions[0]
+                    $null = Get-CtsPoolTagSnapshot -Path ([IO.Path]::Combine($hostDirectory, 'pool-client-after.csv')) -GuestSession $sessions[1]
                 }
                 catch { $errors.Add("Post-run pool capture is incomplete: $($_.Exception.Message)") }
             }
@@ -291,12 +346,16 @@ function Invoke-CtsFinitePilotRun {
     $result = [pscustomobject]@{
         Outcome = if ($null -ne $closeout -and $closeout.Outcome -ceq 'Completed' -and $errors.Count -eq 0) { 'EvidenceCollected' } else { 'Incomplete' }
         WorkloadStarted = if ($workloadMayHaveStarted) { 'UnknownOrStarted' } else { 'No' }
-        Directory = $directory; Layout = $layout; Review = $review
+        Directory = $hostDirectory; HostRunDirectory = $hostDirectory; GuestRunDirectory = $guestDirectory
+        PathToken = $paths.PathToken; Layout = $layout; Review = $review
         ClockEvidencePath = $dispatch.ClockEvidencePath; ClockStatus = $dispatch.ClockStatus
         CoordinatorOutcome = Get-CtsProp $coordinator 'Outcome'; Closeout = $closeout; Errors = @($errors)
     }
-    if ($null -ne $layout -and $layout.Reservations[0].Outcome -ceq 'Reserved') {
-        try { Write-CtsPilotRunnerEvidence -Path ([IO.Path]::Combine($directory, 'runner-result.json')) -Value $result }
+    if ($hostReserved) {
+        try {
+            if ($splitPaths) { Assert-CtsPilotHostDirectory -Directory $hostDirectory }
+            Write-CtsPilotRunnerEvidence -Path ([IO.Path]::Combine($hostDirectory, 'runner-result.json')) -Value $result
+        }
         catch { $result.Outcome = 'Incomplete'; $result.Errors += "Runner result persistence unknown: $($_.Exception.Message)" }
     }
     return $result

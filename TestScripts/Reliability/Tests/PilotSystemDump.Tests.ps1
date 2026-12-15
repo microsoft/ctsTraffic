@@ -73,6 +73,11 @@ Describe 'system-dump inventory comparison' {
 
 Describe 'system-dump endpoint cleanup' {
     BeforeEach {
+        if (InModuleScope CtsReliability { $null -ne (Get-Command Assert-CtsPilotHostDirectory -CommandType Function -ErrorAction SilentlyContinue) }) {
+            Mock -ModuleName CtsReliability Assert-CtsPilotHostDirectory { } -ParameterFilter {
+                $Directory -ceq 'C:\ctsReliability\runs\pilot-a'
+            }
+        }
         $script:Before = New-SystemDumpInventory @(
             (New-SystemDumpMissing 'C:\Windows\MEMORY.DMP'),
             (New-SystemDumpFile 'C:\Crash\old.dmp' 10)

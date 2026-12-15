@@ -61,7 +61,7 @@ function Invoke-CtsPilotRebootRecovery {
         [Parameter(Mandatory)][string]$HostRunDirectory,
         [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
     )
-    Assert-CtsPilotGuardianDirectory -Directory $HostRunDirectory
+    Assert-CtsPilotHostDirectory -Directory $HostRunDirectory
     $target = Get-CtsProp $GuestSession 'Target'
     $runToken = Get-CtsProp $Coordinator 'RunToken'
     $guestRunDirectory = Get-CtsProp $Coordinator "${Role}Directory"
@@ -112,6 +112,7 @@ function Invoke-CtsPilotRebootRecovery {
                 $result.Events = $events[0]
             }
             finally { if ($null -ne $eventJob) { Remove-Job -Job $eventJob -Force -ErrorAction SilentlyContinue } }
+            Assert-CtsPilotHostDirectory -Directory $HostRunDirectory
             $eventPath = [IO.Path]::Combine($HostRunDirectory, "reboot-events-$Role.json")
             $eventFile = [IO.File]::Open($eventPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
             try {
@@ -167,6 +168,7 @@ function Invoke-CtsPilotRebootRecovery {
     catch { $result.Error = $_.Exception.Message }
 
     try {
+        Assert-CtsPilotHostDirectory -Directory $HostRunDirectory
         $json = ConvertTo-Json -InputObject $result -Depth 20
         $manifest = [IO.File]::Open($manifestPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
         try {

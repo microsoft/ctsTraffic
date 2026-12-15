@@ -285,6 +285,34 @@ Describe 'Test-CtsPilotPreflight' {
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotLiveBinary -Times 2 -Exactly
     }
 
+    It 'blocks on low capacity at the D: evidence parent rather than using free space from C:' {
+        Mock -ModuleName CtsReliability Test-Path {
+            Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath -PathType $PathType
+        }
+        Mock -ModuleName CtsReliability Test-Path { $true } -ParameterFilter {
+            $LiteralPath -eq 'D:\ctsReliability\runs' -and $PathType -eq 'Container'
+        }
+        Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureHostFreeBytes {
+            if ($OutputDirectory -eq 'D:\ctsReliability\runs') { return 1GB }
+            return 10GB
+        }
+        InModuleScope CtsReliability -Parameters @{ Reference = $script:Reference; Current = $script:Current; Sessions = $script:Sessions } {
+            param($Reference, $Current, $Sessions)
+            $result = Test-CtsFinitePilotPreflight -ReferenceSnapshotPath $Reference -CurrentSnapshotPath $Current `
+                -SnapshotId 'snap-20260101T000000Z-HOST1' -SystemClass 'desktop' `
+                -TargetAllowlist @('ctsRel-A', 'ctsRel-B') -OutputDirectory 'D:\ctsReliability\runs' `
+                -ExecutablePath 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64) -GuestSessions $Sessions
+            $result.Outcome | Should -Be 'Blocked'
+            $result.HostCrashCapacity.Directory | Should -BeExactly 'D:\ctsReliability\runs'
+            $result.HostCrashCapacity.FreeBytes | Should -Be 1GB
+            $result.Blockers | Should -Contain 'Host evidence drive lacks space for guest dump copies and a 1 GiB margin'
+        }
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotCrashCaptureHostFreeBytes -Times 1 -Exactly
+        Should -Invoke -ModuleName CtsReliability Get-CtsPilotCrashCaptureHostFreeBytes -Times 1 -Exactly -ParameterFilter {
+            $OutputDirectory -eq 'D:\ctsReliability\runs'
+        }
+    }
+
     It 'retains environment safety checks for finite-pilot preflight' {
         Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureSample {
             $sample = New-PreflightCaptureSample $GuestSession.Target

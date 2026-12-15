@@ -4,6 +4,43 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2026-12-15 - Finite IPv4 pilot split-path validation
+
+The internal finite runner accepts v2 approval with explicit, token-bound
+host and guest run directories. Capacity, reservation, event/clock records,
+and host closeout follow the defined host path; workers, exact workload argv
+and guest artifacts stay guest-local. Unversioned C: approvals remain valid
+for C: definitions, including case-only variations that retain canonical
+paths. A D: definition cannot fall back to a legacy approval.
+
+Pester 6.2.0 ran from a Windows PowerShell 5.1 parent with
+`Invoke-CtsReliabilityTests.ps1 -Edition pwsh,powershell -ExcludeLive`, exact
+file selectors, and no `-IncludeShare`. Both PowerShell 7.6.11 and Windows
+PowerShell 5.1.26736.16002 reported **227/227 passed** across 15 selected
+suites. The same runner tests on the rejected R2 source returned **56 passed
+/ 3 failed** in each edition; all three failures were the legacy root-casing
+rejections. For the original split, R2 recorded **177 passed / 10 failed**
+against the committed baseline and **223/223 passed** after per edition.
+Seven baseline failures were from missing split interfaces; three were
+behavioral. Mocked stop/closeout confirmed that an unproven exit does not
+allow ordinary guest artifact collection. This does not establish a hard
+deadline for live remoting, stop, or evidence transfer.
+
+Evidence: session artifacts `finite-pilot-offline-validation`,
+`review-input-r3\pin.json`, `validation-r3-20261215T181612134Z.json`,
+`BeforeR3\20261215T181612Z`, and `AfterR3\20261215T181632Z`. Base
+`254c2e750016404ee0462f5501478467edae4301`; 18-file tracked diff hash
+`7e12d894a1a5fe331d14aa28908b3426b980d1fd`. Vault and bug-hunter closed
+BH-01; Vault verified the isolated mismatched-token regression. Both static
+security gates passed with no confirmed vulnerabilities. Agency Review was
+not run because the plugin was unavailable (CLI `2026.12.11.10`).
+
+Local release records establish that the candidate is tracked, not that its
+SHA-256 is tied to a trusted build or that its runtime options and defaults
+match the pilot. Those checks, bounded live stop and escalation, and
+operator approval remain open. No VM contact, live tests, candidate execution,
+settings changes, commits, or pushes occurred.
+
 ## 2026-12-15 - Offline G1B planner and stop model
 
 The AMD64 v2 planner separates D: host evidence from C: guest workload paths.

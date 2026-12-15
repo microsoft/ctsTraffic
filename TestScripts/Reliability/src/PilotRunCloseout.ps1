@@ -92,7 +92,7 @@ function Copy-CtsPilotGuestArtifactToHost {
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
     )
-    Assert-CtsPilotGuardianDirectory -Directory $HostRunDirectory
+    Assert-CtsPilotHostDirectory -Directory $HostRunDirectory
     $receipt = Get-CtsPilotGuestArtifactReceipt -GuestSession $GuestSession -GuestRunDirectory $GuestRunDirectory `
         -Path $Path -TimeoutSeconds $TimeoutSeconds
     if (-not $receipt.Exists) {
@@ -131,7 +131,7 @@ function Copy-CtsPilotHostArtifactToRun {
         [Parameter(Mandatory)][string]$SourcePath,
         [Parameter(Mandatory)][string]$HostRunDirectory
     )
-    Assert-CtsPilotGuardianDirectory -Directory $HostRunDirectory
+    Assert-CtsPilotHostDirectory -Directory $HostRunDirectory
     $sourcePath = [IO.Path]::GetFullPath($SourcePath)
     if (-not [IO.File]::Exists($sourcePath)) {
         return [pscustomobject]@{ Outcome = 'Missing'; SourcePath = $sourcePath; HostPath = $null; Bytes = $null; Sha256 = $null; Error = 'Expected host artifact is missing.' }
@@ -239,9 +239,10 @@ function Invoke-CtsPilotRunCloseout {
         [Parameter(Mandatory)][System.Collections.IDictionary[]]$Endpoints,
         [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds,
         [switch]$EnableRebootRecovery,
-        [ValidateRange(1, 600)][int]$RecoveryWaitSeconds = 60
+        [ValidateRange(1, 600)][int]$RecoveryWaitSeconds = 60,
+        [string]$ExpectedRunToken
     )
-    Assert-CtsPilotGuardianDirectory -Directory $HostRunDirectory
+    Assert-CtsPilotHostDirectory -Directory $HostRunDirectory
     $runToken = Get-CtsProp $Coordinator 'RunToken'
     $eventPath = Get-CtsProp $Coordinator 'EventLogPath'
     if ($runToken -isnot [string] -or $runToken -cnotmatch '^[0-9a-f]{32}$' -or
@@ -249,6 +250,14 @@ function Invoke-CtsPilotRunCloseout {
         [IO.Path]::GetExtension($eventPath) -ine '.jsonl' -or
         $Endpoints.Count -ne 2) {
         throw 'Run closeout requires a coordinator receipt, event log, and exactly two endpoints.'
+    }
+    if ($PSBoundParameters.ContainsKey('ExpectedRunToken') -and
+        ($ExpectedRunToken -cnotmatch '\A[0-9a-f]{32}\z' -or $runToken -cne $ExpectedRunToken)) {
+        throw 'Run closeout coordinator token does not match the dispatched run.'
+    }
+    $boundEventPath = $PSBoundParameters.ContainsKey('ExpectedRunToken') -or $HostRunDirectory -notmatch '\AC:\\'
+    if ($boundEventPath -and $eventPath -cne [IO.Path]::Combine($HostRunDirectory, 'worker-events.jsonl')) {
+        throw 'Run closeout event log is not the bound host run event log.'
     }
     $roles = @($Endpoints | ForEach-Object { Get-CtsProp $_ 'Role' })
     if (@($roles | Where-Object { $_ -cnotin @('Server', 'Client') }).Count -gt 0 -or
@@ -330,6 +339,10 @@ function Invoke-CtsPilotRunCloseout {
     $artifacts = [Collections.Generic.List[object]]::new()
     $errors = [Collections.Generic.List[string]]::new()
     try {
+        if ($boundEventPath -and [IO.File]::Exists($eventPath)) {
+            # Reject an existing event file with another hard link or a reparse point.
+            $null = Get-CtsClockValidationPathIdentity -Path $eventPath
+        }
         $eventCopy = Copy-CtsPilotHostArtifactToRun -SourcePath $eventPath -HostRunDirectory $HostRunDirectory
         $artifacts.Add([pscustomobject]@{
             Role = 'Host'; Name = 'worker-events.jsonl'; Category = 'WorkerEvents'
@@ -536,6 +549,7 @@ function Invoke-CtsPilotRunCloseout {
     $json = ConvertTo-Json -InputObject $manifest -Depth 20
     $stream = $null
     try {
+        Assert-CtsPilotHostDirectory -Directory $HostRunDirectory
         $stream = [IO.File]::Open($manifestPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
         $bytes = [Text.UTF8Encoding]::new($false).GetBytes($json)
         $stream.Write($bytes, 0, $bytes.Length)

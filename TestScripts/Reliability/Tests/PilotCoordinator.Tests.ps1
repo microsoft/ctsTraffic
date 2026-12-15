@@ -172,11 +172,16 @@ Describe 'crash-triggered peer control' {
     }
 
     It 'persists a correlated crash before signaling the peer once' {
+        $script:EventsAtPeerSignal = @()
+        Mock -ModuleName CtsReliability Set-CtsPilotPeerSignal {
+            $script:EventsAtPeerSignal = @(Get-Content -LiteralPath $script:EventLogPath | ForEach-Object { ConvertFrom-Json $_ })
+        }
         $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
         $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
         $server.CrashContext = @{ ExpectedGuest = 'CTSREL-A'; ExpectedBootUtc = $script:CrashResult.CrashObservation.BootUtc; Executable = $server.Executable; ObservationSeconds = 10 }
         $client.CrashContext = @{ ExpectedGuest = 'CTSREL-B'; ExpectedBootUtc = $script:CrashResult.CrashObservation.BootUtc; Executable = $client.Executable; ObservationSeconds = 10 }
         $path = Join-Path $TestDrive 'crash-events.jsonl'
+        $script:EventLogPath = $path
         InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
             param($Server, $Client, $Path)
             $result = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
@@ -190,6 +195,11 @@ Describe 'crash-triggered peer control' {
         $names = @($events | ForEach-Object { "$($_.role):$($_.event)" })
         [array]::IndexOf($names, 'Server:Finished') | Should -BeLessThan ([array]::IndexOf($names, 'Client:PeerStopSignal'))
         @($events | Where-Object { $_.event -eq 'PeerStopSignal' }).Count | Should -Be 2
+        Should -Invoke -ModuleName CtsReliability Set-CtsPilotPeerSignal -Times 1 -Exactly
+        $durableCrashes = @($script:EventsAtPeerSignal | Where-Object {
+            $_.role -eq 'Server' -and $_.event -eq 'Finished' -and $_.result.CrashObservation.Outcome -eq 'CrashObserved'
+        })
+        $durableCrashes.Count | Should -Be 1
     }
 
     It 'does not publish for unconfirmed or malformed crash evidence' {
@@ -778,6 +788,7 @@ Describe 'coordinated pilot workers' {
         }
         (Get-Content -LiteralPath $path -Raw) | Should -Match 'ClientStartUnknown'
         (Get-Content -LiteralPath $path -Raw) | Should -Not -Match 'ClientNotLaunched'
+        Should -Invoke -ModuleName CtsReliability Start-CtsPilotEndpointWorker -Times 1 -Exactly -ParameterFilter { $Role -eq 'Client' }
     }
 
     It 'requires enough server lifetime before starting either worker' {
@@ -854,7 +865,7 @@ Describe 'coordinated pilot workers' {
         Test-Path -LiteralPath $path | Should -BeTrue
     }
 
-    It 'passes a matching-path layout through coordination and closeout with mocked guest operations' {
+    It 'passes a split layout through coordination and bound closeout with mocked guest operations' {
         Mock -ModuleName CtsReliability New-CtsPilotRunDirectory {
             [IO.Path]::Combine($RootPath, "pilot-$Token")
         }
@@ -889,20 +900,24 @@ Describe 'coordinated pilot workers' {
         $guestB = [pscustomobject]@{ VMName = 'ctsRel-B'; Target = 'ctsRel-B'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
         $token = [guid]::NewGuid().ToString('N')
         $directory = [IO.Path]::Combine($TestDrive, "pilot-$token")
-        $server = New-TestWorker 'ctsRel-A' $directory ('a' * 32) Server
-        $client = New-TestWorker 'ctsRel-B' $directory ('b' * 32) Client
+        $guestDirectory = "C:\ctsReliability\runs\pilot-$token"
+        $server = New-TestWorker 'ctsRel-A' $guestDirectory ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' $guestDirectory ('b' * 32) Client
 
         InModuleScope CtsReliability -Parameters @{
             GuestA = $guestA; GuestB = $guestB; Root = $TestDrive; Token = $token
-            Server = $server; Client = $client; Directory = $directory
+            Server = $server; Client = $client; Directory = $directory; GuestDirectory = $guestDirectory
         } {
-            param($GuestA, $GuestB, $Root, $Token, $Server, $Client, $Directory)
-            $layout = New-CtsPilotRunLayout -Server $GuestA -Client $GuestB -RootPath $Root -Token $Token
-            $layout.Outcome | Should -Be 'Reserved'
-            @($layout.Reservations | Where-Object Path -ne $Directory).Count | Should -Be 0
+            param($GuestA, $GuestB, $Root, $Token, $Server, $Client, $Directory, $GuestDirectory)
+            $layout = New-CtsPilotRunLayout -Server $GuestA -Client $GuestB -RootPath $Root `
+                -GuestRootPath 'C:\ctsReliability\runs' -Token $Token
+            $reservationErrors = @($layout.Reservations | Where-Object Error | ForEach-Object { "$($_.Endpoint): $($_.Error)" })
+            $layout.Outcome | Should -Be 'Reserved' -Because "reservation errors: $($reservationErrors -join '; ')"
+            @($layout.Reservations.Path) | Should -Be @($Directory, $GuestDirectory, $GuestDirectory)
+            @($layout.Reservations[1..2].Target) | Should -Be @('ctsRel-A', 'ctsRel-B')
 
-            $serverSpec = New-CtsPilotProcessSpec -Role Server -Executable $Server.Executable -RunDirectory $Directory -ServerAddress '192.168.1.1'
-            $clientSpec = New-CtsPilotProcessSpec -Role Client -Executable $Client.Executable -RunDirectory $Directory -ServerAddress '192.168.1.1'
+            $serverSpec = New-CtsPilotProcessSpec -Role Server -Executable $Server.Executable -RunDirectory $GuestDirectory -ServerAddress '192.168.1.1'
+            $clientSpec = New-CtsPilotProcessSpec -Role Client -Executable $Client.Executable -RunDirectory $GuestDirectory -ServerAddress '192.168.1.1'
             # Production workers (PilotRunner) use a 30-second server startup allowance.
             $Server.StartupTimeoutSeconds = 30
             $Server.Arguments = $serverSpec.Arguments
@@ -923,30 +938,34 @@ Describe 'coordinated pilot workers' {
             $baselines.Outcome | Should -Be 'Ready'
             $Server.CrashContext = $baselines.Endpoints[0].CrashContext
             $Client.CrashContext = $baselines.Endpoints[1].CrashContext
-            $eventPath = Join-Path $Directory 'events.jsonl'
+            $eventPath = Join-Path $Directory 'worker-events.jsonl'
             $coordinator = Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
-                -EventLogPath $eventPath -PollSeconds 1
+                -EventLogPath $eventPath -PollSeconds 1 -RunToken $Token
             $coordinator.Outcome | Should -Be 'Completed'
             $endpoints = @(
                 @{
-                    Role = 'Server'; GuestSession = $GuestA; GuestRunDirectory = $Directory
+                    Role = 'Server'; GuestSession = $GuestA; GuestRunDirectory = $GuestDirectory
                     ProcessSpec = $serverSpec
                     WerBefore = $baselines.Endpoints[0].WerBefore
                     SystemDumpBefore = $baselines.Endpoints[0].SystemDumpBefore
                 },
                 @{
-                    Role = 'Client'; GuestSession = $GuestB; GuestRunDirectory = $Directory
+                    Role = 'Client'; GuestSession = $GuestB; GuestRunDirectory = $GuestDirectory
                     ProcessSpec = $clientSpec
                     WerBefore = $baselines.Endpoints[1].WerBefore
                     SystemDumpBefore = $baselines.Endpoints[1].SystemDumpBefore
                 }
             )
             $result = Invoke-CtsPilotRunCloseout -Coordinator $coordinator -HostRunDirectory $Directory `
-                -Endpoints $endpoints -TimeoutSeconds 10
+                -Endpoints $endpoints -TimeoutSeconds 10 -ExpectedRunToken $Token
             $result.Outcome | Should -Be 'Completed'
             $result.Artifacts.Count | Should -Be 27
             $manifest = Get-Content -LiteralPath $result.ManifestPath -Raw | ConvertFrom-Json
             $manifest.runToken | Should -Be $coordinator.RunToken
+            foreach ($artifact in $manifest.artifacts | Where-Object Role -in @('Server', 'Client')) {
+                [IO.Path]::GetDirectoryName($artifact.SourcePath) | Should -BeExactly $GuestDirectory
+                [IO.Path]::GetDirectoryName($artifact.HostPath) | Should -BeExactly $Directory
+            }
             @($manifest.artifacts | Where-Object Role -eq 'Server').Count | Should -Be 13
             @($manifest.artifacts | Where-Object Role -eq 'Client').Count | Should -Be 13
             $eventCopy = @($result.Artifacts | Where-Object Category -eq 'WorkerEvents')[0]
@@ -955,6 +974,12 @@ Describe 'coordinated pilot workers' {
         }
         @($script:WorkerStarts) | Should -Be @('Server', 'Client')
         Should -Invoke -ModuleName CtsReliability New-CtsPilotRunDirectory -Times 2 -Exactly
+        Should -Invoke -ModuleName CtsReliability New-CtsPilotRunDirectory -Times 1 -Exactly -ParameterFilter {
+            $RootPath -eq 'C:\ctsReliability\runs' -and $GuestSession.Target -eq 'ctsRel-A'
+        }
+        Should -Invoke -ModuleName CtsReliability New-CtsPilotRunDirectory -Times 1 -Exactly -ParameterFilter {
+            $RootPath -eq 'C:\ctsReliability\runs' -and $GuestSession.Target -eq 'ctsRel-B'
+        }
         Should -Invoke -ModuleName CtsReliability Copy-CtsPilotGuestArtifactToHost -Times 26 -Exactly
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotWerInventory -Times 2 -Exactly
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotSystemDumpInventory -Times 2 -Exactly

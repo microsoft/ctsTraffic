@@ -2,7 +2,10 @@
 
 function New-CtsPilotHostRunDirectory {
     param([Parameter(Mandatory)][string]$RootPath, [Parameter(Mandatory)][string]$Token)
-    & $script:CtsPilotDirectoryScript $RootPath $Token
+    Assert-CtsPilotHostDirectory -Directory $RootPath
+    $path = & $script:CtsPilotDirectoryScript $RootPath $Token
+    Assert-CtsPilotHostDirectory -Directory $path
+    return $path
 }
 
 function New-CtsPilotRunLayout {
@@ -10,9 +13,12 @@ function New-CtsPilotRunLayout {
         [Parameter(Mandatory)]$Server,
         [Parameter(Mandatory)]$Client,
         [Parameter(Mandatory)][string]$RootPath,
-        [Parameter(Mandatory)][string]$Token
+        [Parameter(Mandatory)][string]$Token,
+        [string]$GuestRootPath
     )
-    Assert-CtsPilotGuardianDirectory -Directory $RootPath
+    if (-not $PSBoundParameters.ContainsKey('GuestRootPath')) { $GuestRootPath = $RootPath }
+    Assert-CtsPilotHostDirectorySyntax -Directory $RootPath
+    Assert-CtsPilotGuardianDirectory -Directory $GuestRootPath
     if ($Token -cnotmatch '^[0-9a-f]{32}$') { throw 'Invalid pilot run token.' }
     foreach ($guest in @($Server, $Client)) {
         $target = Get-CtsProp $guest 'Target'
@@ -31,11 +37,12 @@ function New-CtsPilotRunLayout {
         throw 'Pilot layout guests must be distinct.'
     }
 
-    $path = [IO.Path]::Combine($RootPath, "pilot-$Token")
+    $hostPath = [IO.Path]::Combine($RootPath, "pilot-$Token")
+    $guestPath = [IO.Path]::Combine($GuestRootPath, "pilot-$Token")
     $reservations = @(
-        [pscustomobject]@{ Endpoint = 'Host'; Target = $env:COMPUTERNAME; Path = $path; Outcome = 'NotAttempted'; Error = $null }
-        [pscustomobject]@{ Endpoint = 'Server'; Target = $Server.Target; Path = $path; Outcome = 'NotAttempted'; Error = $null }
-        [pscustomobject]@{ Endpoint = 'Client'; Target = $Client.Target; Path = $path; Outcome = 'NotAttempted'; Error = $null }
+        [pscustomobject]@{ Endpoint = 'Host'; Target = $env:COMPUTERNAME; Path = $hostPath; Outcome = 'NotAttempted'; Error = $null }
+        [pscustomobject]@{ Endpoint = 'Server'; Target = $Server.Target; Path = $guestPath; Outcome = 'NotAttempted'; Error = $null }
+        [pscustomobject]@{ Endpoint = 'Client'; Target = $Client.Target; Path = $guestPath; Outcome = 'NotAttempted'; Error = $null }
     )
     foreach ($reservation in $reservations) {
         try {
@@ -45,10 +52,10 @@ function New-CtsPilotRunLayout {
                 }
                 else {
                     $guest = if ($reservation.Endpoint -eq 'Server') { $Server } else { $Client }
-                    New-CtsPilotRunDirectory -GuestSession $guest -RootPath $RootPath -Token $Token
+                    New-CtsPilotRunDirectory -GuestSession $guest -RootPath $GuestRootPath -Token $Token
                 }
             )
-            if ($actual.Count -ne 1 -or $actual[0] -isnot [string] -or $actual[0] -ine $path) {
+            if ($actual.Count -ne 1 -or $actual[0] -isnot [string] -or $actual[0] -ine $reservation.Path) {
                 throw 'Reservation did not return the expected directory.'
             }
             $reservation.Outcome = 'Reserved'
@@ -61,6 +68,6 @@ function New-CtsPilotRunLayout {
     }
     [pscustomobject]@{
         Outcome = if (@($reservations | Where-Object Outcome -ne 'Reserved').Count -eq 0) { 'Reserved' } else { 'Incomplete' }
-        Token = $Token; RootPath = $RootPath; Reservations = $reservations
+        Token = $Token; RootPath = $RootPath; GuestRootPath = $GuestRootPath; Reservations = $reservations
     }
 }
