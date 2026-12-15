@@ -1,9 +1,10 @@
 # G1B-CLEAN-BASELINE — Execution Proposal (watchdog, stop, runner slice, clock gate)
 
-Status: **Proposed; nothing here is approved, implemented, or authorizes lab
-contact or traffic**. It proposes how to clear the planner blockers
-`ServerWatchdogUnresolved` and `ServerStopProcedureUnresolved` of
-`Get-CtsG1bBaselinePlan` and how to reach **one live characterization series**
+Status: **Offline-only slice.** The 100-minute watchdog and bounded stop
+design were approved for offline implementation on 2026-12-14. The AMD64
+IPv4 v2 preset and pure timing/stop model do not authorize lab contact or
+traffic. Version 1 retains its original planner blockers. The remaining
+proposal describes how to reach **one live characterization series**
 for the runs in [acceptance calibration](goal1b-calibration.md#characterization-run-set).
 It adds no acceptance threshold. The workload, `S0`-`S5` and quiescence
 definitions stay as in [the scenario](goal1b-clean-baseline.md) and
@@ -14,7 +15,7 @@ Evidence read for this proposal: `ScenarioPlan.ps1`, `PilotRunner.ps1`,
 [STATUS](../STATUS.md), [clock alignment](../deliverables/clock-alignment.md)
 and `ctsTraffic.cpp` (`wmain`, `CtrlBreakHandlerRoutine`).
 
-## 1. Persistent-server watchdog (Proposed)
+## 1. Persistent-server watchdog (offline model)
 
 ### What the plan's 62 minutes is, and is not
 
@@ -71,8 +72,8 @@ Three independent layers; each is bounded and each leaves evidence.
    clock gate does not detect later steps). Forced-stop deadline =
    `launch + W + 30 s`, so the in-process cap normally fires first and keeps
    its summary. The runner also applies a **budget gate** before each phase:
-   it starts the next client only if `W` minus elapsed is at least the
-   remaining worst-case work; otherwise it stops the series as
+   it starts the next client only if `W` minus elapsed covers the remaining
+   worst-case work **and** the 60 s stop reserve; otherwise it stops the series as
    `BudgetExhausted` rather than running into the expiry mid-iteration.
    Per-client deadline = client launch + 360 s (forced client stop at expiry).
 3. **Dead-man:** the server runs under the existing guardian (kill-on-close
@@ -86,20 +87,25 @@ clients, so the G1B runner needs its own invariant: `W` exceeds the sum above.
 
 ### On expiry
 
-1. Forced stop of the server (and any running client) via the tracked,
-   handle-pinned PID. 2. Record `outcome: WatchdogExpired`, the elapsed
-   time and phase. 3. Take a capture marked `post-abort` if the guest is
-   reachable; do not attempt further iterations. 4. Collect all logs
-   (section 2). 5. The series is **invalid** (never a pass, never a leak
-   result), is retained and excluded from derivation. 6. No retry in the same
-   run directory; a repeat is a new run with new approval.
+Latch `WatchdogExpired` at `W` and admit no more workload. If a stop ladder is
+already active, preserve its phase and deadlines. Otherwise let the in-process
+cap act, issue a single forced-stop intent at or after `W + 30 s` if the
+tracked process still has no exit proof, and report `StopUnknown` by
+`W + 60 s` if exit remains unproven. At the cutoff it is too late to issue a
+new intent. The offline model emits intents for the tracked server only; a
+future adapter must validate ownership, enforce deadlines and handle any
+running client separately. It must not replay intents from an older state.
 
-## 2. Server stop procedure (Proposed)
+An expired series is invalid even if exit is later proven. A future runner
+must preserve post-abort evidence and logs, exclude the series from
+calibration, and never retry in the same run directory.
+
+## 2. Server stop procedure (offline model; live adapter not implemented)
 
 ### Normal end (after `S5` and its quiescence gate)
 
-1. Confirm no client process is running and the last client exit code is
-   recorded.
+1. Confirm the last client exited, its exit code was recorded, and the final
+   quiescence check and `S5` capture completed.
 2. **Graceful request:** deliver a console break to the server process.
    `CtrlBreakHandlerRoutine` handles it and calls `Shutdown(Rude)`, which
    signals the event the broker waits on, so source reading suggests `wmain`
@@ -117,10 +123,16 @@ clients, so the G1B runner needs its own invariant: `W` exceeds the sum above.
 
 | Outcome | Condition |
 | --- | --- |
-| `StoppedClean` | Exit observed within the graceful wait, exit code recorded, final summary present |
-| `StoppedGraceful-NoSummary` | Exit observed after the graceful request, summary absent |
-| `StoppedForced` | Exit observed only after the forced stop (always `summary` missing unless it was already in stdout) |
-| `StopUnknown` | No proof of exit; series cannot claim clean completion |
+| `StoppedClean` | Exit proven after acknowledged graceful dispatch, exit code recorded, final summary present |
+| `StoppedGraceful-NoSummary` | Exit proven after acknowledged graceful dispatch, summary absent |
+| `StoppedForced` | Exit proven after acknowledged forced dispatch |
+| `StoppedUnattributed` | Exit proven, but dispatch evidence does not establish a stop method |
+| `StoppedBeforeForce` | Exit proven without an issued stop intent |
+| `StopUnknown` | Exit unproven at the cutoff, or tracked identity lost; no retry |
+
+A dispatched-request acknowledgment is not exit evidence, and a stop category
+does not attest that the request caused the exit. A missing acknowledgment
+alone does not suppress the next distinct step while identity remains pinned.
 
 Verification, reusing existing pieces: the guardian completion receipt and
 process handle show exit and exit code; the listener check
@@ -182,7 +194,7 @@ and the finite pilot has not run with it.
 Each batch is independently testable offline with mocks, in both PowerShell
 editions; no batch contacts the lab or starts a process on a guest.
 
-1. **Timing and budget model:** pure function deriving `W`, phase deadlines
+1. **Timing and budget model (offline v2):** pure function deriving `W`, phase deadlines
    and the budget gate from the plan; scenario v2 with the server `-TimeLimit`;
    planner exposes watchdog/stop fields and splits the two blockers from
    `ExecutionUnsupported` (which remains). Tests: the arithmetic above,
@@ -194,9 +206,10 @@ editions; no batch contacts the lab or starts a process on a guest.
 3. **Snapshot and quiescence engine:** `S` bundle builder, idle scheduler,
    quiescence evaluator over fake sessions. Tests: missing is missing, timeout
    marks `not quiescent`, no CPU/connection data is never "quiescent".
-4. **Server lifecycle controller:** start once, readiness, watchdog, stop
-   ladder and outcomes with mocked guardian/process helpers. Tests: each
-   outcome, unknown start/stop never retried.
+4. **Server lifecycle controller:** the pure reducer models stop deadlines,
+   intent and exit evidence. Start/readiness integration and the adapter to
+   guardian/process helpers are not implemented. Unknown start/stop must never
+   be retried.
 5. **Series orchestrator and result writer:** state machine over injected
    steps and a fake clock; failure injection (watchdog expiry, client
    overrun, non-quiescent, stop unknown, reboot). Plan-only by default;
@@ -251,21 +264,14 @@ inherited from an earlier approval, a prior `Ready`, or a pilot approval.
 | Series 2, 3, and any extra run after an invalid series | Separate approval each, after the previous series' evidence is reviewed |
 | Server stop rehearsal (Ctrl-Break behavior, summary on forced exit) | Separate approval (live process) |
 
-## Decisions Keith must make
+## Decisions and remaining approvals
 
-1. **Watchdog `W` = 6,000,000 ms.** Recommend approving the derivation and
-   the three layers, with the 60 s-per-VM capture bound labelled
-   provisional and revised after series 1.
-2. **Add the server `-TimeLimit:W` and bump the scenario to v2.** Recommend
-   yes: it gives an in-process watchdog bound with a graceful end and a
-   normally printed summary, independent of whether a console break can be
-   delivered to the guardian-hosted server (not the only path to a summary).
-3. **Stop ladder and unverified Ctrl-Break.** Recommend accepting forced stop
-   as a valid stop (summary `missing`, CSVs and stdout partial retained) and
-   rehearsing the graceful request once, separately approved, before series 1.
-4. **Clock policy resolved 2026-12-14.** Use the 1000 ms reported-offset
-   baseline and warning/unavailable handling in section 4; no NTP settle bound
-   or resync wrapper is needed.
-5. **First slice order.** Recommend batches 1-6 offline first, then the first
-   live step being review of a standalone current baseline result, then a
-   separately approved series 1.
+The offline approval covers `W = 6,000,000 ms`, the v2 server `-TimeLimit`,
+and the graceful-then-bounded-forced stop design. The 60 s-per-VM capture
+bound is provisional. The clock baseline uses the approved read-only 1000 ms
+policy in section 4; no NTP settle bound or resync wrapper is needed.
+
+Complete the remaining offline runner integration before requesting a live
+stop rehearsal, including Ctrl-Break delivery and stdout summary collection.
+Each rehearsal and characterization series needs separate live approval;
+none is approved by the offline model or the standalone clock result.

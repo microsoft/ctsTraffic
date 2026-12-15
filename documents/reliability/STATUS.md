@@ -53,7 +53,32 @@ Fresh verification evidence: `D:\ctsReliability\validation\fresh-lab`.
 Snapshots are under `D:\ctsReliability\snapshots`; the fresh capture's
 timestamp is `20261214T223146Z`.
 
+**After the restart:** Both running VM IDs still matched the ownership
+journal. Fresh IPv4 and IPv6 verification each returned `Ready`, `Isolated`
+and bidirectionally `Reachable`. The standalone 1000 ms clock baseline
+returned `Ready` with no warnings and verified both guest identities.
+This was a point-in-time check, not a workload approval. See
+[post-restart evidence](history/tooling-results.md#2026-12-14---post-restart-network-and-clock-baseline).
+
 ## Blockers and limitations
+
+**Offline AMD64 G1B planner and stop model:** The v2 IPv4 planner supports
+host `D:\ctsReliability` and guest `C:\ctsReliability`. The 100-minute
+watchdog and bounded stop ladder produce data-only intents. Both planner
+versions still report `ExecutionUnsupported`: there is no live adapter,
+durable intent consumption, or capture-bound calibration. The final
+[mock validation and re-review](history/tooling-results.md#2026-12-15---offline-g1b-planner-and-stop-model)
+passed for the pinned code in both PowerShell editions. Agency Review was not
+run because the plugin was unavailable. The batch is uncommitted.
+
+**Finite IPv4 pilot: blocked, not authorized.** The operator packet is
+`ctsTraffic-ipv4-pilot-draft.md` in the session artifacts. The finite runner
+still needs independently reviewed support for separate D: host and C: guest
+paths. The candidate binary's provenance and runtime option/default behavior
+have not been established for the pinned bytes. Launch also requires a reviewed
+bounded live stop and escalation procedure, fresh staging/hash, snapshot,
+network and integrated clock evidence, and separate operator approval.
+Historical `Ready` evidence does not release a pilot.
 
 **Clock policy changed by operator approval on 2026-12-14.** The current
 [read-only baseline](deliverables/clock-alignment.md#validation-only-workflow)
@@ -71,7 +96,9 @@ the completed burst and warnings without marking the VM verified or permitting
 dispatch. All 205 Clock tests passed in both PowerShell editions. Static
 security and Vault passed; no confirmed bug-hunter candidates remain.
 Agency Review was not run because its plugin was unavailable. The change is
-uncommitted and has no live baseline result or workload authorization.
+published at `e306d4e`; the standalone live baseline passed after restart.
+The integrated pilot gate has not run on this lab, and there is no workload
+authorization.
 
 Earlier 100 ms host-health blocks and relative-clock observations remain
 historical in [tooling results](history/tooling-results.md). The tenth relative
@@ -108,20 +135,17 @@ unattended multi-day testing.
 
 ## Next steps
 
-1. With fresh read-only lab approval, verify retained VM identities and
-   both-family network state and review a new standalone 1000 ms clock
-   baseline result. Do not require external NTP health, change guest clocks
-   or automatically repeat resync.
+1. Prepare a short pilot for separate approval: pin the binary and SHA-256,
+   exact client/server commands, selected family, and a new run directory.
+   Refresh both-family network checks and take a new clock baseline at
+   release; do not reuse the saved result or retry an uncertain start.
 2. Resolve or explicitly disposition the intermittent atomic-evidence
    failure before relying on unattended clock operations. Any system-wide
    trace needs separate bounded privacy/storage authorization.
 3. Implement and validate consistent host-root selection and explicit
    scratch/log routing if approved; preserve the distinction between host
    and guest roots.
-4. Before a separately approved short pilot, refresh both-family network
-   checks and the clock gate, pin the binary/hash and exact commands, and
-   choose a new run directory. Never retry an uncertain start.
-5. Continue the [G1B offline runner work](scenarios/goal1b-execution.md):
+4. Continue the [G1B offline runner work](scenarios/goal1b-execution.md):
    approve the proposed watchdog and stop contract, and make the offline
    scenario target this lab's AMD64 guests and D: host root while preserving
    guest C: paths. Calibration requires separately approved live series.

@@ -1,0 +1,209 @@
+{
+  "schemaVersion": 1,
+  "scenarioId": "G1B-CLEAN-BASELINE",
+  "scenarioVersion": 2,
+  "status": "draft",
+  "scope": {
+    "goal": "1B",
+    "systemClass": "desktop",
+    "topology": "two-vm-private-ab",
+    "roles": { "server": "VM-A", "client": "VM-B" },
+    "guestOs": "Windows 11 Pro",
+    "architecture": "amd64",
+    "requiredSnapshotFields": [
+      "schemaVersion", "snapshotId", "labId", "captureStartUtc", "captureEndUtc", "complete", "hostOnly", "topology",
+      "devices.deviceId", "devices.role", "devices.vmName", "devices.status",
+      "devices.inventory.sections.identity", "devices.inventory.sections.compute", "devices.inventory.sections.storage",
+      "devices.inventory.sections.adapters", "devices.inventory.sections.ipAddresses", "devices.inventory.sections.ipInterfaces",
+      "devices.inventory.sections.routes", "devices.inventory.sections.dns", "devices.inventory.sections.firewall",
+      "devices.inventory.sections.verifier", "devices.inventory.sections.crashControl", "devices.inventory.sections.networkDrivers",
+      "devices.inventory.sections.tools", "devices.inventory.sections.debuggers", "devices.inventory.sections.timeSync",
+      "devices.inventory.sections.health", "host.inventory.sections.hyperV"
+    ]
+  },
+  "workload": {
+    "executable": "ctsTraffic.exe",
+    "protocol": "tcp",
+    "io": "iocp",
+    "pattern": "duplex",
+    "addressFamily": "ipv4",
+    "serverAddress": "192.168.1.1",
+    "clientAddress": "192.168.1.2",
+    "connections": 8,
+    "transferBytesPerConnection": 1073741824,
+    "measuredTimeLimitMs": 300000,
+    "pilotTimeLimitMs": 300000,
+    "warmupIterations": 1,
+    "measuredIterations": 5,
+    "statusUpdateMs": 5000,
+    "verification": "data",
+    "persistentServer": true,
+    "serverArguments": [
+      "-Listen:{serverAddress}", "-Pattern:duplex", "-IO:iocp", "-Transfer:1073741824", "-Verify:data",
+      "-ConnectionFilename:{serverConnectionCsv}", "-StatusFilename:{serverStatusCsv}", "-StatusUpdate:5000",
+      "-TimeLimit:6000000"
+    ],
+    "clientArguments": [
+      "-Target:{serverAddress}", "-Bind:{clientAddress}", "-Pattern:duplex", "-IO:iocp", "-Transfer:1073741824",
+      "-Connections:8", "-Verify:data", "-TimeLimit:{timeLimitMs}", "-ConnectionFilename:{clientConnectionCsv}",
+      "-StatusFilename:{clientStatusCsv}", "-StatusUpdate:5000"
+    ]
+  },
+  "instrumentation": {
+    "applicationVerifier": "disabled",
+    "driverVerifier": "disabled",
+    "faultInjection": "none",
+    "sampleIntervalMs": 5000,
+    "noiseFloorSnapshotCount": 3,
+    "noiseFloorIntervalMs": 60000,
+    "leakSnapshots": ["S0", "S1", "S2", "S3", "S4", "S5"],
+    "quiescence": {
+      "clientsExited": true,
+      "testPortConnectionsRemaining": 0,
+      "cpuBelowPercent": 5,
+      "settleSeconds": 60,
+      "timeoutSeconds": 300,
+      "onTimeout": "capture-not-quiescent-and-mark-leak-analysis-inconclusive"
+    }
+  },
+  "watchdog": {
+    "watchdogMs": 6000000,
+    "listenerStartupMs": 30000,
+    "noiseSnapshotCount": 3,
+    "noiseIntervalMs": 60000,
+    "clientCount": 6,
+    "clientTimeLimitMs": 300000,
+    "clientStartupMs": 30000,
+    "clientExitMs": 30000,
+    "quiescenceMs": 300000,
+    "snapshotDeviceCount": 2,
+    "snapshotMsPerDevice": 60000,
+    "gracefulStopMs": 30000,
+    "forcedStopMs": 30000
+  },
+  "measurements": [
+    {
+      "id": "G1B-00", "source": "approved snapshot and live configuration inventory",
+      "units": ["configuration values"], "capturePoints": ["before setup", "after setup", "after cleanup"],
+      "artifactPath": "snapshots/{snapshotId}/snapshot.json; measurements/G1B-00/{deviceId}/{capturePoint}.json",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
+      "criterion": "configuration matches the reviewed scenario with no unapproved drift"
+    },
+    {
+      "id": "G1B-01", "source": "ctsTraffic aggregate output and connection CSV",
+      "units": ["count", "percent"], "capturePoints": ["each measured iteration"],
+      "artifactPath": "closeout.json; evidence/{slot}-stdout.txt; evidence/{slot}-connection.csv",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
+      "criterion": "account for failures and retries; no unexpected connection failures"
+    },
+    {
+      "id": "G1B-02", "source": "ctsTraffic data verification and error output",
+      "units": ["count"], "capturePoints": ["execution"],
+      "artifactPath": "evidence/{slot}-stdout.txt; evidence/{slot}-stderr.txt",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
+      "criterion": "completed transfers pass verification with zero integrity errors"
+    },
+    {
+      "id": "G1B-03", "source": "ctsTraffic summary, status time series and connection CSV",
+      "units": ["count", "bytes", "bytes per second"], "capturePoints": ["each measured iteration"],
+      "artifactPath": "evidence/{slot}-stdout.txt; evidence/{slot}-status.csv; evidence/{slot}-connection.csv",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
+      "workTarget": null, "workRateTolerance": null
+    },
+    {
+      "id": "G1B-04", "source": "server process snapshots and client process time series",
+      "units": ["bytes", "count"], "capturePoints": ["S0", "S1", "S2", "S3", "S4", "S5", "each iteration"],
+      "artifactPath": "measurements/G1B-04/{deviceId}/{capturePoint}.csv",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
+      "leakThresholds": null
+    },
+    {
+      "id": "G1B-05", "source": "system memory, kernel pool and system handle counters",
+      "units": ["bytes", "count"], "capturePoints": ["noise floor", "S0", "S1", "S2", "S3", "S4", "S5", "time series"],
+      "artifactPath": "measurements/G1B-05/{deviceId}/{capturePoint}.csv",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
+      "leakThresholds": null
+    },
+    {
+      "id": "G1B-06", "source": "pool-tag snapshots",
+      "units": ["bytes", "count"], "capturePoints": ["noise floor", "S0", "S1", "S2", "S3", "S4", "S5"],
+      "artifactPath": "measurements/G1B-06/{deviceId}/{capturePoint}.csv",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
+      "leakThresholds": null
+    },
+    {
+      "id": "G1B-07", "source": "process exit, process monitor, heartbeat, hang probe, dumps and event logs",
+      "units": ["exit code", "event count"], "capturePoints": ["setup", "execution", "cleanup"],
+      "artifactPath": "closeout.json; measurements/G1B-07/{deviceId}/events.evtx",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
+      "criterion": "no unexplained process failure, bugcheck, hang, reboot or required-monitor loss"
+    },
+    {
+      "id": "G1B-08", "source": "Application Verifier and Driver Verifier configuration",
+      "units": ["configuration values"], "capturePoints": ["setup", "execution", "cleanup"],
+      "artifactPath": "snapshots/{snapshotId}/snapshot.json#devices[*].inventory.sections.verifier",
+      "missingDataBehavior": "inconclusive unless an observed failure already determines failure",
+      "criterion": "both verifiers remain disabled"
+    }
+  ],
+  "safety": {
+    "resourceBounds": {
+      "status": "waived",
+      "ownerApproved": true,
+      "rationale": "The lab owner explicitly waived threshold-based resource aborts for this scenario."
+    },
+    "stopConditions": {
+      "normalCompletion": "After confirmed client exit and S5 quiescence, request graceful stop, then bounded forced stop if exit is unproven.",
+      "endpointCrash": "If either endpoint has a confirmed crash, stop the peer, preserve evidence and classify the run as failed.",
+      "systemCrashOrReboot": "Do not resume or retry an unexpected crash or reboot; preserve evidence and classify the run as failed."
+    },
+    "monitorLossBehavior": {
+      "affectedEndpoint": "terminate its child when the guardian loses required monitoring; record the reason",
+      "peerEndpoint": "continue observing; do not stop solely because the other endpoint failed",
+      "hostCoordinator": "do not launch a client without recent server listener evidence; persist worker events"
+    },
+    "cleanupAndRecovery": [
+      "preserve run directories, original dumps and partial artifacts",
+      "never retry an uncertain start or stop or reuse that run directory",
+      "retain the dedicated VMs and switches; do not rewind or delete them automatically"
+    ],
+    "allowedOperatorActions": [
+      "review the offline plan without changing the lab",
+      "perform live steps only under separate approval"
+    ]
+  },
+  "artifacts": {
+    "required": [
+      "connection CSVs", "status CSVs", "per-process command lines", "process stdout and stderr",
+      "final console summaries", "counter time series", "pool snapshots", "verifier state", "resolved run definition"
+    ],
+    "optional": ["TCP info CSV"],
+    "conditional": ["crash and WER dumps when generated"],
+    "paths": {
+      "hostRunDirectory": "{hostLabRoot}\\runs\\baseline-{runId}",
+      "guestRunDirectory": "C:\\ctsReliability\\runs\\baseline-{runId}",
+      "hostArtifactDirectory": "evidence",
+      "measurementDirectory": "measurements/{measurementId}/{deviceId}",
+      "snapshotDirectory": "snapshots/{snapshotId}",
+      "closeoutManifest": "closeout.json"
+    },
+    "completenessRules": [
+      "verify guest copies against source size and SHA-256 receipts",
+      "missing, ambiguous, inaccessible or unknown required evidence prevents acceptance",
+      "a missing final ctsTraffic console summary stays missing"
+    ]
+  },
+  "outcomeRules": {
+    "acceptancePassRequiresApprovedThresholds": true,
+    "characterizationCanPassAcceptance": false,
+    "missingEvidence": "inconclusive unless an observed failure applies",
+    "observedFailure": "fail",
+    "pilotResults": "never acceptance pass"
+  },
+  "unresolved": [
+    "Live watchdog and stop enforcement, console-break delivery and cutoff attribution",
+    "Run approval, live clock, snapshot, quiescence, controller and closeout integration",
+    "Work target, work-rate tolerance and leak thresholds",
+    "Run-specific identities and other selections"
+  ]
+}

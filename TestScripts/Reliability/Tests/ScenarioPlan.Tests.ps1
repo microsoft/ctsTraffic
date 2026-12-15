@@ -8,7 +8,7 @@ BeforeAll {
         [ordered]@{ status = 'ok'; source = 'synthetic inventory'; capturedUtc = '2026-01-01T00:00:01Z'; data = $Data }
     }
 
-    function New-G1bSnapshotFixture {
+    function New-G1bSnapshotFixture([string]$ProcessorArchitecture = 'ARM64') {
         $definition = @{
             labId = 'offline-fixture'; namePrefix = 'fixture'
             management = @{ switchName = 'fixture-management'; subnet = '192.168.250.0/24'; hostAddress = '192.168.250.254' }
@@ -47,7 +47,7 @@ BeforeAll {
                     inventory = @{ sections = [ordered]@{
                         identity = New-G1bInventorySection @{
                             computerName = $vm.ComputerName; osCaption = 'Microsoft Windows 11 Pro'; osBuild = '26300'
-                            processorArchitecture = 'ARM64'; osArchitecture = '64-bit'; editionId = 'Professional'
+                            processorArchitecture = $ProcessorArchitecture; osArchitecture = '64-bit'; editionId = 'Professional'
                         }
                         adapters = New-G1bInventorySection @(
                             [ordered]@{ name = 'Ethernet'; macAddress = $vm.MgmtNic.MacAddress -replace '(..)(?!$)', '$1-'; ifIndex = 4 }
@@ -82,6 +82,11 @@ BeforeAll {
         $stream = [IO.MemoryStream]::new($Bytes)
         try { (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
         finally { $stream.Dispose() }
+    }
+
+    function New-G1bV2ScenarioFixture {
+        $path = Join-Path $PSScriptRoot '..\scenarios\g1b-clean-baseline.v2.json'
+        Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
     }
 }
 
@@ -195,7 +200,115 @@ Describe 'Get-CtsG1bBaselinePlan' {
 
     It 'rejects an incompatible binary architecture despite ARM64 guests' {
         $request.BinaryArchitecture = 'amd64'
-        { Get-CtsG1bBaselinePlan @request } | Should -Throw -ErrorId 'ParameterArgumentValidationError,Get-CtsG1bBaselinePlan'
+        { Get-CtsG1bBaselinePlan @request } | Should -Throw '*arm64*'
+    }
+
+    It 'does not let a v1 preset opt into AMD64 by changing its architecture field' {
+        $request.Scenario.scope.architecture = 'amd64'
+        $request.SnapshotBytes = Get-G1bFixtureBytes (New-G1bSnapshotFixture 'AMD64')
+        $request.BinaryArchitecture = 'amd64'
+        { Get-CtsG1bBaselinePlan @request } | Should -Throw '*arm64*'
+    }
+
+    Describe 'Get-CtsG1bBaselinePlan v2 AMD64 IPv4' {
+        BeforeEach {
+            $snapshot = New-G1bSnapshotFixture 'AMD64'
+            $request = @{
+                Scenario = New-G1bV2ScenarioFixture
+                SnapshotBytes = Get-G1bFixtureBytes $snapshot
+                RunId = 'offline-fixture-02'; Mode = 'Characterization'
+                BinarySha256 = '0123456789abcdef' * 4; BinaryArchitecture = 'amd64'
+                HostLabRoot = 'D:\ctsReliability'
+            }
+        }
+
+        It 'pins the original UTF-8 bytes and keeps the host evidence paths out of every guest command' {
+            $request.SnapshotBytes = [byte[]](@(239, 187, 191) + $request.SnapshotBytes)
+            $plan = Get-CtsG1bBaselinePlan @request
+            $plan.scenarioVersion | Should -Be 2
+            $plan.binaryDeclaration.architecture | Should -BeExactly 'amd64'
+            $plan.addressFamily | Should -BeExactly 'IPv4'
+            $plan.snapshotSha256 | Should -Be (Get-G1bFixtureHash $request.SnapshotBytes)
+            $plan.hostRunDirectory | Should -BeExactly 'D:\ctsReliability\runs\baseline-offline-fixture-02'
+            $plan.guestRunDirectory | Should -BeExactly 'C:\ctsReliability\runs\baseline-offline-fixture-02'
+            $plan.clients.Count | Should -Be 6
+            ($plan.clients.snapshotAfterQuiescence -join ',') | Should -BeExactly 'S0,S1,S2,S3,S4,S5'
+
+            $hostEvidence = 'D:\ctsReliability\runs\baseline-offline-fixture-02\evidence'
+            $guestRun = 'C:\ctsReliability\runs\baseline-offline-fixture-02'
+            $plan.hostArtifactDirectory | Should -BeExactly $hostEvidence
+            $processes = @($plan.server) + @($plan.clients.process)
+            $hostPaths = @(
+                foreach ($process in $processes) {
+                    foreach ($name in 'commandRecord', 'stdout', 'stderr', 'connectionCsv', 'statusCsv', 'result') {
+                        $process.artifacts.$name | Should -BeLike "$hostEvidence\*"
+                        $process.artifacts.$name
+                    }
+                }
+            )
+            @($hostPaths | Select-Object -Unique).Count | Should -Be 42
+
+            $server = $plan.server
+            $server.artifacts.guestConnectionCsv | Should -BeExactly "$guestRun\server-connection.csv"
+            $server.artifacts.guestStatusCsv | Should -BeExactly "$guestRun\server-status.csv"
+            ($server.arguments -join '|') | Should -BeExactly (
+                '-Listen:192.168.1.1|-Pattern:duplex|-IO:iocp|-Transfer:1073741824|-Verify:data|' +
+                "-ConnectionFilename:$guestRun\server-connection.csv|-StatusFilename:$guestRun\server-status.csv|-StatusUpdate:5000|-TimeLimit:6000000"
+            )
+            for ($i = 0; $i -lt 6; $i++) {
+                $client = $plan.clients[$i].process
+                $client.artifacts.guestConnectionCsv | Should -BeExactly "$guestRun\client-$i-connection.csv"
+                $client.artifacts.guestStatusCsv | Should -BeExactly "$guestRun\client-$i-status.csv"
+                ($client.arguments -join '|') | Should -BeExactly (
+                    '-Target:192.168.1.1|-Bind:192.168.1.2|-Pattern:duplex|-IO:iocp|-Transfer:1073741824|' +
+                    '-Connections:8|-Verify:data|-TimeLimit:300000|' +
+                    "-ConnectionFilename:$guestRun\client-$i-connection.csv|-StatusFilename:$guestRun\client-$i-status.csv|-StatusUpdate:5000"
+                )
+            }
+        }
+
+        It 'keeps execution unsupported in either mode and adds calibration blockers only for acceptance' {
+            $characterization = Get-CtsG1bBaselinePlan @request
+            $request.Mode = 'Acceptance'
+            $acceptance = Get-CtsG1bBaselinePlan @request
+            $characterization.mode | Should -BeExactly 'Characterization'
+            $acceptance.mode | Should -BeExactly 'Acceptance'
+            $characterization.executionBlockers | Should -Contain 'ExecutionUnsupported'
+            $acceptance.executionBlockers | Should -Contain 'ExecutionUnsupported'
+            foreach ($code in 'G1B-03.WorkTarget', 'G1B-03.WorkRateTolerance', 'G1B-04.LeakThresholds', 'G1B-05.LeakThresholds', 'G1B-06.LeakThresholds') {
+                $characterization.executionBlockers | Should -Not -Contain $code
+                $acceptance.executionBlockers | Should -Contain $code
+            }
+        }
+
+        It 'rejects an incompatible captured processorArchitecture on VM-<guest>' -ForEach @(
+            @{ guest = 'A'; device = 1 }
+            @{ guest = 'B'; device = 2 }
+        ) {
+            $snapshot.devices[$device].inventory.sections.identity.data.processorArchitecture = 'ARM64'
+            $request.SnapshotBytes = Get-G1bFixtureBytes $snapshot
+            { Get-CtsG1bBaselinePlan @request } | Should -Throw "*VM-$guest*AMD64*"
+        }
+
+        It 'rejects v2 when the requested binary architecture does not match the preset and capture' {
+            $request.BinaryArchitecture = 'arm64'
+            { Get-CtsG1bBaselinePlan @request } | Should -Throw '*amd64*'
+        }
+
+        It 'rejects an absent, drive-relative or traversal-containing host root (<case>)' -ForEach @(
+            @{ case = 'missing'; root = $null }
+            @{ case = 'drive-relative'; root = 'D:ctsReliability' }
+            @{ case = 'dot segment'; root = 'D:\ctsReliability\..\other' }
+        ) {
+            if ($null -eq $root) { $request.Remove('HostLabRoot') }
+            else { $request.HostLabRoot = $root }
+            { Get-CtsG1bBaselinePlan @request } | Should -Throw '*HostLabRoot*'
+        }
+
+        It 'rejects a v2 server template that omits its exact time-limit argument' {
+            $request.Scenario.workload.serverArguments = @($request.Scenario.workload.serverArguments -notlike '-TimeLimit:*')
+            { Get-CtsG1bBaselinePlan @request } | Should -Throw '*workload.serverArguments*'
+        }
     }
 
     It 'rejects a test address recorded on the guest management adapter' {

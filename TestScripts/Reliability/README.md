@@ -106,8 +106,10 @@ blocks execution; full scenario validation and a runner are not implemented.
 
 For internal offline inspection, `Get-CtsG1bBaselinePlan -Scenario <object>
 -SnapshotBytes <byte[]> -RunId <id> -Mode Characterization|Acceptance
--BinarySha256 <hash> -BinaryArchitecture arm64` resolves only the checked-in
-IPv4 G1B draft preset. Pass the original UTF-8 `snapshot.json` bytes. An
+-BinarySha256 <hash> -BinaryArchitecture <architecture>` resolves the
+checked-in IPv4 G1B draft presets. V1 uses `arm64` and its original C: layout.
+For the AMD64 lab, use `g1b-clean-baseline.v2.json`, `-BinaryArchitecture amd64`,
+and `-HostLabRoot D:\ctsReliability`. Pass the original UTF-8 `snapshot.json` bytes. An
 optional leading UTF-8 BOM is accepted and included in the snapshot SHA-256.
 The function does not verify a snapshot manifest or authenticate the snapshot
 or binary; the binary architecture and hash are caller declarations.
@@ -118,13 +120,15 @@ The two AB adapters must record the same VLAN setting: both Untagged, or both
 Access with the same VLAN ID (1-4094). Missing, unsupported or mismatched VLAN
 evidence is rejected; recapture the snapshot if the evidence is missing.
 
-The plan reports the bound participants, one persistent server and six client
+The plan reports the bound participants, one persistent server, six client
 slots, their argument vectors and proposed evidence paths, and execution
-blockers. Its baseline-only `C:\ctsReliability\runs\baseline-<id>` layout
-supersedes the draft's pilot paths for this view only. It does not check or
-reserve the path, contact the lab, or approve or start a workload. Both modes
-remain blocked on the unresolved watchdog and server stop procedure;
-acceptance also requires calibration that is not yet available.
+blockers. V2 keeps guest paths under `C:\ctsReliability` and puts host
+evidence under `<HostLabRoot>\runs\baseline-<id>\evidence`. It validates the
+host root syntax without resolving it or checking physical containment.
+The v2 server vector has a 100-minute `-TimeLimit`; the watchdog and stop
+model returns decisions and intents, not actions. Neither version checks or
+reserves run paths, contacts the lab, approves or starts a workload. Both
+remain `ExecutionUnsupported`; acceptance also needs calibration.
 
 Internal pilot-runner building blocks (guardians, workers, coordinator,
 WER/system-dump collection, closeout, CSV readers) and their limits are

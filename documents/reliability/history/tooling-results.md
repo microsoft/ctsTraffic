@@ -4,6 +4,80 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2026-12-15 - Offline G1B planner and stop model
+
+The AMD64 v2 planner separates D: host evidence from C: guest workload paths.
+The pure watchdog keeps active deadlines across `W`, validates event payloads
+before state advancement, and emits due force on a correlated late graceful
+acknowledgment without crediting it. At the inclusive unknown cutoff, even
+valid acknowledgments or exit proof cannot override `StopUnknown`. The planner
+still blocks execution; no live adapter or capture-bound calibration was tested.
+
+Used `Invoke-CtsReliabilityTests.ps1 -Edition pwsh,powershell -ExcludeLive`
+with exact `-Path` selectors and no `-IncludeShare`, from a Windows PowerShell
+5.1 parent with the installed module path prepended for the child processes.
+Pester 6.2.0 ran in PowerShell 7.6.11 and Windows PowerShell 5.1.26736.16002.
+The exact rejected round-two watchdog with round-three tests returned **24
+passed / 6 failed per edition**: two valid acknowledgments were wrongly
+rejected at force, and four malformed payloads were wrongly accepted at the
+unknown cutoff. The corrected selection returned **80/80 passed per edition**:
+30 watchdog, 37 scenario planner, and 13 scenario tests. Both runs excluded
+`Live` and `Share`; this was not the full suite.
+
+Evidence in the session artifacts under `g1b-offline-validation`:
+`BeforeStopR3\20261215T174716Z`, `AfterStopR3\20261215T174816Z`,
+`pin-stop-r3-20261215T174815866Z.json`, and `review-input-r3\pin.json`.
+Pinned base: `e306d4e91e6a46c40639334328267e596d3f6511`; scoped tracked Git
+diff hash: `4cba2be9bc531cf632e154790523936f7f6f0d41`. The pin separately
+records all six raw SHA-256 values, including the three untracked files.
+
+Vault verified the before/after evidence and closed VLT-003 and
+BH-G1B-R2-01. VLT-001/002 and BH-G1B-R1-01/02/03 remained closed;
+BH-G1B-R1-04 was withdrawn. No new bug-hunter candidates were reported.
+The independent SDL review and built-in static security scan passed with
+no confirmed vulnerabilities in scope. Agency Review was not run:
+`agency plugin list` did not show the required plugin (CLI `2026.12.11.10`).
+
+The finite IPv4 pilot is a separate, blocked draft in the session artifacts.
+No VM contact, traffic, binary execution, settings changes, staging, commit,
+or push occurred during the offline batch.
+
+## 2026-12-14 - Post-restart network and clock baseline
+
+The operator authorized the read-only post-restart verification stage. Ran
+from `TestScripts\Reliability` at
+`e306d4e91e6a46c40639334328267e596d3f6511`. Both running VM IDs matched the
+ownership journal before PowerShell Direct guest access.
+
+```powershell
+$lab = 'D:\ctsReliability\lab.v1.json'
+$out = 'D:\ctsReliability\validation\post-restart-20261215T0201449442467Z'
+.\Set-CtsTestNetwork.ps1 -AddressFamily IPv4 -Verify -LabDefinitionPath $lab -EvidencePath "$out\network-ipv4.json"
+.\Set-CtsTestNetwork.ps1 -AddressFamily IPv6 -Verify -LabDefinitionPath $lab -EvidencePath "$out\network-ipv6.json"
+.\Set-CtsGuestClock.ps1 -PreTrafficCheck -ToleranceMilliseconds 1000 -LabDefinitionPath $lab -EvidencePath "$out\clock-baseline.json"
+```
+
+Both address families returned `Ready`, `Isolated`, and bidirectionally
+`Reachable` on the Private test switch. Management reachability passed on the
+Internal switch. Off-lab route lookups found no route without sending
+off-lab packets; this does not establish absence of host-mediated relays.
+
+Clock status was `Ready` with no warnings. Verified guest `ctsRel-A` reported
+**-10.445 ms** relative to the host (65 ms uncertainty); `ctsRel-B` reported
+**+1.388 ms** (67 ms uncertainty). The host reported `Local CMOS Clock`,
+unsynchronized. That was diagnostic only; the result does not establish
+external UTC accuracy or replace the clock check at actual pilot release.
+
+| Evidence in `$out` | SHA-256 |
+| --- | --- |
+| `identity.json` | `D9B79CB94C4062167D5C460FCF48D07D4896BA0FB98A80CCD4A71342B12BA6B0` |
+| `network-ipv4.json` | `71B713185977366D49F77FCFB1567529D32BD2D37259E33B746586BF7784ED13` |
+| `network-ipv6.json` | `F5ECDF01A953B27417EFB0583BD8AF4EE1FC1BCA095A5344A303BB6C725E1AE9` |
+| `clock-baseline.json` | `D0269C4ADA34D017743AFE8679E8EACC58BC4C8DB110CEE6CD347C5F6408233B` |
+
+No clock write, resync, settings change, checkpoint operation or workload
+was performed by this verification. No pilot approval was granted.
+
 ## 2026-12-14 - Clock baseline final recheck correction
 
 The final Hyper-V recheck now retains a completed burst, its raw candidates

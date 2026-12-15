@@ -31,6 +31,8 @@ function Test-CtsScenario {
     $instrumentation = Get-CtsProp $Scenario 'instrumentation'
     $safety = Get-CtsProp $Scenario 'safety'
     $artifacts = Get-CtsProp $Scenario 'artifacts'
+    $scenarioVersion = Get-CtsPropValue $Scenario 'scenarioVersion'
+    $isG1bV2 = ($scenarioVersion -is [int] -or $scenarioVersion -is [long]) -and $scenarioVersion -eq 2
 
     foreach ($check in @(
             @{ name = 'workload.verification'; value = (Get-CtsProp $workload 'verification'); expected = 'data' }
@@ -195,6 +197,16 @@ function Test-CtsScenario {
         @{ role = 'server'; option = 'StatusFilename'; value = '{serverStatusCsv}' }
         @{ role = 'client'; option = 'StatusFilename'; value = '{clientStatusCsv}' }
     )
+    if ($isG1bV2) {
+        $argumentChecks += @{ role = 'server'; option = 'TimeLimit'; value = 6000000 }
+        try {
+            $null = Get-CtsG1bWatchdogBudget -Timing (Get-CtsPropValue $Scenario 'watchdog')
+            Assert-CtsG1bPresetFields (Get-CtsPropValue $Scenario 'scope') ([ordered]@{ architecture = 'amd64' }) 'scope' 2
+            Assert-CtsG1bPresetFields (Get-CtsPropValue (Get-CtsPropValue $Scenario 'artifacts') 'paths') (Get-CtsG1bV2Layout) 'artifacts.paths' 2
+        } catch {
+            $_.Exception.Message
+        }
+    }
     foreach ($role in 'server', 'client') {
         $argumentChecks += @{ role = $role; option = 'Pattern'; value = 'duplex' }
         $argumentChecks += @{ role = $role; option = 'IO'; value = 'iocp' }
