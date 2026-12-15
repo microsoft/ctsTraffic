@@ -90,9 +90,11 @@ finite runner now refuses `-Apply` with `ExecutionUnsupported` before lab
 contact or evidence writes; plan-only behavior remains available. The
 [offline guard validation](history/tooling-results.md#2026-12-15---finite-pilot-unattended-launch-guard)
 and [local supervisor rehearsal](history/tooling-results.md#2026-12-15---offline-supervisor-rehearsal)
-passed. The rehearsal is fixture-only. A production host supervisor, durable
-host-wide launch block, and run-bound guardian stop and evidence paths still
-need implementation and rehearsal; these are not staffing requirements.
+passed. The [offline admission model](history/tooling-results.md#2026-12-15---offline-supervisor-admission-model)
+also passed. It models journal-gated dispatch and final-start decisions but is
+not wired into the runner. A production host supervisor, durable host-wide
+launch block, and run-bound guardian stop and evidence paths still need
+implementation and rehearsal; these are not staffing requirements.
 
 **Clock policy changed by operator approval on 2026-12-14.** The current
 [read-only baseline](deliverables/clock-alignment.md#validation-only-workflow)

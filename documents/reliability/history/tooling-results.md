@@ -4,6 +4,37 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2026-12-15 - Offline supervisor admission model
+
+The private, manually stepped model exercises mock journal readback before
+dispatch and final start, one-use Ready tokens, observation-time leases,
+restart refusal, and stop/evidence classification. One atomic snapshot of
+latched loss facts determines both the abort reason and stop availability.
+The model is not loaded by the production module and `-Apply` still refuses
+execution.
+
+The final focused Pester 6.2.0 suite passed **19/19 per edition** in
+PowerShell 7.6.11 and Windows PowerShell 5.1.26736.16002, excluding Live
+and Share. The same suite against the preceding model returned **18 passed /
+1 failed** in each edition: a simulated split read misclassified stop
+availability. The previous paired run reproduced six behavioral failures in
+observation freshness, the Ready handshake, and combined losses, then passed
+all 17 cases after correction. The unchanged legacy/v2 refusal cases
+separately passed **2/2 per edition**.
+
+Evidence: session `unattended-pilot-validation\offline-supervisor-core-r3-pin.json`
+pins the three reviewed files against `d6750326b3a67862a99938d507be16f34378ac28`
+and lists the exact commands and reports. Vault closed BH-01 through BH-04
+and verified the before/after evidence. Both static security reviews passed.
+Agency Review did not run because its plugin was unavailable (CLI
+`2026.12.11.10`).
+
+The snapshot is atomic, not lock-free; internal collection contention can
+delay a step. The tests simulate ordering, not real thread scheduling or
+wall-clock response bounds. They do not establish production process
+isolation, authenticated IPC, journal durability, live guest fencing, or stop
+delivery. No VM contact, traffic, candidate execution, or settings changes.
+
 ## 2026-12-15 - Offline supervisor rehearsal
 
 The local fixture exercises journal admission, append/flush/reread before a

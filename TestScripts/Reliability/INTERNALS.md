@@ -249,6 +249,77 @@ guardian fencing, stop delivery, and guest evidence collection are not
 exercised. This fixture does not establish cross-account filesystem
 trust, protection from coherent privileged rollback, or power-loss durability.
 
+`offline\PilotOfflineSupervisor.ps1` is a separate, definition-only host
+admission model. Dot-source it explicitly for offline checks; the module
+does not load it, and it has no dependency on the rehearsal. Use
+`New-CtsPilotOfflineOwner` with a run GUID, two `CtsPilotOfflineBinding`
+objects (VM GUID, guest boot GUID, and SHA-256 of the pinned launch spec),
+and explicit journal/progress and listener leases in milliseconds. One
+caller owns `Step-CtsPilotOfflineOwner` and supplies nondecreasing
+monotonic milliseconds. Adapters only call `Send-CtsPilotOfflineMessage`
+and drain `Receive-CtsPilotOfflineEffect`. The bounded mailboxes do not wait
+for space or items. Global, server, and client control loss and ingress and
+effect overflow are sticky bits in one mask per owner. Atomic updates retain
+other bits and coalesce duplicates; a retry requires another bit to have been
+added. The step performs no adapter calls or disk I/O and does not wait on
+adapter I/O.
+There is no timer scheduling, process isolation, or IPC implementation here.
+Treat the owner and its internals as private.
+
+The injected journal must exclusively claim the fixed mock store and
+positively prove pristine state before returning `PristineClaimed`; anything
+else must reject or time out. On each journal reply, echo the effect's store,
+run, attempt, epoch, role, binding, `Id`, and `ParentId`, and set `Record` to
+the request's `Kind`. Return `FlushReadBack` only after a complete durable
+append and matching readback, or `JournalRejected` on uncertainty. The
+claim must exclude other owners; a prior admission record remains blocking
+across owners and run IDs. There is no path, real store adapter, or
+repair/release operation. The fixed store ID and typed receipts are fixture
+correlations, not authentication or evidence of durability.
+
+For each role, `RequestDispatch` triggers `PersistDispatch`. After verified
+readback, `DispatchReady` identifies a reservation but releases no transport
+authority. Only a matching `ConsumeDispatch` can yield the one-shot
+`SubmitMock` reply. A separate `RequestFinalStart` names that dispatch ID
+as `ParentId`; `PersistFinalStart` must be acknowledged before
+`FinalStartReady`, and only a matching `ConsumeFinalStart` yields
+`StartMockChild`. Echo the ready effect's envelope and its one-use `ReadyToken`
+when consuming it. The owner creates the token only after matching readback,
+never includes it in a persist request, and invalidates unused tokens on
+abort. The token is fixture correlation, not authentication.
+Client admission rechecks for a fresh server `ListenerReady` at both actual
+release boundaries.
+`Progress`, `ListenerReady`, and `ExitConfirmed` name the final-start ID
+and dispatch parent and carry increasing sequence numbers plus matching
+guardian/child IDs. For `Progress` and `ListenerReady`, the trusted injected
+adapter sets `HasObservationTime` and stamps `ObservedAtMilliseconds` at
+observation in the owner's monotonic domain, not from an external payload
+clock. There is no receive-time fallback. The owner rejects missing,
+negative, future, pre-final-release, regressing, or out-of-lease timestamps.
+Progress freshness uses the observation time after the first accepted event
+and dispatch release before it. Listener freshness also uses observation
+time. Expiry wins at the lease boundary and observations never revive an
+aborted attempt. An exit needs previously established process identity;
+include an explicit exit code. The trusted mock adapter asserts positive exit
+evidence, not merely a stop request or session status.
+
+The first releasable server `SubmitMock` reply sets the origin for the
+15-minute decision and the 25-minute closeout cutoff. Loss or timeout
+revokes unconsumed reservations; a release already made to the mock
+adapter is possibly started, never retried. The owner takes one snapshot of
+the mask for the abort reason and both endpoints' stop classifications.
+Global and corresponding role loss determine stop availability alongside
+existing identity and freshness checks. For the abort reason, snapshot facts
+take priority in this order: global, server, client, ingress overflow, effect
+overflow. Loss recorded after the snapshot remains sticky without rewriting
+that decision or its stop evidence, even during closeout. A stop/evidence
+effect is an auditable intent or unavailability record, not delivery, exit, or
+permission to collect ordinary evidence from an unsettled worker. A late
+exit observation does not revise the decision or clear the block.
+In-flight release, guest-side fencing under partition, trusted IPC,
+production store custody/provisioning and power-loss behavior all remain
+unvalidated. The finite runner's `-Apply` refusal is unchanged.
+
 The dormant execution path below retains the recent snapshot and live review,
 VM-bound sessions, port checks, exclusive reservations, pool-tag capture,
 pinned workers, peer controls, and reboot-aware closeout. Caller-supplied
