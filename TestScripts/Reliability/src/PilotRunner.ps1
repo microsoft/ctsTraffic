@@ -56,6 +56,15 @@ function Assert-CtsPilotServerPortFree {
     finally { if ($null -ne $job) { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } }
 }
 
+function Assert-CtsFinitePilotExecutionSupported {
+    param()
+
+    $exception = [NotSupportedException]::new(
+        'Finite pilot execution requires an integrated independent host supervisor and durable launch interlock. Do not retry.')
+    throw [Management.Automation.ErrorRecord]::new(
+        $exception, 'ExecutionUnsupported', [Management.Automation.ErrorCategory]::NotImplemented, $null)
+}
+
 function Invoke-CtsFinitePilotRun {
     [CmdletBinding()]
     param(
@@ -68,6 +77,8 @@ function Invoke-CtsFinitePilotRun {
         $Definition,
         [switch]$Apply
     )
+
+    if ($Apply) { Assert-CtsFinitePilotExecutionSupported }
 
     if ($null -eq $Definition) {
         if ((Get-CtsPilotApprovalVersion -Approval $Approval) -ne 1) {

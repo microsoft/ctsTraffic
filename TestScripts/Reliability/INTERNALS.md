@@ -203,14 +203,60 @@ Reservations proceed host, server, then client, using exclusive creation.
 Partial or unknown reservations are retained, never deleted or retried.
 Missing parent directories are not created.
 
-The internal finite-pilot runner combines approval matching, a recent snapshot
-and live review, VM-bound sessions, port checks, exclusive reservations,
-pool-tag capture, pinned workers, peer controls, and reboot-aware closeout.
-It plans unless explicitly applied. Caller-supplied approval data is not
-authentication, and a valid input review alone is not authorization. A failed
-or uncertain reservation, start, or closeout is not retried. After an
-unexpected coordinator exception, it requests shutdown of its own worker jobs
-and treats their outcomes as unknown; shutdown is not proof of child exit.
+The internal finite-pilot runner runs only its offline planning and approval
+checks. Both legacy and split-path `-Apply` calls terminate with
+`ExecutionUnsupported` before definition lookup, lab contact, or evidence
+writes. Do not retry. There is no override or persistent store on this path;
+the [unattended failure policy](../../documents/reliability/remote-control-and-firewall.md#loss-of-monitoring-or-control)
+requires an integrated independent host supervisor and durable launch
+interlock before execution can be enabled.
+
+`support\Invoke-PilotSupervisorRehearsal.ps1` is an offline ordering fixture,
+not that supervisor. Run it in a separate local PowerShell process with a
+test-created, existing `*.pilot-journal` file holding exactly the genesis
+frame from `New-CtsPilotRehearsalFrame -Kind Genesis`. The real runner never
+reads the journal or the rehearsal's JSON result. The fixture takes an
+exclusive handle and appends fixed frames, flushing to disk and rereading
+each frame before acknowledging it. It refuses missing, torn, or non-genesis
+state on entry. If the process crashes before its first write, no simulated
+permit could have escaped. An uncertain append authorizes nothing; any bytes
+beyond genesis, including a partial frame or a consumed attempt, block a
+restart. There is no clear or reinitialization path.
+
+Use a trusted, stable local fixture parent and direct fixed-volume drive
+mapping. The fixture rejects reparse points along the path and checks the
+canonical volume and path on the opened journal handle before reading or
+writing its contents. The component checks and open are not atomic against
+concurrent path replacement; this is not a production filesystem trust boundary.
+
+The timer runs separately from the writer and benign coordinator runspaces.
+Only completed work advances progress; a stalled coordinator does not refresh
+it. The timer never waits for a write receipt or coordinator response. Abort
+advances the epoch, discards pending writes and revokes unused permits. The
+fixture records stop intent or unavailability without delivering a stop, keeps
+unconfirmed exit `Unknown` at 15 simulated minutes, and ends closeout waiting
+at 25. In each deadline observation, `MonotonicTicks` and
+`ElapsedMilliseconds` describe the reducer input used to check the crossing
+and order hold publication. `CompletionMonotonicTicks` is sampled immediately
+after the reducer returns; `CompletionElapsedMilliseconds` uses the same
+clock, dispatch origin, scaling, and rounding as the input. `WithinBounds`
+uses completion for its upper bound, with a 250 ms wall-clock observation
+allowance converted to simulated milliseconds. This is a conservative bound
+that includes scheduler delay, not a measurement of reducer latency or a hard
+real-time guarantee. Hold samples do not prove a thread entered a kernel wait;
+an unpublished hold is not evidence that both workers were held. Remoting,
+guardian fencing, stop delivery, and guest evidence collection are not
+exercised. This fixture does not establish cross-account filesystem
+trust, protection from coherent privileged rollback, or power-loss durability.
+
+The dormant execution path below retains the recent snapshot and live review,
+VM-bound sessions, port checks, exclusive reservations, pool-tag capture,
+pinned workers, peer controls, and reboot-aware closeout. Caller-supplied
+approval data is not authentication, and a valid input review alone is not
+authorization. A failed or uncertain reservation, start, or closeout is not
+retried. After an unexpected coordinator exception, it requests shutdown of
+its own worker jobs and treats their outcomes as unknown; shutdown is not
+proof of child exit.
 
 An unversioned finite approval retains `RunDirectory` for the default C: host
 and both guests. For split paths, supply an explicit `Definition` and an
@@ -229,12 +275,12 @@ dumps stay guest-local. Host capacity is checked on the host runs root.
 The host run directory contains the pool CSVs, coordinator event log, clock
 evidence, and closeout including verified transfers where available. Split
 closeout binds the event source and coordinator token to that run. Planning
-validates path spelling and binding, not filesystem state. Apply requires a
-direct fixed-volume drive mapping and checks the normalized host directory
-and its ancestors for aliases and reparse points; guest reservation also
-rejects reparsed ancestors. These are point-in-time checks. They do not prove
-trusted ACLs, attest physical storage ownership or prevent concurrent
-replacement between a check and a write. Use only dedicated paths protected
+validates path spelling and binding, not filesystem state. The dormant apply
+path requires a direct fixed-volume drive mapping and checks the normalized
+host directory and its ancestors for aliases and reparse points. Guest
+reservation also rejects reparsed ancestors. These are point-in-time checks.
+They do not prove trusted ACLs, attest physical storage ownership or prevent
+concurrent replacement between a check and a write. Use only dedicated paths protected
 from other writers. The split does not change stop behavior or bound remote
 operations.
 

@@ -191,6 +191,40 @@ These rules apply to either channel:
 - Setup and cleanup never delete previous run output or evidence. Each run
   writes to a new run directory.
 
+### Loss of monitoring or control
+
+Approved by Keith Horton on 2026-12-15. The finite pilot and unattended
+scenario automation must not depend on an attending operator or backup.
+Pre-run authorization remains required; no person is expected to intervene
+while the scripts run.
+
+- Persist a run/attempt record before any possible launch. A host supervisor
+  independent of blocking coordinator operations owns the monotonic decision
+  and evidence-wait deadlines. Loss of required monitoring, control, or
+  process identity immediately inhibits further launches.
+- Automatically request stop only through the approved, identity-bound path
+  for run-owned processes. A guest guardian's heartbeat-loss behavior is a
+  separate backstop when host control is unavailable. A stop request, closed
+  session, elapsed timeout, or loss of telemetry is not proof of exit.
+- If exit cannot be confirmed, record `Unknown` (or `StopUnknown` for a stop
+  outcome). Keep a durable block on new launches, including after a runner
+  restart or a different run ID. Missing, unreadable, or unpersisted state
+  must not be interpreted as permission to dispatch. Do not retry an uncertain
+  launch or stop, kill by process name, reboot a guest, or restore a checkpoint.
+- Preserve all safely reachable evidence for offline analysis: identity,
+  launch and stop receipts, last observations, timestamps, errors, and partial
+  artifacts. Record what could not be collected and end closeout waiting at
+  its deadline. Failure to reach a guest does not prove that it stopped or
+  justify ordinary artifact collection from unsettled workers. Later
+  reconciliation and release of the block require positive evidence and
+  separate authorization.
+
+These are required behaviors, not claims about the existing runner.
+Implementation and rehearsal must demonstrate that blocked coordinator calls
+cannot prevent the supervisor from inhibiting launches and retaining available
+host evidence. No policy can guarantee process exit or complete guest
+evidence if both control paths are lost.
+
 ## Guest firewall policy
 
 Keep Windows Firewall enabled on every guest. Disabling it changes the packet

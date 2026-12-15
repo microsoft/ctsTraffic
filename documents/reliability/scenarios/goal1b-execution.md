@@ -117,7 +117,9 @@ calibration, and never retry in the same run directory.
 3. **Forced stop** if still running: stop the tracked PID while its original
    handle is pinned (existing helper), then wait at most 30 s for exit.
 4. If neither step proves exit, outcome `StopUnknown`: do not retry, do not
-   start another series, retain the VMs untouched and escalate to the operator.
+   start another series, and retain available evidence for offline analysis.
+   No attending operator or backup is assumed. The future adapter must enforce
+   the [unattended launch block and evidence policy](../remote-control-and-firewall.md#loss-of-monitoring-or-control).
 
 ### Stop outcomes and verification
 

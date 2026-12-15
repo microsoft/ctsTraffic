@@ -122,8 +122,69 @@ Describe 'pilot server port precheck' {
     }
 }
 
-Describe 'finite pilot runner' {
+Describe 'finite pilot execution refusal' {
+    It 'refuses a valid <Schema> approval before any execution boundary' -ForEach @(
+        @{ Schema = 'legacy'; HostRoot = 'C:\ctsReliability' }
+        @{ Schema = 'v2'; HostRoot = 'D:\ctsReliability' }
+    ) {
+        $approval = if ($Schema -eq 'v2') { New-SplitRunnerApproval } else { New-RunnerApproval }
+        $definition = Get-CtsLabDefinition -LocalPath $PSScriptRoot
+        $definition.labRoot = $HostRoot
+        $definition.guest.rootPath = 'C:\ctsReliability'
+        $credential = [PSCredential]::new('test', [Security.SecureString]::new())
+        $boundaries = @(
+            'Assert-CtsPilotHostDirectory'
+            'Assert-CtsPilotFreshSnapshot'
+            'Get-VM'
+            'New-CtsPilotRebootSession'
+            'New-PSSession'
+            'Invoke-Command'
+            'Remove-PSSession'
+            'Test-CtsPilotRunReview'
+            'Assert-CtsPilotServerPortFree'
+            'New-CtsPilotRunLayout'
+            'New-CtsPilotGuardianStage'
+            'Get-CtsPilotLiveUpdate'
+            'Test-CtsGuestClock'
+            'Write-CtsPilotRunnerEvidence'
+            'Get-CtsPoolTagSnapshot'
+            'Invoke-CtsPilotCoordinatedWorkers'
+            'Start-CtsPilotEndpointWorker'
+            'Invoke-CtsPilotRunCloseout'
+        )
+        foreach ($boundary in $boundaries) {
+            Mock -ModuleName CtsReliability $boundary { throw 'Unexpected finite pilot execution boundary.' }
+        }
+
+        InModuleScope CtsReliability -Parameters @{ Approval = $approval; Definition = $definition; Credential = $credential } {
+            param($Approval, $Definition, $Credential)
+            $request = @{
+                Approval = $Approval; Definition = $Definition; Credential = $Credential
+                ReferenceSnapshotPath = 'C:\reference'; ReferenceSnapshotId = 'reference'; CurrentSnapshotPath = 'C:\current'
+            }
+            $plan = Invoke-CtsFinitePilotRun @request -Apply:$false
+            $plan.Outcome | Should -BeExactly 'Planned'
+            $plan.WorkloadStarted | Should -BeFalse
+
+            $refusal = { Invoke-CtsFinitePilotRun @request -Apply } | Should -Throw '*Do not retry*' -PassThru
+            ($refusal.FullyQualifiedErrorId -split ',', 2)[0] | Should -BeExactly 'ExecutionUnsupported'
+            $refusal.CategoryInfo.Category | Should -Be ([Management.Automation.ErrorCategory]::NotImplemented)
+        }
+        foreach ($boundary in $boundaries) {
+            Should -Invoke -ModuleName CtsReliability $boundary -Times 0 -Exactly -Scope It
+        }
+    }
+}
+
+Describe 'finite pilot runner with the execution guard mocked' {
+    BeforeAll {
+        $script:HasExecutionGuard = InModuleScope CtsReliability {
+            $null -ne (Get-Command Assert-CtsFinitePilotExecutionSupported -CommandType Function -ErrorAction SilentlyContinue)
+        }
+    }
+
     BeforeEach {
+        if ($script:HasExecutionGuard) { Mock -ModuleName CtsReliability Assert-CtsFinitePilotExecutionSupported { } }
         $script:Approval = New-RunnerApproval
         $script:Credential = [PSCredential]::new('test', [Security.SecureString]::new())
         $script:Ids = @{ 'ctsRel-A' = [guid]::NewGuid(); 'ctsRel-B' = [guid]::NewGuid() }

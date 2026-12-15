@@ -4,6 +4,61 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2026-12-15 - Offline supervisor rehearsal
+
+The local fixture exercises journal admission, append/flush/reread before a
+simulated launch permit, permit invalidation on abort, and decision and
+closeout deadlines with stalled mock workers. The corrected harness orders
+hold signals using the pre-update sample and bounds completion using a
+separate post-update sample. This includes scheduling delay and is not a
+hard real-time guarantee.
+
+Pester 6.2.0 reported **24/24 passed per edition** in PowerShell 7.6.11 and
+Windows PowerShell 5.1.26736.16002. The focused run used
+`Invoke-CtsReliabilityTests.ps1 -Edition pwsh,powershell -ExcludeLive`
+with `-Path` set to `PilotSupervisorRehearsal.Tests.ps1` and no
+`-IncludeShare`. Both local-junction tests detected writes through a
+redirected path on r1 and passed on the corrected source. On r2 the isolated
+late-return test failed in both editions: the input sample was on time but
+the harness incorrectly accepted completion after a delay of 827 ms
+(PowerShell 7) or 816 ms (Windows PowerShell).
+
+Evidence: session `unattended-pilot-validation\validation-rehearsal-r3.json`
+pins the seven files against `0a6996db21dbd0ff229b8b7bde3f146f377ff343`
+and lists the archived before/after reports. Vault and bug-hunter closed
+BH-01 and BH-02. Both static security reviews found no confirmed
+vulnerabilities. Agency Review was not run because the plugin was
+unavailable (CLI `2026.12.11.10`).
+
+This validates only trusted, stable local fixtures. It does not establish
+production path custody, power-loss durability, live guardian stop or
+artifact retrieval. No VM contact, traffic, or settings changes occurred.
+The finite runner still refuses `-Apply`.
+
+## 2026-12-15 - Finite pilot unattended launch guard
+
+The internal finite runner now refuses legacy and v2 `-Apply` with the
+terminating `ExecutionUnsupported` error before definition lookup, lab contact,
+reservation, evidence writes, or worker dispatch. Plan-only use is unchanged.
+There is no production bypass; the independent host supervisor and durable
+attempt interlock are not implemented.
+
+The same runner tests returned **59 passed / 2 failed per edition** on base
+`0a6996db21dbd0ff229b8b7bde3f146f377ff343`. Only the two new legacy/v2 refusal
+regressions failed. The corrected selection returned **148/148 passed per
+edition** (runner, command, coordinator, scenario, and scenario plan). Used
+Pester 6.2.0 in Windows PowerShell 5.1.26736.16002 and PowerShell 7.6.11 with
+`-ExcludeLive` and no `-IncludeShare`. The mock that reaches the dormant
+execution path is scoped to Pester; the refusal tests exercise the real guard.
+
+Evidence: session artifacts `unattended-pilot-validation`,
+`review-input-guard\pin.json`, `validation-20261215T184325525Z.json`,
+`BeforeGuard\20261215T184325Z`, and `AfterGuard\20261215T184350Z`. Four-file
+tracked diff hash `2e6761197c87dd0b96c3c298d9746f5ce64e697a`. Vault and both
+static security reviews passed; no new correctness candidates were reported.
+Agency Review was not run because its plugin was unavailable. No VM contact,
+traffic, settings change, or live validation was performed.
+
 ## 2026-12-15 - Finite IPv4 pilot split-path validation
 
 The internal finite runner accepts v2 approval with explicit, token-bound

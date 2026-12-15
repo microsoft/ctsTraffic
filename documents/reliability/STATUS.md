@@ -73,14 +73,26 @@ run because the plugin was unavailable. The batch is published at `254c2e7`.
 
 **Finite IPv4 pilot: blocked, not authorized.** The operator packet is
 `ctsTraffic-ipv4-pilot-draft.md` in the session artifacts. The finite runner's
-v2 approval now separates D: host evidence from C: guest paths. The uncommitted
+v2 approval now separates D: host evidence from C: guest paths. The published
 [offline change](history/tooling-results.md#2026-12-15---finite-ipv4-pilot-split-path-validation)
 passed both PowerShell editions and independent review, but has not run on the
-lab. The candidate binary's provenance and runtime option/default behavior
-have not been established for the pinned bytes. Launch also requires a reviewed
-bounded live stop and escalation procedure, fresh staging/hash, snapshot,
-network and integrated clock evidence, and separate operator approval.
-Historical `Ready` evidence does not release a pilot.
+lab. The original candidate's provenance and runtime option/default behavior
+have not been established for its pinned bytes. A traceable local replacement
+has been built but not approved, executed, or staged. Launch also requires fresh
+staging/hash, snapshot, network and integrated clock evidence, and separate
+authorization. Historical `Ready` evidence does not release a pilot.
+
+**Unattended stop policy:** No attending operator or backup is assumed.
+The [approved failure policy](remote-control-and-firewall.md#loss-of-monitoring-or-control)
+requires automated scoped stop, a durable launch block when exit cannot be
+proven, and preservation of reachable evidence for offline analysis. The
+finite runner now refuses `-Apply` with `ExecutionUnsupported` before lab
+contact or evidence writes; plan-only behavior remains available. The
+[offline guard validation](history/tooling-results.md#2026-12-15---finite-pilot-unattended-launch-guard)
+and [local supervisor rehearsal](history/tooling-results.md#2026-12-15---offline-supervisor-rehearsal)
+passed. The rehearsal is fixture-only. A production host supervisor, durable
+host-wide launch block, and run-bound guardian stop and evidence paths still
+need implementation and rehearsal; these are not staffing requirements.
 
 **Clock policy changed by operator approval on 2026-12-14.** The current
 [read-only baseline](deliverables/clock-alignment.md#validation-only-workflow)
@@ -135,11 +147,11 @@ multi-day testing.
 
 ## Next steps
 
-1. Clear the candidate provenance, runtime behavior, and live stop blockers
-   for the finite pilot. Obtain separate approval for a setup rehearsal and one
-   monitored IPv4 run with pinned binary, commands, definition and fresh
-   paths/evidence. Do not reuse the saved clock result or retry an uncertain
-   start.
+1. Review the traceable replacement candidate, establish its runtime behavior,
+   and implement and rehearse the unattended stop and launch block. Obtain
+   separate approval for a setup rehearsal and one IPv4 run with pinned binary,
+   commands and definition, and fresh paths and evidence. Do not reuse the saved
+   clock result or retry an uncertain start.
 2. Resolve or explicitly disposition the intermittent atomic-evidence
    failure before relying on unattended clock operations. Any system-wide
    trace needs separate bounded privacy/storage authorization.

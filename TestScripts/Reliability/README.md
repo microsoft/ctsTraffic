@@ -132,7 +132,11 @@ remain `ExecutionUnsupported`; acceptance also needs calibration.
 
 Internal pilot-runner building blocks (guardians, workers, coordinator,
 WER/system-dump collection, closeout, CSV readers) and their limits are
-described in [INTERNALS](INTERNALS.md).
+described in [INTERNALS](INTERNALS.md). The finite-pilot runner is plan-only:
+`-Apply` stops with `ExecutionUnsupported` before lab contact or evidence
+writes. Do not retry. The independent host supervisor and durable launch
+interlock required by the [unattended failure policy](../../documents/reliability/remote-control-and-firewall.md#loss-of-monitoring-or-control)
+are not implemented.
 
 Pool-tag CSV usage values and comparison deltas are **bytes**; allocation,
 free, and outstanding-allocation values are counts. New CSV headings include

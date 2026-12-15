@@ -47,6 +47,10 @@ extensions.
   and health. Do not automatically delete, revert, or reimage these resources.
   Recovery-point restoration after a failure requires separate approval and
   must not precede evidence capture.
+- **Unattended operation:** no attending operator or backup is required
+  during a run. Before releasing any workload, meet the
+  [automated stop, launch-block, and evidence-retention gate](remote-control-and-firewall.md#loss-of-monitoring-or-control).
+  Authorization before launch and before later recovery remains separate.
 - **Management:** implement both PowerShell Direct and WinRM behind one
   transport layer and select between them using the Phase 3B evaluation; see
   [remote control and firewall](remote-control-and-firewall.md). Credentials,
@@ -642,6 +646,10 @@ A full run is **NO-GO** if any item is false:
 - [ ] Setup-only, short validation run, failure cleanup, retained-lab reuse,
   and a second-operator walkthrough using the rehearsal
   have passed.
+- [ ] An independent supervisor has been rehearsed against loss of monitoring
+  or control, including a blocked coordinator and a runner restart with an
+  unresolved attempt. Unknown outcomes inhibit new launches and preserve
+  reachable evidence without requiring human intervention.
 - [ ] Operator explicitly approves the exact run plan and target devices.
 
 ## Implementation deliverables and run-time inputs still to resolve

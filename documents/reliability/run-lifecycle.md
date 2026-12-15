@@ -148,9 +148,12 @@ with missing or changed required configuration.
 4. Apply scheduled faults only at the declared target and time. Record
    trigger, duration, path affected, confirmation of restoration, and observed
    behavior. Do not inject a fault when the run's setup gate is not satisfied.
-5. On a crash, verifier finding, monitor loss, or other stop condition, record
-   the incident and preserve volatile evidence where possible before cleanup.
-   Avoid automatic retries that could overwrite first-failure evidence.
+5. On a crash, verifier finding, loss of required monitoring or control, or
+   other stop condition, apply the
+   [unattended abort and evidence policy](remote-control-and-firewall.md#loss-of-monitoring-or-control).
+   Preserve available first-failure evidence and do not retry an uncertain
+   operation. Loss of monitoring does not itself authorize a fault injection
+   or recovery action.
 6. Use the scenario's declared ctsTraffic verification mode and retain its
    verification results as part of the run evidence.
 7. **Exercise control-path churn (when in scope).** First establish and verify
