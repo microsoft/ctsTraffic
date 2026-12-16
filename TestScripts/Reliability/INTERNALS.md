@@ -327,7 +327,7 @@ separate Windows PowerShell process. It is not imported by the module or used
 by the finite runner. Its fixed coordinator can consume the two reservations
 and complete one synthetic listener observation; `SubmitMock` and
 `StartMockChild` are data only. It accepts no commands, workload, or transport
-address. **Authenticated IPC is not implemented or tested.** Ingress to the
+address. **This host has no authenticated IPC.** Ingress to the
 owner is typed `CtsPilotOfflineMessage`; egress is typed
 `CtsPilotOfflineEffect`. Only the local writer supplies journal receipts and
 only the trusted local coordinator timestamps work. A later adapter must
@@ -418,6 +418,61 @@ genesis, a flushed half-frame, or one complete flushed attempt respectively.
 These exercise process interruption, not media failure. Use independent
 fixtures for contention, invalid pins and bytes, and replay the unchanged
 first-host pin to a new process and run ID for restart checks.
+
+### Standalone authenticated pipe fixture (no permits)
+
+From a fresh, unelevated Windows PowerShell 5.1 or PowerShell 7 process,
+invoke `offline\Invoke-PilotOfflinePipeFixture.ps1 -ScratchDirectory <dedicated-directory>`.
+Use an existing, trusted scratch directory on a fixed drive with no reparse
+ancestors. This directory also receives any local `Add-Type` compiler scratch
+via process-local `TEMP`/`TMP`. The fixture launches two disposable children
+using that same PowerShell executable and script. It does not import the module
+or use the standalone offline host, journal, reducer, lab, or `-Apply`.
+
+The trusted launcher retains both original process handles through the
+exchange. Each child receives one bounded bootstrap line over its redirected
+stdin: generated locator/session IDs, both PID/creation-time pairs, and the
+current user SID. Only after the server reports readiness via redirected
+stdout does the launcher bootstrap the client. The name is not a secret.
+There is no caller-supplied pipe path, alternate name, retry, or reconnect.
+This uses conventional process redirection, **not** an explicit inherited-handle
+whitelist. Use trusted local scripts and launcher with no ambient sensitive
+inheritable handles. Pipe and peer-query handles themselves are non-inheritable.
+This is not isolation from hostile code that can tamper with the launcher,
+scripts, or handles under the same user, or from administrators; it is not
+evidence of product custody.
+
+The pipe is one local first instance with kernel remote-client rejection.
+The protected owner/DACL and message-read mode are read back on both ends.
+The client uses specific data, attribute, and query rights, not generic
+write, instance creation, or ACL/owner modification. Identification QoS
+caps impersonation and neither endpoint impersonates. Before exchanging
+frames, each endpoint checks the OS-reported peer PID against its launch pin,
+opens a restricted query/synchronize handle, verifies its PID, creation
+time, liveness and primary-token SID, and retains it through use.
+
+V1 uses one 24-byte message per frame: `CTPF`, version, kind, direction
+(1 client, 2 server), sequence, and 16 bytes of `.NET Guid.ToByteArray()`
+session ID. The only transcript is `Hello`, `HelloAccepted`, `FixtureRequest`,
+`FixtureAccepted`, in sequence 1–4 with alternating directions. No frame
+carries a command, path, process identity, timestamp, receipt, or permit.
+Short, oversized, malformed, out-of-order, or interrupted transcripts fail
+closed. The server keeps the last response readable until the client closes;
+closure alone is not receipt. The launcher reports acceptance only when both
+children report success and exit zero.
+
+All pipe operations live in the disposable endpoints. Overlapped waits are
+bounded to 10 seconds per operation, with 250 ms to observe cancellation;
+an undrained operation terminates its endpoint rather than freeing live I/O
+memory. The launcher checks one monotonic 30-second budget before child
+dispatch, bootstrap writes, and acceptance, including when a wait already
+completed. On failure it attempts to stop only its own children and reports
+any unconfirmed exit as unknown. These checks do not claim hard real-time
+scheduling or bound the launcher's initial compiler setup or failure cleanup.
+No permits, deadline-owner integration, remote test, persistent configuration
+change, or production control are included in this fixture.
+
+### Dormant finite-runner execution path
 
 The dormant execution path below retains the recent snapshot and live review,
 VM-bound sessions, port checks, exclusive reservations, pool-tag capture,
