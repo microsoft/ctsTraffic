@@ -442,6 +442,10 @@ measuring the reliability of a networking deployment. Below are examples
 of combinations of options we have found to be particularly useful in
 discovering issues in networking components and devices.
 
+For code changes that affect TCP Duplex I/O, cancellation, or teardown, use
+the [two-VM Duplex stress suite](documents/ctsIoPatternT_RefactorPlan.md#two-vm-duplex-stress-pilot)
+as a regression check. Run the short pilot for a quick check and the full
+Release, Debug, and Application Verifier matrix for longer validation.
 
 # Looking for data corruption #
 

@@ -17,6 +17,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdio>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -53,13 +54,11 @@ struct ctsIoPatternSharedBuffers
     char* m_receiveBuffer = nullptr;    // shared receive sink (ctsIOPattern.cpp:143)
     uint32_t m_sharedBufferSize = 0;    // 0x10000 + GetMaxBufferSize() (ctsIOPattern.cpp:60)
     uint32_t m_maxBufferSize = 0;       // GetMaxBufferSize() (ctsConfig.h:264)
-    uint32_t m_rioSendIdCount = 0;      // 0x1000000 / GetMinBufferSize() + 1 (ctsIOPattern.cpp:61)
+    uint32_t m_rioSendIdCount = 0;      // per-connection send pool
 };
 
 // size of each process-wide shared buffer: one full pattern plus the largest buffer
 // so any send offset below c_patternOffsetLimit has room for a full-size send
-// PP13 decision: kept; the process-wide shared buffers are created once for both engines,
-// so this formula and ctsIoPatternRioSendIdCount are shared constants
 constexpr uint32_t ctsIoPatternSharedBufferSize(uint32_t maxBufferSize) noexcept
 {
     return ctsIoPatternSharedBuffers::c_patternOffsetLimit + maxBufferSize;
@@ -67,12 +66,6 @@ constexpr uint32_t ctsIoPatternSharedBufferSize(uint32_t maxBufferSize) noexcept
 
 // receive-pool sizing: see ctsIOPatternInterface.h (ctsIoPatternReceivePoolSlots)
 
-// RIO send-pool size: enough IDs to keep 16 MB in flight at the smallest buffer size
-constexpr uint32_t ctsIoPatternRioSendIdCount(uint32_t minBufferSize) noexcept
-{
-    constexpr uint32_t maxSupportedBytesInFlight = 0x1000000;
-    return maxSupportedBytesInFlight / minBufferSize + 1;
-}
 
 // The process-wide shared buffers, created once (INIT_ONCE) and shared with legacy ctsIoPattern
 // (defined in ctsIOPattern.cpp; requires the configuration to be parsed)

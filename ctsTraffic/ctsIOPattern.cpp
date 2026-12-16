@@ -49,7 +49,18 @@ namespace ctsTraffic
 	static char* g_senderSharedBuffer = nullptr;
 	static uint32_t g_maximumBufferSize = 0;
 
-	static uint32_t g_maxNumberOfRioSendBuffers = 0;
+	static uint32_t RioSendPoolSize() noexcept
+	{
+		const auto prePostSends = g_configSettings->PrePostSends;
+		if (prePostSends != 0)
+		{
+			return prePostSends;
+		}
+
+		// With automatic ISB, keep the existing allowance for backlog growth.
+		constexpr uint32_t maxSupportedBytesInFlight = 0x1000000;
+		return maxSupportedBytesInFlight / ctsConfig::GetMinBufferSize() + 1;
+	}
 
 	static BOOL CALLBACK InitOnceIoPatternCallback(PINIT_ONCE, PVOID, PVOID*) noexcept // NOLINT(bugprone-exception-escape)
 	{
@@ -60,7 +71,6 @@ namespace ctsTraffic
 		}
 
 		g_maximumBufferSize = ctsIoPatternSharedBufferSize(ctsConfig::GetMaxBufferSize());
-		g_maxNumberOfRioSendBuffers = ctsIoPatternRioSendIdCount(ctsConfig::GetMinBufferSize());
 
 		g_receiverSharedBuffer = static_cast<char*>(VirtualAlloc(nullptr, g_maximumBufferSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
 		CTS_FAIL_FAST_IF_MSG(!g_receiverSharedBuffer, "VirtualAlloc alloc failed: %lu", GetLastError());
@@ -141,7 +151,7 @@ namespace ctsTraffic
 		shared.m_receiveBuffer = g_receiverSharedBuffer;
 		shared.m_sharedBufferSize = g_maximumBufferSize;
 		shared.m_maxBufferSize = g_maximumBufferSize - c_bufferPatternSize; // GetMaxBufferSize() sampled at initialization
-		shared.m_rioSendIdCount = g_maxNumberOfRioSendBuffers;
+		shared.m_rioSendIdCount = RioSendPoolSize();
 		return shared;
 	}
 
@@ -215,7 +225,7 @@ namespace ctsTraffic
 		// if using RIO, we must have a unique RIO_BUFFERID for each concurrent RIOSend
 		if (WI_IsFlagSet(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO))
 		{
-			m_sendingRioBufferIds.resize(g_maxNumberOfRioSendBuffers);
+			m_sendingRioBufferIds.resize(RioSendPoolSize());
 			for (auto& sendingBuffer : m_sendingRioBufferIds)
 			{
 				sendingBuffer.m_bufferId = g_configSettings->rioFunctions->RIORegisterBuffer(g_senderSharedBuffer, g_maximumBufferSize);

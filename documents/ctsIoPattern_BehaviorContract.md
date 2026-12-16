@@ -340,9 +340,10 @@ Rules that apply across patterns:
 - **Resource exhaustion.**
   - RIO send-ID exhaustion makes `CreateNewTask` return an empty task with
     action None (`:580-585`). Push/Pull/Duplex then add 0 to in-flight.
-  - The send-ID pool size is `0x1000000 / minBufferSize + 1` per connection
-    (`:61`, `:202`). That exceeds what any ISB-bounded pattern can have in
-    flight, so exhaustion is effectively unreachable *(inference)*.
+  - Both engines reserve exactly `PrePostSends` payload send IDs per
+    connection when it is positive. Leasing every ID stops new sends until
+    a completion returns one, even if the byte backlog has room. Automatic
+    ISB (`PrePostSends == 0`) retains `0x1000000 / minBufferSize + 1`.
   - Receive free-list exhaustion is a FAIL_FAST (`:716-718`). Slots are
     bounded by `m_recvNeeded`, which equals the free-list size.
 - **No-progress hazard.** Suppose `InitiateIo` returns None while the pattern
@@ -1014,13 +1015,16 @@ Rules:
 - the receive sink;
 - the shared size, `0x10000 + GetMaxBufferSize()` (`:60`);
 - the max slot size;
-- the RIO send-ID pool size, `0x1000000 / GetMinBufferSize() + 1` (`:61`).
+- the RIO send-ID pool size, from `RioSendPoolSize()` in `ctsIOPattern.cpp`:
+  the configured positive send depth, or the existing 16 MiB-based
+  allowance in automatic ISB mode.
 
 The policies never allocate, free or write these buffers. The process-wide
 INIT_ONCE owns them (`:44-90`). Done in batch 3+4 (row S): legacy and the engine
 share that INIT_ONCE. `ctsIoPatternAccessSharedBuffers()` (`ctsIOPattern.cpp`) returns
-the descriptor, and `ctsIoPatternSharedBufferSize` and `ctsIoPatternRioSendIdCount`
-(`ctsIOPatternBufferPolicy.hpp`) hold the two size formulas that the INIT_ONCE uses.
+the descriptor. `ctsIoPatternSharedBufferSize` in `ctsIOPatternBufferPolicy.hpp`
+sizes the process-wide storage; `RioSendPoolSize()` sizes each connection's
+send-ID pool in both engines.
 
 **Receive-slot count.** This is the payload receive-slot count of the selected
 Pattern, exactly as legacy:
@@ -1634,9 +1638,10 @@ this also changes legacy.
   binary search? `ReturnSendId` in `ctsIOPatternBufferPolicy.hpp` runs a
   `lower_bound` over the sorted pool on every RIO send return (`:602` calls
   `Find`, `:415-424`; `lower_bound` at `:418`; the pool is sorted at `:121`
-  and `:400-407`). The pool holds 16 MB / minimum buffer size + 1 IDs
-  (`ctsIOPattern.cpp:61`), so a search takes up to 9 comparisons for 257 IDs at
-  the 64 KB default and 15 for 16,385 IDs at 1 KB, with data-dependent branches. Reading
+  and `:400-407`). In automatic ISB mode the pool holds
+  16 MB / minimum buffer size + 1 IDs, so a search takes up to 9 comparisons
+  for 257 IDs at the 64 KB default and 15 for 16,385 IDs at 1 KB, with
+  data-dependent branches. A positive `-PrePostSends` bounds the pool directly. Reading
   the Release x64 disassembly suggests this costs more than all of a RIO
   send's checks combined (an estimate, not a measurement). Options include
   carrying the pool index in the task, or a pre-sized hash map. Measure

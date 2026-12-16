@@ -3207,6 +3207,7 @@ namespace ctsTraffic::ctsConfig
 				L"   - for example, with the default -pattern:pull, the servers will post send calls \n"
 				L"        one after another, immediately posting a send after the prior completed.\n"
 				L"        With -pattern:pull -PrePostSends:2, servers will keep 2 send calls in-flight at all times.\n"
+				L"   - With RIO, a positive value also sets the number of registered payload send buffers per connection.\n"
 				L"   - The value of '0' has special meaning: it indicates for ctsTraffic to keep as many sends\n"
 				L"        in flight as indicated by the Ideal Send Backlog (ISB) indicated by TCP. In this\n"
 				L"        configuration, ctsTraffic will maintain send calls until the number of bytes being sent\n"

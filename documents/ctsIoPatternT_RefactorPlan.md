@@ -132,9 +132,13 @@ Important starting constraints:
   batch 4. Legacy rules reproduced: the shared send buffer is created once per
   process (`INIT_ONCE`); shared buffers with verification is a FAIL_FAST
   (`ctsIOPattern.cpp:226-228`); receive free-list exhaustion is a FAIL_FAST
-  (`:716-718`); the RIO send-ID pool is sized `0x1000000 / minBuffer + 1`
-  (`:61`); and `GetRioBufferIdCount` must be answerable before the first
+  (`:716-718`); the original RIO send-ID pool was sized
+  `0x1000000 / minBuffer + 1`; and `GetRioBufferIdCount` must be answerable before the first
   lease (`ctsRioIocp.cpp:513`).
+- The explicit-depth fix supersedes the send-ID sizing part of PP13 for
+  both engines. Positive `-PrePostSends` caps payload send registrations
+  and leases at that count, independent of `-Buffer` (fixed or ranged).
+  `-PrePostSends:0` retains the existing automatic ISB sizing.
 - Legacy `CompleteIo` ordering (`ctsIOPattern.cpp:364-534`): capture whether
   the state was MoreIo (`:367`); return buffers and RIO IDs on every outcome;
   dispatch the action; update global byte counters, including control and UDP
@@ -397,7 +401,7 @@ for it (decided 2026-12-10).
 | 1 | Finish and unit-test the Buffer and Verification policies in/alongside `ctsIOPatternBufferPolicy.hpp`: shared/private payload storage, control storage reserved at construction, role-carrying leases and recycling, RIO registrations and capacity (including the borrowed connection-ID storage), and real versus no-op verification. Build against the written policy call contract; no engine or product wiring. | Deterministic Buffer/Verification tests cover ownership, recycling, exhaustion, RIO registration/deregistration order and partial-construction failure; every production-supported combination compiles. |
 | 2 | Align and complete the Protocol and pacing policies using the existing protocol/rate test projects; add burst; preserve legacy error/timing contracts. Move the Protocol policy's names that collide with legacy into `ctsTraffic::details::pattern` and qualify its tests. | State transitions and pacing boundaries are covered, including cancellation/late completion and quantum edge cases. Any deliberate divergence is separated from the refactor and explicitly decided. **Done 2026-12-09 (slices 2a-2e); deferred items are listed below this table.** |
 | 3+4 | **Done 2026-12-10 (one pass, row S folded in).** (3) Add the Pattern policies (named after `-Pattern`): Push, Pull, PushPull and Duplex, with ISB-driven and fixed concurrency, written against the engine's call contract; a completed send reduces the send backlog by its issued length (Q4c), and an ISB update triggers no IO (Q8). (4) Compose the task lifecycle in `ctsIOPatternTcp.h` from the real policies: remove the draft's private critical section and rely on the caller's socket lock, and fix the draft's latent defects, including qualifying its uses of the Protocol names that batch 2 moved into `ctsTraffic::details::pattern` and removing its `ctsIoStatus`/`ctsIoPattern` definitions (`ctsIOPatternTcp.h:28-35`), which collide with legacy `ctsIOPattern.h` now that the protocol header includes it (slice 2d). Test the engine standalone with scripted initiate/complete sequences; it is not yet reachable from the product. Slices within the pass stay independently testable. | Isolated Pattern policy tests cover role reversal, segment boundaries, Duplex budgets and odd totals, slots/backlog (including the P4 correction), no-task periods and resumption; composed-engine tests cover the lifecycle, error ordering, exactly-once lease return and statistics for every supported TCP composition; legacy remains the only product path. |
-| S | **Done 2026-12-10 in batch 3+4.** `ctsIoPatternAccessSharedBuffers()`, `ctsIoPatternSharedBufferSize`, `ctsIoPatternRioSendIdCount`. Extract the INIT_ONCE shared-buffer accessor that legacy and the engine both use, with the shared-size and RIO send-pool formulas and their unit tests; legacy behavior unchanged (deferred from batch 1). The batch 4 engine uses the accessor once it lands. | Unit tests cover the formulas and single initialization; all existing suites pass unchanged. |
+| S | **Done 2026-12-10 in batch 3+4.** Extracted the shared INIT_ONCE accessor and sizing formulas without changing legacy behavior (deferred from batch 1). Both engines still share one backing buffer; `RioSendPoolSize()` now sizes their per-connection RIO send-ID pools separately from backing-storage initialization. | Unit tests cover shared initialization and the explicit RIO registration count in both engines. |
 | E | **Done 2026-12-10 (deferred items are listed below this table).** **Executor stage (decided 2026-12-10; before batch 5; changes legacy too).** In the shared executors: repair the SendRecv single timer slot (P1, Q4a) and return the task through `CompleteIo` when `SetTimer` throws (P1b, Q4b); implement `m_timeOffsetMilliseconds` pacing in the ReadWrite and RIO executors (P2, Q2). Separate, tested commits. Added 2026-12-10 by the user: D1 (in both IO patterns, not the executors): no further Send is returned while a delayed Send is outstanding, which keeps byte-stream order for data verification and changes legacy (contract §14). D1 bounds the timer depth at one, so `ctsSocket` keeps one pending task and a second `SetTimer` throws (decided 2026-12-10, replacing a due-time ordered queue). | Tests show each delayed send completes exactly once (a second `SetTimer` while one is pending is rejected and the pending task still runs once), a `SetTimer` failure returns the task, and ReadWrite/RIO honor send delays; all existing suites pass (24 existing tests were updated to the D1 rule). Rate/burst parity is then defined for all three TCP IO models. |
 | 5+6 | **One pass (consolidated 2026-12-10).** (5) Stitch into the product: extract the common interface and one shared `ctsIoStatus`, make legacy `ctsIoPattern` and `ctsIoPatternTcp` implement it (including `PrintTcpInfo`, `SetParent`, `SetIdealSendBacklog`, `GetRioBufferIdCount`, `IsProtocolError`), give `ctsTask` typed buffer accessors (`const char* SendBuffer() const` and `char* RecvBuffer()`, each failing fast on a mismatched `m_ioAction`, over the single existing buffer pointer, so the one const cast lives in `ctsTask` and new code sees const send buffers; executors still pass a non-const `WSABUF.buf` to Winsock), hold it in `ctsSocket`, and add `-PatternEngine` parsing, validation, help/settings and factory dispatch in `ctsConfig.{h,cpp}` and the factory. **Status notes (2026-12-12):** (a) *Deviation:* the `ctsTask` accessors exist and fail fast, but executors and verification still read `m_buffer` directly; adoption is deferred because existing tests build tasks with no `m_ioAction` and would FAIL_FAST, and the `const_cast` in the Buffer policy's `SendBufferForApi()` (RIO registration) and `ctsTask::SetSendBuffer` remain (contract §9.3). (b) The factory's `IsTcpRateLimited()` deliberately draws no random sample (U4); so that the no-pacing selection still consumes the sample legacy draws (`ctsIOPattern.cpp:238`), `ctsIOPatternRateLimitPolicy<DontThrottle>` now draws and discards `GetTcpBytesPerSecond()` at construction (BH1), like the Burst policy. (c) Config-time rejects (template only): `-Pattern:MediaStream`/`NoIoSet`, and a shared receive buffer with data verification (BH2/BH3); the factory FAIL_FASTs remain as backstops. (d) Include hygiene (BH4): `ctsSocket.h` no longer includes `ctsConfig.h` (the lock spin count is set in the `ctsSocket` constructor; dependents include it themselves); `ctsIOPatternTcp.h` no longer includes legacy `ctsIOPattern.h`. (6) Build the same-engine comparison matrix, run authorized correctness/performance validation, and update architecture/code-flow/usage documentation. | Both header families coexist in one translation unit; all existing suites pass with legacy as default; a complete template TCP connection works through the production interface; unsupported combinations reject; the acceptance criteria below are demonstrated with identified binaries, configurations, commands, results, and remaining limitations. |
 | T | **Teardown stress (added 2026-12-10; last stage).** Stress the cancellation and destruction of `ctsSocket` objects and everything behind them (`ctsSocketState`, the broker, the IO executors, the timer slot, and both pattern engines with their policies), which historically has been the hardest path to get right. Destruction can begin with IO pended, with a delayed send waiting on its timer, after one socket call fails while others are pended, or at a random moment when the broker shuts down. Two parts: (1) a process-level stress script under `TestScripts\` that runs many connections (hundreds) across SendRecv IOCP, ReadWrite IOCP and RIO; Push, Pull and Duplex; legacy and template engines; and paced (`-RateLimit`, `-BurstDelay`, so timers are pending) and unpaced runs, with data verification, and ends each run through the controlled shutdown at a seeded random time (`-TimeLimit`, Ctrl-C/Ctrl-Break to the client in its own process group) or by killing or time-limiting the peer mid-transfer; (2) a unit-level race test in `ctsSocketUnitTest` that drives `SetTimer`, timer callbacks, `Shutdown` and destruction concurrently across many sockets with seeded random timing. Optionally run part 1 under Application Verifier (Heaps, Handles, Locks, Threadpool), which needs elevation. | Every run exits within a watchdog timeout (no hang) with no crash, fail-fast, Debug assert or Windows Error Reporting dump; aborted connections report an expected error; each pending timer task and every pended IO completes exactly once; seeds and commands are logged so any failure can be replayed; Debug and Release, for a time budget agreed before the run. |
@@ -735,6 +739,57 @@ Do not start row T, live-traffic comparison or performance work until G1-G12
 all pass; a failure in a template run that its legacy twin does not show is a
 refactor defect to fix first, not a script defect to work around.
 
+### Two-VM Duplex stress pilot
+
+Keep this suite as a regression test after the refactor. Use the short pilot
+after changes to Duplex I/O, cancellation, or teardown, and the full matrix
+when those changes warrant overnight validation.
+
+`TestScripts\ctsTraffic_duplex_stress.cmd -ExecutionTarget TwoVm -Flavor All -List`
+shows the opt-in template TCP RIO Duplex matrix without contacting the lab. On
+`ctsRel-A` and `ctsRel-B`, run preflight with the pinned build and lab inputs,
+then a short `-Mode Baseline -Row 5 -BaselineConnections 1` pilot. Full `-Mode
+All` runs Release, Debug, and Release with Application Verifier; each flavor
+must pass its lease-loss rehearsal, smoke test, and six controls before six
+fault rows. Use the `EvidenceRoot` in the durable admission record to locate
+`supervisor-result.json`, `controller-result.json`, and the peer evidence. This
+matrix is a subset of Stage T. Preserve evidence and reconcile uncertain
+cleanup on both guests before retrying.
+
+After provisioning the dedicated lab, run `TestScripts\ctsTraffic_DuplexGuestSetup.ps1`
+from Windows PowerShell on the host with `-LabDefinitionPath`, `-ServerVMId`,
+and `-ClientVMId`. It sets `RemoteSigned` at `CurrentUser` scope for the guest
+test accounts when Windows is using its default `Restricted` policy, then
+checks the policy in fresh shells. Setup also protects the guest lab root and
+its `runs` staging directory: it removes writable grants for Authenticated Users,
+preserves other ACL entries, refuses unexpected writable principals, and verifies
+that the worker account can create, read, and remove a staging file. It does not
+override explicit execution policies, change debugger or host ACLs, or rewrite
+existing evidence. Preflight checks both guest staging ACLs and debugger
+protection, and reports `Restricted` or `AllSigned` as a blocker for unsigned
+workers. Preflight does not change ACLs or execution policy.
+
+The supervisor checks its local controller heartbeat every five seconds and
+reports progress every five minutes. A missing or temporarily locked heartbeat
+does not renew the 60-second controller lease. Guest workers wait on the CDB
+and test process handles, and wake for changes to heartbeat or diagnostic files.
+CDB holds the test process at its initial break until the worker has captured
+the process identity and checked job ownership. This covers very short clients
+that might otherwise exit before a handle can be acquired.
+The verifier lane launches `ctstraffic_verifier.exe` for the verifier policy, but
+CDB loads symbols under the original PE name, `ctsTraffic.exe`. The runner still
+requires proof that CDB loaded the matching private PDB from the staged path.
+The controller waits for guest completion receipts to recycle client slots;
+process exit alone does not establish that the job is empty or that evidence
+was collected. File notifications are hints, with bounded fallback reads.
+Listener readiness and cleanup retain bounded 100 ms checks. Product status
+sampling remains at 100 ms for fault evidence, not for supervisor liveness.
+
+Normal guest lease renewals are five minutes, or 150 seconds for clients with
+a configured lifetime of up to 120 seconds, with 30 seconds of grace. Hard
+deadlines can end a worker earlier. The lease-loss rehearsal uses a shorter
+15-second lease to exercise the same stop path without waiting minutes.
+
 ## Acceptance criteria
 
 - Phase G (the functional acceptance script) passes in all 12 runs (Debug and
@@ -765,6 +820,7 @@ refactor defect to fix first, not a script defect to work around.
 
 | Item | Proposed disposition / decision point |
 | --- | --- |
+| AddressSanitizer (ASan) validation | After the Release x64 + Application Verifier Duplex stress pass, build a separate x64 `ctsTraffic` configuration with AddressSanitizer enabled. Run the template-to-template Duplex controls and teardown fault cases with Application Verifier disabled on both peers. Keep ASan reports and run logs separate from the Application Verifier results. This is a follow-up check for memory errors, not a performance baseline. |
 | First milestone boundary | **Decided 2026-12-06:** TCP-first as defined above. UDP stays legacy-only, with template selection rejected; the common interface still carries UDP's out-of-band callbacks, Abort and FatalAbort. UDP migration remains part of the eventual replacement effort. |
 | Template API and concrete policy names | Finalize narrow signatures and constructor/lifetime ordering as each policy batch lands; retain existing naming conventions where practical. |
 | Pacing and protocol differences in the draft headers | Preserve legacy observable behavior for comparison; make any intentional behavior correction a separately decided change. |

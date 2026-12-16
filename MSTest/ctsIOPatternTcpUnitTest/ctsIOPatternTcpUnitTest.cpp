@@ -112,10 +112,9 @@ int64_t g_tcpBytesPerSecond = 0LL;
 constexpr int64_t c_testBaseTimeMs = 1000LL;
 // one buffer capacity for the whole DLL: legacy sizes its shared buffers once per process (INIT_ONCE,
 // first initializer wins), so these must never vary per test. Per-IO lengths come from g_bufferSize.
-// min == max keeps the RIO send pool small: 0x1000000 / 64KB + 1 == 257 send IDs per connection.
 constexpr uint32_t c_maxTestBufferSize = 64UL * 1024UL;
 constexpr uint32_t c_minTestBufferSize = 64UL * 1024UL;
-constexpr uint32_t c_testRioSendIdCount = 0x1000000UL / c_minTestBufferSize + 1;
+constexpr uint32_t c_testRioSendIdCount = 8;
 static ctsTraffic::ctsConfig::MediaStreamSettings g_mediaStreamSettings;
 
 // what the last PrintConnectionResults(TCP) / PrintTcpDetails call reported
@@ -538,14 +537,18 @@ static std::wstring Label(const wchar_t* step, const wchar_t* what)
 }
 
 // the engine task must match the legacy task in everything but addresses and RIO IDs
-static void AssertSameTask(const ctsTask& legacy, const ctsTask& engine, const wchar_t* step)
+static void AssertSameTask(const ctsTask& legacy, const ctsTask& engine, const wchar_t* step, bool rio = false)
 {
     Assert::AreEqual(legacy.m_ioAction, engine.m_ioAction, Label(step, L"action").c_str());
     Assert::AreEqual(legacy.m_bufferLength, engine.m_bufferLength, Label(step, L"length").c_str());
     Assert::AreEqual(legacy.m_bufferOffset, engine.m_bufferOffset, Label(step, L"offset").c_str());
     Assert::AreEqual(legacy.m_expectedPatternOffset, engine.m_expectedPatternOffset, Label(step, L"expected pattern offset").c_str());
     Assert::AreEqual(legacy.m_bufferType, engine.m_bufferType, Label(step, L"buffer type").c_str());
-    Assert::AreEqual(legacy.m_trackIo, engine.m_trackIo, Label(step, L"trackIo").c_str());
+    // Legacy marks a send-pool exhaustion sentinel tracked; neither executor posts it.
+    if (!rio || engine.m_ioAction != ctsTaskAction::None)
+    {
+        Assert::AreEqual(legacy.m_trackIo, engine.m_trackIo, Label(step, L"trackIo").c_str());
+    }
     Assert::AreEqual(legacy.m_timeOffsetMilliseconds, engine.m_timeOffsetMilliseconds, Label(step, L"time offset").c_str());
 }
 
@@ -627,7 +630,7 @@ public:
     Pair Post(const wchar_t* step)
     {
         Pair pair = PostUnchecked();
-        AssertSameTask(pair.m_legacy, pair.m_engine, step);
+        AssertSameTask(pair.m_legacy, pair.m_engine, step, Registration::c_rio);
         return pair;
     }
 
@@ -1319,14 +1322,6 @@ public:
         Assert::AreEqual(0x10000u + 0x100000u, ctsIoPatternSharedBufferSize(0x100000));
     }
 
-    TEST_METHOD(RowS_RioSendIdCountCoversSixteenMegabytesOfMinimumBuffers)
-    {
-        static_assert(ctsIoPatternRioSendIdCount(65536) == 257);
-        Assert::AreEqual(257u, ctsIoPatternRioSendIdCount(65536));
-        Assert::AreEqual(0x1000001u, ctsIoPatternRioSendIdCount(1));
-        Assert::AreEqual(0x1000000u / 1000u + 1u, ctsIoPatternRioSendIdCount(1000));
-    }
-
     TEST_METHOD(RowS_AccessorIsInitializedOnceAndSharesTheLegacyBuffers)
     {
         const ctsIoPatternSharedBuffers first = ctsIoPatternAccessSharedBuffers();
@@ -1335,14 +1330,12 @@ public:
         Assert::IsTrue(first.m_receiveBuffer == second.m_receiveBuffer, L"same receive buffer");
         Assert::AreEqual(first.m_sharedBufferSize, second.m_sharedBufferSize);
         Assert::AreEqual(first.m_maxBufferSize, second.m_maxBufferSize);
-        Assert::AreEqual(first.m_rioSendIdCount, second.m_rioSendIdCount);
 
         Assert::IsTrue(ctsIoPattern::AccessSharedBuffer() == first.m_sendBuffer, L"the legacy send buffer");
         Assert::IsNotNull(first.m_receiveBuffer);
         Assert::IsTrue(first.m_receiveBuffer != first.m_sendBuffer, L"distinct receive buffer");
         Assert::AreEqual(c_maxTestBufferSize, first.m_maxBufferSize);
         Assert::AreEqual(ctsIoPatternSharedBufferSize(c_maxTestBufferSize), first.m_sharedBufferSize);
-        Assert::AreEqual(c_testRioSendIdCount, first.m_rioSendIdCount);
     }
 
     //
@@ -2187,24 +2180,27 @@ public:
     //
     // RIO buffers and exactly-once lease return
     //
-    TEST_METHOD(Rio_BufferIdCountAndRegistrationsMatchLegacy)
+    TEST_METHOD(Rio_BothEnginesRegisterOnlyTheConfiguredSendDepth)
     {
-        ctsConfig::g_configSettings->PrePostRecvs = 3;
         ConfigureDifferential(false, ctsConfig::IoPatternType::Duplex);
         ctsConfig::g_configSettings->PrePostRecvs = 3;
         ctsConfig::g_configSettings->SocketFlags = WSA_FLAG_REGISTERED_IO;
+        ctsConfig::g_configSettings->PrePostSends = c_testRioSendIdCount;
 
-        const auto legacy = ctsIoPattern::MakeIoPattern();
-        const size_t legacyRegistrations = rio::g_registerCount;
+        const size_t expected = 3 + c_testRioSendIdCount + 2;
+        {
+            const auto legacy = ctsIoPattern::MakeIoPattern();
+            Assert::AreEqual(expected, rio::g_registerCount, L"legacy registrations");
+            Assert::AreEqual(expected, legacy->GetRioBufferIdCount(), L"legacy RIO task capacity");
+        }
+        Assert::AreEqual(expected, rio::g_deregisterCount, L"legacy releases every registration");
         rio::Reset();
         {
             Engine<Client, Duplex, VerifyNone, Private, DontThrottle, Rio> engine(ctsIoPatternAccessSharedBuffers());
-            Assert::AreEqual(legacyRegistrations, rio::g_registerCount, L"registrations");
-            Assert::AreEqual(legacy->GetRioBufferIdCount(), engine.GetRioBufferIdCount(), L"RIO buffer ID count");
-            Assert::AreEqual(size_t{3} + c_testRioSendIdCount + 2, engine.GetRioBufferIdCount(), L"slots + send IDs + connection ID + completion");
-            Assert::AreEqual(size_t{0}, rio::g_deregisterCount);
+            Assert::AreEqual(expected, rio::g_registerCount, L"template registrations");
+            Assert::AreEqual(expected, engine.GetRioBufferIdCount(), L"template RIO task capacity");
         }
-        Assert::AreEqual(rio::g_registerCount, rio::g_deregisterCount, L"every registration is released");
+        Assert::AreEqual(expected, rio::g_deregisterCount, L"template releases every registration");
     }
 
     TEST_METHOD(Rio_FullTransferReturnsEveryLease)
@@ -2235,6 +2231,7 @@ public:
         ctsConfig::g_configSettings->BurstCount = 3;
         ctsConfig::g_configSettings->BurstDelay = 7;
         Configure(false, ctsConfig::IoPatternType::Push, 1000, 1);
+        ctsConfig::g_configSettings->PrePostSends = c_testRioSendIdCount;
         EngineLockstep<Client, Push, VerifyNone, Private, Burst, Rio> lockstep;
         CompleteConnectionId(lockstep);
 
@@ -2324,6 +2321,7 @@ public:
     {
         Configure(false, ctsConfig::IoPatternType::Push, 1000, 1);
         ctsConfig::g_configSettings->SocketFlags = WSA_FLAG_REGISTERED_IO;
+        ctsConfig::g_configSettings->PrePostSends = c_testRioSendIdCount;
         g_script.m_nextType = PType::MoreIo;
         g_script.m_moreIo = true;
         Engine<Client, Push, VerifyNone, Private, DontThrottle, Rio, ScriptedProtocol> engine(ctsIoPatternAccessSharedBuffers());
