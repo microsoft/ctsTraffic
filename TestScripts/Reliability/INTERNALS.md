@@ -472,6 +472,59 @@ scheduling or bound the launcher's initial compiler setup or failure cleanup.
 No permits, deadline-owner integration, remote test, persistent configuration
 change, or production control are included in this fixture.
 
+### Enrolled offline store (read-only admission)
+
+`offline\PilotOfflineStore.ps1` is private and is not loaded by the module,
+standalone host, or pipe fixture. A trusted fixture provisioner supplies a
+new, self-owned scratch directory named `cts-pilot-offline-store-<32 lowercase
+hex digits>` on a direct fixed drive. In it the provisioner creates only the
+fixed `admission.pilot-journal`, using `New-CtsPilotOfflineJournalFrame` with
+the directory GUID and store ID `c1556aa3-4431-4ab8-bfc5-def1d0f62526`.
+The directory and file require protected owner/DACL custody under the current
+SID (optionally also allowing LocalSystem). Use trusted ancestors and keep
+compiler scratch local to the fixture via process-local `TEMP`/`TMP`.
+
+The provisioner calls `Register-CtsPilotOfflineStore -ScratchRoot` exactly
+once per newly provisioned fixture. This reads the pristine store and returns
+the enrolled root and custody digest; it does not create or alter the store.
+Retain this pair **outside** the scratch directory in trusted provisioner
+state and supply the original pair to `Open-CtsPilotOfflineStoreClaim
+-EnrolledRoot -EnrollmentDigest`, including on a later invocation. Never
+re-enroll to recover, refresh a pin from disk, or accept a pair supplied by a
+runner. The digest is an identity comparison, not a credential; callers with
+access to the provisioner or the same SID, or administrators, are not a
+security boundary. Enrollment uniqueness is a provisioner responsibility.
+
+Admission opens only existing objects. Directory opens request list-directory
+access so Windows enforces the no-delete sharing restriction, pinning the
+canonical no-reparse chain against ordinary rename or deletion. The read-only,
+exclusive journal opens by canonical volume-GUID path while that chain is
+held. Admission compares the enrolled path, volume, file identities, and root
+and leaf custody before reading the bounded genesis. The absolute opens and
+handle checks are not atomic against in-place reparse changes or changes to
+volume resolution; they assume trusted ancestors and stable volume mapping.
+Only a byte-for-byte genesis returns `PristineClaimed`, with a `Claim` the caller
+must keep through the disposition and dispose in `finally`. It is not dispatch
+authority. Everything else returns `Blocked`: missing enrollment, invalid
+path, unavailable or changed custody, busy claim, or non-pristine journal.
+Every post-genesis byte blocks, including a verified torn tail; no call
+truncates, repairs, recreates, or clears state. A new run or child-process pin
+has no bearing on the enrolled identity. This is not a replay engine, a
+production custody or boot design, or proof of power-loss durability.
+
+The test harness preserves case scratch on an uncertain probe start, exit, or
+output drain. Terminating the direct probe does not verify exit of compiler
+descendants that may still use the case-local `TEMP`/`TMP`.
+
+Later integration must treat a write-ahead final-start record as intent, not
+proof of start. After asynchronous flush and readback the state owner
+rechecks current loss, epoch, and leases (equality loses) before one
+host-local invocation. Restart in that window is ambiguous and never retried;
+no remote reply is authority. The future supervisor needs a non-droppable
+loss/unknown latch, process-confined workers, and monotonic T+15 decision and
+T+25 evidence cutoff from first possible server dispatch. None of those
+integration behaviors are implemented by this claim.
+
 ### Dormant finite-runner execution path
 
 The dormant execution path below retains the recent snapshot and live review,
