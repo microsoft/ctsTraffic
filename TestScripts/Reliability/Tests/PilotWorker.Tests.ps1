@@ -263,6 +263,21 @@ Describe 'endpoint worker validation' {
         Mock -ModuleName CtsReliability Start-Job { throw 'Job must not start' }
     }
 
+    It 'refuses a valid direct worker request before creating a job even with a valid token' {
+        InModuleScope CtsReliability {
+            $workerArgs = @{
+                VMName = 'A'; Credential = [pscredential]::new('fixture', [Security.SecureString]::new())
+                Role = 'Client'; Directory = 'C:\runs\pilot'; Token = ('a' * 32)
+                Executable = 'C:\not-installed\fixture.exe'; Arguments = @('-fixture')
+                PowerShellPath = 'C:\Windows\powershell.exe'; MinimumFreeMemoryBytes = 1; MinimumFreeDiskBytes = 1
+                HeartbeatTimeoutSeconds = 60; GuardianPollMilliseconds = 200; PollSeconds = 1
+                TimeoutSeconds = 2; StartupTimeoutSeconds = 10
+            }
+            { Start-CtsPilotEndpointWorker @workerArgs } | Should -Throw -ErrorId 'PilotSupervisorUnavailable*'
+        }
+        Should -Invoke -ModuleName CtsReliability Start-Job -Times 0 -Exactly
+    }
+
     It 'rejects a heartbeat timeout too short for the configured waits' {
         InModuleScope CtsReliability {
             $credential = [pscredential]::new('user', (ConvertTo-SecureString 'fixture' -AsPlainText -Force))

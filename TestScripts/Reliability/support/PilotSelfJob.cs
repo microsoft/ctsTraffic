@@ -58,6 +58,21 @@ namespace CtsReliability
         [DllImport("kernel32.dll")]
         private static extern IntPtr GetCurrentProcess();
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool TerminateProcess(SafeHandle process, uint exitCode);
+
+        public static void RequestStopOriginal(SafeHandle process)
+        {
+            if (!TerminateProcess(process, 1))
+            {
+                int error = Marshal.GetLastWin32Error();
+                // A concurrent natural exit can also return access denied. The caller must wait
+                // on the original process and read the exit code; the request is not exit evidence.
+                if (error != 5) throw new Win32Exception(error, "Could not request guardian child stop.");
+            }
+        }
+
         public static void Enter()
         {
             lock (Sync)

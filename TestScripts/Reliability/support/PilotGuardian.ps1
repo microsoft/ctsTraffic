@@ -67,6 +67,11 @@ function Write-GuardianEvent($Value) {
     $events.Flush()
 }
 
+function Start-GuardianReservedChild {
+    # Only an installed guest provider may consume the reservation and create the child.
+    throw 'PilotGuestReservationUnavailable: no protected reservation, executable custody or guardian start provider.'
+}
+
 function Read-GuardianSample {
     if (-not [IO.File]::Exists($heartbeatPath)) { throw 'MonitorLost: heartbeat is missing.' }
     $ticks = [IO.File]::GetLastWriteTimeUtc($heartbeatPath).Ticks
@@ -112,16 +117,7 @@ try {
     if ($null -ne $stopPath -and [IO.File]::Exists($stopPath)) {
         throw 'StopRequested: stop signal observed before child launch.'
     }
-    $info = [Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = $spec.executable
-    $info.Arguments = $spec.arguments -join ' '
-    $info.UseShellExecute = $false
-    $info.CreateNoWindow = $true
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    $process = [Diagnostics.Process]::new()
-    $process.StartInfo = $info
-    if (-not $process.Start()) { throw 'Could not start child process.' }
+    $process = Start-GuardianReservedChild
     $processId = $process.Id
     $processHandle = $process.SafeHandle
     $processHandle.DangerousAddRef([ref]$processPinned)
@@ -157,8 +153,9 @@ catch {
 finally {
     if ($null -ne $process -and $processPinned) {
         try {
-            $process.Refresh()
-            if (-not $process.HasExited) { Stop-Process -Id $processId -ErrorAction Stop }
+            if (-not $process.WaitForExit(0)) {
+                [CtsReliability.PilotSelfJob]::RequestStopOriginal($processHandle)
+            }
             if (-not $process.WaitForExit(10000)) { throw 'Child did not exit after stop.' }
             $exitCode = $process.ExitCode
         }

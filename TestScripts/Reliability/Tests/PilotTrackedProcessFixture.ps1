@@ -1,0 +1,59 @@
+function New-TestTrackedProcess {
+    param([string]$Token, [string]$Arguments, [string]$Stdout, [string]$Stderr)
+
+    if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo.FileName = (Get-Command powershell.exe).Source
+    $process.StartInfo.Arguments = $Arguments
+    $process.StartInfo.UseShellExecute = $false
+    $process.StartInfo.CreateNoWindow = $true
+    $process.StartInfo.RedirectStandardOutput = $true
+    $process.StartInfo.RedirectStandardError = $true
+    $record = @{
+        Process = $process; PinnedHandle = $null; HandlePinned = $false
+        Stdout = $null; Stderr = $null; StdoutTask = $null; StderrTask = $null
+    }
+    $started = $false
+    try {
+        $record.Stdout = [IO.File]::Open($Stdout, 'CreateNew', 'Write', 'Read')
+        $record.Stderr = [IO.File]::Open($Stderr, 'CreateNew', 'Write', 'Read')
+        $started = $process.Start()
+        if (-not $started) { throw 'Fixture did not start.' }
+        $record.PinnedHandle = $process.SafeHandle
+        $pinned = $false
+        $record.PinnedHandle.DangerousAddRef([ref]$pinned)
+        $record.HandlePinned = $pinned
+        $record.StdoutTask = $process.StandardOutput.BaseStream.CopyToAsync($record.Stdout)
+        $record.StderrTask = $process.StandardError.BaseStream.CopyToAsync($record.Stderr)
+        $global:CtsReliabilityPilotProcesses.Add($Token, $record)
+        return $process.Id
+    }
+    catch {
+        if ($started -and -not $process.HasExited) { $process.Kill(); $null = $process.WaitForExit(10000) }
+        Remove-TestTrackedRecord $record
+        throw
+    }
+}
+
+function Remove-TestTrackedRecord($Record) {
+    foreach ($stream in $Record.Stdout, $Record.Stderr) {
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
+    if ($Record.HandlePinned) { $Record.PinnedHandle.DangerousRelease() }
+    $Record.Process.Dispose()
+}
+
+function Clear-TestTrackedProcesses {
+    foreach ($record in $global:CtsReliabilityPilotProcesses.Values) {
+        try {
+            if (-not $record.Process.HasExited) { $record.Process.Kill() }
+            if (-not $record.Process.WaitForExit(10000)) { throw 'Fixture did not exit.' }
+            foreach ($task in $record.StdoutTask, $record.StderrTask) {
+                if ($null -ne $task) {
+                    try { $null = $task.Wait(10000) } catch { } # Capture failure is an intentional test input.
+                }
+            }
+        }
+        finally { Remove-TestTrackedRecord $record }
+    }
+}

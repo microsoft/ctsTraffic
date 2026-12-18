@@ -37,7 +37,7 @@ Describe 'Fixed scratch offline store custody' -Tag 'OfflineStore' -Skip:(-not $
                 Should -BeExactly ([Convert]::ToBase64String($Expected))
         }
 
-        function Invoke-StoreProbe($Reference) {
+        function Invoke-StoreProbe($Reference, [switch]$Writable, [string]$Interruption = '', $Effect) {
             $start = [Diagnostics.ProcessStartInfo]::new()
             $start.FileName = $exe
             $start.Arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}"' -f $fixture.Probe
@@ -50,6 +50,11 @@ Describe 'Fixed scratch offline store custody' -Tag 'OfflineStore' -Skip:(-not $
             $start.EnvironmentVariables['CTS_STORE_TEST_ADAPTER'] = $offline
             $start.EnvironmentVariables['CTS_STORE_TEST_ROOT'] = $Reference.Root
             $start.EnvironmentVariables['CTS_STORE_TEST_DIGEST'] = [string]$Reference.EnrollmentDigest
+            $start.EnvironmentVariables['CTS_STORE_TEST_WRITABLE'] = [string][int]$Writable.IsPresent
+            $start.EnvironmentVariables['CTS_STORE_TEST_INTERRUPTION'] = $Interruption
+            $start.EnvironmentVariables['CTS_STORE_TEST_EFFECT'] = if ($Effect) {
+                ConvertTo-Json -InputObject $Effect -Compress
+            } else { '' }
             $process = [Diagnostics.Process]::new()
             $process.StartInfo = $start
             $started = $false
@@ -63,11 +68,14 @@ Describe 'Fixed scratch offline store custody' -Tag 'OfflineStore' -Skip:(-not $
                 if (-not $process.WaitForExit(30000)) { throw "Store probe $childId timed out." }
                 if (-not $stdout.Wait(5000) -or -not $stderr.Wait(5000)) { throw "Store probe $childId did not close its output." }
                 $settled = $true
-                if ($process.ExitCode -ne 0 -or $stderr.Result) {
+                $expectedExit = if ($Interruption) { 7 } else { 0 }
+                if ($process.ExitCode -ne $expectedExit -or $stderr.Result) {
                     throw "Store probe $childId exited $($process.ExitCode): $($stderr.Result) $($stdout.Result)"
                 }
-                Write-Host "Store probe: $($stdout.Result.Trim())"
-                $report = ConvertFrom-Json -InputObject $stdout.Result -ErrorAction Stop
+                $lines = @($stdout.Result.Trim() -split '\r?\n')
+                Write-Host "Store probe (exit $($process.ExitCode)): $($stdout.Result.Trim())"
+                $lines.Count | Should -Be 1
+                $report = ConvertFrom-Json -InputObject $lines[0] -ErrorAction Stop
                 $report.PID | Should -Be $childId
                 $report.PID | Should -Not -Be $PID
                 $report.Edition | Should -BeExactly $PSVersionTable.PSEdition
@@ -98,8 +106,8 @@ Describe 'Fixed scratch offline store custody' -Tag 'OfflineStore' -Skip:(-not $
             }
         }
 
-        function Assert-StoreBlocked($Reference, [string]$Reason) {
-            $probe = Invoke-StoreProbe $Reference
+        function Assert-StoreBlocked($Reference, [string]$Reason, [switch]$Writable) {
+            $probe = Invoke-StoreProbe $Reference -Writable:$Writable
             $probe.Disposition | Should -BeExactly 'Blocked'
             $probe.HasClaim | Should -BeFalse
             $probe.UnexpectedKeys | Should -BeNullOrEmpty
@@ -118,10 +126,51 @@ Describe 'Fixed scratch offline store custody' -Tag 'OfflineStore' -Skip:(-not $
             finally { $copy.Dispose() }
         }
 
+        function New-StoreAttempt {
+            @{
+                Kind = 'PersistAttempt'; Role = 'None'; StoreId = [guid]$storeId; Epoch = 1
+                RunId = [guid]::NewGuid(); AttemptId = [guid]::NewGuid()
+                Id = [guid]::NewGuid(); ParentId = [guid]::Empty; Binding = $null
+            }
+        }
+
+        function New-ExpectedStoreRecord([int]$Sequence, $Effect) {
+            $fields = @('CTS-OFFLINE/1', $Sequence, $Effect.Kind, $fixture.Id, $storeId,
+                $Effect.RunId.ToString('N'), $Effect.AttemptId.ToString('N'), 1,
+                $Effect.Role, $Effect.Id.ToString('N'), $Effect.ParentId.ToString('N'))
+            if ($Effect.Binding) {
+                $fields += @($Effect.Binding.VmId.ToString('N'), $Effect.Binding.BootId.ToString('N'),
+                    $Effect.Binding.SpecSha256)
+            }
+            New-StoreFrame ($fields -join '|')
+        }
+
+        function Assert-StoreSharingViolation([IO.FileAccess]$Access) {
+            $handle = $failure = $null
+            try { $handle = [IO.File]::Open($fixture.Leaf, [IO.FileMode]::Open, $Access, [IO.FileShare]::ReadWrite) }
+            catch { $failure = $_.Exception.GetBaseException() }
+            finally { if ($handle) { $handle.Dispose() } }
+            $failure | Should -BeOfType ([IO.IOException])
+            ($failure.HResult -band 0xffff) | Should -Be 32
+        }
+
+        function Assert-RejectedStoreWrite($Claim, [int]$Sequence, $Effect, [string]$Message) {
+            $emitted = [Collections.Generic.List[object]]::new()
+            $failure = $null
+            try {
+                Write-CtsPilotOfflineEnrolledJournalRecord -Claim $Claim -Sequence $Sequence -Effect $Effect |
+                    ForEach-Object { $emitted.Add($_) }
+            }
+            catch { $failure = $_.Exception.Message }
+            $failure | Should -BeExactly $Message
+            $emitted.Count | Should -Be 0
+        }
+
         . $offline
     }
 
     BeforeEach {
+        if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
         $id = [guid]::NewGuid().ToString('N')
         $work = Join-Path $scratch ('store-case-' + $id.Substring(0, 12))
         $root = Join-Path $work "cts-pilot-offline-store-$id"
@@ -140,7 +189,9 @@ Describe 'Fixed scratch offline store custody' -Tag 'OfflineStore' -Skip:(-not $
         [IO.File]::WriteAllText($fixture.Probe, @'
 $ErrorActionPreference = 'Stop'
 . $env:CTS_STORE_TEST_ADAPTER
-$result = Open-CtsPilotOfflineStoreClaim -EnrolledRoot $env:CTS_STORE_TEST_ROOT -EnrollmentDigest $env:CTS_STORE_TEST_DIGEST
+$open = if ($env:CTS_STORE_TEST_WRITABLE -ceq '1') { 'Open-CtsPilotOfflineWritableStoreClaim' }
+    else { 'Open-CtsPilotOfflineStoreClaim' }
+$result = & $open -EnrolledRoot $env:CTS_STORE_TEST_ROOT -EnrollmentDigest $env:CTS_STORE_TEST_DIGEST
 try {
     $report = @{
         PID = $PID; Edition = $PSVersionTable.PSEdition; Version = $PSVersionTable.PSVersion.ToString()
@@ -149,7 +200,7 @@ try {
         Disposition = $result.Disposition; Reason = $result.Reason; HasClaim = $null -ne $result.Claim
         UnexpectedKeys = @($result.Keys | Where-Object { $_ -cnotin 'Disposition', 'Reason', 'Claim' })
     }
-    if ($result.Claim) {
+    if ($result.Disposition -ceq 'PristineClaimed') {
         $report.CanWrite = $result.Claim.Journal.CanWrite
         $report.Start = $result.Claim.Journal.Position
         $memory = [IO.MemoryStream]::new()
@@ -160,6 +211,15 @@ try {
         finally { $memory.Dispose() }
     }
     ConvertTo-Json -InputObject $report -Compress
+    if ($env:CTS_STORE_TEST_INTERRUPTION) {
+        if ($result.Disposition -cne 'WritablePristineClaimed' -or -not $result.Claim) {
+            throw 'Interruption probe did not claim the original store.'
+        }
+        $effect = ConvertFrom-Json -InputObject $env:CTS_STORE_TEST_EFFECT
+        Write-CtsPilotOfflineEnrolledJournalRecord -Claim $result.Claim -Sequence 1 -Effect $effect `
+            -FixtureInterruption $env:CTS_STORE_TEST_INTERRUPTION | ConvertTo-Json -Compress
+        throw 'Interruption probe unexpectedly returned from the append.'
+    }
 }
 finally { if ($result.Claim) { $result.Claim.Dispose() } }
 '@)
@@ -360,6 +420,7 @@ finally { $self.Dispose() }
             { [IO.Directory]::Move($fixture.Root, $fixture.Moved) } | Should -Throw
             [IO.Directory]::Exists($fixture.Moved) | Should -BeFalse
             Assert-StoreBlocked $reference 'ClaimBusy'
+            Assert-StoreBlocked $reference 'ClaimBusy' -Writable
         }
         finally { if ($result.Claim) { $result.Claim.Dispose() } }
 
@@ -373,6 +434,138 @@ finally { $self.Dispose() }
         $probe.Start | Should -Be 0
         $probe.Bytes | Should -BeExactly ([Convert]::ToBase64String($fixture.Genesis))
         Assert-StoreBytes $fixture.Leaf $fixture.Genesis
+    }
+
+    It 'writes the exact enrolled record chain and acknowledges only matching persisted intent' {
+        $attempt = New-StoreAttempt
+        $records = @($attempt)
+        foreach ($role in 'Server', 'Client') {
+            $dispatch = $attempt.Clone()
+            $dispatch.Kind = 'PersistDispatch'
+            $dispatch.Role = $role
+            $dispatch.Id = [guid]::NewGuid()
+            $dispatch.Binding = @{
+                VmId = [guid]::NewGuid(); BootId = [guid]::NewGuid()
+                SpecSha256 = if ($role -ceq 'Server') { 'a' * 64 } else { 'b' * 64 }
+            }
+            $final = $dispatch.Clone()
+            $final.Kind = 'PersistFinalStart'
+            $final.Id = [guid]::NewGuid()
+            $final.ParentId = $dispatch.Id
+            $records += @($dispatch, $final)
+        }
+        $competingReader = [IO.File]::Open($fixture.Leaf, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try { Assert-StoreBlocked $reference 'ClaimBusy' -Writable }
+        finally { $competingReader.Dispose() }
+        Assert-StoreBytes $fixture.Leaf $fixture.Genesis
+        $result = Open-CtsPilotOfflineWritableStoreClaim -EnrolledRoot $reference.Root -EnrollmentDigest $reference.EnrollmentDigest
+        try {
+            $result.Disposition | Should -BeExactly 'WritablePristineClaimed'
+            @($result.Keys | Where-Object { $_ -cnotin 'Disposition', 'Claim' }) | Should -BeNullOrEmpty
+            $result.Claim.PSObject.Properties.Name | Should -BeExactly 'FixtureId'
+            $result.Claim.FixtureId | Should -Be ([guid]$fixture.Id)
+            Assert-StoreSharingViolation Read
+            Assert-StoreSharingViolation ReadWrite
+            Assert-StoreBlocked $reference 'ClaimBusy'
+            Assert-StoreBlocked $reference 'ClaimBusy' -Writable
+
+            $invalid = $attempt.Clone()
+            $invalid.Role = 'Client'
+            Assert-RejectedStoreWrite $result.Claim 1 $invalid 'Invalid enrolled journal record kind or binding.'
+            $rejected = 'Enrolled journal did not acknowledge the record; preserve evidence and do not retry.'
+            Assert-RejectedStoreWrite $result.Claim 2 $records[1] $rejected
+
+            [byte[]]$expected = $fixture.Genesis
+            for ($i = 0; $i -lt $records.Count; ++$i) {
+                $record = $records[$i]
+                $seq = $i + 1
+                if ($seq -eq 2) {
+                    $duplicate = $record.Clone()
+                    $duplicate.Id = $attempt.Id
+                    Assert-RejectedStoreWrite $result.Claim $seq $duplicate $rejected
+                }
+                if ($seq -eq 3) {
+                    $wrongParent = $record.Clone()
+                    $wrongParent.ParentId = $attempt.Id
+                    Assert-RejectedStoreWrite $result.Claim $seq $wrongParent $rejected
+                    $wrongBinding = $record.Clone()
+                    $wrongBinding.Binding = $record.Binding.Clone()
+                    $wrongBinding.Binding.SpecSha256 = 'c' * 64
+                    Assert-RejectedStoreWrite $result.Claim $seq $wrongBinding $rejected
+                }
+                $expected += New-ExpectedStoreRecord $seq $record
+                $receipt = @(Write-CtsPilotOfflineEnrolledJournalRecord -Claim $result.Claim -Sequence $seq -Effect $record)
+                $receipt.Count | Should -Be 1
+                $ack = $receipt[0]
+                $ack | Should -BeOfType ([hashtable])
+                (($ack.Keys | Sort-Object) -join ',') | Should -BeExactly 'AttemptId,Binding,Epoch,Id,Kind,ParentId,Record,Role,RunId,StoreId'
+                $ack.Kind | Should -BeExactly 'FlushReadBack'
+                $ack.Record | Should -BeExactly $record.Kind
+                $ack.Role | Should -BeExactly $record.Role
+                foreach ($key in 'RunId', 'AttemptId', 'StoreId', 'Epoch', 'Id', 'ParentId') {
+                    $ack[$key] | Should -Be $record[$key]
+                }
+                if ($record.Binding) {
+                    (($ack.Binding.Keys | Sort-Object) -join ',') | Should -BeExactly 'BootId,SpecSha256,VmId'
+                    foreach ($key in 'BootId', 'VmId') { $ack.Binding[$key] | Should -Be $record.Binding[$key] }
+                    $ack.Binding.SpecSha256 | Should -BeExactly $record.Binding.SpecSha256
+                } else { ($null -eq $ack.Binding) | Should -BeTrue }
+                (Get-Item -LiteralPath $fixture.Leaf -ErrorAction Stop).Length | Should -Be $expected.Length
+                Assert-StoreSharingViolation Read
+                Assert-StoreSharingViolation ReadWrite
+            }
+            Assert-RejectedStoreWrite $result.Claim 5 $records[-1] $rejected
+        }
+        finally { if ($result.Claim) { $result.Claim.Dispose() } }
+        Assert-StoreBytes $fixture.Leaf $expected
+        @(Get-ChildItem -LiteralPath $fixture.Root -Force).Name | Should -BeExactly 'admission.pilot-journal'
+    }
+
+    It 'consumes a pristine writable enrollment in the same process even without an append' {
+        $result = Open-CtsPilotOfflineWritableStoreClaim -EnrolledRoot $reference.Root -EnrollmentDigest $reference.EnrollmentDigest
+        try { $result.Disposition | Should -BeExactly 'WritablePristineClaimed' }
+        finally { if ($result.Claim) { $result.Claim.Dispose() } }
+        $again = Open-CtsPilotOfflineWritableStoreClaim -EnrolledRoot $reference.Root -EnrollmentDigest $reference.EnrollmentDigest
+        try {
+            $again.Disposition | Should -BeExactly 'Blocked'
+            $again.Reason | Should -BeExactly 'AdmissionAlreadyConsumed'
+            $again.Claim | Should -BeNullOrEmpty
+        }
+        finally { if ($again.Claim) { $again.Claim.Dispose() } }
+        Assert-StoreBytes $fixture.Leaf $fixture.Genesis
+    }
+
+    It 'exits with no receipt at <Seam> and retains exactly <Length> bytes' -ForEach @(
+        @{ Seam = 'BeforeAppend'; Length = 512 }
+        @{ Seam = 'TornAppend'; Length = 768 }
+        @{ Seam = 'AfterReadBack'; Length = 1024 }
+    ) {
+        $attempt = New-StoreAttempt
+        [byte[]]$frame = New-ExpectedStoreRecord 1 $attempt
+        [byte[]]$expected = $fixture.Genesis
+        if ($Length -gt 512) { $expected += $frame[0..($Length - 513)] }
+        $report = Invoke-StoreProbe $reference -Writable -Interruption $Seam -Effect $attempt
+        $report.Disposition | Should -BeExactly 'WritablePristineClaimed'
+        $report.HasClaim | Should -BeTrue
+        $report.UnexpectedKeys | Should -BeNullOrEmpty
+        Assert-StoreBytes $fixture.Leaf $expected
+        if ($Length -gt 512) {
+            Assert-StoreBlocked $reference 'NonPristine' -Writable
+        } else {
+            # The pristine window needs a separate trusted first-host pin, not writable admission.
+            $readOnly = Invoke-StoreProbe $reference
+            $readOnly.Disposition | Should -BeExactly 'PristineClaimed'
+            $readOnly.CanWrite | Should -BeFalse
+            $readOnly.Bytes | Should -BeExactly ([Convert]::ToBase64String($fixture.Genesis))
+        }
+        Assert-StoreBytes $fixture.Leaf $expected
+        @(Get-ChildItem -LiteralPath $fixture.Root -Force).Name | Should -BeExactly 'admission.pilot-journal'
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            Write-Host "Retained $Length exact bytes at ${Seam}: $([BitConverter]::ToString($sha.ComputeHash($expected)).Replace('-', ''))"
+            Write-Host "Known attempt for ${Seam}: $(ConvertTo-Json -InputObject $attempt -Compress); fixture=$($fixture.Id)"
+        }
+        finally { $sha.Dispose() }
     }
 
     It 'blocks <Condition> without altering the pristine fixture' -ForEach @(
@@ -393,7 +586,9 @@ finally { $self.Dispose() }
         }
         Assert-StoreBytes $fixture.Leaf $fixture.Genesis
         Assert-StoreBlocked $supplied $Reason
+        Assert-StoreBlocked $supplied $Reason -Writable
         Assert-StoreBytes $fixture.Leaf $fixture.Genesis
+        @(Get-ChildItem -LiteralPath $fixture.Root -Force).Name | Should -BeExactly 'admission.pilot-journal'
     }
 
     It 'does not recreate a missing enrolled leaf or root' -ForEach @(
@@ -411,6 +606,7 @@ finally { $self.Dispose() }
         }
         Assert-StoreBytes $original $fixture.Genesis
         Assert-StoreBlocked $reference 'StoreUnavailable'
+        Assert-StoreBlocked $reference 'StoreUnavailable' -Writable
         (Test-Path -LiteralPath $absent) | Should -BeFalse
         Assert-StoreBytes $original $fixture.Genesis
     }
@@ -449,7 +645,9 @@ finally { $self.Dispose() }
         (Get-Acl -LiteralPath $fixture.Leaf).Sddl | Should -BeExactly $leafAcl
         Assert-StoreBytes $fixture.Leaf $fixture.Genesis
         Assert-StoreBlocked $reference 'CustodyMismatch'
+        Assert-StoreBlocked $reference 'CustodyMismatch' -Writable
         Assert-StoreBytes $fixture.Leaf $fixture.Genesis
+        @(Get-ChildItem -LiteralPath $fixture.Root -Force).Name | Should -BeExactly 'admission.pilot-journal'
         if ($Replaced -eq 'leaf') { Assert-StoreBytes $original $fixture.Genesis }
     }
 
@@ -472,7 +670,9 @@ finally { $self.Dispose() }
         [IO.File]::WriteAllBytes($fixture.Leaf, $expected)
         Assert-StoreBytes $fixture.Leaf $expected
         Assert-StoreBlocked $reference 'NonPristine'
+        Assert-StoreBlocked $reference 'NonPristine' -Writable
         Assert-StoreBytes $fixture.Leaf $expected
+        @(Get-ChildItem -LiteralPath $fixture.Root -Force).Name | Should -BeExactly 'admission.pilot-journal'
     }
 
     It 'refuses a scratch junction pointing at the renamed original root' {

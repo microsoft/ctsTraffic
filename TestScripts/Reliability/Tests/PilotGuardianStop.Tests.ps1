@@ -2,114 +2,110 @@
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
-    $script:PowerShellPath = (Get-Command powershell.exe).Source
+    . (Join-Path $PSScriptRoot 'PilotTrackedProcessFixture.ps1')
 }
 
 Describe 'session-owned guardian stop request' {
     BeforeEach {
-        Mock -ModuleName CtsReliability Invoke-CtsGuestCommand { & $ScriptBlock @ArgumentList }
         $script:Directory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $script:Directory
+        $script:PreviousRegistry = Get-Variable -Name CtsReliabilityPilotProcesses -Scope Global -ErrorAction SilentlyContinue
+        $script:PreviousRegistryValue = if ($null -ne $script:PreviousRegistry) { $script:PreviousRegistry.Value }
+        $global:CtsReliabilityPilotProcesses = @{}
+    }
+
+    AfterEach {
+        try { Clear-TestTrackedProcesses }
+        finally {
+            if ($null -eq $script:PreviousRegistry) { Remove-Variable -Name CtsReliabilityPilotProcesses -Scope Global }
+            else { $global:CtsReliabilityPilotProcesses = $script:PreviousRegistryValue }
+        }
     }
 
     It 'signals only the matching tracked guardian once and retains its completion evidence' {
-        InModuleScope CtsReliability -Parameters @{ Directory = $script:Directory; Exe = $script:PowerShellPath } {
-            param($Directory, $Exe)
-            $guardianToken = [guid]::NewGuid().ToString('N')
-            $stopToken = [guid]::NewGuid().ToString('N')
-            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Start-Sleep -Seconds 30'))
-            $null = New-CtsPilotGuardianStage -GuestSession ([pscustomobject]@{}) -Directory $Directory -Role Client `
-                -Executable $Exe -Arguments @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded) `
-                -MinimumFreeMemoryBytes 1 -MinimumFreeDiskBytes 1 -HeartbeatTimeoutSeconds 120 `
-                -PollMilliseconds 200 -StopToken $stopToken
-            $null = & $script:CtsPilotHeartbeatScript $Directory 'Create'
-            $scriptPath = Join-Path $Directory 'PilotGuardian.ps1'
-            $specPath = Join-Path $Directory 'spec.json'
-            $prefix = 'g1b-pilot-client-guardian-process'
-            $out = Join-Path $Directory "$prefix-stdout.txt"
-            $err = Join-Path $Directory "$prefix-stderr.txt"
-            $started = & $script:CtsPilotProcessScript 'Start' $guardianToken $Exe `
-                @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File', $scriptPath, '-SpecPath', $specPath) `
-                $out $err 5000 0
+        $guardianToken = [guid]::NewGuid().ToString('N')
+        $stopToken = [guid]::NewGuid().ToString('N')
+        $specPath = Join-Path $script:Directory 'spec.json'
+        $scriptPath = Join-Path $script:Directory 'PilotGuardian.ps1'
+        $requestPath = Join-Path $script:Directory "stop-$stopToken.request"
+        $stdout = Join-Path $script:Directory 'stand-in-stdout.txt'
+        $stderr = Join-Path $script:Directory 'stand-in-stderr.txt'
+        [IO.File]::WriteAllText($specPath, (@{ role = 'client'; stopToken = $stopToken } | ConvertTo-Json))
+        $command = '$limit=[Diagnostics.Stopwatch]::StartNew(); while (-not [IO.File]::Exists(''{0}'')) {{ if ($limit.Elapsed.TotalSeconds -ge 60) {{ exit 2 }}; Start-Sleep -Milliseconds 50 }}; [Console]::Out.Write("stand-in saw request"); exit 7' -f $requestPath.Replace("'", "''")
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        $processId = New-TestTrackedProcess $guardianToken "-NoProfile -NonInteractive -EncodedCommand $encoded" $stdout $stderr
+        # Model only the legacy registry metadata; the stand-in never runs the guardian or a child.
+        $global:CtsReliabilityPilotProcesses[$guardianToken].Process.StartInfo.Arguments =
+            "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $scriptPath -SpecPath $specPath"
+        InModuleScope CtsReliability -Parameters @{
+            Directory = $script:Directory; GuardianToken = $guardianToken; StopToken = $stopToken
+            ProcessId = $processId; SpecPath = $specPath; Stdout = $stdout
+        } {
+            param($Directory, $GuardianToken, $StopToken, $ProcessId, $SpecPath, $Stdout)
+            (& $script:CtsPilotProcessScript 'Status' $guardianToken '' @() '' '' 5000 $processId).Exited | Should -BeFalse
+            $requestPath = Join-Path $Directory "stop-$stopToken.request"
+            { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken ($processId + 1) $stopToken } |
+                Should -Throw '*identity or pinned handle*'
+            { & $script:CtsPilotGuardianStopScript $Directory Server $guardianToken $processId $stopToken } |
+                Should -Throw '*staged specification*'
+            { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $processId ('c' * 32) } |
+                Should -Throw '*staged specification*'
+            { & $script:CtsPilotGuardianStopScript $Directory Client ('c' * 32) $processId $stopToken } |
+                Should -Throw '*not tracked by this session*'
+            $originalSpec = [IO.File]::ReadAllText($specPath)
+            $malformedSpec = $originalSpec | ConvertFrom-Json
+            $malformedSpec.stopToken = @($stopToken, $stopToken)
             try {
-                $eventsPath = Join-Path $Directory 'g1b-pilot-client-guardian.jsonl'
-                $deadline = [Diagnostics.Stopwatch]::StartNew()
-                $childStarted = $false
-                while ($deadline.Elapsed.TotalSeconds -lt 40 -and -not $global:CtsReliabilityPilotProcesses[$guardianToken].Process.HasExited) {
-                    if ([IO.File]::Exists($eventsPath) -and
-                        (Get-Content -LiteralPath $eventsPath -Raw) -match '"type"\s*:\s*"started"') {
-                        $childStarted = $true
-                        break
-                    }
-                    Start-Sleep -Milliseconds 100
-                }
-                $childStarted | Should -BeTrue
-                $requestPath = Join-Path $Directory "stop-$stopToken.request"
-                { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken ($started.ProcessId + 1) $stopToken } |
+                [IO.File]::WriteAllText($specPath, ($malformedSpec | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+                { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $processId $stopToken } |
+                    Should -Throw '*staged specification*'
+            }
+            finally { [IO.File]::WriteAllText($specPath, $originalSpec, [Text.UTF8Encoding]::new($false)) }
+            $record = $global:CtsReliabilityPilotProcesses[$guardianToken]
+            $arguments = $record.Process.StartInfo.Arguments
+            $record.Process.StartInfo.Arguments = '-NoProfile'
+            try {
+                { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $processId $stopToken } |
+                    Should -Throw '*not the expected guardian*'
+            }
+            finally { $record.Process.StartInfo.Arguments = $arguments }
+            $record.HandlePinned = $false
+            try {
+                { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $processId $stopToken } |
                     Should -Throw '*identity or pinned handle*'
-                { & $script:CtsPilotGuardianStopScript $Directory Server $guardianToken $started.ProcessId $stopToken } |
-                    Should -Throw '*staged specification*'
-                { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $started.ProcessId ('c' * 32) } |
-                    Should -Throw '*staged specification*'
-                { & $script:CtsPilotGuardianStopScript $Directory Client ('c' * 32) $started.ProcessId $stopToken } |
-                    Should -Throw '*not tracked by this session*'
-                $originalSpec = [IO.File]::ReadAllText($specPath)
-                $malformedSpec = $originalSpec | ConvertFrom-Json
-                $malformedSpec.stopToken = @($stopToken, $stopToken)
-                try {
-                    [IO.File]::WriteAllText($specPath, ($malformedSpec | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
-                    { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $started.ProcessId $stopToken } |
-                        Should -Throw '*staged specification*'
-                }
-                finally { [IO.File]::WriteAllText($specPath, $originalSpec, [Text.UTF8Encoding]::new($false)) }
-                $record = $global:CtsReliabilityPilotProcesses[$guardianToken]
-                $arguments = $record.Process.StartInfo.Arguments
-                $record.Process.StartInfo.Arguments = '-NoProfile'
-                try {
-                    { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $started.ProcessId $stopToken } |
-                        Should -Throw '*not the expected guardian*'
-                }
-                finally { $record.Process.StartInfo.Arguments = $arguments }
-                $record.HandlePinned = $false
-                try {
-                    { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $started.ProcessId $stopToken } |
-                        Should -Throw '*identity or pinned handle*'
-                }
-                finally { $record.HandlePinned = $true }
-                Test-Path -LiteralPath $requestPath | Should -BeFalse
+            }
+            finally { $record.HandlePinned = $true }
+            Test-Path -LiteralPath $requestPath | Should -BeFalse
 
-                $receipt = & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $started.ProcessId $stopToken
-                $receipt.Path | Should -Be $requestPath
-                $receipt.GuardianProcessId | Should -Be $started.ProcessId
-                (Get-Item -LiteralPath $requestPath).Length | Should -Be 0
-                { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $started.ProcessId $stopToken } |
-                    Should -Throw '*already exists*do not retry*'
-                $record.Process.WaitForExit(30000) | Should -BeTrue
-                $nextToken = [guid]::NewGuid().ToString('N')
-                $spec = Get-Content -LiteralPath $specPath -Raw | ConvertFrom-Json
-                $spec.stopToken = $nextToken
-                [IO.File]::WriteAllText($specPath, ($spec | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
-                { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $started.ProcessId $nextToken } |
-                    Should -Throw '*already exited*'
-                Test-Path -LiteralPath (Join-Path $Directory "stop-$nextToken.request") | Should -BeFalse
-                $completion = & $script:CtsPilotProcessScript 'Complete' $guardianToken '' @() '' '' 30000 $started.ProcessId
-                $completion.ExitCode | Should -Not -Be 0
-                $result = Get-Content -LiteralPath (Join-Path $Directory 'g1b-pilot-client-guardian-result.json') -Raw | ConvertFrom-Json
-                $result.reason | Should -Be 'StopRequested'
-                $result.processId | Should -BeGreaterThan 0
-            }
-            finally {
-                if ($global:CtsReliabilityPilotProcesses.ContainsKey($guardianToken)) {
-                    & $script:CtsPilotProcessScript 'Stop' $guardianToken '' @() '' '' 10000 $started.ProcessId | Out-Null
-                    & $script:CtsPilotProcessScript 'Complete' $guardianToken '' @() '' '' 10000 $started.ProcessId | Out-Null
-                }
-            }
+            $receipt = & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $processId $stopToken
+            $receipt.Path | Should -Be $requestPath
+            $receipt.GuardianProcessId | Should -Be $processId
+            (Get-Item -LiteralPath $requestPath).Length | Should -Be 0
+            { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $processId $stopToken } |
+                Should -Throw '*already exists*do not retry*'
+            $record.Process.WaitForExit(30000) | Should -BeTrue
+            $nextToken = [guid]::NewGuid().ToString('N')
+            $spec = Get-Content -LiteralPath $specPath -Raw | ConvertFrom-Json
+            $spec.stopToken = $nextToken
+            [IO.File]::WriteAllText($specPath, ($spec | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+            { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $processId $nextToken } |
+                Should -Throw '*already exited*'
+            Test-Path -LiteralPath (Join-Path $Directory "stop-$nextToken.request") | Should -BeFalse
+            $handle = $record.PinnedHandle
+            $completion = & $script:CtsPilotProcessScript 'Complete' $guardianToken '' @() '' '' 30000 $processId
+            $completion.ProcessId | Should -Be $processId
+            $completion.ExitCode | Should -Be 7
+            [IO.File]::ReadAllText($Stdout) | Should -BeExactly 'stand-in saw request'
+            $handle.IsClosed | Should -BeTrue
+            $global:CtsReliabilityPilotProcesses.ContainsKey($guardianToken) | Should -BeFalse
         }
     }
 }
 
 Describe 'timed guardian stop request delivery' {
     BeforeAll {
+        $script:CompletedJob = $null
+        if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
         $script:Guest = [pscustomobject]@{
             VMName = 'vm'; Target = 'vm'; Channel = 'Direct'
             Session = (New-MockObject -Type ([System.Management.Automation.Runspaces.PSSession])); LogPath = ''
@@ -124,7 +120,9 @@ Describe 'timed guardian stop request delivery' {
         $null = Wait-Job -Job $script:CompletedJob
     }
 
-    AfterAll { Remove-Job -Job $script:CompletedJob -Force -ErrorAction SilentlyContinue }
+    AfterAll {
+        if ($null -ne $script:CompletedJob) { Remove-Job -Job $script:CompletedJob -Force -ErrorAction SilentlyContinue }
+    }
 
     BeforeEach {
         Mock -ModuleName CtsReliability Invoke-Command { $script:CompletedJob }

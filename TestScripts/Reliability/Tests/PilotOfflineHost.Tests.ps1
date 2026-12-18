@@ -3,6 +3,7 @@
 # path accepted by the host; evidence need not satisfy the journal path grammar.
 Describe 'Standalone offline pilot host' -Tag 'OfflineHost' -Skip:(-not ($env:CTS_PILOT_OFFLINE_EVIDENCE -and $env:CTS_PILOT_OFFLINE_SCRATCH)) {
     BeforeAll {
+        if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
         $evidenceRoot = (Resolve-Path -LiteralPath $env:CTS_PILOT_OFFLINE_EVIDENCE -ErrorAction Stop).ProviderPath
         $scratchRoot = (Resolve-Path -LiteralPath $env:CTS_PILOT_OFFLINE_SCRATCH -ErrorAction Stop).ProviderPath
         foreach ($root in $evidenceRoot, $scratchRoot) {

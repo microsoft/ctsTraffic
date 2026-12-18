@@ -136,6 +136,7 @@ function Start-CtsPilotEndpointWorker {
             throw 'Invalid peer stop control.'
         }
     }
+    Request-CtsPilotFiniteHostOperation -Operation CreateWorker
     $modulePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'CtsReliability.psm1'
     $options = @{
         VMName = $VMName; Role = $Role; Directory = $Directory; Token = $Token

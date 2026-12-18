@@ -8,7 +8,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace CtsReliability
 {
-    public static class PilotOfflinePipe
+    public static partial class PilotOfflinePipe
     {
         private const uint ClientAccess = 0x00120183; // Synchronize, read control, read/write data and attributes.
         private const uint PeerAccess = 0x00101000; // Synchronize and limited process query.
@@ -214,7 +214,7 @@ namespace CtsReliability
 
         private enum Io { Connect, Read, Write }
 
-        private static void Transfer(SafeFileHandle pipe, Io kind, byte[] bytes)
+        private static void Transfer(SafeFileHandle pipe, Io kind, byte[] bytes, bool session = false)
         {
             using (SafeWaitHandle ready = CreateEvent(IntPtr.Zero, true, false, IntPtr.Zero))
             {
@@ -225,9 +225,10 @@ namespace CtsReliability
                 {
                     Marshal.StructureToPtr(new Operation { Event = ready.DangerousGetHandle() }, operation, false);
                     if (bytes != null) buffer = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+                    int frameLength = bytes == null ? 0 : bytes.Length;
                     bool done = kind == Io.Connect ? ConnectNamedPipe(pipe, operation) : kind == Io.Read ?
-                        ReadFile(pipe, buffer.AddrOfPinnedObject(), FrameSize, IntPtr.Zero, operation) :
-                        WriteFile(pipe, buffer.AddrOfPinnedObject(), FrameSize, IntPtr.Zero, operation);
+                        ReadFile(pipe, buffer.AddrOfPinnedObject(), (uint)frameLength, IntPtr.Zero, operation) :
+                        WriteFile(pipe, buffer.AddrOfPinnedObject(), (uint)frameLength, IntPtr.Zero, operation);
                     int error = done ? 0 : Marshal.GetLastWin32Error();
                     if (kind == Io.Connect && (done || error == Connected)) return;
                     if (!done && error != Pending) throw Win32(kind.ToString(), error);
@@ -240,8 +241,11 @@ namespace CtsReliability
                     }
                     uint count;
                     Check(GetOverlappedResult(pipe, operation, out count, false), kind.ToString());
-                    if (kind != Io.Connect && count != FrameSize)
+                    if (kind != Io.Connect && count != frameLength)
+                    {
+                        if (session) throw new System.IO.InvalidDataException("ShortFrame");
                         throw new InvalidOperationException("Incomplete fixture message.");
+                    }
                 }
                 finally
                 {

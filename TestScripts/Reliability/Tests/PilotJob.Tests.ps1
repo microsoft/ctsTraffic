@@ -1,6 +1,7 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 
 BeforeAll {
+    if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
     $script:Source = (Resolve-Path (Join-Path $PSScriptRoot '..\support\PilotSelfJob.cs')).Path
     $script:PowerShellPath = (Get-Command powershell.exe).Source
     $script:GuardianScript = Join-Path $TestDrive 'guardian.ps1'

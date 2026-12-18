@@ -59,9 +59,9 @@ host output path has sufficient space.
 
 The experimental reboot monitor binds a System startup-event baseline to the
 Hyper-V VM ID and requires the original event to remain in the log. It does
-not infer reboot from session loss or a changed wall-clock boot time. When
-enabled, the coordinator requests peer stopping only after confirming and
-persisting a newer startup event; a request does not prove termination.
+not infer reboot from session loss or a changed wall-clock boot time. The
+closed coordinator does not relay reboot-triggered stop requests. A reboot
+observation is not original child exit evidence.
 Closeout can reconnect by VM ID and preserve `C:\Windows\MEMORY.DMP` and
 available System events independently of unsettled workers. Copies are
 verified and originals retained; an unchanged dump is not attributed to the
@@ -69,10 +69,8 @@ run. Missing evidence, event-log truncation, timeouts, and monitor loss remain
 incomplete or unknown. These options require fresh baselines and explicit
 caller integration; they are not a complete or authorized pilot runner.
 Remote session creation, job cleanup, and file transfer are not hard-bounded
-by their wait timeouts. Once started, watchers can report a reboot after the
-peer finishes, but no peer-stop request is made to a finished worker. Reports
-not received before the coordinator exits can still be missed. With recovery
-enabled, closeout also checks finished endpoints against their reboot anchors
+by their wait timeouts. With recovery enabled, the experimental closeout
+helper also checks finished endpoints against their reboot anchors
 and attempts recovery on confirmation; an unavailable check makes closeout
 incomplete. This is a point-in-time check and cannot detect a later reboot or
 prove that a reboot occurred during the workload. Host standby during a run
@@ -86,34 +84,26 @@ binary pin after hashing the executable; this prevents write sharing while
 the guest session remains open. Session loss releases the handle. This has
 been rehearsed with a benign executable, not ctsTraffic.
 
-Internal pilot-process helpers retain process handles in a guest session and
-create stdout/stderr files exclusively. Forced stop targets the tracked PID
-while its original handle is pinned. Loss of the session also loses the
-handles. An optional job wait timeout reports an unknown outcome on timeout;
-it does not bound job submission or cleanup, or establish that a timed-out
-start did not execute. These helpers are not a complete pilot controller.
+Internal pilot-process helpers only observe, stop, or complete an existing
+session-owned record. Neither the dispatcher nor the guest script can start
+or register a process. Forced stop targets the tracked PID while its original
+handle is pinned. Loss of the session also loses the handles. An optional
+job wait timeout reports an unknown outcome; it does not bound job submission
+or cleanup. These helpers are not a complete pilot controller.
 
-`support\PilotGuardian.ps1` is an experimental guardian which starts its
-child in a kill-on-close job. Loss of required monitoring, including heartbeat
-loss or guardian termination, can stop that child. Resource threshold breaches
-are recorded as warnings and do not themselves stop it. A child exit code,
-including a nonzero code from connection errors, does not stop the peer.
-There is no guardian lifetime cutoff; the configured ctsTraffic time limit
-remains separate. Sampling can miss resource breaches, and a stalled guardian
-cannot be assumed to enforce monitoring loss.
+`support\PilotGuardian.ps1` retains spec checks, resource/heartbeat sampling
+and result reporting, but refuses at the child-creation boundary. The prior
+experimental guardian's kill-on-close behavior is not a production guardian;
+do not use copies from prior revisions.
 
 An internal heartbeat helper creates and updates a guardian heartbeat through
 a guest session. A timeout, remoting error, or logging failure leaves the
 outcome unknown; the wait timeout does not bound submission or job cleanup.
 The helper is not a continuous monitor or a pilot controller.
 
-An internal experimental guardian launcher creates a heartbeat and starts an
-already-staged guardian using the session-owned process helper. It checks
-guardian source hashes before launch, but does not prevent later modification.
-A successful start does not prove that the guardian or child initialized.
-An uncertain start must not be retried as if no guardian was launched.
-Do not use previously staged guardians: older versions also stop children for
-resource thresholds or their own lifetime cutoff.
+The guardian launcher validates inputs locally, then rejects before using
+the supplied transport. Separate staging still verifies staged file hashes;
+verification is evidence only, not a launch entitlement.
 
 An internal startup observer pulses one launched guardian while reading its
 child-start event and checking the tracked guardian process. A start event is
@@ -165,14 +155,11 @@ monitor does not handle coordinated startup, unknown starts, session-loss
 recovery, complete preflight, or traffic classification. Calls can block
 despite their job wait timeouts.
 
-An experimental endpoint worker uses a separate host job and guest session
-to stage, launch, and monitor one guardian. A failed or nonzero child does not
-directly stop any process; loss of that worker's monitoring can stop its child.
-The worker can start the supplied executable and is not authorization to run
-traffic. Its parent must keep the job alive, consume and retain its events,
-and never blindly retry an unknown start. This is not a coordinated controller,
-does not validate preflight or evidence provenance, and its remote calls can
-block despite wait timeouts.
+The former endpoint-worker start now validates its inputs and refuses before
+creating a job or guest session. Staging and legacy observation helpers remain
+separate; their receipts, heartbeat files and stop markers do not feed a
+finite-pilot supervisor or authorize any start, stop, exit classification or
+recovery.
 
 An internal observation helper collects each worker's ordered job events and
 marks invalid event ordering or launch identity, missing completion, or job
@@ -181,16 +168,14 @@ memory; the parent must persist them. It does not fully validate event contents,
 detect a stalled worker, prove continued listener readiness, or authorize a
 client launch.
 
-`Invoke-CtsPilotCoordinatedWorkers` is an internal orchestration building
-block. It starts the server worker first, starts the client only after a
-recent server-listener readiness event, checks that the server time cap leaves
-the client time cap plus startup allowance and a 30-second margin, and
-persists collected worker events to a new JSONL file. It does not validate the
-scenario or environment, perform preflight, collect WER/system dumps, produce
-a complete result bundle, or authorize a workload. Do not use it to start
-ctsTraffic until those gates are implemented and approved. A client worker
-start that was invoked but failed is recorded as `ClientStartUnknown`, not
-proof that the client did not start; it must not be blindly retried.
+`Invoke-CtsPilotCoordinatedWorkers` validates local inputs, including the
+server time cap relative to the client cap, startup allowance and 30-second
+margin. The unimplemented host provider refuses admission before event log
+creation, reboot probes, the dispatch callback or worker activity. Both role
+dispatch sites also call that provider instead of the direct worker start.
+The callback and legacy listener check are not authority. Observation,
+diagnostics and closeout code remain, but the denied request returns neither
+a worker job nor a closeout receipt. There is no combined stage/start fallback.
 
 The internal pilot command resolver produces the documented finite-pilot
 argument vectors and artifact paths without starting traffic. It does not
@@ -210,6 +195,38 @@ writes. Do not retry. There is no override or persistent store on this path;
 the [unattended failure policy](../../documents/reliability/remote-control-and-firewall.md#loss-of-monitoring-or-control)
 requires an integrated independent host supervisor and durable launch
 interlock before execution can be enabled.
+
+### Finite pilot: requirements before activation
+
+`src\PilotFiniteFence.ps1` models the private single-owner transitions:
+fixed identity, one spend per site, lease/listener equality denial, sticky
+loss, exact original-child observation and one-shot stop reservation.
+Each client site uses its own monotonic clock and the exact server start and
+child binding. Stop reservation makes delivery unknown; even matching later
+delivery does not set an exit code. Only an exact original-child exit
+observation sets it. These transitions do not authenticate their inputs,
+open handles, establish durability, start anything or clear admission.
+The source-wired providers always throw and never accept an in-memory model
+result, caller token, callback, or staged file as authority.
+
+The following production requirements remain unimplemented:
+
+| Boundary | Required evidence or behavior |
+|---|---|
+| Host admission | A privilege-separated installer/provisioner retains the enrolled original host-wide store and supervisor identity across restarts. Protected, existing-only state is mandatory. Missing, dirty, replaced or unavailable state, uncertain writes, and loss of custody deny admission across run IDs. There is no auto-repair, reset or re-enrollment. |
+| Dispatch and creation | The host supervisor alone owns dispatch; staging, relay and observation carry no launch right. The installed guest guardian authenticates the original peer and consumes its exact protected, single-use guest reservation durably before native child creation; a write receipt proves intent, not creation. Missing or non-pristine guest state denies. Recheck epoch, loss and local monotonic lease immediately before start; expiry at equality latches for that attempt, and a resumed heartbeat cannot revive it. Both the host client-dispatch fence and the guest client-start fence need fresh listener evidence for the exact run, attempt, epoch, server role and original endpoint identity. Compare age in each verifier's own monotonic domain; host/guest clock agreement is not proof. Separately establish a conservative guest lease bound accounting for transport, processing, scheduling and suspend behavior. |
+| Image custody | `CreateProcess` resolves a path, not a preverified executable handle. A production guardian must hold a protected, verified image and stable path from verification through native image open (including trusted directory/volume resolution and prevention of file replacement, rename, write or reparse redirection). Pin the approved spec and the guardian/channel identities as well. A path hash, a legacy session pin or successful staging does not prove this custody. |
+| Loss, stop and exit | Publish sticky loss independently of bounded work queues. Reserve one stop attempt before sending, bound to the exact run, attempt, epoch, role, VM/boot, spec/hash, guardian, start and child. Record stop request, delivery, positive exit on the original retained child handle and unknown separately. Never reopen by PID; elapsed time, stop intent, a disconnect, reboot or unproved delivery is not exit evidence. Under partition the guest self-fences locally; the host cannot assume stop or exit and cannot retry, reset, replace or fall back to a VM-level action. Preserve the admission block until positive matching exit evidence plus separately approved reconciliation. A new enrollment or run ID is not reconciliation. |
+
+After those boundaries exist, connected qualification still needs a separately
+approved exact benign run packet: bound hosts, guest VM/boot and process
+identities, approved artifacts and hashes, protected configuration, exact
+stop/disconnect/recovery scenarios, independent deadline samples and retained
+request/delivery/exit or unknown evidence, with original-admission denial on
+restart. Replacement-binary qualification separately needs the exact same
+approved image hash and recorded process specification for natural completion
+and active `-TimeLimit` cases, with positive original-handle results, timing
+evidence and artifacts for both. Neither packet is approved by this revision.
 
 `support\Invoke-PilotSupervisorRehearsal.ps1` is an offline ordering fixture,
 not that supervisor. Run it in a separate local PowerShell process with a
@@ -516,14 +533,340 @@ The test harness preserves case scratch on an uncertain probe start, exit, or
 output drain. Terminating the direct probe does not verify exit of compiler
 descendants that may still use the case-local `TEMP`/`TMP`.
 
-Later integration must treat a write-ahead final-start record as intent, not
-proof of start. After asynchronous flush and readback the state owner
-rechecks current loss, epoch, and leases (equality loses) before one
-host-local invocation. Restart in that window is ambiguous and never retried;
-no remote reply is authority. The future supervisor needs a non-droppable
-loss/unknown latch, process-confined workers, and monotonic T+15 decision and
-T+25 evidence cutoff from first possible server dispatch. None of those
-integration behaviors are implemented by this claim.
+### Enrolled offline store (private writable claim)
+
+`Open-CtsPilotOfflineWritableStoreClaim` accepts the same original enrolled
+root/digest from the trusted provisioner. It is not called by either
+standalone fixture or by the runner. It checks and retains the same parent
+chain, then opens the fixed `admission.pilot-journal` once, existing-only,
+read/write, non-inheritable, with no sharing. The same kernel handle is
+checked for type, link count, reparse state, canonical path, direct volume,
+file identity, custody and exact genesis; it backs all subsequent writes
+and readback. There is no read-only fallback or second leaf open. The
+returned `WritablePristineClaimed` has one disposable writer claim, exposing
+neither a journal stream nor a handle; keep it in the writer, never pass it
+between processes. Dispose it once done, closing the journal before the
+directory chain.
+
+`Write-CtsPilotOfflineEnrolledJournalRecord` accepts one ordered request at a
+time: attempt, then each role's dispatch and final-start intent, server before
+client. A `FlushReadBack` echoes the exact kind (as `Record`), store, run,
+attempt, epoch, role, binding, ID and parent only after the bounded 512-byte
+append, `Flush(true)`, length and exact readback on the held handle. A write
+or readback exception gives no receipt, poisons that claim and preserves the
+file. Every byte beyond genesis is blocking across acquisitions and run IDs.
+A previously granted writable enrollment is also spent in that process,
+even if no bytes were written. A fresh process does not inherit that latch:
+the trusted provisioner must retain the original first-host process pin,
+refuse a replacement, and retain an uncertain disposition even if the file
+still reads as genesis. The store does not check the process pin. Neither
+changing the run ID nor re-enrolling is recovery. These checks assume trusted,
+stable ancestors/volume mapping and a trusted provisioner. They do not prove
+freshness outside this fixture, protection from same-SID or privileged
+tampering, or persistence after hardware/power loss.
+
+For a disposable fixture writer only, the first append has three fixed
+`FixtureInterruption` seams (exit 7, no observable acknowledgment).
+`BeforeAppend` leaves the original 512-byte genesis. `TornAppend` flushes and
+leaves exactly 768 bytes: genesis followed by the first 256 bytes of the
+expected attempt frame. `AfterReadBack` leaves exactly 1024 bytes with the
+complete expected frame after genesis. Compare bytes, not just lengths; an
+unchanged read-only probe with the original enrollment can distinguish
+pristine bytes from stale state independently of the first-host pin. Never
+refresh that pin to exercise recovery.
+
+### Deterministic owner-side mock fence (opt-in)
+
+`New-CtsPilotOfflineOwner -OwnerFencedMock` opts the manually stepped owner
+into the fenced path and cannot be combined with `-DeferMockRelease`. The
+standalone host and default reducer still use the earlier behavior. Drain the
+fixed `ClaimPristine` and `Persist*` requests, and enqueue matching typed
+responses using `Send-CtsPilotOfflineMessage`. After a writable store claim,
+the adapter reports `PristineClaimed`; for each persist, the trusted writer
+uses the receipt from `Write-CtsPilotOfflineEnrolledJournalRecord` (or
+reports rejection). The step performs no I/O and waits on neither adapter.
+The owner's pending copy, not the drained effect, is authoritative. Exact
+kind, store/run/attempt/epoch, role, binding, ID and parent must match.
+
+The owner reserves dispatch and final-start IDs before publishing their
+write-ahead intents. An exact flush/readback receipt yields
+`JournalAcknowledged` (`Detail` names the persisted request), not authority.
+For dispatch and final start, only a **later** owner step can spend the
+reservation. That step drains ingress, reapplies the monotonic deadline and
+loss checks, compares the pending epoch and binding, and rechecks the fresh
+server listener for both client actions. The lease boundary is exclusive.
+The owner clears the pending reservation in the same step as recording
+`MockDispatchRecorded` or `MockStartRecorded`; the latter records synthetic
+guardian/child IDs. These effects are evidence only. There are no ready
+tokens, `SubmitMock` or `StartMockChild` effects, arbitrary callbacks, or
+authority transferable to a worker. `ExitObserved` requires a separate
+identity-matched observation and is not inferred from intent, acknowledgment
+or action. The first server dispatch records the monotonic origin before its
+audit effect can leave the owner.
+
+Tester seams: step exactly once with the valid receipt and check that only
+acknowledgment is recorded; before the next step, inject loss or advance
+to lease equality (or submit regressing/invalid time). For a client
+reservation, expire listener readiness without expiring progress, or offer
+otherwise-current server progress with mismatched pinned guardian/child
+identity. Neither client boundary may record the action. With all other
+fields valid, change exactly the receipt ID, parent, epoch or binding and
+verify that acknowledgment/action do not advance. Replay the valid receipt
+and try legacy consume messages before and after the action; only one action
+may be recorded. To model interruption after intent or acknowledgment,
+discard the owner without running the next step; those bytes/receipts do not
+prove start, and a journal with attempt data cannot seed another owner.
+An ambiguous interruption is never retried. These are deterministic ordering
+checks, not a concurrency/loss-latch guarantee or a test of live worker
+lifetimes or scheduled T+15/T+25 timing.
+
+### Authenticated offline session fixture (transport only)
+
+Run `offline\Invoke-PilotOfflineSessionFixture.ps1 -ScratchDirectory
+<dedicated-existing-scratch>` from a fresh, unelevated Windows PowerShell
+5.1 or PowerShell 7 process on a direct fixed drive. Like the unchanged
+standalone v1 entry, the launcher retains its two original child process
+handles and pins PID, creation time and SID. Bootstrap travels over the
+children's inherited standard input. The locator and session do not
+authenticate a process. Trust the launcher, scripts and ambient inheritable
+handles; this is not protection from same-SID or privileged tampering.
+
+The receiver and requester own all named-pipe operations. V2 shares v1's
+local first-instance, remote-client rejection, exact ACL, noninheritable
+handles, least client access, identification QoS, and held process pin
+checks. There is one attempt, no reconnect, and no parsing before the
+OS-reported peer PID, creation time, SID and liveness are checked. Workers
+check the held peer's liveness before transfer and again before parsing an
+inbound frame. Each overlapped operation uses the same bounded wait and
+cancel grace as v1. Only a disposable endpoint exits if cancellation cannot
+be drained. The launcher checks one monotonic 30-second budget from before
+child dispatch, and its bounded cleanup attempts only target the children it
+started. Initial interop setup and OS scheduling are not hard-real-time bounds.
+
+V2 is a fixed 112-byte message with `CTPF`, version, phase, direction and
+sequence; session, store, run and attempt GUIDs; little-endian epoch 1;
+role, zero padding, request ID and parent ID. The launcher supplies all
+expected correlations independently to both children. The transcript is
+hello/observation, server dispatch and final-start requests, client dispatch
+and final-start requests, and end/observation. Each request can receive
+one observation **only** after its exact envelope and correlation match.
+There is no journal receipt, time, path, command, credential, token or
+authority on the wire. Wrong or replayed input faults the session without
+advancing the acceptance cursor or observing that request. The `SessionFault`
+report describes transport failure only; it is not yet a deadline-owner
+loss latch. `SessionAccepted` requires both endpoints' exact successful
+transcripts and exit codes. A response write is not positive peer exit or
+proof that the response was parsed.
+
+For author/independent probes, `-FixtureFault` selects one fixed fault, not
+caller data. Wrong self/peer pins fail before any accepted business frame.
+Malformed framing, replay, and role/direction/phase/sequence or correlation
+faults are injected on the second request after one valid request and
+observation: receiver cursor 3, requester cursor 4, receiver request/observation
+counts both 1, no observation of the bad request. `Disconnect` closes at that
+barrier; `Stall` leaves the receiver waiting until its bounded read expires.
+This fixture does not import the owner or writer, access the enrolled store,
+stage a worker, or record any mock action. Its synthetic correlations are
+not inputs to admission.
+
+Before any integrated mock action is enabled, the remaining offline driver
+must retain the original **owner/writer** process pins and enrollment as
+well as the transport pins, reject fresh-child adoption even with pristine
+bytes, and independently drive the owner while transport, writer, and
+reporting actors are stalled or gone. Forward only authenticated,
+phase-appropriate observations or requests after validating against pinned
+owner context; never forward a wire journal acknowledgment or lease time.
+Verify that loss published at a held pre-fence barrier or under saturated
+queues prevents later admission, with explicit scheduler/observation limits.
+Verify that a held writer, failed closeout or unavailable stop cannot postpone
+the T+15 decision or T+25 evidence cutoff, anchored before first possible
+dispatch. Stop is a scoped, one-shot inert operation tied to the exact
+run/attempt/role/start/guardian and child identity. Unknown stop/exit is not
+success; positive matching exit is separate evidence, and late evidence
+cannot revise the frozen disposition or clear admission. Cover no-dispatch
+and mock-action paths, and restart using the original pins against pristine,
+torn, dirty and replaced stores. Under partition, guest self-fencing is a
+separate requirement, not evidence of stop or permission for an automatic
+replacement, bypass, or VM-level fence. The transport fixture claims none
+of those integrated checks, and `-Apply` still fails closed.
+
+### Supervised custody rehearsal (no dispatch)
+
+`offline\Invoke-PilotOfflineCustodyFixture.ps1 -ScratchDirectory <owned
+scratch> -EnrolledRoot <original-root> -EnrollmentDigest <original-digest>`
+accepts an existing enrollment retained by the trusted fixture provisioner.
+It does not enroll, reset, repair, adopt an attempt, load the finite runner,
+or run either wire fixture. This is the writer/supervisor custody slice of
+1D, not an integrated admission or stop rehearsal. Every disposition has
+zero mock actions and no dispatch anchor.
+
+| Actor | Custody and lifetime |
+| --- | --- |
+| Provisioner | Retains the first supervisor and writer process handles and PID/creation/SID pins. Owns the separate redirected channels, verifies the live original writer pin at claim and acknowledgment relay, and tears down only its owned fixture actors. The writer is assigned to a non-inheritable kill-on-close job before bootstrap; if the provisioner disappears, that job closes. |
+| Supervisor | Verifies the pinned provisioner and writer by held process handles before the loop. Its input, output and lifetime adapters run separately from the monotonic owner loop, which polls only bounded queues and sticky state. No owner wait on a stream, process, or report. No `PersistAttempt` intent is emitted before the exact pristine claim response. |
+| Writer | Checks its original self pin and retains the provisioner pin. Only this process receives the enrolled path, takes the 1A exclusive writable claim, and holds the same journal handle through disposition. It accepts exactly one attempt intent and returns the structured 1A receipt over its dedicated inherited channel; there is no wire parser or self-reported sender identity in the receipt path. |
+| Wire receiver/requester | Still the independent 1B transport fixture. Native cancellation and any failure exit belong to disposable endpoints. Their fixed transcript is **not** connected to this rehearsal and cannot make an owner request. |
+
+This uses trusted provisioner code and conventional redirected inherited
+handles, not an inherited-handle allowlist or a boundary from hostile same-SID
+or privileged processes. The launcher never substitutes endpoints after a
+failed pin, failed association or failed channel. The `RestartWriter` fault
+probe starts a disposable second writer but sends the unchanged first
+writer's bootstrap; it must refuse before opening the pristine leaf. If
+the trusted provisioner and retained original pins are lost, there is no
+resume; these checks do not prove protection from a new trusted provisioner
+adopting pristine or rolled-back state. Keep scratch on uncertain cleanup.
+
+Input/output failure, held process exit, queue overflow and invalid records
+publish sticky bits (1, 2, 4, 8/16 and 32) independently of a successful
+notification. The supervisor's interlocked update records **attempt-receipt
+evidence only**; an already published loss wins. Physical actor exit can
+race sampler publication. No actor state or wall-clock observation in a
+message advances the owner's clock. Claim waiting has a 12,000 ms budget
+after pinned setup; attempt acknowledgment has a separate 1,500 ms budget
+from intent. Equality is too late. Report data retain previous and crossing
+input samples and completion elapsed time. A 250 ms completion allowance in
+held-actor probes includes scheduler delay and is not a hard-real-time bound.
+The provisioner has a separate bounded relay/evidence wait and reserves
+cleanup against its original handles; report loss cannot imply success.
+After the owner freezes its report, the disposable supervisor bounds the
+report drain, then terminates itself without waiting for its input adapter.
+The provisioner verifies actual process exit. This is not a stop path for
+an action, and the supervisor owns no writable journal handle.
+
+| `-FixtureCase` | Expected distinguishing evidence |
+| --- | --- |
+| `AttemptOnly` | Exact matching ack observed; genesis plus one exact attempt frame (1,024 bytes). No dispatch. |
+| `WrongWriterPin`, `RestartWriter` | Supervisor rejects mismatched writer creation time, or replacement rejects original self pin; no attempt intent and unchanged 512-byte genesis. |
+| `HoldClaim`, `HoldAck` | Writer reports entry to the selected hold path. Supervisor reaches its own claim or ack cutoff while writer remains held. Genesis remains 512 bytes before claim; the held ack leaves one complete attempt (1,024 bytes), not a receipt the supervisor saw. |
+| `WrongAck`, `SaturateAck` | Exact record is present, but a wrong record ID or actual full input mailbox prevents receipt acceptance. The saturation probe holds the ordinary inbox reader at a valid ack and sends a fixed bounded burst. |
+| `WriterExit`, `ProvisionerInputLost` | Process-exit or channel-EOF loss, respectively. Neither is exit proof for any mock action; this fixture has no child action. The latter is not a test of killing the provisioner process. |
+| Pre-existing dirty, replaced or unavailable leaf | No attempt intent, no fallback, no repair. Preserve and compare the prior bytes where readable. |
+
+No host-local mock release path is exposed by this rehearsal. The separate
+integrated fixture below opts into one; it does not change this entry.
+
+### Integrated offline actor fixture
+
+`offline\Invoke-PilotOfflineIntegratedFixture.ps1 -ScratchDirectory <owned
+scratch> -EnrolledRoot <original-root> -EnrollmentDigest <original-digest>
+-FixtureCase <case>` uses only disposable local PowerShell processes and
+the original enrolled journal. It does not enroll, reconnect, launch a
+workload, or enable `-Apply`.
+
+- **Provisioner:** starts the supervisor, writer, receiver, requester, and
+  two already-running inert role processes. It owns their original handles,
+  PID/creation-time/SID pins and separate I/O streams. Job membership,
+  except for the supervisor, is established before actor bootstrap.
+  Bootstrap supplies fixed run/session/correlation IDs; actors do not accept
+  new identities from the pipe. A restarted writer using the first pin
+  refuses before interop compilation or opening the journal.
+- **Wire:** only the two disposable endpoints call the native local pipe
+  operations (10 seconds per transfer, bounded cancellation). They
+  authenticate the held kernel peer before inspecting frame meanings. An
+  owner offer opens a request phase; the receiver validates the full frame
+  and relays it upstream. Only an exact owner acceptance allows the receiver
+  to send `RequestObserved` and advance. This is not a storage receipt or
+  an action permit. Idle between offers uses the control channel, not an
+  outstanding native pipe read.
+- **Writer and owner:** the writer's dedicated channel carries one pristine
+  claim and one outstanding append at a time, at most five 512-byte records
+  after genesis. The provisioner relays receipts only from the pinned
+  writer. The owner matches the full intent and consumes its acknowledgment
+  on a later step. The owner takes its server-dispatch anchor before emitting
+  the dispatch write or accepting its acknowledgment. At both client fences
+  it rechecks the exact server listener binding and freshness. A fresh owner
+  clock sample checks expiry immediately before the final same-word CAS.
+  Published loss wins; actor failure not yet sampled can race this operation.
+  The CAS records an inert event, not an instruction to start a process.
+- **Closeout:** ordinary channels have four entries; full drops a frame and
+  publishes sticky capacity loss. Started-role reports and one stop request
+  per started role each get a separate one-use slot. The provisioner checks
+  run/attempt/role/start/guardian/child IDs and the original child pin, and
+  takes stop I/O off the deadline owner. Reported write, exact delivery reply,
+  and exit observed from a signalled held kernel handle are different facts.
+  Even a reserved stop can be unavailable or unknown. Neither an unrelated
+  PID nor the final forced cleanup counts as an observed exit.
+
+The owner polls at a nominal 2 ms and uses a fixed private 100× monotonic
+fixture scale: the 900,000/1,500,000 ms thresholds correspond to about
+9/15 seconds of elapsed scheduler time after the anchor. Equality loses.
+T+15 freezes disposition before processing new evidence; T+25 freezes the
+evidence set. The parent relay is separately bounded to 32 seconds after
+bootstrap, with at most two seconds per parent write/flush and a 500 ms
+supervisor report drain. This is scheduler evidence, not hard real time.
+The exact, one-use server readiness probe inherits the owner's sample from
+before the start notification is published. Both client fences check that
+sample against the listener lease; reply transit and queue time consume the
+lease, and expiry equality denies. Stop delivery is `Unavailable` only for
+a known non-attempt, `Unknown` after possible I/O without an exact delivery
+reply, and `Delivered` only for that reply. Held-handle exit is independent.
+Exact readiness and stop/exit forwarding use one native write on the original
+redirected input handle, because the Desktop managed stream can swallow
+broken-pipe errors. The relay records readiness as forwarded only on success.
+If forwarding fails, the relay sends no more evidence and drains within the
+original budget. `EvidenceForwardingFailure` describes the relay fault
+separately, including the native error when available; it never replaces the
+frozen evidence or excuses a missing/invalid report or unsuccessful original
+supervisor exit.
+The provisioner relay and bootstraps are trusted; this is not protection
+against hostile same-SID/privileged actors, provisioner replacement,
+pristine rollback, or power loss.
+
+| `-FixtureCase` | Evidence to distinguish |
+| --- | --- |
+| `BothRoles` | Five records; two inert starts; both stops delivered and matching exits observed during closeout. Late exits do not rewrite `StopUnknown`. |
+| `NoDispatch`, `RestartWriter`, `WrongWriterPin` | Attempt only with no anchor, pristine genesis and refused replacement with the first pin, or pristine genesis and a supervisor startup refusal for mismatched writer creation time. |
+| `HoldWriter`, `HoldWire`, `WrongReceipt` | Complete but unacknowledged final intent, missing final intent while the receiver waits, or receipt for the wrong ID. No inert start. |
+| `SaturateAck` | Full inbox around a valid final receipt; no inert start. |
+| `SaturateAfterStart`, `LossAfterStart` | Published saturation or requester exit after the recorded server start. Preserve that start and route only the server stop. |
+| `WrongExit`, `HoldStop` | Wrong process pin or held role process does not confirm the server's exit. The other role's exact evidence is still collected. |
+| `DelayedReady` | The original server returns its exact reply after the listener lease, so neither client record is admitted. |
+| `StopReplyMissing` | The original server reads its exact stop and exits without a delivery reply. Delivery stays `Unknown`; its signalled handle can still confirm exit. |
+| `CloseDuringEvidence` | Keep the original result read posted. Engage the one client evidence send before the original supervisor exits (`Barriers.EvidenceSendEngagedWhileOpen`), but gate native dispatch on its retained process handle. This models closure winning against a pending sender, not against an already-pending kernel write. On release the same native transport must return a real closed-pipe error. The original frozen report still drains without the withheld client evidence. |
+| Pre-existing dirty enrollment | Denied before any intent. Original byte length and contents remain unchanged. |
+
+This fixture does not test connected stop delivery, a real workload exit,
+cross-provisioner restart, or a physical fault that was not yet observed.
+An independent offline gate and separate approvals are required before
+finite-runner integration or connected qualification.
+
+#### Terminal fault probes
+
+`ProvisionerDeath` and `WedgedReport` require a separate unelevated test
+controller and `-ProbeId <fresh-guid>`. Dot-source the fixture to load its
+definitions, call `Initialize-CtsPilotOfflineIntegratedInterop`, and create
+`PilotOfflineIntegratedProbe.Create(id)` and a non-inheritable kill-on-close
+outer job (`PilotOfflineCustody.OpenWriterJob`). Start the **fixture
+provisioner** with redirected stdin/stdout/stderr, retain its original process
+handle, assign it to the outer job, verify `IsMember`, and only then write the
+exact ASCII `BOUND|<guid-N>` line. The provisioner waits there before loading
+interop or creating descendants. Its original job still owns the writer,
+wire endpoints and inert children, but not the supervisor.
+
+The provisioner publishes seven original PID/creation pins at `ActorsReady`.
+Before writing `Permit = 1`, independently verify each held handle's PID,
+creation, SID, image/session, and membership in the original outer job.
+The actors wait for their own bootstrap and the provisioner refuses if the
+permit is not observed within five seconds. Do not select actors by name or
+terminate a PID from the witness. Close the controller's outer job on any
+failure and positively verify every retained fixture handle exited; preserve
+uncertain scratch. The witness is scoped to the trusted same-SID test, not
+proof that production bootstrap or evidence storage is authenticated.
+
+| Probe | Required independent observations |
+| --- | --- |
+| `ProvisionerDeath` | After `StartBoundary`, terminate only the retained original provisioner. Observe that process exited while the original supervisor remains live in the outer job. `ProvisionerHandleExited = 1` is sampled by the supervisor from its held handle, separately from stdin EOF. Witness T+15 and T+25, loss bit 1, server-only `StartedMask = 1`, `ExitMask = 0`, and `Report = 2` / supervisor exit 23. Inner-job cleanup is not an exit receipt. |
+| `WedgedReport` | At `StartBoundary` the provisioner stops reading the supervisor's actual stdout pipe. The egress adapter tries up to 1,024 bounded ASCII frames. Observe `PipePending > 0` from `PeekNamedPipe` and `WriteEntered > WriteReturned` with the same counts at least 250 ms apart. Witness the deadline samples while the sink remains unread. At close require `Report = 2`, supervisor exit 23, parent outcome `ReportUnavailable`, and no observed role exit (`ExitMask = 0`). Do not treat the witness as a delivered report. |
+| `LateEvidence` | No outer witness is needed. The server role remains live and acknowledges only a hold before T+25. The provisioner waits for the frozen report and original supervisor exit, then releases that inert role. It confirms the original child exit and attempts to send the exact `EXIT` frame over the closed original input. `LateProbe` records the closed-pipe error, exit code, and matching journal hashes before/after. The server exit is not in the frozen report; this proves a **rejected delivery attempt**, not reception by an exited owner. |
+
+The mapped witness is copied by a separate adapter from fixed in-process
+slots: the deadline owner does not wait on it or write directly to it.
+`DecisionBefore/At` and `CloseBefore/At` bracket the 900,000/1,500,000 ms
+thresholds with the original `Anchor`; `Decision = 3` means `StopUnknown`.
+Report drain remains bounded to 500 ms, with a separate 250 ms terminal
+witness flush. Verify that the exact depleted enrollment still blocks a new
+attempt with no writes, and compare journal bytes before/after that attempt.
 
 ### Dormant finite-runner execution path
 

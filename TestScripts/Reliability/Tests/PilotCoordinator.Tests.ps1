@@ -64,6 +64,33 @@ BeforeAll {
 }
 
 Describe 'coordinator server dispatch barrier' {
+    It 'refuses production admission before reboot work, signal creation, event file or dispatch callback' {
+        $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
+        $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
+        foreach ($worker in @($server, $client)) {
+            $worker.CrashContext = @{
+                ExpectedGuest = $worker.VMName.ToUpperInvariant(); ExpectedBootUtc = '2026-01-01T00:00:00Z'
+                Executable = $worker.Executable; ObservationSeconds = 10
+            }
+        }
+        Mock -ModuleName CtsReliability Assert-CtsPilotRebootBeforeStart { throw 'Unexpected guest observation' }
+        Mock -ModuleName CtsReliability New-CtsPilotPeerSignal { throw 'Unexpected peer signal' }
+        $path = Join-Path $TestDrive 'denied-admission.jsonl'
+        InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
+            param($Server, $Client, $Path)
+            {
+                Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client -EventLogPath $Path `
+                    -PollSeconds 1 -EnableCrashPeerStop -EnableRebootPeerStop -RunToken ('e' * 32) -RebootBaselines @{
+                        Server = @{ Target = $Server.VMName; Guest = $Server.CrashContext.ExpectedGuest }
+                        Client = @{ Target = $Client.VMName; Guest = $Client.CrashContext.ExpectedGuest }
+                    } -BeforeServerDispatch { throw 'Unexpected dispatch callback' } -ServerDispatchContext @{}
+            } | Should -Throw -ErrorId 'PilotSupervisorUnavailable*'
+        }
+        $path | Should -Not -Exist
+        Should -Invoke -ModuleName CtsReliability Assert-CtsPilotRebootBeforeStart -Times 0 -Exactly
+        Should -Invoke -ModuleName CtsReliability New-CtsPilotPeerSignal -Times 0 -Exactly
+    }
+
     It 'checks the barrier after reboot and signal preparation and does not dispatch on rejection' {
         $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
         $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
@@ -79,7 +106,9 @@ Describe 'coordinator server dispatch barrier' {
             $script:DispatchSteps.Add('peer signal')
             [IO.MemoryStream]::new()
         }
-        Mock -ModuleName CtsReliability Start-CtsPilotEndpointWorker { throw 'Unexpected endpoint dispatch' }
+        Mock -ModuleName CtsReliability Request-CtsPilotFiniteHostOperation {
+            $script:DispatchSteps.Add("provider $Operation")
+        } -ParameterFilter { $Operation -eq 'Admit' }
         $path = Join-Path $TestDrive 'dispatch-barrier.jsonl'
         InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path; Steps = $script:DispatchSteps } {
             param($Server, $Client, $Path, $Steps)
@@ -92,29 +121,32 @@ Describe 'coordinator server dispatch barrier' {
             }
             {
                 Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client -EventLogPath $Path `
-                    -PollSeconds 1 -EnableCrashPeerStop -EnableRebootPeerStop -RebootBaselines @{ Server = @{}; Client = @{} } `
+                    -PollSeconds 1 -EnableCrashPeerStop -EnableRebootPeerStop -RebootBaselines @{
+                        Server = @{ Target = $Server.VMName; Guest = $Server.CrashContext.ExpectedGuest }
+                        Client = @{ Target = $Client.VMName; Guest = $Client.CrashContext.ExpectedGuest }
+                    } `
                     -BeforeServerDispatch $beforeDispatch -ServerDispatchContext $dispatchContext
             } | Should -Throw '*Clock gate fixture rejected dispatch*'
             $dispatchContext.DispatchState | Should -BeExactly 'KnownNotDispatched'
         }
         @($script:DispatchSteps.ToArray()) | Should -Be @(
-            'reboot ctsRel-A', 'reboot ctsRel-B', 'peer signal', 'peer signal',
+            'provider Admit', 'reboot ctsRel-A', 'reboot ctsRel-B', 'peer signal', 'peer signal',
             'event log created: True', 'state at barrier: KnownNotDispatched'
         )
-        Should -Invoke -ModuleName CtsReliability Start-CtsPilotEndpointWorker -Times 0
+        Should -Invoke -ModuleName CtsReliability Request-CtsPilotFiniteHostOperation -Times 0 -Exactly -ParameterFilter { $Operation -ne 'Admit' }
     }
 }
 
 Describe 'crash-triggered peer control' {
     BeforeEach {
         $script:CrashOutcome = 'CrashObserved'
-        $script:WorkerControls = @{}
         $script:Updates = @{ Server = 0; Client = 0 }
         $script:LockOnCrash = $false
         $script:EventLock = $null
         $script:CrashResult = New-TestCrashResult 'CrashObserved'
-        Mock -ModuleName CtsReliability Start-CtsPilotEndpointWorker {
-            $script:WorkerControls[$Role] = $PeerStopControl
+        Mock -ModuleName CtsReliability Request-CtsPilotFiniteHostOperation {
+            if ($Operation -eq 'Admit') { return }
+            if ($Operation -notin 'ServerDispatch', 'ClientDispatch') { throw "Unexpected provider operation: $Operation" }
             [pscustomobject]@{ State = 'Running' }
         }
         Mock -ModuleName CtsReliability Remove-Job { }
@@ -150,6 +182,7 @@ Describe 'crash-triggered peer control' {
 
     It 'shares a restricted signal with an independent job' {
         InModuleScope CtsReliability {
+            if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
             $name = "Local\cts-pilot-$([guid]::NewGuid().ToString('N'))"
             $signal = New-CtsPilotPeerSignal -Name $name
             $job = $null
@@ -206,7 +239,6 @@ Describe 'crash-triggered peer control' {
         foreach ($outcome in @('NotObserved', 'Unknown', 'CrashObserved', 'ZeroExit')) {
             $script:CrashOutcome = $outcome
             $script:Updates = @{ Server = 0; Client = 0 }
-            $script:WorkerControls = @{}
             $script:CrashResult = New-TestCrashResult $outcome
             if ($outcome -eq 'CrashObserved') { $script:CrashResult.CrashObservation.Events[0].Xml = '<bad/>' }
             if ($outcome -eq 'ZeroExit') {
@@ -312,6 +344,8 @@ Describe 'crash-triggered peer control' {
 
 Describe 'reboot-triggered peer control' {
     BeforeEach {
+        $script:WatchJob = $null
+        if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
         $script:Updates = @{ Server = 0; Client = 0 }
         $script:WatchJob = Start-Job -ScriptBlock { }
         $null = Wait-Job -Job $script:WatchJob
@@ -329,7 +363,11 @@ Describe 'reboot-triggered peer control' {
         Mock -ModuleName CtsReliability Receive-Job {
             [pscustomobject]@{ Outcome = 'RebootConfirmed'; Sample = $script:RebootSample }
         }
-        Mock -ModuleName CtsReliability Start-CtsPilotEndpointWorker { [pscustomobject]@{ State = 'Running' } }
+        Mock -ModuleName CtsReliability Request-CtsPilotFiniteHostOperation {
+            if ($Operation -eq 'Admit') { return }
+            if ($Operation -notin 'ServerDispatch', 'ClientDispatch') { throw "Unexpected provider operation: $Operation" }
+            [pscustomobject]@{ State = 'Running' }
+        }
         Mock -ModuleName CtsReliability Update-CtsPilotWorkerObservation {
             $role = $Observation.Role
             $script:Updates[$role]++
@@ -354,7 +392,7 @@ Describe 'reboot-triggered peer control' {
         }
     }
     AfterEach {
-        if ($null -ne (Get-Job -Id $script:WatchJob.Id -ErrorAction SilentlyContinue)) {
+        if ($null -ne $script:WatchJob -and $null -ne (Get-Job -Id $script:WatchJob.Id -ErrorAction SilentlyContinue)) {
             Microsoft.PowerShell.Core\Remove-Job -Job $script:WatchJob -Force -ErrorAction SilentlyContinue
         }
     }
@@ -432,7 +470,9 @@ Describe 'reboot-triggered peer control' {
     }
 
     It 'persists a queued reboot report after the peer finishes without signaling it' {
-        Microsoft.PowerShell.Core\Remove-Job -Job $script:WatchJob -Force
+        if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
+        Microsoft.PowerShell.Core\Remove-Job -Job $script:WatchJob -Force -ErrorAction Stop
+        $script:WatchJob = $null
         $script:WatchJob = Start-Job -ScriptBlock { Start-Sleep -Seconds 30 }
         Mock -ModuleName CtsReliability Receive-Job {
             if ($script:Updates.Client -ge 2) {
@@ -491,7 +531,7 @@ Describe 'reboot-triggered peer control' {
                 -PollSeconds 1 -EnableCrashPeerStop -EnableRebootPeerStop -RebootBaselines $Baselines } | Should -Throw '*baseline stale*'
             Test-Path -LiteralPath $Path | Should -BeFalse
         }
-        Should -Invoke -ModuleName CtsReliability Start-CtsPilotEndpointWorker -Times 0
+        Should -Invoke -ModuleName CtsReliability Request-CtsPilotFiniteHostOperation -Times 0 -Exactly -ParameterFilter { $Operation -ne 'Admit' }
     }
 
     It 'does not report completion when reboot monitoring ended without evidence' {
@@ -538,8 +578,10 @@ Describe 'coordinated pilot workers' {
         $script:StartupAgeSeconds = 0
         $script:IncompleteRole = ''
 
-        Mock -ModuleName CtsReliability Start-CtsPilotEndpointWorker {
-            $script:WorkerStarts.Add($Role)
+        Mock -ModuleName CtsReliability Request-CtsPilotFiniteHostOperation {
+            if ($Operation -eq 'Admit') { return }
+            if ($Operation -notin 'ServerDispatch', 'ClientDispatch') { throw "Unexpected provider operation: $Operation" }
+            $script:WorkerStarts.Add(($Operation -replace 'Dispatch$', ''))
             [pscustomobject]@{ State = 'Running' }
         }
         Mock -ModuleName CtsReliability Remove-Job { }
@@ -676,12 +718,15 @@ Describe 'coordinated pilot workers' {
                 -EventLogPath $Path -PollSeconds 1 -RunToken 'invalid' } | Should -Throw '*run token*'
         }
         $path | Should -Not -Exist
-        Should -Invoke -ModuleName CtsReliability Start-CtsPilotEndpointWorker -Times 0
+        Should -Invoke -ModuleName CtsReliability Request-CtsPilotFiniteHostOperation -Times 0 -Exactly
     }
 
     It 'requests worker-job shutdown if coordination throws after launch' {
-        $script:FailureJob = Start-Job -ScriptBlock { Start-Sleep -Seconds 60 }
-        Mock -ModuleName CtsReliability Start-CtsPilotEndpointWorker { $script:FailureJob }
+        if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
+        $script:FailureJob = $null
+        Mock -ModuleName CtsReliability Request-CtsPilotFiniteHostOperation {
+            if ($Operation -eq 'ServerDispatch') { $script:FailureJob }
+        }
         Mock -ModuleName CtsReliability Stop-Job { }
         Mock -ModuleName CtsReliability Update-CtsPilotWorkerObservation {
             throw 'unexpected coordinator failure'
@@ -690,6 +735,7 @@ Describe 'coordinated pilot workers' {
         $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
         $path = Join-Path $TestDrive 'coordinator-failure.jsonl'
         try {
+            $script:FailureJob = Start-Job -ScriptBlock { Start-Sleep -Seconds 60 }
             InModuleScope CtsReliability -Parameters @{ Server = $server; Client = $client; Path = $path } {
                 param($Server, $Client, $Path)
                 { Invoke-CtsPilotCoordinatedWorkers -ServerWorker $Server -ClientWorker $Client `
@@ -698,8 +744,10 @@ Describe 'coordinated pilot workers' {
             Should -Invoke -ModuleName CtsReliability Stop-Job -Times 1 -Exactly
         }
         finally {
-            Stop-Job -Job $script:FailureJob -ErrorAction SilentlyContinue
-            Remove-Job -Job $script:FailureJob -Force -ErrorAction SilentlyContinue
+            if ($null -ne $script:FailureJob) {
+                Stop-Job -Job $script:FailureJob -ErrorAction SilentlyContinue
+                Remove-Job -Job $script:FailureJob -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 
@@ -770,9 +818,9 @@ Describe 'coordinated pilot workers' {
     }
 
     It 'records an uncertain client worker start as invoked' {
-        Mock -ModuleName CtsReliability Start-CtsPilotEndpointWorker {
-            if ($Role -eq 'Client') { throw 'start outcome unknown' }
-            [pscustomobject]@{ State = 'Running' }
+        Mock -ModuleName CtsReliability Request-CtsPilotFiniteHostOperation {
+            if ($Operation -eq 'ClientDispatch') { throw 'start outcome unknown' }
+            if ($Operation -eq 'ServerDispatch') { [pscustomobject]@{ State = 'Running' } }
         }
         $server = New-TestWorker 'ctsRel-A' 'C:\runs\server' ('a' * 32) Server
         $client = New-TestWorker 'ctsRel-B' 'C:\runs\client' ('b' * 32) Client
@@ -788,7 +836,7 @@ Describe 'coordinated pilot workers' {
         }
         (Get-Content -LiteralPath $path -Raw) | Should -Match 'ClientStartUnknown'
         (Get-Content -LiteralPath $path -Raw) | Should -Not -Match 'ClientNotLaunched'
-        Should -Invoke -ModuleName CtsReliability Start-CtsPilotEndpointWorker -Times 1 -Exactly -ParameterFilter { $Role -eq 'Client' }
+        Should -Invoke -ModuleName CtsReliability Request-CtsPilotFiniteHostOperation -Times 1 -Exactly -ParameterFilter { $Operation -eq 'ClientDispatch' }
     }
 
     It 'requires enough server lifetime before starting either worker' {

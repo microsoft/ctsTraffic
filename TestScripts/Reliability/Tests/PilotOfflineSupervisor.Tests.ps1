@@ -13,7 +13,7 @@ Describe 'private offline pilot admission' {
         }
 
         function New-FakeCoordinator($Journal = (New-FakeJournal), $RunId = [guid]::NewGuid(),
-            $Lease = 30000, $ListenerLease = 1000) {
+            $Lease = 30000, $ListenerLease = 1000, [switch]$OwnerFencedMock) {
             $bindings = @{}
             foreach ($role in 'Server', 'Client') {
                 $bindings[$role] = [CtsPilotOfflineBinding]@{
@@ -26,7 +26,7 @@ Describe 'private offline pilot admission' {
                 Journal = $Journal
                 Bindings = $bindings
                 Owner = New-CtsPilotOfflineOwner -RunId $RunId -Server $bindings.Server -Client $bindings.Client `
-                    -LeaseMilliseconds $Lease -ListenerLeaseMilliseconds $ListenerLease
+                    -LeaseMilliseconds $Lease -ListenerLeaseMilliseconds $ListenerLease -OwnerFencedMock:$OwnerFencedMock
             }
         }
 
@@ -120,6 +120,270 @@ Describe 'private offline pilot admission' {
             @{
                 Sequence = $Sequence; GuardianId = [guid]::NewGuid(); ChildId = [guid]::NewGuid()
             }
+        }
+    }
+
+    Context 'deterministic owner-side fence' {
+        BeforeAll {
+            function Invoke-FenceStep($Fake, [long]$Advance = 1) {
+                $Fake.Now += $Advance
+                @(Step-CtsPilotOfflineOwner $Fake.Owner $Fake.Now).Count | Should -Be 0
+                while ($effect = Receive-CtsPilotOfflineEffect $Fake.Owner) {
+                    $effect.ReadyToken | Should -Be ([guid]::Empty)
+                    @('DispatchReady', 'FinalStartReady', 'SubmitMock', 'StartMockChild') | Should -Not -Contain ([string]$effect.Kind)
+                    $effect
+                }
+            }
+
+            function Assert-FenceEvidence($Effects, $Kind, $Intent) {
+                @($Effects).Count | Should -Be 1
+                $effect = Get-OneEffect $Effects $Kind $Intent.Role
+                foreach ($field in 'StoreId', 'RunId', 'AttemptId', 'Epoch', 'Id', 'ParentId') {
+                    $effect.$field | Should -Be $Intent.$field -Because "the evidence must identify the same reservation ($field)"
+                }
+                if ($null -ne $Intent.Binding) {
+                    $effect.Binding.VmId | Should -Be $Intent.Binding.VmId
+                    $effect.Binding.BootId | Should -Be $Intent.Binding.BootId
+                    $effect.Binding.SpecSha256 | Should -BeExactly $Intent.Binding.SpecSha256
+                }
+                if ($Kind -eq 'JournalAcknowledged') { $effect.Detail | Should -BeExactly ([string]$Intent.Kind) }
+                $effect
+            }
+
+            function Initialize-FencedRun($Fake) {
+                $claim = Get-OneEffect @(Invoke-FenceStep $Fake) ClaimPristine
+                Complete-FakeWrite $Fake $claim
+                $attempt = Get-OneEffect @(Invoke-FenceStep $Fake) PersistAttempt
+                Complete-FakeWrite $Fake $attempt
+                $null = Assert-FenceEvidence @(Invoke-FenceStep $Fake) JournalAcknowledged $attempt
+                $claim
+            }
+
+            function Request-FencedDispatch($Fake, $Claim, $Role) {
+                Send-FakeMessage $Fake RequestDispatch $Claim @{ Role = $Role; Binding = $Fake.Bindings[$Role] }
+                Get-OneEffect @(Invoke-FenceStep $Fake) PersistDispatch $Role
+            }
+
+            function Request-FencedStart($Fake, $Dispatch) {
+                Send-FakeMessage $Fake RequestFinalStart $Dispatch @{ ParentId = $Dispatch.Id }
+                Get-OneEffect @(Invoke-FenceStep $Fake) PersistFinalStart $Dispatch.Role
+            }
+
+            function Acknowledge-FencedIntent($Fake, $Intent) {
+                # The adapter is in-memory: the receipt is not a storage durability measurement.
+                Complete-FakeWrite $Fake $Intent
+                $record = Assert-FenceEvidence @(Invoke-FenceStep $Fake) JournalAcknowledged $Intent
+                $record.ChildId | Should -Be ([guid]::Empty)
+                $record.GuardianId | Should -Be ([guid]::Empty)
+                $record
+            }
+
+            function Complete-FencedAction($Fake, $Intent, $Action) {
+                $null = Acknowledge-FencedIntent $Fake $Intent
+                Assert-FenceEvidence @(Invoke-FenceStep $Fake) $Action $Intent
+            }
+
+            function New-FencedObservation($Start, $Sequence = 1) {
+                @{ GuardianId = $Start.GuardianId; ChildId = $Start.ChildId; Sequence = $Sequence }
+            }
+
+            function Assert-NoFencedStart($Fake, $Role) {
+                $Fake.Owner.$Role.FinalReleased | Should -BeFalse
+                $Fake.Owner.$Role.GuardianId | Should -Be ([guid]::Empty)
+                $Fake.Owner.$Role.ChildId | Should -Be ([guid]::Empty)
+                $Fake.Owner.$Role.Exited | Should -BeFalse
+            }
+        }
+
+        It 'records intent, exact receipt, one later local action and independently observed exit for both roles' {
+            $fake = New-FakeCoordinator -OwnerFencedMock
+            $claim = Initialize-FencedRun $fake
+            foreach ($role in 'Server', 'Client') {
+                $dispatch = Request-FencedDispatch $fake $claim $role
+                Send-FakeMessage $fake ConsumeDispatch $dispatch
+                @(Invoke-FenceStep $fake).Count | Should -Be 0
+                $null = Acknowledge-FencedIntent $fake $dispatch
+                $fake.Owner.$role.Submitted | Should -BeFalse
+                Send-FakeMessage $fake FlushReadBack $dispatch
+                Send-FakeMessage $fake ConsumeDispatch $dispatch
+                $submitted = Assert-FenceEvidence @(Invoke-FenceStep $fake) MockDispatchRecorded $dispatch
+                $fake.Owner.$role.Submitted | Should -BeTrue
+                if ($role -eq 'Server') { $fake.Owner.DispatchAt | Should -Be $submitted.NowMilliseconds }
+
+                $intent = Request-FencedStart $fake $submitted
+                $intent.ParentId | Should -Be $dispatch.Id
+                $intent.Id | Should -Not -Be $dispatch.Id
+                Send-FakeMessage $fake ConsumeFinalStart $intent
+                @(Invoke-FenceStep $fake).Count | Should -Be 0
+                Assert-NoFencedStart $fake $role
+                $ack = Acknowledge-FencedIntent $fake $intent
+                Assert-NoFencedStart $fake $role
+
+                Send-FakeMessage $fake FlushReadBack $intent
+                Send-FakeMessage $fake ConsumeFinalStart $intent
+                $start = Assert-FenceEvidence @(Invoke-FenceStep $fake) MockStartRecorded $intent
+                $start.NowMilliseconds | Should -BeGreaterThan $ack.NowMilliseconds
+                $start.GuardianId | Should -Not -Be ([guid]::Empty)
+                $start.ChildId | Should -Not -Be ([guid]::Empty)
+                $fake.Owner.$role.FinalReleased | Should -BeTrue
+                $fake.Owner.$role.Exited | Should -BeFalse
+                $start.ExitCode | Should -BeNullOrEmpty
+
+                $wrongExit = New-FencedObservation $start
+                $wrongExit.ExitCode = 7
+                $wrongExit.ChildId = [guid]::NewGuid()
+                Send-FakeMessage $fake ExitConfirmed $start $wrongExit
+                Send-FakeMessage $fake FlushReadBack $intent
+                Send-FakeMessage $fake ConsumeFinalStart $intent
+                Send-FakeMessage $fake RequestFinalStart $intent
+                @(Invoke-FenceStep $fake).Count | Should -Be 0
+                $fake.Owner.$role.Exited | Should -BeFalse
+
+                if ($role -eq 'Server') {
+                    Send-FakeMessage $fake ListenerReady $start (New-FencedObservation $start)
+                    @(Invoke-FenceStep $fake).Count | Should -Be 0
+                    $server = $start
+                }
+                else {
+                    $client = $start
+                }
+            }
+
+            foreach ($start in $client, $server) {
+                $exit = New-FencedObservation $start 2
+                $exit.ExitCode = 7
+                Send-FakeMessage $fake ExitConfirmed $start $exit
+                $observed = Assert-FenceEvidence @(Invoke-FenceStep $fake) ExitObserved $start
+                $observed.ExitCode | Should -Be 7
+                $observed.GuardianId | Should -Be $start.GuardianId
+                $observed.ChildId | Should -Be $start.ChildId
+                Send-FakeMessage $fake ExitConfirmed $start $exit
+                @(Invoke-FenceStep $fake).Count | Should -Be 0
+            }
+        }
+
+        It 'rejects each uncorrelated final-start receipt without spending the valid reservation' {
+            $fake = New-FakeCoordinator -OwnerFencedMock
+            $claim = Initialize-FencedRun $fake
+            $submit = Complete-FencedAction $fake (Request-FencedDispatch $fake $claim Server) MockDispatchRecorded
+            $intent = Request-FencedStart $fake $submit
+            $wrongBinding = [CtsPilotOfflineBinding]@{
+                VmId = $intent.Binding.VmId; BootId = [guid]::NewGuid(); SpecSha256 = $intent.Binding.SpecSha256
+            }
+
+            foreach ($change in @(
+                @{ Id = [guid]::NewGuid() }
+                @{ ParentId = [guid]::NewGuid() }
+                @{ Binding = $wrongBinding }
+                @{ Epoch = $intent.Epoch + 1 }
+            )) {
+                Send-FakeMessage $fake FlushReadBack $intent $change
+                @(Invoke-FenceStep $fake).Count | Should -Be 0 -Because "only $($change.Keys) differs from the valid receipt"
+                @(Invoke-FenceStep $fake).Count | Should -Be 0
+                Assert-NoFencedStart $fake Server
+            }
+
+            $null = Complete-FencedAction $fake $intent MockStartRecorded
+        }
+
+        It 'cannot spend an acknowledged server final-start after <Scenario>' -ForEach @(
+            @{ Scenario = 'latched loss'; Reason = 'RequiredControlLost' }
+            @{ Scenario = 'progress lease equality'; Reason = 'ProgressDeadline' }
+            @{ Scenario = 'regressing clock'; Reason = 'InvalidMonotonicTime' }
+            @{ Scenario = 'changed reservation epoch'; Reason = 'ReservationEpochChanged' }
+        ) {
+            $fake = New-FakeCoordinator -OwnerFencedMock -Lease 20
+            $claim = Initialize-FencedRun $fake
+            $submit = Complete-FencedAction $fake (Request-FencedDispatch $fake $claim Server) MockDispatchRecorded
+            $intent = Request-FencedStart $fake $submit
+            $null = Acknowledge-FencedIntent $fake $intent
+            Assert-NoFencedStart $fake Server
+
+            $advance = 1
+            switch ($Scenario) {
+                'latched loss' { Send-FakeMessage $fake Loss $claim }
+                'progress lease equality' {
+                    # The pending write is newer, so its journal lease has not expired.
+                    $advance = ($submit.NowMilliseconds + 20) - $fake.Now
+                }
+                'regressing clock' { $advance = -1 }
+                'changed reservation epoch' { $fake.Owner.Epoch++ }
+            }
+            $effects = @(Invoke-FenceStep $fake $advance)
+            (Get-OneEffect $effects PreserveEvidence Server).Detail | Should -BeExactly $Reason
+            $effects.Kind | Should -Not -Contain 'MockStartRecorded'
+            Assert-NoFencedStart $fake Server
+
+            Send-FakeMessage $fake FlushReadBack $intent
+            Send-FakeMessage $fake ConsumeFinalStart $intent
+            Send-FakeMessage $fake RequestFinalStart $intent
+            @(Invoke-FenceStep $fake 2).Count | Should -Be 0
+            Assert-NoFencedStart $fake Server
+        }
+
+        It 'cannot spend acknowledged client <Boundary> with <Scenario> at the later fence' -ForEach @(
+            @{ Boundary = 'dispatch'; Scenario = 'stale listener'; Reason = 'ListenerUnavailableAtFence' }
+            @{ Boundary = 'final-start'; Scenario = 'stale listener'; Reason = 'ListenerUnavailableAtFence' }
+            @{ Boundary = 'final-start'; Scenario = 'wrong server child identity'; Reason = 'ServerControlLost' }
+        ) {
+            $fake = New-FakeCoordinator -OwnerFencedMock -ListenerLease 10
+            $claim = Initialize-FencedRun $fake
+            $serverSubmit = Complete-FencedAction $fake (Request-FencedDispatch $fake $claim Server) MockDispatchRecorded
+            $server = Complete-FencedAction $fake (Request-FencedStart $fake $serverSubmit) MockStartRecorded
+            $listenerAt = $fake.Now
+            Send-FakeMessage $fake ListenerReady $server (New-FencedObservation $server)
+            @(Invoke-FenceStep $fake).Count | Should -Be 0
+
+            $intent = Request-FencedDispatch $fake $claim Client
+            $consume = 'ConsumeDispatch'
+            $request = 'RequestDispatch'
+            if ($Boundary -eq 'final-start') {
+                $submit = Complete-FencedAction $fake $intent MockDispatchRecorded
+                $intent = Request-FencedStart $fake $submit
+                $consume = 'ConsumeFinalStart'
+                $request = 'RequestFinalStart'
+            }
+            $null = Acknowledge-FencedIntent $fake $intent
+            Assert-NoFencedStart $fake Client
+            $advance = ($listenerAt + 10) - $fake.Now
+            if ($Scenario -eq 'wrong server child identity') {
+                $observation = New-FencedObservation $server 2
+                $observation.ChildId = [guid]::NewGuid()
+                Send-FakeMessage $fake ListenerReady $server $observation
+                $advance = 1
+            }
+            $effects = @(Invoke-FenceStep $fake $advance)
+            (Get-OneEffect $effects PreserveEvidence Server).Detail | Should -BeExactly $Reason
+            $effects.Kind | Should -Not -Contain 'MockDispatchRecorded'
+            $effects.Kind | Should -Not -Contain 'MockStartRecorded'
+            $fake.Owner.Client.Submitted | Should -Be ($Boundary -eq 'final-start')
+            Assert-NoFencedStart $fake Client
+
+            Send-FakeMessage $fake ListenerReady $server (New-FencedObservation $server 2)
+            Send-FakeMessage $fake FlushReadBack $intent
+            Send-FakeMessage $fake $consume $intent
+            Send-FakeMessage $fake $request $intent
+            @(Invoke-FenceStep $fake).Count | Should -Be 0
+            Assert-NoFencedStart $fake Client
+        }
+
+        It 'retains only intent and receipt evidence when the owner is discarded before its next step' {
+            $fake = New-FakeCoordinator -OwnerFencedMock
+            $claim = Initialize-FencedRun $fake
+            $submit = Complete-FencedAction $fake (Request-FencedDispatch $fake $claim Server) MockDispatchRecorded
+            $intent = Request-FencedStart $fake $submit
+            $journal = $fake.Journal
+            $receipt = Acknowledge-FencedIntent $fake $intent
+            Assert-NoFencedStart $fake Server
+            $fake.Owner.Effects.Count | Should -Be 0
+
+            # Model pre-action interruption by never stepping this owner again.
+            $fake.Owner = $null
+            $journal.Records.Count | Should -Be 3
+            $journal.Records[2].Kind | Should -Be 'PersistFinalStart'
+            $journal.Records[2].Id | Should -Be $receipt.Id
+            $receipt.Kind | Should -Be 'JournalAcknowledged'
+            $receipt.ExitCode | Should -BeNullOrEmpty
         }
     }
 

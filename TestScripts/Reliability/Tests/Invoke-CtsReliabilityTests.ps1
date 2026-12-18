@@ -6,6 +6,7 @@ Runs the CtsReliability Pester tests under PowerShell 7 and Windows PowerShell 5
 Each edition runs in a clean child process (-NoProfile) so module state and mocks cannot leak between runs.
 Writes, per edition, an NUnit XML file and a JSON summary, plus summary.md for the whole run, into
 -OutputDirectory\<utc>. Returns exit code 1 when any test fails or an edition cannot run.
+Returns exit code 4 and stops before any later edition if integrated fixture custody is unconfirmed.
 
 Tags:
   Live      reads the real local machine (CIM, Credential Manager, Hyper-V module); included by default.
@@ -26,6 +27,11 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) {
+    Write-Warning "Unconfirmed integrated fixture custody: $env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK"
+    exit 4
+}
+$custodyBlocked = $false
 
 $runId = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
 $runDirectory = Join-Path $OutputDirectory $runId
@@ -52,12 +58,14 @@ Import-Module Pester -MinimumVersion 5.0
 `$c.TestResult.OutputFormat = 'NUnitXml'
 `$c.TestResult.OutputPath = '$($xml -replace "'", "''")'
 `$r = Invoke-Pester -Configuration `$c
+`$custodyBlock = `$env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK
 [ordered]@{
     edition = '$exe'
     psVersion = `$PSVersionTable.PSVersion.ToString()
     pesterVersion = (Get-Module Pester).Version.ToString()
     passed = `$r.PassedCount; failed = `$r.FailedCount; skipped = `$r.SkippedCount; notRun = `$r.NotRunCount
     durationSeconds = [math]::Round(`$r.Duration.TotalSeconds, 1)
+    integratedCustodyBlock = `$custodyBlock
     failedTests = @(`$r.Failed | ForEach-Object { `$_.ExpandedPath }) + @(
         if (`$r.Result -ne 'Passed') {
             'Pester run result: {0}; failed containers: {1}; failed blocks: {2}' -f `$r.Result, `$r.FailedContainersCount, `$r.FailedBlocksCount
@@ -71,6 +79,8 @@ Import-Module Pester -MinimumVersion 5.0
             notRun = @(`$_.Group | Where-Object Result -eq 'NotRun').Count }
     })
 } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath '$($json -replace "'", "''")' -Encoding UTF8
+if (`$custodyBlock) { exit 4 }
+exit 0
 "@
     Write-Host "=== $exe ===" -ForegroundColor Cyan
     if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) {
@@ -79,14 +89,33 @@ Import-Module Pester -MinimumVersion 5.0
         continue
     }
     & $exe -NoProfile -NonInteractive -Command $child | Out-Host
-    if (Test-Path -LiteralPath $json) { Get-Content -LiteralPath $json -Raw | ConvertFrom-Json }
+    if ($LASTEXITCODE -eq 4 -or
+        ($env:CTS_PILOT_INTEGRATED_SCRATCH -and ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $json)))) {
+        $custodyBlocked = $true
+    }
+    if (Test-Path -LiteralPath $json) {
+        try {
+            $summary = Get-Content -LiteralPath $json -Raw | ConvertFrom-Json
+            if ($summary.integratedCustodyBlock) { $custodyBlocked = $true }
+            $summary
+        } catch {
+            if (-not ($custodyBlocked -or $env:CTS_PILOT_INTEGRATED_SCRATCH)) { throw }
+            $custodyBlocked = $true
+            Write-Warning "$exe completion summary was not readable: $_"
+        }
+    }
     else { [pscustomobject]@{ edition = $exe; psVersion = 'n/a'; pesterVersion = 'n/a'; passed = 0; failed = 0; skipped = 0; notRun = 0; durationSeconds = 0; failedTests = @("$exe run produced no summary (exit $LASTEXITCODE)"); files = @() } }
+    if ($custodyBlocked) {
+        Write-Warning "$exe reported unconfirmed integrated custody or no trustworthy completion; no later edition will start."
+        break
+    }
 }
 
 $md = [System.Text.StringBuilder]::new()
 $null = $md.AppendLine("# CtsReliability test run $runId").AppendLine()
 $null = $md.AppendLine("- Host: $env:COMPUTERNAME ($env:PROCESSOR_ARCHITECTURE), elevated: $isElevated")
 $null = $md.AppendLine("- Excluded tags: $(if ($exclude) { $exclude -join ', ' } else { 'none' })").AppendLine()
+if ($custodyBlocked) { $null = $md.AppendLine('- Integrated fixture custody unconfirmed; later editions not started.').AppendLine() }
 $null = $md.AppendLine('| Edition | PowerShell | Pester | Passed | Failed | Skipped | NotRun | Seconds |')
 $null = $md.AppendLine('| --- | --- | --- | --- | --- | --- | --- | --- |')
 foreach ($s in $summaries) {
@@ -110,4 +139,4 @@ Write-Host $md.ToString()
 Write-Host "Results: $runDirectory"
 
 $failed = @($summaries | Where-Object { $_.failed -gt 0 -or @($_.failedTests).Count -gt 0 }).Count -gt 0
-exit $(if ($failed) { 1 } else { 0 })
+exit $(if ($custodyBlocked) { 4 } elseif ($failed) { 1 } else { 0 })

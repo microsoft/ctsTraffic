@@ -1,4 +1,4 @@
-# Private, read-only admission fixture; not loaded by the module or the offline host.
+# Private admission fixtures; not loaded by the module or the standalone host.
 . (Join-Path $PSScriptRoot 'PilotOfflineJournal.ps1')
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\PilotSupervisorRehearsal.ps1')
 
@@ -36,12 +36,13 @@ namespace CtsReliability {
             return Convert.ToBase64String(info);
         }
 
-        private static SafeFileHandle OpenExisting(string path, bool directory) {
+        internal static SafeFileHandle OpenExisting(string path, bool directory, bool writable = false) {
             const uint OpenReparsePoint = 0x00200000, BackupSemantics = 0x02000000;
             const uint FileListDirectory = 0x00000001, ReadAttributesAndControl = 0x00020080;
-            const uint GenericRead = 0x80000000, ShareReadWrite = 0x00000003;
+            const uint GenericRead = 0x80000000, GenericWrite = 0x40000000, ShareReadWrite = 0x00000003;
             // Metadata access alone does not participate in share checks.
-            var handle = CreateFile(path, directory ? FileListDirectory | ReadAttributesAndControl : GenericRead,
+            var handle = CreateFile(path, directory ? FileListDirectory | ReadAttributesAndControl :
+                GenericRead | (writable ? GenericWrite : 0U),
                 directory ? ShareReadWrite : 0U, IntPtr.Zero, 3,
                 OpenReparsePoint | (directory ? BackupSemantics : 0), IntPtr.Zero);
             try {
@@ -67,6 +68,7 @@ namespace CtsReliability {
                     path += "\\" + part;
                     claim.directories.Add(OpenExisting(path, true));
                 }
+                claim.FixedJournalPath = path + @"\admission.pilot-journal";
                 return claim;
             }
             catch { claim.Dispose(); throw; }
@@ -74,6 +76,7 @@ namespace CtsReliability {
 
         public SafeFileHandle[] Directories { get { return directories.ToArray(); } }
         public FileStream Journal { get { return journal; } }
+        internal string FixedJournalPath { get; private set; }
 
         public void ClaimJournal(string path) {
             if (directories.Count == 0 || journal != null) throw new InvalidOperationException();
@@ -87,6 +90,116 @@ namespace CtsReliability {
             finally {
                 for (int i = directories.Count - 1; i >= 0; --i) directories[i].Dispose();
                 directories.Clear();
+                FixedJournalPath = null;
+            }
+        }
+    }
+
+    public sealed class OfflineWritableStoreClaim : IDisposable {
+        private static readonly HashSet<string> spent = new HashSet<string>(StringComparer.Ordinal);
+        private readonly object gate = new object();
+        private readonly OfflineStoreClaim directories;
+        private readonly FileStream journal;
+        private readonly Guid[] ids = new Guid[5];
+        private Guid run, attempt;
+        private string binding;
+        private int sequence;
+        private bool disposed, uncertain;
+
+        private OfflineWritableStoreClaim(OfflineStoreClaim directories, FileStream journal, Guid fixtureId) {
+            this.directories = directories;
+            this.journal = journal;
+            FixtureId = fixtureId;
+        }
+
+        public Guid FixtureId { get; private set; }
+
+        // The metadata callback borrows the handle synchronously, only during admission.
+        public static OfflineWritableStoreClaim Open(OfflineStoreClaim directories, Guid fixtureId, byte[] genesis,
+            string enrollmentDigest, Func<SafeFileHandle, bool> matches, out string reason) {
+            reason = "CustodyMismatch";
+            if (genesis.Length != 512 || fixtureId == Guid.Empty ||
+                directories.Journal != null || directories.FixedJournalPath == null)
+                throw new ArgumentException("Invalid writable claim inputs.");
+            var handle = OfflineStoreClaim.OpenExisting(directories.FixedJournalPath, false, true);
+            FileStream stream = null;
+            try {
+                if (!matches(handle)) return null;
+                stream = new FileStream(handle, FileAccess.ReadWrite, 1);
+                if (!Matches(stream, 0, genesis)) { reason = "NonPristine"; return null; }
+                lock (spent) {
+                    if (!spent.Add(enrollmentDigest)) { reason = "AdmissionAlreadyConsumed"; return null; }
+                }
+                var claim = new OfflineWritableStoreClaim(directories, stream, fixtureId);
+                stream = null;
+                handle = null;
+                reason = null;
+                return claim;
+            }
+            finally {
+                if (stream != null) stream.Dispose();
+                else if (handle != null) handle.Dispose();
+            }
+        }
+
+        private static bool Matches(FileStream stream, long offset, byte[] expected) {
+            if (stream.Length != offset + expected.Length) return false;
+            var actual = new byte[expected.Length];
+            stream.Position = offset;
+            for (int read = 0; read < actual.Length;) {
+                int count = stream.Read(actual, read, actual.Length - read);
+                if (count == 0) return false;
+                read += count;
+            }
+            for (int i = 0; i < actual.Length; ++i)
+                if (actual[i] != expected[i]) return false;
+            return true;
+        }
+
+        public void AppendAndReadBack(byte[] frame, int next, Guid runId, Guid attemptId,
+            Guid id, Guid parentId, string endpointBinding, string interruption) {
+            lock (gate) {
+                if (disposed || uncertain) throw new InvalidOperationException("Writable claim is closed or unsettled.");
+                if (frame.Length != 512 || next != sequence + 1 || next > ids.Length ||
+                    runId == Guid.Empty || attemptId == Guid.Empty || id == Guid.Empty ||
+                    Array.IndexOf(ids, id) >= 0 ||
+                    (sequence != 0 && (run != runId || attempt != attemptId)) ||
+                    (parentId != (next == 3 || next == 5 ? ids[sequence - 1] : Guid.Empty)) ||
+                    ((next == 3 || next == 5) && binding != endpointBinding) ||
+                    (interruption.Length != 0 && (next != 1 ||
+                        (interruption != "BeforeAppend" && interruption != "TornAppend" &&
+                         interruption != "AfterReadBack"))))
+                    throw new InvalidOperationException("Invalid enrolled journal reservation.");
+
+                // Poison before touching the stream. Failure can leave zero, partial, or full bytes.
+                uncertain = true;
+                long offset = 512L * next;
+                if (journal.Length != offset) throw new IOException("Enrolled journal length changed.");
+                journal.Position = offset;
+                if (interruption == "BeforeAppend") Environment.Exit(7);
+                if (interruption == "TornAppend") {
+                    journal.Write(frame, 0, 256);
+                    journal.Flush(true);
+                    Environment.Exit(7);
+                }
+                journal.Write(frame, 0, frame.Length);
+                journal.Flush(true);
+                if (!Matches(journal, offset, frame)) throw new IOException("Enrolled journal readback failed.");
+                if (interruption == "AfterReadBack") Environment.Exit(7);
+                run = runId;
+                attempt = attemptId;
+                binding = endpointBinding;
+                ids[sequence++] = id;
+                uncertain = false;
+            }
+        }
+
+        public void Dispose() {
+            lock (gate) {
+                if (disposed) return;
+                disposed = true;
+                try { journal.Dispose(); }
+                finally { directories.Dispose(); }
             }
         }
     }
@@ -95,12 +208,12 @@ namespace CtsReliability {
 }
 
 function Get-CtsPilotOfflineStoreState {
-    param([string]$Root, [string]$EnrollmentDigest, [switch]$Enroll)
+    param([string]$Root, [string]$EnrollmentDigest, [switch]$Enroll, [switch]$Writable)
 
     $ErrorActionPreference = 'Stop'
     $claim = $null
     try {
-        if (-not $Enroll -and $EnrollmentDigest -cnotmatch '\A[0-9a-f]{64}\z') {
+        if (($Enroll -and $Writable) -or (-not $Enroll -and $EnrollmentDigest -cnotmatch '\A[0-9a-f]{64}\z')) {
             return @{ Disposition = 'Blocked'; Reason = 'EnrollmentRequired'; Claim = $null }
         }
         if ($Root.Length -gt 214 -or $Root -cnotmatch
@@ -141,6 +254,29 @@ function Get-CtsPilotOfflineStoreState {
         $fields.Add((Get-CtsPilotOfflineCustodyDigest `
             ([CtsReliability.OfflineJournalIdentity]::Security($dirs[-1])) $sid))
         $leaf = $expected + '\admission.pilot-journal'
+        if ($Writable) {
+            $genesis = New-CtsPilotOfflineJournalFrame $fixture 'c1556aa3-4431-4ab8-bfc5-def1d0f62526'
+            $validateLeaf = [Func[Microsoft.Win32.SafeHandles.SafeFileHandle,bool]]{
+                param($handle)
+                $actual = [CtsReliability.OfflineJournalIdentity]::CanonicalPath($handle)
+                if (-not [string]::Equals($actual, $leaf, [StringComparison]::OrdinalIgnoreCase) -or
+                    [CtsReliability.OfflineJournalIdentity]::DirectVolume($Root.Substring(0, 3)) -ine $volume) {
+                    return $false
+                }
+                $fields.Add($actual.ToUpperInvariant())
+                $fields.Add([CtsReliability.OfflineStoreClaim]::Identity($handle))
+                $fields.Add((Get-CtsPilotOfflineCustodyDigest `
+                    ([CtsReliability.OfflineJournalIdentity]::Security($handle)) $sid))
+                $digest = [CtsReliability.OfflineJournalIdentity]::Digest([Text.Encoding]::ASCII.GetBytes($fields -join '|'))
+                return $digest -ceq $EnrollmentDigest
+            }
+            [string]$reason = ''
+            $writer = [CtsReliability.OfflineWritableStoreClaim]::Open($claim, $fixture,
+                $genesis, $EnrollmentDigest, $validateLeaf, [ref]$reason)
+            if ($null -eq $writer) { return @{ Disposition = 'Blocked'; Reason = $reason; Claim = $null } }
+            $claim = $null
+            return @{ Disposition = 'WritablePristineClaimed'; Claim = $writer }
+        }
         $claim.ClaimJournal($leaf)
         $stream = $claim.Journal
         $handle = $stream.SafeFileHandle
@@ -185,4 +321,9 @@ function Register-CtsPilotOfflineStore {
 function Open-CtsPilotOfflineStoreClaim {
     param([string]$EnrolledRoot, [string]$EnrollmentDigest)
     Get-CtsPilotOfflineStoreState -Root $EnrolledRoot -EnrollmentDigest $EnrollmentDigest
+}
+
+function Open-CtsPilotOfflineWritableStoreClaim {
+    param([string]$EnrolledRoot, [string]$EnrollmentDigest)
+    Get-CtsPilotOfflineStoreState -Root $EnrolledRoot -EnrollmentDigest $EnrollmentDigest -Writable
 }

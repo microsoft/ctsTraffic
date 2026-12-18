@@ -178,6 +178,53 @@ function New-CtsPilotOfflineJournalFrame {
     return ,$frame
 }
 
+function Write-CtsPilotOfflineEnrolledJournalRecord {
+    param(
+        [Parameter(Mandatory)]$Claim,
+        [Parameter(Mandatory)][ValidateRange(1, 5)][int]$Sequence,
+        [Parameter(Mandatory)]$Effect,
+        [ValidateSet('', 'BeforeAppend', 'TornAppend', 'AfterReadBack')][string]$FixtureInterruption = ''
+    )
+
+    $ErrorActionPreference = 'Stop'
+    if ($Claim -isnot [CtsReliability.OfflineWritableStoreClaim]) { throw 'Expected an enrolled writable claim.' }
+    $store = [guid]'c1556aa3-4431-4ab8-bfc5-def1d0f62526'
+    $record = [string]$Effect.Kind
+    $role = [string]$Effect.Role
+    $expectedKind = @('PersistAttempt', 'PersistDispatch', 'PersistFinalStart', 'PersistDispatch', 'PersistFinalStart')[$Sequence - 1]
+    $expectedRole = @('None', 'Server', 'Server', 'Client', 'Client')[$Sequence - 1]
+    if ($record -cne $expectedKind -or $role -cne $expectedRole -or [guid]$Effect.StoreId -ne $store -or
+        $Effect.Epoch -ne 1 -or (($null -eq $Effect.Binding) -ne ($Sequence -eq 1))) {
+        throw 'Invalid enrolled journal record kind or binding.'
+    }
+    # Snapshot exact correlations once. The result is a persistence receipt, never a permit.
+    $envelope = @{
+        Kind = $record; Role = $role; StoreId = $store; Epoch = 1
+        RunId = [guid]$Effect.RunId; AttemptId = [guid]$Effect.AttemptId
+        Id = [guid]$Effect.Id; ParentId = [guid]$Effect.ParentId; Binding = $null
+    }
+    $bindingKey = ''
+    if ($Sequence -ne 1) {
+        $envelope.Binding = @{
+            VmId = [guid]$Effect.Binding.VmId; BootId = [guid]$Effect.Binding.BootId
+            SpecSha256 = [string]$Effect.Binding.SpecSha256
+        }
+        $bindingKey = "$($envelope.Binding.VmId)|$($envelope.Binding.BootId)|$($envelope.Binding.SpecSha256)"
+    }
+    $frame = New-CtsPilotOfflineJournalFrame $Claim.FixtureId $store $Sequence $envelope
+    try {
+        $Claim.AppendAndReadBack($frame, $Sequence, $envelope.RunId, $envelope.AttemptId,
+            $envelope.Id, $envelope.ParentId, $bindingKey, $FixtureInterruption)
+    }
+    catch {
+        throw [IO.IOException]::new('Enrolled journal did not acknowledge the record; preserve evidence and do not retry.',
+            $_.Exception)
+    }
+    $envelope.Record = $record
+    $envelope.Kind = 'FlushReadBack'
+    return $envelope
+}
+
 function Invoke-CtsPilotOfflineJournalWriter {
     param($Identity, $Requests, $Ingress, $Faults, $Pin, [string]$HoldAt, [string]$CrashAt, $HoldEntries, $Clock)
 

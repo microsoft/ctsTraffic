@@ -4,6 +4,7 @@ Describe 'Standalone offline pipe fixture' -Skip:([Environment]::OSVersion.Platf
         $script:scratch = Join-Path $PSScriptRoot ('.pilot-offline-pipe-' + [guid]::NewGuid().ToString('N'))
         $script:unresolvedCustody = $false
         $script:oldTemp, $script:oldTmp = $env:TEMP, $env:TMP
+        if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
         $null = [IO.Directory]::CreateDirectory($script:scratch)
         $env:TEMP = $env:TMP = $script:scratch
         $self = [Diagnostics.Process]::GetCurrentProcess()

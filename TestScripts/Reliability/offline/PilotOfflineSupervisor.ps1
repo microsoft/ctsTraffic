@@ -12,6 +12,7 @@ enum CtsPilotOfflineOutput {
     None; ClaimPristine; PersistAttempt; PersistDispatch; PersistFinalStart
     DispatchReady; FinalStartReady; SubmitMock; StartMockChild
     StopIntent; StopUnavailable; PreserveEvidence; ExitObserved; Decision; CloseoutEnded
+    JournalAcknowledged; MockDispatchRecorded; MockStartRecorded
 }
 
 enum CtsPilotOfflineControlFact {
@@ -73,6 +74,7 @@ class CtsPilotOfflineEndpoint {
     [long]$FinalReleasedAt = -1
     [long]$LastProgress = -1
     [long]$ListenerAt = -1
+    [CtsPilotOfflineBinding]$ListenerBinding
     [long]$Sequence
     [guid]$GuardianId
     [guid]$ChildId
@@ -81,6 +83,11 @@ class CtsPilotOfflineEndpoint {
 }
 
 class CtsPilotOfflineOwner {
+    [object]$IntegratedGate
+    [guid[]]$IntegratedIds
+    [long]$IntegratedAnchor = -1
+    [Diagnostics.Stopwatch]$IntegratedClock
+    [long]$IntegratedClockScale
     [guid]$StoreId = 'c1556aa3-4431-4ab8-bfc5-def1d0f62526'
     [guid]$RunId
     [guid]$AttemptId = [guid]::NewGuid()
@@ -95,6 +102,8 @@ class CtsPilotOfflineOwner {
     [bool]$Armed
     [bool]$Ended
     [bool]$DeferMockRelease
+    [bool]$OwnerFencedMock
+    [bool]$PendingAcknowledged
     [string]$AbortReason
     [string]$Outcome = 'Pending'
     [CtsPilotOfflineEndpoint]$Server = [CtsPilotOfflineEndpoint]::new()
@@ -112,6 +121,7 @@ class CtsPilotOfflineOwner {
 
     # The sole owner calls this after accepting the release, without a second gate.
     [void] CommitMockRelease([CtsPilotOfflineEndpoint]$Endpoint, [CtsPilotOfflineEffect]$Effect) {
+        if ($this.OwnerFencedMock) { throw 'Fenced mock actions are recorded only by the owner step.' }
         if ($Effect.Kind -eq [CtsPilotOfflineOutput]::SubmitMock) {
             $Endpoint.SubmittedAt = $Effect.NowMilliseconds
             $Endpoint.Submitted = $true
@@ -145,8 +155,10 @@ function New-CtsPilotOfflineOwner {
         [Parameter(Mandatory)][CtsPilotOfflineBinding]$Client,
         [Parameter(Mandatory)][ValidateRange(1, 899999)][long]$LeaseMilliseconds,
         [Parameter(Mandatory)][ValidateRange(1, 899999)][long]$ListenerLeaseMilliseconds,
-        [switch]$DeferMockRelease
+        [switch]$DeferMockRelease,
+        [switch]$OwnerFencedMock
     )
+    if ($DeferMockRelease -and $OwnerFencedMock) { throw 'Fenced mock actions cannot be handed off.' }
     foreach ($binding in $Server, $Client) {
         if ($binding.VmId -eq [guid]::Empty -or $binding.BootId -eq [guid]::Empty -or
             $binding.SpecSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid mock endpoint binding.' }
@@ -157,6 +169,7 @@ function New-CtsPilotOfflineOwner {
     $owner.Lease = $LeaseMilliseconds
     $owner.ListenerLease = $ListenerLeaseMilliseconds
     $owner.DeferMockRelease = $DeferMockRelease.IsPresent
+    $owner.OwnerFencedMock = $OwnerFencedMock.IsPresent
     $owner.Server.Binding = Copy-CtsPilotOfflineBinding $Server
     $owner.Client.Binding = Copy-CtsPilotOfflineBinding $Client
     return $owner
@@ -241,8 +254,18 @@ function Publish-CtsPilotOfflineMockRelease($Owner, $Endpoint, [CtsPilotOfflineE
 
 function Request-CtsPilotOfflineWrite($Owner, $Kind, $Role, [guid]$ParentId = [guid]::Empty) {
     $id = [guid]::NewGuid()
+    if ($null -ne $Owner.IntegratedGate -and $Role -ne 'None') {
+        $index = if ($Role -eq 'Server') { 0 } else { 2 }
+        if ($Kind -eq 'PersistFinalStart') { $index++ }
+        $id = $Owner.IntegratedIds[$index]
+    }
     $Owner.Pending = New-CtsPilotOfflineEffect $Owner $Kind $Role $id $ParentId
     $Owner.PendingAt = $Owner.Now
+    if ($Owner.OwnerFencedMock) {
+        # Reserve once before publishing the write-ahead intent. Abort never restores an ID.
+        if ($Kind -eq 'PersistDispatch') { $Owner.([string]$Role).DispatchId = $id }
+        if ($Kind -eq 'PersistFinalStart') { $Owner.([string]$Role).FinalId = $id }
+    }
     # Keep the comparison record distinct from the adapter's copy.
     Publish-CtsPilotOfflineEffect $Owner (New-CtsPilotOfflineEffect $Owner $Kind $Role $id $ParentId)
 }
@@ -252,8 +275,12 @@ function Test-CtsPilotOfflineFresh([long]$Now, [long]$At, [long]$Lease) {
 }
 
 function Test-CtsPilotOfflineListener($Owner) {
-    return (-not $Owner.Server.Exited -and
-        (Test-CtsPilotOfflineFresh $Owner.Now $Owner.Server.ListenerAt $Owner.ListenerLease))
+    $server = $Owner.Server
+    return (-not $server.Exited -and
+        (Test-CtsPilotOfflineFresh $Owner.Now $server.ListenerAt $Owner.ListenerLease) -and
+        (-not $Owner.OwnerFencedMock -or ($server.FinalReleased -and
+            $server.GuardianId -ne [guid]::Empty -and $server.ChildId -ne [guid]::Empty -and
+            (Test-CtsPilotOfflineBinding $server.Binding $server.ListenerBinding))))
 }
 
 function Stop-CtsPilotOfflineAdmission($Owner, [string]$Reason = '') {
@@ -271,12 +298,14 @@ function Stop-CtsPilotOfflineAdmission($Owner, [string]$Reason = '') {
     $Owner.AbortReason = $Reason
     $Owner.Epoch++
     $Owner.Pending = $null
+    $Owner.PendingAcknowledged = $false
     foreach ($role in 'Server', 'Client') {
         $endpoint = $Owner.$role
         $endpoint.DispatchReadyToken = [guid]::Empty
         $endpoint.FinalReadyToken = [guid]::Empty
         $endpoint.MockReleaseProposal = $null
         if (-not $endpoint.Submitted -or $endpoint.Exited) { continue }
+        if ($null -ne $Owner.IntegratedGate) { continue } # Dedicated one-shot custody lane owns mock stop.
         $endpoint.StopIntended = -not ($facts -band [CtsPilotOfflineControlFact]::RequiredControlLost) -and
             -not ($facts -band [CtsPilotOfflineControlFact]"${role}ControlLost") -and
             $endpoint.GuardianId -ne [guid]::Empty -and
@@ -285,7 +314,7 @@ function Stop-CtsPilotOfflineAdmission($Owner, [string]$Reason = '') {
         Publish-CtsPilotOfflineEffect $Owner (New-CtsPilotOfflineEffect $Owner $kind $role `
             $endpoint.DispatchId $endpoint.FinalId $Reason)
     }
-    if ($Owner.DispatchAt -lt 0) {
+    if ($Owner.DispatchAt -lt 0 -and $Owner.IntegratedAnchor -lt 0) {
         $Owner.Outcome = 'Blocked'
         $Owner.Ended = $true
         return
@@ -300,11 +329,18 @@ function Stop-CtsPilotOfflineAdmission($Owner, [string]$Reason = '') {
 }
 
 function Read-CtsPilotOfflineControl($Owner) {
-    Stop-CtsPilotOfflineAdmission $Owner
+    if ($null -ne $Owner.IntegratedGate -and [int]$Owner.IntegratedGate.Loss) {
+        Stop-CtsPilotOfflineAdmission $Owner 'IntegratedControlLost'
+    }
+    else { Stop-CtsPilotOfflineAdmission $Owner }
 }
 
 function Update-CtsPilotOfflineDeadlines($Owner) {
     Read-CtsPilotOfflineControl $Owner
+    if ($null -ne $Owner.IntegratedGate -and $Owner.IntegratedAnchor -ge 0 -and
+        $Owner.Now - $Owner.IntegratedAnchor -ge 900000) {
+        Stop-CtsPilotOfflineAdmission $Owner 'DecisionDeadline'
+    }
     if (-not $Owner.AbortReason) {
         if ($null -ne $Owner.Pending -and $Owner.Now - $Owner.PendingAt -ge $Owner.Lease) {
             Stop-CtsPilotOfflineAdmission $Owner 'JournalDeadline'
@@ -322,7 +358,7 @@ function Update-CtsPilotOfflineDeadlines($Owner) {
             }
         }
     }
-    if ($Owner.DispatchAt -lt 0) { return }
+    if ($null -ne $Owner.IntegratedGate -or $Owner.DispatchAt -lt 0) { return }
     $elapsed = $Owner.Now - $Owner.DispatchAt
     if ($elapsed -ge 900000 -and $Owner.Outcome -eq 'Pending') {
         Stop-CtsPilotOfflineAdmission $Owner 'DecisionDeadline'
@@ -338,6 +374,77 @@ function Update-CtsPilotOfflineDeadlines($Owner) {
         $Owner.Ended = $true
         Publish-CtsPilotOfflineEffect $Owner (New-CtsPilotOfflineEffect $Owner CloseoutEnded None -Detail $Owner.Outcome)
     }
+}
+
+function Complete-CtsPilotOfflineFencedWrite($Owner, [CtsPilotOfflineEffect]$Intent) {
+    # This operation is single-owner and uses the current step's monotonic sample.
+    # It does not hand off an invocable effect or claim an atomic cross-thread fence.
+    Update-CtsPilotOfflineDeadlines $Owner
+    if ($Owner.AbortReason -or $Owner.Ended -or -not $Owner.PendingAcknowledged -or
+        -not [object]::ReferenceEquals($Intent, $Owner.Pending)) { return }
+    if ($Intent.Epoch -ne $Owner.Epoch) {
+        Stop-CtsPilotOfflineAdmission $Owner 'ReservationEpochChanged'
+        return
+    }
+
+    $endpoint = $Owner.([string]$Intent.Role)
+    if (-not (Test-CtsPilotOfflineBinding $endpoint.Binding $Intent.Binding)) {
+        Stop-CtsPilotOfflineAdmission $Owner 'EndpointBindingChanged'
+        return
+    }
+    if ($Intent.Role -eq 'Client' -and -not (Test-CtsPilotOfflineListener $Owner)) {
+        Stop-CtsPilotOfflineAdmission $Owner 'ListenerUnavailableAtFence'
+        return
+    }
+    $dispatch = $Intent.Kind -eq 'PersistDispatch'
+    if ($dispatch) {
+        if ($endpoint.Submitted -or $endpoint.DispatchId -ne $Intent.Id) {
+            Stop-CtsPilotOfflineAdmission $Owner 'DispatchReservationChanged'
+            return
+        }
+    }
+    elseif ($Intent.Kind -ne 'PersistFinalStart' -or -not $endpoint.Submitted -or
+        $endpoint.FinalReleased -or $endpoint.FinalId -ne $Intent.Id -or $endpoint.DispatchId -ne $Intent.ParentId) {
+        Stop-CtsPilotOfflineAdmission $Owner 'FinalStartReservationChanged'
+        return
+    }
+
+    # Loss and expiry already visible to this step take precedence over the local action.
+    Read-CtsPilotOfflineControl $Owner
+    if ($Owner.AbortReason -or $Intent.Epoch -ne $Owner.Epoch) { return }
+    if ($null -ne $Owner.IntegratedGate) {
+        $sample = $Owner.IntegratedClock.ElapsedMilliseconds * $Owner.IntegratedClockScale
+        if ($sample -lt $Owner.Now) { Stop-CtsPilotOfflineAdmission $Owner 'InvalidMonotonicTime'; return }
+        $Owner.Now = $sample
+        Update-CtsPilotOfflineDeadlines $Owner
+        if ($Owner.AbortReason -or $Intent.Epoch -ne $Owner.Epoch) { return }
+        if ($Intent.Role -eq 'Client' -and -not (Test-CtsPilotOfflineListener $Owner)) {
+            Stop-CtsPilotOfflineAdmission $Owner 'ListenerUnavailableAtFence'
+            return
+        }
+        if (-not $Owner.IntegratedGate.TryRecord(($Intent.Role -eq 'Client'), (-not $dispatch))) {
+            Stop-CtsPilotOfflineAdmission $Owner 'IntegratedFenceRejected'
+            return
+        }
+    }
+    $Owner.PendingAcknowledged = $false
+    $Owner.Pending = $null
+    if ($dispatch) {
+        if ($Intent.Role -eq 'Server') { $Owner.DispatchAt = $Owner.Now }
+        $endpoint.SubmittedAt = $Owner.Now
+        $endpoint.Submitted = $true
+        $kind = 'MockDispatchRecorded'
+    }
+    else {
+        if ($null -eq $Owner.IntegratedGate) {
+            $endpoint.GuardianId = [guid]::NewGuid()
+            $endpoint.ChildId = [guid]::NewGuid()
+        }
+        $endpoint.FinalReleasedAt = $Owner.Now
+        $endpoint.FinalReleased = $true
+        $kind = 'MockStartRecorded'
+    }
+    Publish-CtsPilotOfflineEffect $Owner (New-CtsPilotOfflineEffect $Owner $kind $Intent.Role $Intent.Id $Intent.ParentId)
 }
 
 function Update-CtsPilotOfflineMessage($Owner, [CtsPilotOfflineMessage]$Message) {
@@ -377,6 +484,18 @@ function Update-CtsPilotOfflineMessage($Owner, [CtsPilotOfflineMessage]$Message)
             return
         }
         if ($Message.Kind -ne 'FlushReadBack') { return }
+        if ($Owner.OwnerFencedMock) {
+            if ($Owner.PendingAcknowledged -or $Message.Epoch -ne $pending.Epoch -or $pending.Epoch -ne $Owner.Epoch -or
+                -not (Test-CtsPilotOfflineBinding $pending.Binding $Message.Binding) -or
+                $Message.ReadyToken -ne [guid]::Empty) { return }
+            Publish-CtsPilotOfflineEffect $Owner (New-CtsPilotOfflineEffect $Owner JournalAcknowledged `
+                $role $pending.Id $pending.ParentId ([string]$pending.Kind))
+            if ($pending.Kind -ne 'PersistAttempt') {
+                # Only a later owner step may consume this reservation.
+                $Owner.PendingAcknowledged = $true
+                return
+            }
+        }
         $Owner.Pending = $null
         switch ($pending.Kind) {
             PersistAttempt { $Owner.Armed = $true }
@@ -396,12 +515,17 @@ function Update-CtsPilotOfflineMessage($Owner, [CtsPilotOfflineMessage]$Message)
         return
     }
     if (-not $Owner.Armed -or $null -eq $endpoint) { return }
+    if ($Owner.OwnerFencedMock -and $Message.Kind -in 'ConsumeDispatch', 'ConsumeFinalStart') { return }
     switch ($Message.Kind) {
         RequestDispatch {
             if ($null -eq $Owner.Pending -and $endpoint.DispatchId -eq [guid]::Empty -and
                 ($role -eq 'Server' -or (Test-CtsPilotOfflineListener $Owner))) {
+                if ($null -ne $Owner.IntegratedGate -and $role -eq 'Server') {
+                    if ($Owner.IntegratedAnchor -ge 0) { return }
+                    $Owner.IntegratedAnchor = $Owner.Now
+                }
                 Request-CtsPilotOfflineWrite $Owner PersistDispatch $role
-                $endpoint.DispatchId = $Owner.Pending.Id
+                if (-not $Owner.OwnerFencedMock) { $endpoint.DispatchId = $Owner.Pending.Id }
             }
         }
         ConsumeDispatch {
@@ -416,7 +540,7 @@ function Update-CtsPilotOfflineMessage($Owner, [CtsPilotOfflineMessage]$Message)
             if ($endpoint.Submitted -and $endpoint.FinalId -eq [guid]::Empty -and $null -eq $Owner.Pending -and
                 $Message.ParentId -eq $endpoint.DispatchId -and ($role -eq 'Server' -or (Test-CtsPilotOfflineListener $Owner))) {
                 Request-CtsPilotOfflineWrite $Owner PersistFinalStart $role $Message.ParentId
-                $endpoint.FinalId = $Owner.Pending.Id
+                if (-not $Owner.OwnerFencedMock) { $endpoint.FinalId = $Owner.Pending.Id }
             }
         }
         ConsumeFinalStart {
@@ -451,13 +575,23 @@ function Update-CtsPilotOfflineMessage($Owner, [CtsPilotOfflineMessage]$Message)
             $endpoint.LastProgress = $observedAt
             if ($role -eq 'Server') {
                 $endpoint.ListenerAt = if ($Message.Kind -eq 'ListenerReady') { $observedAt } else { -1 }
+                if ($Owner.OwnerFencedMock) {
+                    $endpoint.ListenerBinding = if ($Message.Kind -eq 'ListenerReady') {
+                        Copy-CtsPilotOfflineBinding $Message.Binding
+                    }
+                }
             }
         }
     }
 }
 
-function Step-CtsPilotOfflineOwner([CtsPilotOfflineOwner]$Owner, [long]$NowMilliseconds) {
+function Step-CtsPilotOfflineOwner([CtsPilotOfflineOwner]$Owner, $NowMilliseconds) {
     if ($Owner.Ended) { return }
+    if ($Owner.OwnerFencedMock -and $NowMilliseconds -isnot [long] -and $NowMilliseconds -isnot [int]) {
+        Stop-CtsPilotOfflineAdmission $Owner 'InvalidMonotonicTime'
+        return
+    }
+    $NowMilliseconds = [long]$NowMilliseconds
     if ($NowMilliseconds -lt 0 -or $NowMilliseconds -lt $Owner.Now) {
         Stop-CtsPilotOfflineAdmission $Owner 'InvalidMonotonicTime'
         return
@@ -470,6 +604,7 @@ function Step-CtsPilotOfflineOwner([CtsPilotOfflineOwner]$Owner, [long]$NowMilli
         Request-CtsPilotOfflineWrite $Owner ClaimPristine None
     }
     Update-CtsPilotOfflineDeadlines $Owner
+    $acknowledged = if ($Owner.OwnerFencedMock -and $Owner.PendingAcknowledged) { $Owner.Pending }
     for ($i = 0; $i -lt 32 -and -not $Owner.Ended; $i++) {
         Read-CtsPilotOfflineControl $Owner
         if ($Owner.Ended) { break }
@@ -478,4 +613,5 @@ function Step-CtsPilotOfflineOwner([CtsPilotOfflineOwner]$Owner, [long]$NowMilli
         Read-CtsPilotOfflineControl $Owner
         if (-not $Owner.Ended) { Update-CtsPilotOfflineMessage $Owner $message }
     }
+    if ($null -ne $acknowledged) { Complete-CtsPilotOfflineFencedWrite $Owner $acknowledged }
 }

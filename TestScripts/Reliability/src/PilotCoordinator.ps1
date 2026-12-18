@@ -191,8 +191,11 @@ function Invoke-CtsPilotCoordinatedWorkers {
                 @{ Role = 'Client'; Worker = $ClientWorker }
             )) {
                 if (-not $RebootBaselines.Contains($entry.Role)) { throw 'Both reboot baselines are required.' }
-                Assert-CtsPilotRebootBeforeStart -Baseline $RebootBaselines[$entry.Role] `
-                    -Worker $entry.Worker -TimeoutSeconds $entry.Worker.TimeoutSeconds
+                $baseline = $RebootBaselines[$entry.Role]
+                if ((Get-CtsProp $baseline 'Target') -ine $entry.Worker.VMName -or
+                    (Get-CtsProp $baseline 'Guest') -ine (Get-CtsProp $entry.Worker.CrashContext 'ExpectedGuest')) {
+                    throw 'Reboot baseline does not match the worker.'
+                }
             }
         }
     }
@@ -201,6 +204,13 @@ function Invoke-CtsPilotCoordinatedWorkers {
     if ([string]::IsNullOrWhiteSpace($eventDirectory) -or -not [IO.Directory]::Exists($eventDirectory) -or
         [IO.Path]::GetExtension($EventLogPath) -ine '.jsonl') {
         throw 'Pilot event log must be a new .jsonl file in an existing directory.'
+    }
+    Request-CtsPilotFiniteHostOperation -Operation Admit
+    if ($EnableRebootPeerStop) {
+        Assert-CtsPilotRebootBeforeStart -Baseline $RebootBaselines.Server `
+            -Worker $ServerWorker -TimeoutSeconds $ServerWorker.TimeoutSeconds
+        Assert-CtsPilotRebootBeforeStart -Baseline $RebootBaselines.Client `
+            -Worker $ClientWorker -TimeoutSeconds $ClientWorker.TimeoutSeconds
     }
     $eventFile = [IO.File]::Open($EventLogPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
     $eventFile.Dispose()
@@ -236,16 +246,11 @@ function Invoke-CtsPilotCoordinatedWorkers {
                 $signalHandles[$role] = New-CtsPilotPeerSignal -Name $controls[$role].SignalName
             }
         }
-        $serverParameters = @{}
-        foreach ($key in $ServerWorker.Keys) { $serverParameters[$key] = $ServerWorker[$key] }
-        $serverParameters.Role = 'Server'
-        if ($EnableCrashPeerStop) { $serverParameters.PeerStopControl = $controls.Server }
-        if ($EnableRebootPeerStop) { $serverParameters.RebootBaseline = $RebootBaselines.Server }
         if ($null -ne $BeforeServerDispatch) {
             $null = & $BeforeServerDispatch $ServerDispatchContext
             $ServerDispatchContext.DispatchState = 'DispatchAttempted'
         }
-        $serverJob = Start-CtsPilotEndpointWorker @serverParameters
+        $serverJob = Request-CtsPilotFiniteHostOperation -Operation ServerDispatch
         if ($null -eq $serverJob) { throw 'Server worker did not return a job.' }
         $serverObservation = New-CtsPilotWorkerObservation -Job $serverJob -Role Server `
             -Directory $ServerWorker.Directory -Token $ServerWorker.Token
@@ -291,18 +296,14 @@ function Invoke-CtsPilotCoordinatedWorkers {
                     [DateTimeOffset]::TryParse($startupText, [ref]$startupUtc)) {
                     $ageSeconds = ([DateTimeOffset]::UtcNow - $startupUtc).TotalSeconds
                 }
-                if ($ageSeconds -lt -2 -or $ageSeconds -gt 5) {
+                if ($ageSeconds -lt -2 -or $ageSeconds -ge 5) {
                     $clientStartError = 'Client was not launched because server listener evidence is stale or invalid.'
                 }
                 else {
                     try {
-                        $clientParameters = @{}
-                        foreach ($key in $ClientWorker.Keys) { $clientParameters[$key] = $ClientWorker[$key] }
-                        $clientParameters.Role = 'Client'
-                        if ($EnableCrashPeerStop) { $clientParameters.PeerStopControl = $controls.Client }
-                        if ($EnableRebootPeerStop) { $clientParameters.RebootBaseline = $RebootBaselines.Client }
                         $clientWorkerStartInvoked = $true
-                        $clientJob = Start-CtsPilotEndpointWorker @clientParameters
+                        # The wall-clock check above can only reject an observation, never authorize dispatch.
+                        $clientJob = Request-CtsPilotFiniteHostOperation -Operation ClientDispatch
                         if ($null -eq $clientJob) { throw 'Client worker did not return a job.' }
                         $clientObservation = New-CtsPilotWorkerObservation -Job $clientJob -Role Client `
                             -Directory $ClientWorker.Directory -Token $ClientWorker.Token

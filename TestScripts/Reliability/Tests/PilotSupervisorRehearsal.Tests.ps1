@@ -263,6 +263,7 @@ Describe 'offline pilot supervisor fixture journal' {
         @{ EntryPoint = 'writer' }
         @{ EntryPoint = 'harness' }
     ) {
+        if ($EntryPoint -eq 'harness' -and $env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
         $TestDrive | Should -Match '\A[A-Za-z]:\\'
         [IO.DriveInfo]::new([IO.Path]::GetPathRoot($TestDrive)).DriveType | Should -Be ([IO.DriveType]::Fixed)
         for ($directory = [IO.DirectoryInfo]::new($TestDrive); $null -ne $directory; $directory = $directory.Parent) {
@@ -469,6 +470,10 @@ Describe 'offline pilot supervisor decision and closeout' {
 }
 
 Describe 'offline pilot supervisor local harness' {
+    BeforeEach {
+        if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
+    }
+
     It 'reaches decision and closeout with <Scenario>' -ForEach @(
         @{ Scenario = 'both holds observed'; SuppressSignal = $false }
         @{ Scenario = 'the writer hold unobserved'; SuppressSignal = $true }
