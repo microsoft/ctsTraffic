@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.MemoryMappedFiles;
@@ -140,6 +141,11 @@ namespace CtsReliability
         public PilotOfflineIntegratedLoss Loss
         {
             get { return (PilotOfflineIntegratedLoss)(Volatile.Read(ref word) & LossMask); }
+        }
+
+        internal PilotOfflineIntegratedLoss SampleCloseLoss()
+        {
+            return (PilotOfflineIntegratedLoss)(Interlocked.CompareExchange(ref word, 0, 0) & LossMask);
         }
 
         public void PublishLoss(PilotOfflineIntegratedLoss loss)
@@ -514,6 +520,7 @@ namespace CtsReliability
         public long Anchor { get { return anchor; } }
         public string Decision { get; private set; }
         public bool Closed { get; private set; }
+        public PilotOfflineIntegratedLoss CloseLoss { get; private set; }
 
         public bool TrySample(long sample)
         {
@@ -540,9 +547,13 @@ namespace CtsReliability
             return true;
         }
 
-        public bool TryClose()
+        public bool TryClose() { return TryClose(null); }
+
+        public bool TryClose(PilotOfflineIntegratedGate gate)
         {
             if (!EvidenceEnded || Decision == null || Closed) return false;
+            // Only the owner closes the window. The atomic read orders close against concurrent loss publishers.
+            if (gate != null) CloseLoss = gate.SampleCloseLoss();
             Closed = true;
             return true;
         }
@@ -552,6 +563,10 @@ namespace CtsReliability
     // Logical guardian/child IDs are synthetic correlations; the held handle is the source of exit evidence.
     public sealed class PilotOfflineIntegratedStopSlot : IDisposable
     {
+        [DllImport("kernel32.dll")]
+        private static extern uint WaitForSingleObject(SafeHandle process, uint milliseconds);
+        private const uint WaitTimeout = 258;
+
         private readonly SafeFileHandle child;
         private readonly string key;
         private readonly Stream input, output;
@@ -579,15 +594,20 @@ namespace CtsReliability
         public bool TrySend(string requestedKey)
         {
             bool attemptStarted;
-            return TrySend(requestedKey, out attemptStarted);
+            return TrySend(requestedKey, null, null, 0, CancellationToken.None, out attemptStarted);
         }
 
-        private bool TrySend(string requestedKey, out bool attemptStarted)
+        private bool TrySend(string requestedKey, SafeHandle owner, Stopwatch watch, long budgetMilliseconds,
+            CancellationToken close, out bool attemptStarted)
         {
             attemptStarted = false;
             if (!string.Equals(key, requestedKey, StringComparison.Ordinal) ||
                 Interlocked.CompareExchange(ref reserved, 1, 0) != 0) return false;
             if (!PilotOfflinePipe.CustodyPeerAlive(child)) return false;
+            // Check the held original owner and deadline again at dispatch; an exit can still race the write.
+            if (owner != null && (owner.IsClosed || owner.IsInvalid || WaitForSingleObject(owner, 0) != WaitTimeout ||
+                watch.ElapsedMilliseconds >= budgetMilliseconds)) return false;
+            if (close.IsCancellationRequested) return false;
             attemptStarted = true;
             PilotOfflineCustody.Write(input, "STOP|" + key);
             Volatile.Write(ref sent, 1);
@@ -607,10 +627,20 @@ namespace CtsReliability
 
         public Task<string> BeginStop(string requestedKey)
         {
+            return BeginStop(requestedKey, null, null, 0, CancellationToken.None);
+        }
+
+        public Task<string> BeginStop(string requestedKey, SafeHandle owner, Stopwatch watch, long budgetMilliseconds,
+            CancellationToken close)
+        {
             return Task.Factory.StartNew(() =>
             {
                 bool attemptStarted = false;
-                try { return TrySend(requestedKey, out attemptStarted) ? ReadDelivery() : "UNAVAILABLE"; }
+                try
+                {
+                    return TrySend(requestedKey, owner, watch, budgetMilliseconds, close, out attemptStarted) ?
+                        ReadDelivery() : "UNAVAILABLE";
+                }
                 catch
                 {
                     if (attemptStarted) return "UNKNOWN";

@@ -775,8 +775,10 @@ workload, or enable `-Apply`.
   writer. The owner matches the full intent and consumes its acknowledgment
   on a later step. The owner takes its server-dispatch anchor before emitting
   the dispatch write or accepting its acknowledgment. At both client fences
-  it rechecks the exact server listener binding and freshness. A fresh owner
-  clock sample checks expiry immediately before the final same-word CAS.
+  it rechecks the exact server listener binding and freshness. An accepted
+  exact server exit invalidates listener eligibility in that same owner step,
+  even if the independent endpoint watcher has not yet published loss. A fresh
+  owner clock sample checks expiry immediately before the final same-word CAS.
   Published loss wins; actor failure not yet sampled can race this operation.
   The CAS records an inert event, not an instruction to start a process.
 - **Closeout:** ordinary channels have four entries; full drops a frame and
@@ -792,7 +794,10 @@ The owner polls at a nominal 2 ms and uses a fixed private 100× monotonic
 fixture scale: the 900,000/1,500,000 ms thresholds correspond to about
 9/15 seconds of elapsed scheduler time after the anchor. Equality loses.
 T+15 freezes disposition before processing new evidence; T+25 freezes the
-evidence set. The parent relay is separately bounded to 32 seconds after
+evidence set. At successful close the owner atomically samples the loss word
+once for both report and witness; the unanchored `Blocked` path samples once
+at termination. Only the separate report-delivery check consults later live
+provisioner loss. The parent relay is separately bounded to 32 seconds after
 bootstrap, with at most two seconds per parent write/flush and a 500 ms
 supervisor report drain. This is scheduler evidence, not hard real time.
 The exact, one-use server readiness probe inherits the owner's sample from
@@ -804,8 +809,12 @@ reply, and `Delivered` only for that reply. Held-handle exit is independent.
 Exact readiness and stop/exit forwarding use one native write on the original
 redirected input handle, because the Desktop managed stream can swallow
 broken-pipe errors. The relay records readiness as forwarded only on success.
-If forwarding fails, the relay sends no more evidence and drains within the
-original budget. `EvidenceForwardingFailure` describes the relay fault
+If forwarding fails, the relay sends no more evidence or ordinary traffic.
+Within the original budget it still drains the report and may deliver one
+exact stop on the separate channel for each already-recorded role, before a
+report is observed and while the original supervisor is observed live. That
+check cannot make process exit and the ensuing write atomic.
+`EvidenceForwardingFailure` describes the relay fault
 separately, including the native error when available; it never replaces the
 frozen evidence or excuses a missing/invalid report or unsuccessful original
 supervisor exit.

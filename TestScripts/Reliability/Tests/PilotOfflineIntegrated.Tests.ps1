@@ -104,8 +104,9 @@ Describe 'Integrated offline supervision' -Tag 'OfflineIntegrated' -Skip:(-not $
             $start
         }
 
-        function Invoke-IntegratedCase([string]$Scenario) {
+        function Invoke-IntegratedCase([string]$Scenario, [switch]$FaultLiveReadiness) {
             $start = New-IntegratedStart $Scenario
+            if ($FaultLiveReadiness) { $start.EnvironmentVariables['CTS_INTEGRATED_READY_LIVE_FAULT'] = '1' }
             $process = [Diagnostics.Process]::new()
             $process.StartInfo = $start
             $case.Settled = $false
@@ -427,6 +428,58 @@ public static class IntegratedTesterNative {
         $case.Enrollment.Disposition | Should -BeExactly 'Enrolled' -Because "enrollment reason: $($case.Enrollment.Reason)"
         [IO.File]::WriteAllText($case.Probe, @'
 $ErrorActionPreference = 'Stop'
+function Find-FixtureProbeLine([string]$Pattern) {
+    $hits = @(for ($i = 0; $i -lt $source.Length; $i++) {
+        if ($source[$i] -cmatch $Pattern) { $i + 1 }
+    })
+    if ($hits.Count -ne 1) { throw "Fixture probe anchor is ambiguous or missing: $Pattern" }
+    $hits[0]
+}
+if ($env:CTS_INTEGRATED_READY_CLOSE -or $env:CTS_INTEGRATED_READY_LIVE_FAULT) {
+    $target = $env:CTS_INTEGRATED_FIXTURE
+    $source = [IO.File]::ReadAllLines($target)
+    $stopWrite = Find-FixtureProbeLine '^\s*(?:else \{\s*)?\$stopTasks\[\$endpointRole\] = \$slot\.BeginStop'
+    $nativeWrite = Find-FixtureProbeLine '^\s*if \(\$Watch.ElapsedMilliseconds -ge 32000\) \{ \$Evidence.Fault'
+}
+if ($env:CTS_INTEGRATED_READY_LIVE_FAULT) {
+    $global:ctsLiveReady = @{ Forwards = @(); Stops = @() }
+    $ordinaryWrite = Find-FixtureProbeLine '^\s*\$bytes = \[CtsReliability.PilotOfflineCustody\]::Frame\(\$Line\)'
+    $closeout = Find-FixtureProbeLine '^\s*\$report \| Add-Member -NotePropertyMembers @\{ Run = \$run; Attempt = \$attempt;'
+    $null = Set-PSBreakpoint -Script $target -Line $nativeWrite -Action {
+        $trace = $global:ctsLiveReady
+        $line = Get-Variable -Scope 1 -Name Line -ValueOnly
+        $trace.Forwards += $line
+        if ($trace.ContainsKey('Ready')) { return }
+        $evidence = Get-Variable -Scope 1 -Name Evidence -ValueOnly
+        $adapter = Get-Variable -Scope 1 -Name Supervisor
+        if ($evidence.Kind -cne 'Readiness' -or $evidence.Role -cne 'Server' -or $adapter.Value.HasExited) { return }
+        $trace.Ready = $line
+        $trace.LiveAtFault = $true
+        # Fail only the local adapter input before the native write; leave the real supervisor and role pipes intact.
+        $adapter.Value = $null
+    }
+    $null = Set-PSBreakpoint -Script $target -Line $ordinaryWrite -Action {
+        if ($global:ctsLiveReady.ContainsKey('Ready')) {
+            $global:ctsLiveReady.Forwards += Get-Variable -Scope 1 -Name Line -ValueOnly
+        }
+    }
+    $null = Set-PSBreakpoint -Script $target -Line $stopWrite -Action {
+        $actors = Get-Variable -Scope 1 -Name actors -ValueOnly
+        $global:ctsLiveReady.Stops += @{
+            Frame = Get-Variable -Scope 1 -Name line -ValueOnly
+            OwnerLive = -not $actors.Supervisor.HasExited
+            Failure = (Get-Variable -Scope 1 -Name evidenceForwardingFailure -ValueOnly).Fault
+        }
+    }
+    $null = Set-PSBreakpoint -Script $target -Line $closeout -Action {
+        $actors = Get-Variable -Scope 1 -Name actors -ValueOnly
+        $slots = Get-Variable -Scope 1 -Name slots -ValueOnly
+        $task = (Get-Variable -Scope 1 -Name stopTasks -ValueOnly).Server
+        $global:ctsLiveReady.ServerReply = if ($task -and $task.Status -eq 'RanToCompletion') { $task.Result }
+        $global:ctsLiveReady.ServerLive = -not $actors.ServerChild.HasExited
+        $global:ctsLiveReady.ClientStopSent = $slots.Client.Sent
+    }
+}
 if ($env:CTS_INTEGRATED_READY_CLOSE) {
     Add-Type -TypeDefinition @"
 using System;
@@ -462,19 +515,8 @@ public sealed class CtsReadyCloseProbe {
 }
 "@
     $global:ctsReady = @{ Attempts = 0; Forwards = @() }
-    $target = $env:CTS_INTEGRATED_FIXTURE
-    $source = [IO.File]::ReadAllLines($target)
-    function Find-ReadyCloseLine([string]$Pattern) {
-        $hits = @(for ($i = 0; $i -lt $source.Length; $i++) {
-            if ($source[$i] -cmatch $Pattern) { $i + 1 }
-        })
-        if ($hits.Count -ne 1) { throw "BH04 probe anchor is ambiguous or missing: $Pattern" }
-        $hits[0]
-    }
-    $readyLine = 1 + (Find-ReadyCloseLine '^\s*if \(\$probe\.Status -eq ''RanToCompletion'' -and \$probe\.Result\) \{')
-    $legacyWrite = Find-ReadyCloseLine '^\s*if \(-not \$stream\.WriteAsync\(\$bytes, 0, \$bytes\.Length\)\.Wait'
-    $nativeWrite = Find-ReadyCloseLine '^\s*if \(\$Watch.ElapsedMilliseconds -ge 32000\) \{ \$Evidence.Fault'
-    $stopWrite = Find-ReadyCloseLine '^\s*else \{ \$stopTasks\[\$endpointRole\] = \$slot\.BeginStop'
+    $readyLine = 1 + (Find-FixtureProbeLine '^\s*if \(\$probe\.Status -eq ''RanToCompletion'' -and \$probe\.Result\) \{')
+    $legacyWrite = Find-FixtureProbeLine '^\s*if \(-not \$stream\.WriteAsync\(\$bytes, 0, \$bytes\.Length\)\.Wait'
     $null = Set-PSBreakpoint -Script $target -Line $readyLine -Action {
         if ($global:ctsReady.ContainsKey('Result')) { return }
         try {
@@ -553,6 +595,10 @@ catch {
     throw
 }
 finally {
+    if ($env:CTS_INTEGRATED_READY_LIVE_FAULT) {
+        [IO.File]::WriteAllText((Join-Path $PWD.ProviderPath 'ready-live-fault.json'),
+            (ConvertTo-Json -Compress -Depth 7 -InputObject $global:ctsLiveReady))
+    }
     if ($env:CTS_INTEGRATED_READY_CLOSE) {
         [IO.File]::WriteAllText((Join-Path $PWD.ProviderPath 'ready-close.json'),
             (ConvertTo-Json -Compress -Depth 7 -InputObject $global:ctsReady))
@@ -697,6 +743,40 @@ finally {
             }
             $process.Dispose()
         }
+    }
+
+    It 'routes only the exact server stop after readiness forwarding fails with the owner live (BH-01)' {
+        $r = Invoke-IntegratedCase HoldStop -FaultLiveReadiness
+        $tracePath = Join-Path $case.Work 'ready-live-fault.json'
+        if ($env:CTS_PILOT_INTEGRATED_EVIDENCE) {
+            [IO.File]::Copy($tracePath, (Join-Path $env:CTS_PILOT_INTEGRATED_EVIDENCE "$($case.Id)-ready-live-fault.json"), $false)
+        }
+        $trace = Get-Content -LiteralPath $tracePath -Raw | ConvertFrom-Json
+        $key = "$($r.Run)|$($r.Attempt)|Server|$($r.Reservations[1])|$($r.Identities[0])|$($r.Identities[1])|$($r.OriginalPins.ServerChild)"
+        $trace.LiveAtFault | Should -BeTrue
+        $trace.Ready | Should -BeExactly "READY|$key"
+        @($trace.Forwards) | Should -HaveCount 1
+        $trace.Forwards[0] | Should -BeExactly "READY|$key"
+        $r.EvidenceForwardingFailure.Role | Should -BeExactly 'Server'
+        $r.EvidenceForwardingFailure.Kind | Should -BeExactly 'Readiness'
+        $r.EvidenceForwardingFailure.Fault | Should -BeExactly 'Adapter'
+        $r.Barriers.Ready | Should -Not -BeTrue
+        $r.Decision | Should -BeExactly 'StopUnknown'
+        $r.ServerStart | Should -BeTrue
+        $r.ClientDispatch | Should -BeFalse
+        $r.ClientStart | Should -BeFalse
+        Assert-StopRoles $r @('Server')
+        $r.Delivery.Server | Should -BeExactly 'Unknown'
+        @($r.Exits.PSObject.Properties).Count | Should -Be 0
+        Assert-IntegratedJournal $r 3
+        Assert-AnchoredWindow $r
+        @($trace.Stops) | Should -HaveCount 1
+        $trace.Stops[0].Frame | Should -BeExactly "STOP|$key"
+        $trace.Stops[0].OwnerLive | Should -BeTrue
+        $trace.Stops[0].Failure | Should -BeExactly 'Adapter'
+        $trace.ServerReply | Should -BeExactly 'HELD'
+        $trace.ServerLive | Should -BeTrue
+        $trace.ClientStopSent | Should -BeFalse
     }
 
     It 'keeps unacknowledged stop delivery Unknown despite a positive matching original exit' {
@@ -951,6 +1031,124 @@ finally {
         $window.TryFreeze($true, $false, $false) | Should -BeFalse
         $window.Anchor | Should -Be $anchor
         $window.Decision | Should -BeExactly 'StopUnknown'
+    }
+
+    # The explicit pre-fix comparison runs BH-01 without treating absent private interfaces as failures.
+    It 'uses the cutoff loss, not an earlier decision sample or later transport loss (BH-02)' `
+        -Skip:($env:CTS_PILOT_INTEGRATED_LEGACY_BASELINE -ceq '1') {
+        Initialize-TestInterop
+        $window = [CtsReliability.PilotOfflineIntegratedWindow]::new()
+        $gate = [CtsReliability.PilotOfflineIntegratedGate]::new()
+        $anchor = 123456L
+        $writer = [CtsReliability.PilotOfflineIntegratedLoss]::Writer
+        $requester = [CtsReliability.PilotOfflineIntegratedLoss]::Requester
+        $provisioner = [CtsReliability.PilotOfflineIntegratedLoss]::Provisioner
+        $window.TrySample($anchor) | Should -BeTrue
+        $window.TryAnchor() | Should -BeTrue
+        $gate.PublishLoss($writer)
+        $window.TrySample($anchor + 900000) | Should -BeTrue
+        $window.TryFreeze($true, $true, $true) | Should -BeTrue
+        $window.TrySample($anchor + 1499999) | Should -BeTrue
+        $window.TryClose($gate) | Should -BeFalse
+        $gate.PublishLoss($requester)
+        $window.TrySample($anchor + 1500000) | Should -BeTrue
+        $window.TryClose($gate) | Should -BeTrue
+        $gate.PublishLoss($provisioner)
+        $window.TryClose($gate) | Should -BeFalse
+        [int]$gate.Loss | Should -Be (([int]$writer) -bor ([int]$requester) -bor ([int]$provisioner))
+        [int]$window.CloseLoss | Should -Be (([int]$writer) -bor ([int]$requester))
+    }
+
+    It 'uses accepted server exit rather than watcher loss at client <Site> (exact: <Exact>) (VLT-01)' `
+        -Skip:($env:CTS_PILOT_INTEGRATED_LEGACY_BASELINE -ceq '1') -ForEach @(
+        @{ Site = 'Dispatch'; Exact = $true }
+        @{ Site = 'Dispatch'; Exact = $false }
+        @{ Site = 'FinalStart'; Exact = $true }
+        @{ Site = 'FinalStart'; Exact = $false }
+    ) {
+        Initialize-TestInterop
+        . (Join-Path $offline 'PilotOfflineSupervisor.ps1')
+        . $fixture
+        $server = New-CtsPilotIntegratedBinding ([guid]::NewGuid()) ([guid]::NewGuid()) $false
+        $client = New-CtsPilotIntegratedBinding ([guid]::NewGuid()) ([guid]::NewGuid()) $true
+        $owner = New-CtsPilotOfflineOwner -RunId ([guid]::NewGuid()) -OwnerFencedMock -LeaseMilliseconds 899999 `
+            -ListenerLeaseMilliseconds 600000 -Server $server -Client $client
+        $gate = $owner.IntegratedGate = [CtsReliability.PilotOfflineIntegratedGate]::new()
+        $owner.IntegratedIds = [guid[]]@(1..4 | ForEach-Object { [guid]::NewGuid() })
+        $owner.IntegratedClock = [Diagnostics.Stopwatch]::new()
+        $owner.IntegratedClockScale = 100
+        $owner.Server.GuardianId = [guid]::NewGuid()
+        $owner.Server.ChildId = [guid]::NewGuid()
+
+        function Step-FenceInput([hashtable]$Fields) {
+            $envelope = @{ StoreId = $owner.StoreId; RunId = $owner.RunId; AttemptId = $owner.AttemptId; Epoch = 1 }
+            foreach ($name in $Fields.Keys) { $envelope[$name] = $Fields[$name] }
+            Send-CtsPilotOfflineMessage $owner ([CtsPilotOfflineMessage]$envelope) | Should -BeTrue
+            Step-CtsPilotOfflineOwner $owner 0L
+        }
+
+        function Confirm-FenceWrite($Intent, [string]$Kind = 'FlushReadBack') {
+            Step-FenceInput @{ Kind = $Kind; Record = $Intent.Kind; Role = $Intent.Role; Binding = $Intent.Binding
+                Id = $Intent.Id; ParentId = $Intent.ParentId }
+        }
+
+        function Request-FenceWrite($Role, $Binding, $Stage, [guid]$Parent = [guid]::Empty) {
+            Step-FenceInput @{ Kind = "Request$Stage"; Role = $Role; Binding = $Binding; ParentId = $Parent }
+            $intent = Receive-CtsPilotOfflineEffect $owner
+            $intent.Kind | Should -Be "Persist$Stage"
+            $intent.Role | Should -Be $Role
+            $intent
+        }
+
+        Step-CtsPilotOfflineOwner $owner 0L
+        Confirm-FenceWrite (Receive-CtsPilotOfflineEffect $owner) PristineClaimed
+        Confirm-FenceWrite (Receive-CtsPilotOfflineEffect $owner)
+        (Receive-CtsPilotOfflineEffect $owner).Kind | Should -Be 'JournalAcknowledged'
+        foreach ($stage in 'Dispatch','FinalStart') {
+            $parent = if ($stage -eq 'Dispatch') { [guid]::Empty } else { $owner.Server.DispatchId }
+            Confirm-FenceWrite (Request-FenceWrite Server $server $stage $parent)
+            (Receive-CtsPilotOfflineEffect $owner).Kind | Should -Be 'JournalAcknowledged'
+            Step-CtsPilotOfflineOwner $owner 0L
+            $started = Receive-CtsPilotOfflineEffect $owner
+            $started.Role | Should -Be 'Server'
+        }
+        $started.Kind | Should -Be 'MockStartRecorded'
+        Step-FenceInput @{ Kind = 'ListenerReady'; Role = 'Server'; Binding = $server; Id = $owner.Server.FinalId
+            ParentId = $owner.Server.DispatchId; GuardianId = $owner.Server.GuardianId; ChildId = $owner.Server.ChildId
+            Sequence = 1; HasObservationTime = $true; ObservedAtMilliseconds = 0L }
+        Test-CtsPilotOfflineListener $owner | Should -BeTrue
+
+        $dispatch = Request-FenceWrite Client $client Dispatch
+        $atFinalStart = $Site -eq 'FinalStart'
+        if ($atFinalStart) {
+            Confirm-FenceWrite $dispatch
+            (Receive-CtsPilotOfflineEffect $owner).Kind | Should -Be 'JournalAcknowledged'
+            Step-CtsPilotOfflineOwner $owner 0L
+            (Receive-CtsPilotOfflineEffect $owner).Kind | Should -Be 'MockDispatchRecorded'
+            $pending = Request-FenceWrite Client $client FinalStart $dispatch.Id
+        } else { $pending = $dispatch }
+        Confirm-FenceWrite $pending
+        (Receive-CtsPilotOfflineEffect $owner).Kind | Should -Be 'JournalAcknowledged'
+        $gate.HasRecorded($true, $atFinalStart) | Should -BeFalse
+
+        $key = Get-CtsPilotIntegratedChildKey $owner.RunId $owner.AttemptId Server $owner.Server.FinalId `
+            $owner.Server.GuardianId $owner.Server.ChildId '1001|2001'
+        $frame = if ($Exact) { "EXIT|$key|37" } else { 'EXIT|' + ($key -creplace '\|2001$', '|2002') + '|37' }
+        $exits = @{}
+        Confirm-CtsPilotIntegratedExit $owner $exits Server $key $frame 0L $owner.IntegratedAnchor | Should -Be $Exact
+        if ($Exact) { $exits.Server.ExitCode | Should -Be 37 }
+        else { $exits.Count | Should -Be 0 }
+        Step-CtsPilotOfflineOwner $owner 0L
+        [int]$gate.Loss | Should -Be 0
+        $gate.HasRecorded($true, $false) | Should -Be ($atFinalStart -or -not $Exact)
+        $gate.HasRecorded($true, $true) | Should -Be ($atFinalStart -and -not $Exact)
+
+        if ($atFinalStart -and -not $Exact) {
+            Confirm-CtsPilotIntegratedExit $owner $exits Server $key "EXIT|$key|37" `
+                ($owner.IntegratedAnchor + 1500000) $owner.IntegratedAnchor | Out-Null
+            $exits.Count | Should -Be 0
+            $owner.Server.Exited | Should -BeFalse
+        }
     }
 
     It 'anchors at the dispatch intent and rejects its exact receipt stalled until T+15' {

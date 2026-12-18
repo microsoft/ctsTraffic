@@ -151,6 +151,24 @@ function Get-CtsPilotIntegratedChildKey($Run, $Attempt, $Role, $Start, $Guardian
     return ('{0:N}|{1:N}|{2}|{3:N}|{4:N}|{5:N}|{6}' -f $Run, $Attempt, $Role, $Start, $Guardian, $Child, $Pin)
 }
 
+function Confirm-CtsPilotIntegratedExit {
+    param($Owner, [hashtable]$Exits, [ValidateSet('Server', 'Client')][string]$Role,
+        [string]$Key, [string]$Line, [long]$At, [long]$Anchor)
+
+    $endpoint = $Owner.$Role
+    if (-not $endpoint.FinalReleased -or $endpoint.Exited -or $Exits.ContainsKey($Role) -or
+        -not ($Line -cmatch ('\AEXIT\|' + [regex]::Escape($Key) + '\|([0-9]{1,10})\z'))) { return $false }
+    if ($Anchor -ge 0 -and $At -lt $Anchor + 1500000) {
+        # The exact fixture frame has no sequence; the original role key and one-shot exit entry bind it.
+        $Exits[$Role] = @{ At = $At; ExitCode = [uint32]$Matches[1] }
+        $endpoint.Exited = $true
+        if ($Role -eq 'Server' -and -not $Owner.Client.Submitted) {
+            Stop-CtsPilotOfflineAdmission $Owner 'ServerExitedBeforeClient'
+        }
+    }
+    return $true
+}
+
 function Read-CtsPilotIntegratedFrozenReport([string]$Json) {
     if (-not $Json.StartsWith('{', [StringComparison]::Ordinal)) { throw 'Invalid integrated closeout report.' }
     $result = ConvertFrom-Json -InputObject $Json
@@ -254,8 +272,14 @@ function Invoke-CtsPilotOfflineIntegratedSupervisor {
                 $probe.Publish('Decision', $decisionCodes[$decision])
             }
         }
-        if ($window.TryClose()) { $closeBefore = $previous; $closeAt = $now; break }
-        if ($owner.Ended) { $decision = 'Blocked'; $decisionAt = $now; break }
+        if ($window.TryClose($gate)) {
+            $closeBefore = $previous; $closeAt = $now; $closeLoss = $window.CloseLoss
+            break
+        }
+        if ($owner.Ended) {
+            $decision = 'Blocked'; $decisionAt = $now; $closeLoss = $gate.Loss
+            break
+        }
 
         # One bounded frame per iteration. Hold the ordinary inbox only for the saturation fixture.
         [string]$line = $null
@@ -320,13 +344,11 @@ function Invoke-CtsPilotOfflineIntegratedSupervisor {
                         if ($beforeEvidenceEnd) { $delivery[$role] = 'Unknown' }
                         $matched = $true; break
                     }
-                    if ($line -cmatch ('\AEXIT\|' + [regex]::Escape($keys[$role]) + '\|([0-9]{1,10})\z') -and
-                        $owner.$role.FinalReleased -and -not $exits.ContainsKey($role)) {
+                    if ($line.StartsWith('EXIT|', [StringComparison]::Ordinal)) {
                         $at = $clock.ElapsedMilliseconds * $owner.IntegratedClockScale
-                        if ($window.Anchor -ge 0 -and $at -lt $window.Anchor + 1500000) {
-                            $exits[$role] = @{ At = $at; ExitCode = [uint32]$Matches[1] }
+                        if (Confirm-CtsPilotIntegratedExit $owner $exits $role $keys[$role] $line $at $window.Anchor) {
+                            $matched = $true; break
                         }
-                        $matched = $true; break
                     }
                 }
                 if (-not $matched) { $gate.PublishLoss('Invalid') }
@@ -383,7 +405,7 @@ function Invoke-CtsPilotOfflineIntegratedSupervisor {
         Decision = $decision; Abort = $owner.AbortReason; Anchor = $window.Anchor; ClockScale = 100
         DecisionBefore = $decisionBefore; DecisionAt = $decisionAt; CloseBefore = $closeBefore; CloseAt = $closeAt
         AttemptRecord = $attemptRecord.ToString('N')
-        Loss = [int]$gate.Loss; Writes = $seq; ServerDispatch = $gate.HasRecorded($false, $false)
+        Loss = [int]$closeLoss; Writes = $seq; ServerDispatch = $gate.HasRecorded($false, $false)
         ServerStart = $gate.HasRecorded($false, $true); ClientDispatch = $gate.HasRecorded($true, $false)
         ClientStart = $gate.HasRecorded($true, $true); Stops = $stops; Delivery = $delivery; Exits = $exits
     }
@@ -391,7 +413,7 @@ function Invoke-CtsPilotOfflineIntegratedSupervisor {
         $probe.Publish('CloseBefore', $closeBefore)
         $probe.Publish('CloseAt', $closeAt)
         $probe.Publish('Decision', $decisionCodes[$decision])
-        $probe.Publish('Loss', [int]$gate.Loss)
+        $probe.Publish('Loss', [int]$closeLoss)
         $probe.Publish('Writes', $seq)
         $probe.Publish('StartedMask', ([int]$owner.Server.FinalReleased + 2 * [int]$owner.Client.FinalReleased))
         $probe.Publish('ExitMask', ([int]$exits.ContainsKey('Server') + 2 * [int]$exits.ContainsKey('Client')))
@@ -581,6 +603,7 @@ $oldTemp, $oldTmp = $env:TEMP, $env:TMP
 $actors = @{}; $pins = @{}; $attempted = @{}; $owned = @{}; $slots = @{}
 $job = $null
 $witness = $null
+$stopDispatch = $null
 $cleanupUnconfirmed = $false
 try {
     $env:TEMP = $env:TMP = $scratch.FullName
@@ -662,6 +685,7 @@ try {
         $reads[$role] = [CtsReliability.PilotOfflineCustody]::ReadAsync($actors[$role].StandardOutput.BaseStream)
     }
     $watch = [Diagnostics.Stopwatch]::StartNew()
+    $stopDispatch = [Threading.CancellationTokenSource]::new()
     $report = $null
     $probe = $null
     $started = @{}; $exitSent = @{}; $stopTasks = @{}; $stopSent = @{}
@@ -669,7 +693,8 @@ try {
     $wedged = $false
     $evidenceForwardingFailure = $null
     $pendingCloseSend = $null
-    while ($null -eq $report -and $watch.ElapsedMilliseconds -lt 32000) {
+    $relayBudget = 32000L
+    while ($null -eq $report -and $watch.ElapsedMilliseconds -lt $relayBudget) {
         if ($pendingCloseSend) {
             if ($pendingCloseSend.Engaged.Task.IsCompleted -and -not $actors.Supervisor.HasExited) {
                 $barriers.EvidenceSendEngagedWhileOpen = $true
@@ -691,6 +716,7 @@ try {
             }
             $pendingCloseSend = $null
         }
+        if ($evidenceForwardingFailure -and $null -ne $probe -and $probe.IsCompleted) { $probe = $null }
         foreach ($role in 'Supervisor','Writer','Receiver','Requester') {
             if ($evidenceForwardingFailure -and $role -cne 'Supervisor') { continue }
             if ($role -ceq 'Supervisor' -and $FixtureCase -ceq 'CloseDuringEvidence' -and
@@ -701,33 +727,37 @@ try {
             if ($null -eq $line) { $reads[$role] = $null; continue }
             if ($role -ceq 'Supervisor') {
                 if ($line.StartsWith('RESULT|', [StringComparison]::Ordinal)) {
+                    $stopDispatch.Cancel()
                     $report = Read-CtsPilotIntegratedFrozenReport $line.Substring(7)
                     break
                 }
                 if ($line -cmatch '\ASTARTUPREJECT\|(Provisioner|Writer|Receiver|Requester|ServerEndpoint|ClientEndpoint)\z') {
+                    $stopDispatch.Cancel()
                     if ($evidenceForwardingFailure) { throw 'Unexpected startup refusal during evidence closeout.' }
                     $report = [pscustomobject]@{ Decision = 'StartupRejected'; Abort = $Matches[1]; Anchor = -1
                         Writes = 0; ServerStart = $false; ClientStart = $false }
                     break
                 }
-                if ($evidenceForwardingFailure) {
-                    $reads.Supervisor = [CtsReliability.PilotOfflineCustody]::ReadAsync($actors.Supervisor.StandardOutput.BaseStream)
-                    continue
+                if (-not $evidenceForwardingFailure -and $line -cmatch '\AWRITE\|[1-5]\|[ -~]+\z') {
+                    Send-CtsIntegratedActor $actors.Writer $line
                 }
-                if ($line -cmatch '\AWRITE\|[1-5]\|[ -~]+\z') { Send-CtsIntegratedActor $actors.Writer $line }
-                elseif ($line -cmatch "\AOFFER\|$session\|([3579])\z" -and -not $offered.ContainsKey($line)) {
+                elseif (-not $evidenceForwardingFailure -and $line -cmatch "\AOFFER\|$session\|([3579])\z" -and
+                    -not $offered.ContainsKey($line)) {
                     $offered[$line] = $true
                     Send-CtsIntegratedActor $actors.Receiver $line
                     if ($FixtureCase -cne 'HoldWire' -or -not $line.EndsWith('|5', [StringComparison]::Ordinal)) {
                         Send-CtsIntegratedActor $actors.Requester $line
                     }
                 }
-                elseif ($line -cmatch '\AACCEPT\|[A-Za-z0-9+/]{150}==\z') { Send-CtsIntegratedActor $actors.Receiver $line }
+                elseif (-not $evidenceForwardingFailure -and $line -cmatch '\AACCEPT\|[A-Za-z0-9+/]{150}==\z') {
+                    Send-CtsIntegratedActor $actors.Receiver $line
+                }
                 else {
                     $matched = $false
                     foreach ($endpointRole in 'Server','Client') {
                         $slot = $slots[$endpointRole]
-                        if ($line -ceq "STARTRECORDED|$($slot.Key)" -and -not $started.ContainsKey($endpointRole)) {
+                        if (-not $evidenceForwardingFailure -and $line -ceq "STARTRECORDED|$($slot.Key)" -and
+                            -not $started.ContainsKey($endpointRole)) {
                             $started[$endpointRole] = $true; $matched = $true
                             if ($endpointRole -ceq 'Server') {
                                 if ($FixtureCase -ceq 'LossAfterStart') { $actors.Requester.Kill() }
@@ -746,17 +776,20 @@ try {
                             }
                             break
                         }
+                        # After a relay fault only a stop for an already-known start may cross to the role channel.
                         if ($line -ceq "STOP|$($slot.Key)" -and $started.ContainsKey($endpointRole) -and
                             -not $stopTasks.ContainsKey($endpointRole)) {
                             $matched = $true
-                            if ($endpointRole -ceq 'Server' -and $null -ne $probe -and -not $probe.IsCompleted) {
+                            if ($actors.Supervisor.HasExited -or $watch.ElapsedMilliseconds -ge $relayBudget -or
+                                ($endpointRole -ceq 'Server' -and $null -ne $probe -and -not $probe.IsCompleted)) {
                                 $stopTasks[$endpointRole] = [Threading.Tasks.Task]::FromResult('UNAVAILABLE')
                             }
-                            else { $stopTasks[$endpointRole] = $slot.BeginStop($slot.Key) }
+                            else { $stopTasks[$endpointRole] = $slot.BeginStop($slot.Key, $actors.Supervisor.SafeHandle,
+                                $watch, $relayBudget, $stopDispatch.Token) }
                             break
                         }
                     }
-                    if (-not $matched) { throw 'Unexpected integrated supervisor effect.' }
+                    if (-not $matched -and -not $evidenceForwardingFailure) { throw 'Unexpected integrated supervisor effect.' }
                 }
             }
             elseif ($role -ceq 'Writer') {
@@ -902,6 +935,7 @@ try {
     $report
 }
 finally {
+    if ($stopDispatch) { $stopDispatch.Cancel() }
     foreach ($key in $actors.Keys) {
         $p = $actors[$key]
         try {
@@ -915,6 +949,7 @@ finally {
         finally { $p.Dispose() }
     }
     foreach ($slot in $slots.Values) { $slot.Dispose() }
+    if ($stopDispatch) { $stopDispatch.Dispose() }
     if ($witness) { $witness.Dispose() }
     if ($job) { $job.Dispose() }
     $env:TEMP = $oldTemp; $env:TMP = $oldTmp
