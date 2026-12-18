@@ -1,8 +1,9 @@
 # Reliability Automation Status
 
-Last updated: **2026-12-14**. Current handoff only; dated evidence belongs in
-[tooling results](history/tooling-results.md). The
-[readiness plan](end-to-end-readiness-plan.md) owns phases and gates.
+Last reviewed: **2026-12-18** at `ae07fa7`. Current handoff only; dated
+evidence belongs in [tooling results](history/tooling-results.md). The
+[readiness plan](end-to-end-readiness-plan.md) owns phases and gates; the
+[completion roadmap](completion-roadmap.md) orders the remaining work.
 
 ## Current lab
 
@@ -71,7 +72,8 @@ durable intent consumption, or capture-bound calibration. The final
 passed for the pinned code in both PowerShell editions. Agency Review was not
 run because the plugin was unavailable. The batch is published at `254c2e7`.
 
-**Finite IPv4 pilot: blocked, not authorized.** The operator packet is
+**Finite IPv4 pilot: selected as the next checkpoint; live run not
+authorized.** The operator packet is
 `ctsTraffic-ipv4-pilot-draft.md` in the session artifacts. The finite runner's
 v2 approval now separates D: host evidence from C: guest paths. The published
 [offline change](history/tooling-results.md#2026-12-15---finite-ipv4-pilot-split-path-validation)
@@ -93,10 +95,16 @@ and [local supervisor rehearsal](history/tooling-results.md#2026-12-15---offline
 passed. The [offline admission model](history/tooling-results.md#2026-12-15---offline-supervisor-admission-model)
 also passed. The [standalone host and journal fixture](history/tooling-results.md#2026-12-15---standalone-offline-host-and-journal)
 then exercised that model in a separate process with a real scratch journal.
-Neither is wired into the runner. Authenticated local IPC is next. Production
-process and journal custody, the durable host-wide launch block, and run-bound
-guardian stop and evidence paths still need implementation and rehearsal;
-these are not staffing requirements.
+The December 16 local IPC and journal-custody tranches and December 18
+[integrated offline actor fixture](../../TestScripts/Reliability/INTERNALS.md#integrated-offline-actor-fixture)
+are now present. They use inert actors and are not wired into the finite
+runner. The offline qualification target is `552f546..ae07fa7`; earlier
+slice results do not cover this batch. The integrated fixture requires an
+unelevated runner and a dedicated existing fixed-drive scratch directory.
+The current terminal is elevated, so the integrated tests were not run.
+Production custody, the durable host-wide launch block, and run-bound guardian
+stop and evidence paths remain unimplemented; these are not staffing
+requirements.
 
 **Clock policy changed by operator approval on 2026-12-14.** The current
 [read-only baseline](deliverables/clock-alignment.md#validation-only-workflow)
@@ -151,11 +159,18 @@ multi-day testing.
 
 ## Next steps
 
-1. Review the traceable replacement candidate, establish its runtime behavior,
-   and implement and rehearse the unattended stop and launch block. Obtain
-   separate approval for a setup rehearsal and one IPv4 run with pinned binary,
-   commands and definition, and fresh paths and evidence. Do not reuse the saved
-   clock result or retry an uncertain start.
+1. In an authorized unelevated session, qualify the pinned offline batch in
+   Windows PowerShell 5.1 and PowerShell 7 with `Live` and `Share` excluded.
+   Start with `PilotOfflineIntegrated.Tests.ps1`, `PilotFiniteFence.Tests.ps1`
+   and `PilotRunner.Tests.ps1`. Explicitly opt in to the integrated suite
+   with `CTS_PILOT_INTEGRATED_SCRATCH` pointing to owned scratch outside the
+   repo and lab; otherwise the suite skips. Retain the exact source pin and
+   results for independent review. Then implement the production
+   supervisor/guardian and durable launch block without bypassing the
+   existing refusals. Prepare replacement binary provenance in parallel.
+   Connected benign qualification, replacement-binary qualification, setup
+   rehearsal and the finite IPv4 pilot each need separate approval. Do not
+   reuse the saved clock result or retry an uncertain start.
 2. Resolve or explicitly disposition the intermittent atomic-evidence
    failure before relying on unattended clock operations. Any system-wide
    trace needs separate bounded privacy/storage authorization.
