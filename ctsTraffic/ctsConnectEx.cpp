@@ -97,6 +97,7 @@ static void ctsConnectExIoCompletionCallback(
     }
 }
 
+// ReSharper disable once CppUseInternalLinkage
 void ctsConnectEx(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
 {
     const auto sharedSocket(weakSocket.lock());

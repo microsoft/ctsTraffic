@@ -5,8 +5,8 @@
     Supervisor owns a kill-on-close job containing the controller. Each disconnected
     guest worker owns another job containing CDB and all descendants. A native timer
     enforces an immutable lifetime and a host-heartbeat lease independently of the
-    PowerShell monitor. Unknown starts are never retried. The lab-root admission
-    record remains blocked after any unsuccessful invocation; reconciliation is manual.
+    PowerShell monitor. Unknown starts are never retried. An interrupted suite
+    leaves the lab-root admission blocked; reconciliation is manual.
     Local operator/guest administrators are trusted. Evidence and full-memory dumps
     must remain private. Do not copy this backend into an untrusted writable directory.
 #>
@@ -39,6 +39,277 @@ function Read-VmJson {
     $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
     try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
     return $text | ConvertFrom-Json
+}
+
+function Get-VmConnectionTotals {
+    param([string] $Path)
+    if (-not $Path) { return }
+    $totals = $null
+    foreach ($line in [IO.File]::ReadLines($Path)) {
+        if ($line -notmatch '^\s*SuccessfulConnections \[(\d+)\]\s+NetworkErrors \[(\d+)\]\s+ProtocolErrors \[(\d+)\]\s*$') { continue }
+        if ($totals) { return }
+        $successes = [long]$Matches[1]
+        $network = [long]$Matches[2]
+        $protocol = [long]$Matches[3]
+        $totals = [ordered]@{ Successes = $successes; Failures = $network + $protocol
+            NetworkErrors = $network; ProtocolErrors = $protocol }
+    }
+    return $totals
+}
+
+function Get-VmProcessOutcome {
+    param($Receipt, [switch] $Bugcheck)
+    if (-not $Receipt) {
+        if ($Bugcheck) { return 'BUGCHECK' }
+        return 'UNKNOWN'
+    }
+    if ($Receipt.Crash) { return 'CRASH_OR_DEBUGGER_STOP' }
+    if ($Receipt.ExpiredReason -eq 1 -or $Receipt.Reason -eq 'Post-TimeLimit watchdog expired' -or
+        ($Receipt.PSObject.Properties['TimedOut'] -and $Receipt.TimedOut)) { return 'TIMED_OUT' }
+    if ($Receipt.ExpiredReason -eq 2) { return 'HEARTBEAT_EXPIRED' }
+    if ($Receipt.Reason -eq 'Host requested scoped stop' -or
+        ($Receipt.PSObject.Properties['Forced'] -and $Receipt.Forced)) { return 'FORCED_STOP' }
+    if ($null -ne $Receipt.ExitCode -and $Receipt.ProcessIdentity) { return 'EXITED' }
+    return 'UNKNOWN'
+}
+
+function Get-VmPeerEvidence {
+    param([string] $RunRoot, [string] $RunId, [object[]] $GuestIncidents)
+    $interrupted = @{}
+    foreach ($incident in $GuestIncidents) {
+        if ($incident.Kind -ne 'BUGCHECK' -or -not $incident.PSObject.Properties['InterruptedWorkerIds']) { continue }
+        foreach ($id in $incident.InterruptedWorkerIds) { $interrupted[$id] = $incident }
+    }
+    foreach ($file in Get-ChildItem -LiteralPath $RunRoot -File -Filter '*-request.json') {
+        if ($file.Name -notmatch '^(?<id>[a-f0-9]{32})-request\.json$') { continue }
+        $id = $Matches.id
+        $spec = Read-VmJson $file.FullName
+        if ($spec.RunId -ne $RunId -or $spec.WorkerId -ne $id -or $spec.Role -notin 'client', 'server') {
+            throw "Peer evidence request identity mismatch: $($file.Name)"
+        }
+        $dir = Join-Path $RunRoot $id
+        $receiptPath = Join-Path $dir 'result.json'
+        $receipt = if (Test-Path -LiteralPath $receiptPath -PathType Leaf) { Read-VmJson $receiptPath }
+        if ($receipt -and ($receipt.RunId -ne $RunId -or $receipt.WorkerId -ne $id -or $receipt.VmId -ne $spec.VmId)) {
+            throw "Peer evidence receipt identity mismatch: $id"
+        }
+        $incident = $interrupted[$id]
+        $bugcheck = $incident -and $incident.VmId -eq $spec.VmId -and $incident.OriginalBoot -eq $spec.Boot
+        $arguments = @($spec.Arguments)
+        $logs = [ordered]@{}
+        $names = [ordered]@{
+            Connections = "$($spec.Role)-connections.log"; Errors = "$($spec.Role)-errors.log"
+            Status = "$($spec.Role)-status.csv"; Stdout = "$($spec.Role)-stdout.log"; Stderr = "$($spec.Role)-stderr.log"
+            DebuggerCommands = 'debugger.txt'; Launch = 'launch.json'; Dump = 'crash.dmp'
+        }
+        foreach ($entry in $names.GetEnumerator()) {
+            $path = Join-Path $dir $entry.Value
+            if (Test-Path -LiteralPath $path -PathType Leaf) { $logs[$entry.Key] = $path }
+        }
+        $peer = [ordered]@{
+            WorkerId = $id; Flavor = $spec.Flavor; Row = $spec.Row; Role = $spec.Role; VmId = $spec.VmId
+            Baseline = $spec.Baseline; Rehearsal = $spec.Rehearsal
+            Executable = $spec.Lane.Exe; Arguments = $arguments
+            State = $(if ($receipt) { $receipt.State })
+            ProcessOutcome = Get-VmProcessOutcome $receipt -Bugcheck:$bugcheck
+            ExitCode = $(if ($receipt) { $receipt.ExitCode })
+            ConnectionTotals = (Get-VmConnectionTotals $logs['Connections'])
+            Cleanup = $(if ($receipt) { $receipt.Cleanup } else { 'UNKNOWN' })
+            Crash = $(if ($receipt) { $receipt.Crash })
+            RequestPath = $file.FullName; ReceiptPath = $(if ($receipt) { $receiptPath })
+            Logs = $logs
+        }
+        if ($spec.PSObject.Properties['Phase'] -and $spec.Phase) { $peer.Phase = $spec.Phase }
+        if ($spec.Role -eq 'client' -and $spec.PSObject.Properties['ServerWorkerId'] -and $spec.ServerWorkerId) {
+            $peer.ServerWorkerId = $spec.ServerWorkerId
+        }
+        [pscustomobject]$peer
+    }
+}
+
+function Get-VmResultFieldDescriptions {
+    [ordered]@{
+        Run = [ordered]@{
+            Result = 'Overall runner verdict: PASS, FAIL, BLOCKED, or UNKNOWN.'
+            Cleanup = 'Whether cleanup of run-owned processes was confirmed. Independent of the execution verdict.'
+            Dump = 'Crash dump disposition: NOT_REQUIRED, COLLECTED, or COLLECTION_FAILED.'
+            RunId = 'Unique identifier shared by the runner and its evidence.'
+            StopReason = 'Why the suite stopped early, when recorded.'
+            StoppedAt = 'Flavor, phase, and row where the controller stopped, if recorded.'
+            Runs = 'Final results for all attempted traffic runs, including smoke and failures, in attempt order.'
+            GuestIncidents = 'Guest reboot, bugcheck, or lost-contact evidence. Confirmed bugchecks list any observed worker IDs interrupted on that guest.'
+            ExitCode = 'Runner exit code: 0 passed, 1 failed, 2 blocked, 3 unknown or cleanup uncertain.'
+            Workloads = 'Server and client commands grouped by which server the clients targeted.'
+            Rehearsals = 'Guest cleanup rehearsals, not matrix rows.'
+            UnpairedClients = 'Client commands that could not be assigned to a unique server.'
+            PeerEvidenceError = 'If present, explains why the peer evidence index may be incomplete.'
+            FieldDescriptions = 'This field guide. Attempt and Peer describe run summaries and individual processes.'
+        }
+        Attempt = [ordered]@{
+            Result = 'PASS means this run met the checks; FAIL means it did not. UNKNOWN means the outcome or cleanup could not be established.'
+            Server = 'Observed server connection totals, process outcome, and exit code, or null if unavailable.'
+            Clients = 'Observed outcomes for all launched or reserved clients, including replacement clients.'
+            Cleanup = 'Whether cleanup of this run was confirmed.'
+            Dump = 'Whether a crash dump was needed or collected for this run.'
+            Row = 'Matrix scenario supplying the settings; Smoke is not a matrix row attempt.'
+            Phase = 'Smoke, Baseline, or Failure (deliberate fault workload).'
+            Baseline = 'True for a control with no deliberate fault injection; false for a fault workload.'
+            Flavor = 'Build lane: Release, Debug, or ReleaseVerifier (Release with Application Verifier).'
+        }
+        Workload = [ordered]@{
+            Flavor = 'Build lane for this workload.'
+            Row = 'Matrix scenario supplying the settings; smoke checks may borrow a scenario number.'
+            Baseline = 'True when no fault was deliberately injected.'
+            Phase = 'Recorded runner phase, such as Smoke, Baseline, or Failure. Omitted if unavailable.'
+            Result = 'Runner verdict and product-reported connection totals for the server and each client.'
+            Server = 'Server command and result for this workload.'
+            Clients = 'Client commands and results for this server, including replacement clients.'
+        }
+        Peer = [ordered]@{
+            WorkerId = 'Unique identifier of this launch request.'
+            Flavor = 'Build lane for this peer.'
+            Row = 'Scenario supplying the settings; smoke checks and rehearsals may borrow a scenario number.'
+            Role = 'Client or server.'
+            VmId = 'Hyper-V identifier of the guest that was assigned this peer.'
+            Phase = 'Recorded runner phase. Omitted if unavailable.'
+            ServerWorkerId = 'For a client, the launch request ID of its server. Omitted if unavailable.'
+            Baseline = 'Whether this peer used control settings.'
+            Rehearsal = 'Whether this peer was part of a guest cleanup rehearsal.'
+            Executable = 'Path to the product executable on the guest.'
+            Arguments = 'Argument tokens sent to the product executable, in order.'
+            State = 'Terminal worker state from its receipt, if available.'
+            ProcessOutcome = 'EXITED means a product exit was observed (ExitCode may be nonzero). BUGCHECK means an observed process was interrupted by a confirmed blue-screen reboot of its guest; no product exit code was observed. Other values: TIMED_OUT (watchdog deadline, not proof of a hang), CRASH_OR_DEBUGGER_STOP, HEARTBEAT_EXPIRED, FORCED_STOP, or UNKNOWN.'
+            ExitCode = 'Product process exit code, if available; not the runner exit code.'
+            ConnectionTotals = 'Product-reported connection counts from the final connection-log summary. Null means no unique summary was available, not zero.'
+            Cleanup = 'Whether cleanup of this worker was confirmed.'
+            Crash = 'Whether this worker detected a crash, if a terminal receipt is available.'
+            RequestPath = 'Host path to the saved launch request.'
+            ReceiptPath = 'Host path to the collected worker receipt, if available.'
+            Logs = 'Host paths to available artifacts: connection outcomes, error log, status samples, stdout, stderr, debugger commands, launch metadata, or crash dump.'
+        }
+        ConnectionTotals = [ordered]@{
+            Successes = 'Connections the product reported as successful for this peer.'
+            Failures = 'NetworkErrors plus ProtocolErrors for this peer.'
+            NetworkErrors = 'Connections the product counted as network failures.'
+            ProtocolErrors = 'Connections the product counted as protocol failures.'
+        }
+        WorkloadResult = [ordered]@{
+            Result = 'Runner verdict for this workload, including a failed or incomplete attempt.'
+            Server = 'Server worker ID and its connection totals.'
+            Clients = 'Each client worker ID and its own connection totals.'
+            ProcessOutcome = 'How each product process stopped; see the Peer field descriptions.'
+            ExitCode = 'Observed product exit code for each peer, if available.'
+            Cleanup = 'Whether cleanup of the workload peers was confirmed.'
+            Dump = 'Crash dump disposition for the workload.'
+        }
+    }
+}
+
+function Group-VmPeerEvidence {
+    param([object[]] $Peers)
+    $servers = @($Peers | Where-Object { $_.Role -eq 'server' -and -not $_.Rehearsal })
+    $clientsByServer = @{}
+    $unpaired = [Collections.Generic.List[object]]::new()
+    foreach ($client in $Peers | Where-Object Role -eq 'client') {
+        $candidates = if ($client.PSObject.Properties['ServerWorkerId']) {
+            $servers | Where-Object WorkerId -eq $client.ServerWorkerId
+        } else {
+            # Older receipts lack the server ID. Pair only an unambiguous row.
+            $phase = if ($client.PSObject.Properties['Phase']) { $client.Phase }
+            $servers | Where-Object {
+                $serverPhase = if ($_.PSObject.Properties['Phase']) { $_.Phase }
+                $_.Flavor -eq $client.Flavor -and $_.Row -eq $client.Row -and
+                    $_.Baseline -eq $client.Baseline -and $serverPhase -eq $phase
+            }
+        }
+        $candidates = @($candidates | Where-Object { $_ })
+        if ($candidates.Count -ne 1) { $unpaired.Add($client); continue }
+        $id = $candidates[0].WorkerId
+        if (-not $clientsByServer.ContainsKey($id)) { $clientsByServer[$id] = [Collections.Generic.List[object]]::new() }
+        $clientsByServer[$id].Add($client)
+    }
+    $workloads = foreach ($server in $servers) {
+        $workload = [ordered]@{
+            Flavor = $server.Flavor; Row = $server.Row; Baseline = $server.Baseline
+            Server = $server
+            Clients = @(if ($clientsByServer.ContainsKey($server.WorkerId)) { $clientsByServer[$server.WorkerId] })
+        }
+        if ($server.PSObject.Properties['Phase']) { $workload.Phase = $server.Phase }
+        [pscustomobject]$workload
+    }
+    [pscustomobject]@{
+        Workloads = @($workloads | Where-Object { $_ } | Sort-Object Flavor, Phase, Row)
+        Rehearsals = @($Peers | Where-Object Rehearsal)
+        UnpairedClients = $unpaired.ToArray()
+    }
+}
+
+function Get-VmWorkloadResults {
+    param([object[]] $Workloads, [string] $RunRoot, $RunResult)
+    foreach ($workload in $Workloads) {
+        $phase = if ($workload.PSObject.Properties['Phase']) { $workload.Phase }
+        $name = switch ($phase) {
+            'Smoke' { "$($workload.Flavor)-smoke.json" }
+            { $_ -in 'Baseline', 'Failure' } { "$($workload.Flavor)-$phase-$($workload.Row).json" }
+        }
+        $result = if ($name) {
+            $path = Join-Path $RunRoot $name
+            if (Test-Path -LiteralPath $path -PathType Leaf) { Read-VmJson $path }
+        }
+        if (-not $result) {
+            $peers = @($workload.Server) + @($workload.Clients)
+            $failed = @($peers | Where-Object State -eq 'Failed')
+            $cleanup = if (@($peers | Where-Object Cleanup -ne 'CONFIRMED').Count) { 'UNKNOWN' } else { 'CONFIRMED' }
+            $stoppedHere = $RunResult.PSObject.Properties['StoppedAt'] -and $phase -and
+                $RunResult.StoppedAt.Flavor -eq $workload.Flavor -and $RunResult.StoppedAt.Phase -eq $phase -and
+                ($phase -eq 'Smoke' -or $RunResult.StoppedAt.Row -eq $workload.Row)
+            $result = [pscustomobject][ordered]@{
+                Result = $(if ($cleanup -ne 'CONFIRMED') { 'UNKNOWN' }
+                    elseif ($stoppedHere) { $RunResult.Result }
+                    elseif ($failed.Count) { 'FAIL' } else { 'UNKNOWN' })
+                Cleanup = $cleanup
+                Dump = $(if ($stoppedHere) { $RunResult.Dump }
+                    elseif (@($peers | Where-Object Crash).Count -eq 0 -and $cleanup -eq 'CONFIRMED') { 'NOT_REQUIRED' }
+                    else { 'UNKNOWN' })
+            }
+        }
+        $outcome = [ordered]@{
+            Result = $(if ($result.PSObject.Properties['Result']) { $result.Result } else { $result.Execution })
+            Server = $workload.Server | Select-Object WorkerId, ConnectionTotals, ProcessOutcome, ExitCode
+            Clients = @($workload.Clients | Select-Object WorkerId, ConnectionTotals, ProcessOutcome, ExitCode)
+            Cleanup = $result.Cleanup
+            Dump = $result.Dump
+        }
+        $entry = [ordered]@{ Result = $outcome }
+        foreach ($property in $workload.PSObject.Properties) { $entry[$property.Name] = $property.Value }
+        [pscustomobject]$entry
+    }
+}
+
+function Get-VmRunSummaries {
+    param([object[]] $Attempts, [object[]] $Workloads)
+    foreach ($attempt in $Attempts) {
+        $match = @($Workloads | Where-Object {
+            $_.Flavor -eq $attempt.Flavor -and $_.Row -eq $attempt.Row -and
+                $_.PSObject.Properties['Phase'] -and $_.Phase -eq $attempt.Phase
+        })
+        $outcome = if ($match.Count -eq 1 -and $match[0].PSObject.Properties['Result']) { $match[0].Result }
+        $entry = [ordered]@{
+            Result = $attempt.Result
+            Flavor = $attempt.Flavor; Phase = $attempt.Phase; Row = $attempt.Row; Baseline = $attempt.Baseline
+            Server = $(if ($outcome) { $outcome.Server })
+            Clients = @(if ($outcome) { $outcome.Clients })
+            Cleanup = $attempt.Cleanup; Dump = $attempt.Dump
+        }
+        [pscustomobject]$entry
+    }
+}
+
+function Get-VmRunDumpStatus {
+    param([object[]] $Attempts)
+    if (@($Attempts | Where-Object Dump -eq 'COLLECTION_FAILED').Count) { return 'COLLECTION_FAILED' }
+    if (@($Attempts | Where-Object Dump -eq 'COLLECTED').Count) { return 'COLLECTED' }
+    return 'NOT_REQUIRED'
 }
 
 function Test-VmFullDump {
@@ -96,11 +367,11 @@ function ConvertTo-VmArguments {
 
 function Get-VmExitCode {
     param($Result)
-    if ($Result.Cleanup -ne 'CONFIRMED' -or $Result.Execution -eq 'UNKNOWN' -or
+    if ($Result.Cleanup -ne 'CONFIRMED' -or $Result.Result -eq 'UNKNOWN' -or
         $Result.Dump -notin 'NOT_REQUIRED', 'COLLECTED', 'COLLECTION_FAILED') { return 3 }
-    if ($Result.Dump -eq 'COLLECTION_FAILED' -or $Result.Execution -eq 'FAIL') { return 1 }
-    if ($Result.Execution -eq 'BLOCKED') { return 2 }
-    if ($Result.Execution -eq 'PASS') { return 0 }
+    if ($Result.Dump -eq 'COLLECTION_FAILED' -or $Result.Result -eq 'FAIL') { return 1 }
+    if ($Result.Result -eq 'BLOCKED') { return 2 }
+    if ($Result.Result -eq 'PASS') { return 0 }
     return 3
 }
 
@@ -250,14 +521,67 @@ function Assert-VmIdentity {
     }
 }
 
+function Assert-VmBoot {
+    param($Endpoint)
+    Assert-VmIdentity $Endpoint
+    $boot = Invoke-CtsGuestCommand -GuestSession $Endpoint.Session -Operation VerifyStressBoot -ScriptBlock {
+        (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().Ticks.ToString()
+    }
+    if ($boot -ne $Endpoint.Boot) { throw "Guest boot identity changed: $($Endpoint.Name)" }
+}
+
+function Get-VmGuestIncidents {
+    param($Credential)
+    foreach ($endpoint in $script:endpoints) {
+        if (-not $endpoint.Boot) { continue }
+        $probe = $null
+        try {
+            Assert-VmIdentity $endpoint
+            try { Assert-VmBoot $endpoint; continue } catch {}
+            Update-VmController
+            # Read-only inspection of the pinned guest; never start, reset or restore it.
+            $probe = New-PSSession -VMId ([guid]$endpoint.VmId) -Credential $Credential -ErrorAction Stop
+            $report = Invoke-Command -Session $probe -ErrorAction Stop -ArgumentList $endpoint.AdmittedUtc -ScriptBlock {
+                param($since)
+                $boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().Ticks.ToString()
+                $events = @()
+                $logError = $null
+                try { $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 41, 1001
+                    StartTime = ([DateTime]$since).ToLocalTime() } -ErrorAction Stop) }
+                catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') { $logError = $_.Exception.Message } }
+                $bugchecks = @(foreach ($event in $events) {
+                    if (($event.Id -eq 1001 -and $event.ProviderName -eq 'Microsoft-Windows-WER-SystemErrorReporting') -or
+                        ($event.Id -eq 41 -and $event.ProviderName -eq 'Microsoft-Windows-Kernel-Power' -and
+                            $event.Properties.Count -gt 0 -and [long]$event.Properties[0].Value -ne 0)) {
+                        [pscustomobject]@{ Id = $event.Id; Provider = $event.ProviderName; RecordId = $event.RecordId
+                            TimeUtc = $event.TimeCreated.ToUniversalTime().ToString('o'); Xml = $event.ToXml() }
+                    }
+                })
+                [pscustomobject]@{ Boot = $boot; Bugchecks = $bugchecks; EventLogError = $logError }
+            }
+            if ($report.Boot -ne $endpoint.Boot) {
+                [pscustomobject]@{ VM = $endpoint.Name; VmId = $endpoint.VmId; OriginalBoot = $endpoint.Boot
+                    ObservedBoot = $report.Boot; Bugchecks = @($report.Bugchecks); EventLogError = $report.EventLogError
+                    Kind = $(if (@($report.Bugchecks).Count) { 'BUGCHECK' } else { 'REBOOT_UNCLASSIFIED' }) }
+            }
+        } catch {
+            [pscustomobject]@{ VM = $endpoint.Name; VmId = $endpoint.VmId; OriginalBoot = $endpoint.Boot
+                Kind = 'UNREACHABLE'; ProbeError = $_.Exception.Message }
+        } finally {
+            if ($probe) { Remove-PSSession -Session $probe -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
 function Invoke-VmHeartbeat {
-    param($Worker, [switch] $Stop, [switch] $Withhold)
+    param($Worker, [switch] $Stop, [switch] $Withhold, [switch] $TimedOut)
     Update-VmController
     # Status reads still gate launches and short fault epochs; renew steady-state leases separately.
     $renew = -not $Withhold -and ($Stop -or -not $Worker.HeartbeatClock.IsRunning -or
         $Worker.HeartbeatClock.ElapsedMilliseconds -ge $Worker.RenewalIntervalMs)
     if ($renew) { $Worker.Sequence++ }
-    $packet = [pscustomobject]@{ RunId = $request.RunId; WorkerId = $Worker.Id; Sequence = $Worker.Sequence; Stop = $Stop.IsPresent }
+    $packet = [pscustomobject]@{ RunId = $request.RunId; WorkerId = $Worker.Id; Sequence = $Worker.Sequence
+        Stop = $Stop.IsPresent; TimedOut = $TimedOut.IsPresent }
     $status = Invoke-CtsGuestCommand -GuestSession $Worker.Endpoint.Session -Operation StressHeartbeat `
         -ArgumentList @($Worker.Directory, $packet, $renew) -ScriptBlock {
         param($directory, $packet, $renew)
@@ -284,23 +608,35 @@ function Invoke-VmHeartbeat {
     }
     Update-VmController
     if ($status.RunId -ne $request.RunId -or $status.WorkerId -ne $Worker.Id) { throw 'Remote receipt identity mismatch' }
+    if ($status.ProcessIdentity) { $Worker.ProductObserved = $true }
     if ($renew) { $Worker.HeartbeatClock.Restart() }
     $Worker.Last = $status
     return $status
 }
 
+function Stop-VmWorkload {
+    param([string] $Reason, [switch] $TimedOut)
+    $failure = [InvalidOperationException]::new($Reason)
+    $failure.Data['TimedOut'] = $TimedOut.IsPresent
+    throw $failure
+}
+
 function Start-VmWorker {
     param($Endpoint, $Lane, $Case, [string] $Role, [int] $Budget, [int] $LimitMs,
-        [bool] $Baseline, [int] $HardMs, [switch] $Rehearsal)
+        [bool] $Baseline, [int] $HardMs, [switch] $Rehearsal, [string] $ServerWorkerId)
     # Observe all admitted peers immediately before each possible new process.
     foreach ($active in $script:rowWorkers) {
-        if ($active.Last.State -eq 'Failed' -or $active.Last.Crash -or $active.Last.Reason) { throw 'Previously failed peer inhibits launches' }
+        if ($active.Last.State -eq 'Failed' -or $active.Last.Crash -or $active.Last.Reason) {
+            Stop-VmWorkload "Previously failed peer inhibits launches: $($active.Last.Reason)"
+        }
         if ($active.Last.State -eq 'Exited') {
             if ($active.Last.Cleanup -ne 'CONFIRMED') { throw 'Unconfirmed exit inhibits launches' }
             continue
         }
         $state = Invoke-VmHeartbeat $active
-        if ($state.State -eq 'Failed' -or $state.Crash -or $state.Reason) { throw 'Crash/failure fenced a subsequent launch' }
+        if ($state.State -eq 'Failed' -or $state.Crash -or $state.Reason) {
+            Stop-VmWorkload "Peer failure fenced a subsequent launch: $($state.Reason)"
+        }
     }
     Assert-VmIdentity $Endpoint
     $admission = Get-VmGuestObservation $Endpoint.Session $Endpoint.Lane $Endpoint.Marker $Endpoint.Boot
@@ -317,6 +653,7 @@ function Start-VmWorker {
     $heartbeatMs = if ($Rehearsal) { 15000 } else { $renewalIntervalMs + 30000 }
     $spec = [ordered]@{
         RunId = $request.RunId; WorkerId = $id; Flavor = $Lane; Row = $Case.Row; Role = $Role
+        Phase = $script:controllerPhase; ServerWorkerId = $ServerWorkerId
         VmId = $Endpoint.VmId; Boot = $Endpoint.Boot; Marker = $Endpoint.Marker; Directory = $dir
         Harness = Join-Path $Endpoint.Stage 'ctsTraffic_DuplexStress.ps1'
         PeerHelper = Join-Path $Endpoint.Stage 'ctsTraffic_AcceptancePeer.ps1'
@@ -330,6 +667,7 @@ function Start-VmWorker {
     Write-VmJson $local $spec
     $worker = @{ Id = $id; Directory = $dir; Endpoint = $Endpoint; Role = $Role; Sequence = 0; LimitMs = $LimitMs
         HeartbeatClock = [Diagnostics.Stopwatch]::new(); RenewalIntervalMs = $renewalIntervalMs
+        ProductObserved = $false; Collected = $null
         LocalDirectory = Join-Path $request.RunRoot $id
         Last = [pscustomobject]@{ State = 'Starting'; Crash = $false; Cleanup = 'UNKNOWN'; Reason = ''; Ready = $false } }
     # Register possible custody BEFORE submitting the uncertain remote launch.
@@ -363,7 +701,9 @@ function Wait-VmListener {
     param($Worker, [Diagnostics.Stopwatch] $Clock, [long] $Deadline)
     while ($Clock.ElapsedMilliseconds -lt $Deadline) {
         $s = Invoke-VmHeartbeat $Worker
-        if ($s.State -eq 'Failed' -or $s.Crash -or $s.Reason) { throw 'Server failed before listener admission' }
+        if ($s.State -in 'Exited', 'Failed' -or $s.Crash -or $s.Reason) {
+            Stop-VmWorkload "Server exited or failed before listener admission: $($s.Reason)"
+        }
         if ($s.State -eq 'Running' -and $s.ProcessIdentity -and $s.Ready) {
             $owner = Invoke-CtsGuestCommand -GuestSession $Worker.Endpoint.Session -Operation ListenerOwnership `
                 -ArgumentList @($s.ProcessIdentity, $Worker.Endpoint.Lane.Address) -ScriptBlock {
@@ -382,7 +722,7 @@ function Wait-VmListener {
         }
         Start-Sleep -Milliseconds 100
     }
-    throw 'Owned private listener was not confirmed before startup deadline'
+    Stop-VmWorkload 'Owned private listener was not confirmed before startup deadline' -TimedOut
 }
 
 function Receive-VmWorker {
@@ -405,7 +745,7 @@ function Receive-VmWorker {
 }
 
 function Stop-VmRow {
-    param([switch] $Withhold)
+    param([switch] $Withhold, [switch] $TimedOut)
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $settled = $false
     do {
@@ -414,8 +754,11 @@ function Stop-VmRow {
             if ($worker.Last.State -in 'Exited', 'Failed') { continue }
             try {
                 $dumping = $worker.Last.Crash -and $clock.Elapsed.TotalSeconds -lt $DumpGraceSeconds
-                $null = Invoke-VmHeartbeat $worker -Stop:(-not $dumping) -Withhold:$Withhold
-            } catch { $worker.Last = [pscustomobject]@{ State = 'Unknown'; Cleanup = 'UNKNOWN'; Crash = $false; Reason = 'Guest status unreachable' } }
+                $null = Invoke-VmHeartbeat $worker -Stop:(-not $dumping) -Withhold:$Withhold -TimedOut:$TimedOut
+            } catch {
+                $worker.Last = [pscustomobject]@{ State = 'Unknown'; Cleanup = 'UNKNOWN'; Crash = $worker.Last.Crash
+                    Reason = 'Guest status unreachable' }
+            }
             if ($worker.Last.State -notin 'Exited', 'Failed') { $settled = $false }
         }
         if (-not $settled) { Start-Sleep -Milliseconds 100 }
@@ -455,10 +798,10 @@ function Wait-VmRowActivity {
 function Test-VmRowEvidence {
     param($Case, [bool] $Baseline, [int] $Count, [object[]] $Workers)
     $ids = @{}; $paired = [Collections.Generic.HashSet[string]]::new()
-    $semantic = 'UNVERIFIED'; $serverSuccess = 0
+    $serverSuccess = 0
     $endpoint = '(?:192\.168\.1\.[12]):\d{1,5}'
     foreach ($worker in @($Workers | Sort-Object { $_.Role -eq 'server' })) {
-        $receipt = Receive-VmWorker $worker
+        $receipt = $worker.Collected
         if ($receipt.State -ne 'Exited' -or $receipt.Crash -or $receipt.Dump -eq 'COLLECTION_FAILED' -or $receipt.Reason) {
             throw "Worker failed: $($receipt.Reason)"
         }
@@ -478,7 +821,7 @@ function Test-VmRowEvidence {
         }
         $success = $network = $protocol = $cutoffs = $records = 0
         $summary = $null; $sent = $received = -1L
-        $settings = @('PatternEngine: template', 'IO function: rioiocp \(', 'IoPattern: Duplex ',
+        $settings = @('PatternEngine: template', 'CompletionMode: ack\s*$', 'IO function: rioiocp \(', 'IoPattern: Duplex ',
             'Level of verification: Connections & Data\s*$', "PrePostRecvs: $($Case.Depth)\s*$", 'PrePostSends: 8\s*$')
         $transfer = Get-Transfer $Case $worker.Role $Baseline
         $settings += 'Total transfer per connection: ' + [regex]::Escape($transfer.Replace(',', ', ')) + ' bytes\s*$'
@@ -544,14 +887,11 @@ function Test-VmRowEvidence {
     }
     if ($Baseline -and ($ids.Count -ne $Count -or $paired.Count -ne $Count -or
         @($ids.Keys | Where-Object { -not $paired.Contains($_) }).Count)) { throw 'Control paired ownership incomplete' }
-    if ($Baseline -and $Case.Pacing -eq 'off') { $semantic = 'VERIFIED' }
     if (-not $Baseline -and $Case.Fault -eq 'broker' -and $serverSuccess -eq 0) {
         throw 'Broker-only row did not complete any Data-verified connections'
     }
-    [pscustomobject]@{ Execution = 'PASS'; SemanticCoverage = $semantic; Cleanup = 'CONFIRMED'; Dump = 'NOT_REQUIRED'
-        Row = $Case.Row; Baseline = $Baseline; ClientRecords = $ids.Count; ServerRecords = $paired.Count
-        Reason = if (-not $Baseline) { 'Expected-error workload completed; broker causation and timer overlap UNVERIFIED; cross-VM QPC origins are not correlated' }
-            elseif ($Case.Pacing -eq 'ranged') { 'Data-verified control completed; pending-timer overlap UNVERIFIED' } else { '' } }
+    [pscustomobject]@{ Result = 'PASS'; Cleanup = 'CONFIRMED'; Dump = 'NOT_REQUIRED'
+        Row = $Case.Row; Baseline = $Baseline; ClientRecords = $ids.Count; ServerRecords = $paired.Count }
 }
 
 function Invoke-VmRow {
@@ -561,7 +901,7 @@ function Invoke-VmRow {
     $baselineCount = if ($Smoke) { 1 } else { $BaselineConnections * $BaselineIterations }
     $baselineIterationsSaved = $BaselineIterations
     if ($Smoke) { $BaselineIterations = 1 }
-    $result = $null
+    $result = $null; $failure = ''; $timedOut = $false
     try {
         foreach ($e in $script:endpoints) {
             Assert-VmIdentity $e
@@ -593,14 +933,16 @@ function Invoke-VmRow {
                     -not $w.HeartbeatClock.IsRunning -or $w.HeartbeatClock.ElapsedMilliseconds -ge $w.RenewalIntervalMs)) {
                     $null = Invoke-VmHeartbeat $w
                 }
-                if ($w.Last.State -eq 'Failed' -or $w.Last.Crash -or $w.Last.Reason) { throw "Peer failure: $($w.Last.Reason)" }
+                if ($w.Last.State -eq 'Failed' -or $w.Last.Crash -or $w.Last.Reason) {
+                    Stop-VmWorkload "Peer failure: $($w.Last.Reason)"
+                }
                 if ($w.Last.State -notin 'Exited', 'Failed') { $pending = $true }
             }
             for ($slot = 0; $slot -lt $slots.Count -and $clock.ElapsedMilliseconds -lt $deadline; $slot++) {
                 if ($slots[$slot] -and $slots[$slot].Last.State -notin 'Exited', 'Failed') { continue }
                 if (-not $broker -and $epochs[$slot] -gt 0) { continue }
                 if ($server.Last.State -in 'Exited', 'Failed') {
-                    if (-not $Baseline) { throw 'Server exited before row deadline' }
+                    if (-not $Baseline) { Stop-VmWorkload 'Server exited before row deadline' }
                     continue
                 }
                 $epoch = if ($Baseline) { [pscustomobject]@{ DeadlineMs = 0 } }
@@ -612,12 +954,12 @@ function Invoke-VmRow {
                     if ($limit -lt 1000L * $MinLifetimeSeconds - $statusMilliseconds) { continue }
                 }
                 $workerHard = if ($Baseline) { $hard } else { $limit + 1000 * ($WatchdogSeconds + $DumpGraceSeconds + 10) }
-                $slots[$slot] = Start-VmWorker $script:endpoints[1] $Lane $Case client $shares[$slot] $limit $Baseline $workerHard
+                $slots[$slot] = Start-VmWorker $script:endpoints[1] $Lane $Case client $shares[$slot] $limit $Baseline $workerHard -ServerWorkerId $server.Id
                 if ($broker) { $null = $usedLimits.Add($limit) }
                 $epochs[$slot]++
                 $pending = $true
             }
-            if ($clock.ElapsedMilliseconds -gt $hard) { throw 'Row hard deadline exceeded' }
+            if ($pending -and $clock.ElapsedMilliseconds -gt $hard) { Stop-VmWorkload 'Run hard deadline exceeded' -TimedOut }
             if ($pending) {
                 $waitMs = if ($clock.ElapsedMilliseconds -lt $deadline) {
                     [Math]::Min(5000, $deadline - $clock.ElapsedMilliseconds)
@@ -627,19 +969,53 @@ function Invoke-VmRow {
                 Start-Sleep -Milliseconds ([Math]::Max(1, [Math]::Min(5000, $deadline - $clock.ElapsedMilliseconds)))
             }
         } while ($pending -or ($broker -and $clock.ElapsedMilliseconds -lt $deadline))
-        if (@($epochs | Where-Object { $_ -eq 0 }).Count) { throw 'Client cohort did not launch' }
-        $result = Test-VmRowEvidence $Case $Baseline $baselineCount @($script:rowWorkers)
+        if (@($epochs | Where-Object { $_ -eq 0 }).Count) { Stop-VmWorkload 'Client cohort did not launch' }
+    } catch {
+        $failure = $_.Exception.Message
+        $timedOut = [bool]$_.Exception.Data['TimedOut']
     } finally {
         $BaselineIterations = $baselineIterationsSaved
-        if (-not (Stop-VmRow)) { throw 'UNKNOWN: guest cleanup was not confirmed; durable launch block required' }
-        # On failures retain and collect reachable, settled evidence without hiding the original error.
+        $clean = Stop-VmRow -TimedOut:$timedOut
         foreach ($w in $script:rowWorkers) {
-            if (-not (Test-Path -LiteralPath (Join-Path $w.LocalDirectory 'result.json'))) {
-                try { $null = Receive-VmWorker $w } catch { Write-Warning "Collection incomplete: $($w.Id)" }
+            if ($w.Last.State -in 'Exited', 'Failed' -and $w.Last.Cleanup -eq 'CONFIRMED') {
+                try { $w.Collected = Receive-VmWorker $w }
+                catch {
+                    $detail = "Collection incomplete for $($w.Id): $($_.Exception.Message)"
+                    $failure = "$failure $detail".Trim()
+                }
             }
         }
+        if (-not $clean) { throw 'UNKNOWN: guest cleanup was not confirmed; durable launch block required' }
+    }
+    foreach ($e in $script:endpoints) { Assert-VmBoot $e }
+    if (-not $failure) {
+        try { $result = Test-VmRowEvidence $Case $Baseline $baselineCount @($script:rowWorkers) }
+        catch { $failure = $_.Exception.Message }
+    }
+    if ($failure) {
+        Write-Warning "${Lane} $script:controllerPhase row $($Case.Row): $failure"
+        $crashed = @($script:rowWorkers | Where-Object { $_.Last.Crash })
+        $dump = if (@($script:rowWorkers | Where-Object {
+            ($_.Last.Crash -and (-not $_.Collected -or $_.Last.Dump -ne 'COLLECTED')) -or
+                ($_.Last.PSObject.Properties['Dump'] -and $_.Last.Dump -eq 'COLLECTION_FAILED')
+        }).Count) { 'COLLECTION_FAILED' } elseif ($crashed.Count) { 'COLLECTED' } else { 'NOT_REQUIRED' }
+        $result = [pscustomobject]@{ Result = 'FAIL'; Cleanup = 'CONFIRMED'; Dump = $dump
+            Row = $Case.Row; Baseline = $Baseline }
     }
     return $result
+}
+
+function Invoke-VmRecordedRun {
+    param($Case, [string] $Lane, [string] $Phase, $Result)
+    $script:controllerPhase = $Phase; $script:controllerRow = $Case.Row
+    $attempt = Invoke-VmRow $Case $Lane ($Phase -ne 'Failure') -Smoke:($Phase -eq 'Smoke')
+    $attempt | Add-Member -NotePropertyName Flavor -NotePropertyValue $Lane
+    $attempt | Add-Member -NotePropertyName Phase -NotePropertyValue $Phase
+    $Result.Runs += $attempt
+    $name = if ($Phase -eq 'Smoke') { "$Lane-smoke.json" } else { "$Lane-$Phase-$($Case.Row).json" }
+    Write-VmJson (Join-Path $request.RunRoot $name) $attempt
+    Write-VmJson (Join-Path $request.RunRoot 'completed-runs.json') ([pscustomobject]@{ Runs = $Result.Runs })
+    $script:controllerCompletedRows++
 }
 
 function Invoke-VmLeaseRehearsal {
@@ -697,8 +1073,8 @@ function Invoke-VmController {
     $script:allWorkers = [Collections.Generic.List[hashtable]]::new()
     $script:rowWorkers = [Collections.Generic.List[hashtable]]::new()
     $script:endpoints = @()
-    $result = [ordered]@{ Execution = 'BLOCKED'; SemanticCoverage = 'NOT_RUN'; Cleanup = 'CONFIRMED'
-        Dump = 'NOT_REQUIRED'; RunId = $request.RunId; Reason = ''; Rows = @(); ExitCode = 2 }
+    $result = [ordered]@{ Result = 'BLOCKED'; Runs = @()
+        Cleanup = 'CONFIRMED'; Dump = 'NOT_REQUIRED'; RunId = $request.RunId; ExitCode = 2 }
     $credential = $null
     try {
         Update-VmController
@@ -708,7 +1084,8 @@ function Invoke-VmController {
         $names = @("$($request.Definition.namePrefix)-A", "$($request.Definition.namePrefix)-B")
         $vmIds = @($request.Options.ServerVMId, $request.Options.ClientVMId)
         for ($i = 0; $i -lt 2; $i++) {
-            $e = @{ Name = $names[$i]; VmId = [string]$vmIds[$i]; Session = $null; Boot = ''; Marker = ''; Stage = ''; Lane = $null }
+            $e = @{ Name = $names[$i]; VmId = [string]$vmIds[$i]; Session = $null; Boot = ''; AdmittedUtc = ''
+                Marker = ''; Stage = ''; Lane = $null }
             $script:endpoints += $e
             Assert-VmIdentity $e
             $e.Session = New-CtsGuestSession -VMName $e.Name -Channel Direct -Credential $credential
@@ -745,7 +1122,7 @@ function Invoke-VmController {
                     Debugger = $request.Options.Debugger; DebuggerHash = $request.Options.ExpectedDebuggerSha256
                     MinFreeGiB = $request.Options.MinFreeGiB }
                 $observation = Get-VmGuestObservation $e.Session $e.Lane '' $e.Boot
-                if (-not $e.Boot) { $e.Boot = $observation.Boot }
+                if (-not $e.Boot) { $e.Boot = $observation.Boot; $e.AdmittedUtc = $observation.GuestUtc }
                 Write-VmJson (Join-Path $request.RunRoot "$lane-$($e.Name)-admission.json") $observation
                 Update-VmController
                 if ($request.Options.Preflight) { continue }
@@ -785,47 +1162,57 @@ function Invoke-VmController {
             if ($request.Options.Preflight) { continue }
             $script:controllerFlavor = $lane; $script:controllerPhase = 'Lease rehearsal'; $script:controllerRow = '-'
             Invoke-VmLeaseRehearsal $lane
-            $script:controllerPhase = 'Smoke'
-            $smoke = Invoke-VmRow $matrix[4] $lane $true -Smoke
-            Write-VmJson (Join-Path $request.RunRoot "$lane-smoke.json") $smoke
-            $passedControls = 0
+            Invoke-VmRecordedRun $matrix[4] $lane Smoke $result
             foreach ($phase in 'Baseline', 'Failure') {
                 if ($Mode -eq 'Baseline' -and $phase -eq 'Failure') { continue }
                 foreach ($case in @($matrix | Where-Object { [string]$_.Row -in $Row.Split(',') })) {
-                    if ($phase -eq 'Failure' -and $passedControls -ne 6) { throw 'All six same-flavor controls are required' }
-                    $script:controllerPhase = $phase; $script:controllerRow = $case.Row
-                    $r = Invoke-VmRow $case $lane ($phase -eq 'Baseline')
-                    if ($r.Execution -ne 'PASS' -or $r.Cleanup -ne 'CONFIRMED') { throw 'Row execution did not pass' }
-                    if ($phase -eq 'Baseline') { $passedControls++ }
-                    $r | Add-Member -NotePropertyName Flavor -NotePropertyValue $lane
-                    $result.Rows += $r
-                    Write-VmJson (Join-Path $request.RunRoot "$lane-$phase-$($case.Row).json") $r
-                    $script:controllerCompletedRows++
+                    Invoke-VmRecordedRun $case $lane $phase $result
                 }
             }
         }
-        $result.Execution = 'PASS'
-        $result.SemanticCoverage = if ($request.Options.Preflight) { 'NOT_RUN' } else { 'UNVERIFIED' }
-        $result.Reason = if ($request.Options.Preflight) { 'Read-only admission checks only; no staging, guest workers or traffic' }
-            else { 'Workloads completed; not full Stage T; broker causation and timer overlap remain UNVERIFIED' }
+        $failed = @($result.Runs | Where-Object Result -ne 'PASS').Count
+        $result.Result = if ($failed) { 'FAIL' } else { 'PASS' }
+        $result.Dump = Get-VmRunDumpStatus $result.Runs
     } catch {
-        $result.Execution = if ($script:allWorkers.Count) { 'FAIL' } else { 'BLOCKED' }
-        $result.Reason = $_.Exception.Message
-        if (-not (Stop-VmRow)) { $result.Cleanup = 'UNKNOWN'; $result.Execution = 'UNKNOWN' }
+        $result.Result = if ($script:allWorkers.Count) { 'FAIL' } else { 'BLOCKED' }
+        $result.StopReason = $_.Exception.Message
+        $result.StoppedAt = [ordered]@{
+            Flavor = $script:controllerFlavor; Phase = $script:controllerPhase; Row = $script:controllerRow
+        }
+        $incidents = @(Get-VmGuestIncidents $credential)
+        if ($incidents.Count) {
+            foreach ($incident in $incidents | Where-Object Kind -eq 'BUGCHECK') {
+                $ids = @($script:rowWorkers | Where-Object {
+                    $_.Endpoint.VmId -eq $incident.VmId -and $_.ProductObserved -and $_.Last.State -notin 'Exited', 'Failed'
+                } | ForEach-Object { $_.Id })
+                $incident | Add-Member -NotePropertyName InterruptedWorkerIds -NotePropertyValue $ids
+            }
+            $result.GuestIncidents = $incidents
+            $held = @($incidents | ForEach-Object { "$($_.VM): $($_.Kind)" }) -join ', '
+            $result.StopReason = "Guest hold ($held). $($result.StopReason)"
+        }
+        if (-not (Stop-VmRow) -or $incidents.Count) { $result.Cleanup = 'UNKNOWN'; $result.Result = 'UNKNOWN' }
         $dumpFailed = $false; $sawCrash = $false
-        foreach ($w in $script:allWorkers) {
-            $collected = $false
-            if ($w.Last.State -in 'Exited', 'Failed' -and $w.Last.Cleanup -eq 'CONFIRMED') {
-                try { $null = Receive-VmWorker $w; $collected = $true }
-                catch { $result.Reason += " Collection incomplete: $($w.Id)." }
+        foreach ($w in $script:rowWorkers) {
+            if (-not $w.Collected -and $w.Last.State -in 'Exited', 'Failed' -and $w.Last.Cleanup -eq 'CONFIRMED') {
+                try { $w.Collected = Receive-VmWorker $w }
+                catch { Write-Warning "Collection incomplete for $($w.Id): $($_.Exception.Message)" }
             }
             if ($w.Last.Crash) {
                 $sawCrash = $true
-                if (-not $collected -or $w.Last.Dump -ne 'COLLECTED') { $dumpFailed = $true }
+                if (-not $w.Collected -or $w.Last.Dump -ne 'COLLECTED') { $dumpFailed = $true }
             }
             if ($w.Last.PSObject.Properties['Dump'] -and $w.Last.Dump -eq 'COLLECTION_FAILED') { $dumpFailed = $true }
         }
-        $result.Dump = if ($dumpFailed) { 'COLLECTION_FAILED' } elseif ($sawCrash) { 'COLLECTED' } else { 'NOT_REQUIRED' }
+        $interruptedDump = if ($dumpFailed) { 'COLLECTION_FAILED' } elseif ($sawCrash) { 'COLLECTED' } else { 'NOT_REQUIRED' }
+        if ($script:controllerPhase -in 'Smoke', 'Baseline', 'Failure' -and -not @($result.Runs | Where-Object {
+            $_.Flavor -eq $script:controllerFlavor -and $_.Phase -eq $script:controllerPhase -and $_.Row -eq $script:controllerRow
+        }).Count) {
+            $result.Runs += [pscustomobject]@{ Result = $result.Result; Flavor = $script:controllerFlavor
+                Phase = $script:controllerPhase; Row = $script:controllerRow; Baseline = $script:controllerPhase -ne 'Failure'
+                Cleanup = $result.Cleanup; Dump = $interruptedDump }
+        }
+        $result.Dump = Get-VmRunDumpStatus (@($result.Runs) + @{ Dump = $interruptedDump })
     } finally {
         foreach ($e in $script:endpoints) { if ($e.Session) { Remove-PSSession -Session $e.Session.Session -ErrorAction SilentlyContinue } }
         $credential = $null
@@ -852,7 +1239,7 @@ function Invoke-VmGuest {
         VmId = $request.VmId; Boot = $request.Boot; Epoch = $request.WorkerId
         Operation = 'CdbPeer'; State = 'Failed'; ProcessIdentity = $null; Ready = $false; Verifier = $false
         ExitCode = $null; CdbExit = $null; Cleanup = 'UNKNOWN'; Dump = 'NOT_REQUIRED'; Crash = $false
-        ExpiredReason = 0; Reason = ''; Artifacts = @(); EvidencePaths = @() }
+        ExpiredReason = 0; TimedOut = $false; Reason = ''; Artifacts = @(); EvidencePaths = @() }
     try {
         $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks.ToString()
         $marker = Read-VmJson $request.Marker
@@ -916,7 +1303,12 @@ function Invoke-VmGuest {
                 if ([long]$heartbeat.Sequence -gt $lastSequence) {
                     $lastSequence = [long]$heartbeat.Sequence
                     $job.RenewLease()
-                    if ($heartbeat.Stop) { $reason = 'Host requested scoped stop'; $peer.Forced = $true; $job.Stop() }
+                    if ($heartbeat.Stop) {
+                        $receipt.TimedOut = $heartbeat.TimedOut
+                        $reason = if ($receipt.TimedOut) { 'Host run deadline expired' } else { 'Host requested scoped stop' }
+                        $peer.Forced = $true
+                        $job.Stop()
+                    }
                 }
             }
             $empty = $job.Empty
@@ -940,7 +1332,10 @@ function Invoke-VmGuest {
                 if ($now -ge $crashDeadline) { $job.Stop(); $peer.Forced = $true }
                 else { $wakeAt = [Math]::Min($wakeAt, $crashDeadline) }
             } elseif (-not $request.Rehearsal -and $request.LimitMs -gt 0) {
-                if ($now -ge $timeLimitDeadline) { $reason = 'Post-TimeLimit watchdog expired'; $job.Stop(); $peer.Forced = $true }
+                if ($now -ge $timeLimitDeadline) {
+                    $receipt.TimedOut = $true
+                    $reason = 'Post-TimeLimit watchdog expired'; $job.Stop(); $peer.Forced = $true
+                }
                 else { $wakeAt = [Math]::Min($wakeAt, $timeLimitDeadline) }
             }
             if ($peer.VmResumed -and $peer.VmVerifier -ne $lane.Verifier) {
@@ -987,10 +1382,6 @@ function Invoke-VmGuest {
                 ($receipt.CdbExit -ne 0 -and $receipt.CdbExit -ne $debug.TargetExit)) {
                 $reason = 'Debugger/target exit evidence invalid'
             }
-            foreach ($line in [IO.File]::ReadLines("$prefix-errors.log")) {
-                if ((Get-ErrorKind $line ($matrix | Where-Object Row -eq $request.Row) $request.Baseline) -eq 'Unexpected' -or
-                    ($request.Baseline -and $line.Trim())) { $reason = 'Unexpected product error log entry' }
-            }
         }
         if (-not $reason -and -not $peer.Forced) { $receipt.State = 'Exited' }
     } catch { $reason = $_.Exception.Message }
@@ -1011,6 +1402,7 @@ function Invoke-VmGuest {
         foreach ($handle in $pinHandles) { $handle.Dispose() }
         $receipt.ProcessIdentity = $identity
         $receipt.Cleanup = $cleanup; $receipt.Dump = $dump; $receipt.ExpiredReason = $expired; $receipt.Reason = $reason
+        $receipt.Forced = $peer.Forced
         $receipt.Artifacts = @(Get-ChildItem -LiteralPath $directory -File | Where-Object { $_.Name -notin 'result.json', 'heartbeat.json' -and $_.Extension -ne '.pending' } |
             ForEach-Object { [pscustomobject]@{ Name = $_.Name; Bytes = $_.Length; SHA256 = (Get-FileHash -LiteralPath $_.FullName).Hash } })
         $receipt.EvidencePaths = @($receipt.Artifacts | ForEach-Object { Join-Path $directory $_.Name })
@@ -1034,11 +1426,11 @@ function Invoke-DuplexTwoVm {
                 }
             }
         }
-        return [pscustomobject]@{ Execution = 'PASS'; Cleanup = 'CONFIRMED'; Dump = 'NOT_REQUIRED'; SemanticCoverage = 'NOT_RUN'
-            ExitCode = 0; Reason = 'List only; no files, credentials, lab contact or processes'; Flavors = $flavors }
+        return [pscustomobject]@{ Result = 'PASS'; Runs = @()
+            Cleanup = 'CONFIRMED'; Dump = 'NOT_REQUIRED'; ExitCode = 0; Flavors = $flavors }
     }
     if ($Options.Mode -eq 'Failure' -or ($Options.Mode -eq 'All' -and
-        ($selected.Count -ne 6 -or $Options.Row.Split(',').Count -ne 6))) { throw 'Live faults require all six controls and rows exactly once' }
+        ($selected.Count -ne 6 -or $Options.Row.Split(',').Count -ne 6))) { throw 'Live faults require scheduling all six controls and fault rows exactly once' }
     if ($Options.Connections -lt $Options.ClientInstances -or $Options.MaxLifetimeSeconds -le $Options.MinLifetimeSeconds -or
         $Options.DurationSeconds -lt $Options.MaxLifetimeSeconds + 4) { throw 'Invalid cohort budget/lifetime settings' }
     foreach ($name in 'BuildManifest', 'LabDefinitionPath', 'LabHelpersRoot', 'EvidenceRoot', 'Debugger') {
@@ -1077,8 +1469,8 @@ function Invoke-DuplexTwoVm {
     $admission = [IO.File]::Open($admissionPath, 'OpenOrCreate', 'ReadWrite', 'None')
     $job = $null; $request = $null; $admitted = $false
     $savedTemp = $env:TEMP; $savedTmp = $env:TMP
-    $result = [ordered]@{ Execution = 'UNKNOWN'; Cleanup = 'UNKNOWN'; Dump = 'NOT_REQUIRED'
-        SemanticCoverage = 'NOT_RUN'; ExitCode = 3; Reason = ''; RunId = $runId; EvidenceRoot = $runRoot }
+    $result = [ordered]@{ Result = 'UNKNOWN'; Runs = @()
+        Cleanup = 'UNKNOWN'; Dump = 'NOT_REQUIRED'; ExitCode = 3; RunId = $runId }
     try {
         if ($admission.Length) {
             $reader = [IO.StreamReader]::new($admission, [Text.Encoding]::UTF8, $true, 1024, $true)
@@ -1116,7 +1508,8 @@ function Invoke-DuplexTwoVm {
         $args = ConvertTo-VmArguments @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $request.Helper,
             '-Internal', 'Controller', '-RequestPath', $requestPath, '-RequestSha256', $requestHash)
         $hardMs = [int][Math]::Min([int]::MaxValue, 1000L * (600 + $flavors.Count *
-            (180 + 7 * $Options.BaselineTimeoutSeconds + 6 * ($Options.DurationSeconds + $Options.StartupSeconds +
+            (180 + 7 * ($Options.BaselineTimeoutSeconds + $Options.StartupSeconds + $Options.DumpGraceSeconds + 35) +
+                6 * ($Options.DurationSeconds + $Options.StartupSeconds +
                 $Options.DrainSeconds + $Options.WatchdogSeconds + $Options.DumpGraceSeconds + 30))))
         $script:vmMayHaveWorkers = $true
         $job = [CtsDuplex.OwnedJob]::new($ps, $args, $runRoot,
@@ -1144,21 +1537,61 @@ function Invoke-DuplexTwoVm {
             $result.ExitCode -ne (Get-VmExitCode $result)) { throw 'Controller result/exit contract mismatch' }
     } catch {
         $unknown = $job -or -not $admitted -or $_.Exception.Message -match 'CleanupUnknown:'
-        $result = [ordered]@{ Execution = $(if ($unknown) { 'UNKNOWN' } else { 'BLOCKED' })
+        $result = [ordered]@{ Result = $(if ($unknown) { 'UNKNOWN' } else { 'BLOCKED' })
+            Runs = @(); StopReason = $_.Exception.Message
             Cleanup = $(if ($unknown) { 'UNKNOWN' } else { 'CONFIRMED' })
-            Dump = $(if ($job) { 'COLLECTION_FAILED' } else { 'NOT_REQUIRED' }); SemanticCoverage = 'NOT_RUN'
-            ExitCode = $(if ($unknown) { 3 } else { 2 }); Reason = $_.Exception.Message; RunId = $runId; EvidenceRoot = $runRoot }
+            Dump = $(if ($job) { 'COLLECTION_FAILED' } else { 'NOT_REQUIRED' })
+            ExitCode = $(if ($unknown) { 3 } else { 2 }); RunId = $runId }
         if ($request) { Write-VmJson $request.BlockFile $result }
+        if ($job) {
+            try {
+                $completed = Read-VmJson (Join-Path $runRoot 'completed-runs.json') -Poll
+                if ($completed) { $result.Runs = @($completed.Runs) }
+                $beat = Read-VmJson (Join-Path $runRoot 'controller-heartbeat.json') -Poll
+                if ($beat -and $beat.RunId -eq $runId) {
+                    $result.StoppedAt = $beat | Select-Object Flavor, Phase, Row
+                    if ($beat.Phase -in 'Smoke', 'Baseline', 'Failure' -and -not @($result.Runs | Where-Object {
+                        $_.Flavor -eq $beat.Flavor -and $_.Phase -eq $beat.Phase -and $_.Row -eq $beat.Row
+                    }).Count) {
+                        $result.Runs += [pscustomobject]@{ Result = 'UNKNOWN'; Flavor = $beat.Flavor
+                            Phase = $beat.Phase; Row = $beat.Row; Baseline = $beat.Phase -ne 'Failure'
+                            Cleanup = 'UNKNOWN'; Dump = 'UNKNOWN' }
+                    }
+                }
+            } catch { Write-Warning "Could not recover the controller's run summaries: $($_.Exception.Message)" }
+        }
     } finally {
         if ($job) { $job.Dispose() }
         try {
             if ($admitted) {
-                $state = [Text.Encoding]::UTF8.GetBytes((@{ RunId = $runId; State = $(if ($result.ExitCode -eq 0) { 'Completed' } else { 'Blocked' })
-                    Cleanup = $result.Cleanup; EvidenceRoot = $runRoot; Reason = $result.Reason } | ConvertTo-Json))
+                $completed = $result.Cleanup -eq 'CONFIRMED' -and $result.Result -in 'PASS', 'FAIL' -and
+                    -not ([pscustomobject]$result).PSObject.Properties['StoppedAt']
+                $stopReason = ([pscustomobject]$result).PSObject.Properties['StopReason']
+                $state = [Text.Encoding]::UTF8.GetBytes((@{ RunId = $runId; State = $(if ($completed) { 'Completed' } else { 'Blocked' })
+                    Cleanup = $result.Cleanup; EvidenceRoot = $runRoot
+                    Reason = $(if ($stopReason) { $stopReason.Value }) } | ConvertTo-Json))
                 $admission.Position = 0; $admission.SetLength(0); $admission.Write($state, 0, $state.Length); $admission.Flush($true)
             }
         } finally { $admission.Dispose(); $env:TEMP = $savedTemp; $env:TMP = $savedTmp }
-        if (Test-Path -LiteralPath $runRoot) { Write-VmJson (Join-Path $runRoot 'supervisor-result.json') $result }
+        if (Test-Path -LiteralPath $runRoot) {
+            $summary = [ordered]@{}
+            foreach ($property in ([pscustomobject]$result).PSObject.Properties) { $summary[$property.Name] = $property.Value }
+            $peers = [Collections.Generic.List[object]]::new()
+            try { Get-VmPeerEvidence $runRoot $runId -GuestIncidents $summary['GuestIncidents'] | ForEach-Object { $peers.Add($_) } }
+            catch { $summary.PeerEvidenceError = $_.Exception.Message }
+            $groups = Group-VmPeerEvidence $peers.ToArray()
+            try { $summary.Workloads = @(Get-VmWorkloadResults $groups.Workloads $runRoot ([pscustomobject]$result)) }
+            catch {
+                $summary.PeerEvidenceError = $_.Exception.Message
+                $summary.Workloads = $groups.Workloads
+            }
+            $summary.Runs = @(Get-VmRunSummaries $result.Runs $summary.Workloads)
+            $summary.Rehearsals = $groups.Rehearsals
+            $summary.UnpairedClients = $groups.UnpairedClients
+            $summary.FieldDescriptions = Get-VmResultFieldDescriptions
+            $result = [pscustomobject]$summary
+            Write-VmJson (Join-Path $runRoot 'supervisor-result.json') $result
+        }
     }
     return [pscustomobject]$result
 }

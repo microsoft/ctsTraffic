@@ -143,8 +143,9 @@ namespace ctsTraffic
         static BOOL CALLBACK InitOnceImpl(PINIT_ONCE, PVOID, PVOID*) noexcept try
         {
             // 'listen' to each address
-            for (const auto& addr : g_configSettings->ListenAddresses)
+            for (const auto& endpoint : g_configSettings->ListenAddresses)
             {
+                const auto& addr = endpoint.Address;
                 if (g_configSettings->EnableRecvSharding)
                 {
                     const auto shardCount = ctsConfig::GetShardCount();

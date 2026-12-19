@@ -1178,10 +1178,11 @@ if (-not $WorkerLibrary) {
         try { $result = Invoke-DuplexTwoVm $options }
         catch {
             $result = [pscustomobject]@{
-                Execution = $(if ($script:vmMayHaveWorkers) { 'UNKNOWN' } else { 'BLOCKED' })
+                Result = $(if ($script:vmMayHaveWorkers) { 'UNKNOWN' } else { 'BLOCKED' })
+                StopReason = $_.Exception.Message
+                Runs = @()
                 Cleanup = $(if ($script:vmMayHaveWorkers) { 'UNKNOWN' } else { 'CONFIRMED' })
                 Dump = $(if ($script:vmMayHaveWorkers) { 'COLLECTION_FAILED' } else { 'NOT_REQUIRED' })
-                SemanticCoverage = 'NOT_RUN'; Reason = $_.Exception.Message
                 ExitCode = $(if ($script:vmMayHaveWorkers) { 3 } else { 2 })
             }
         }

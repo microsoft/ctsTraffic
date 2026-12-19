@@ -47,8 +47,6 @@ jobs:
       BUILD_CONFIGURATION: ${{matrix.configurations}}
       BUILD_PLATFORM: x64
       BUILD_OPTIONS: ${{inputs.build_options}}
-      CXX_FLAGS: ${{inputs.cxx_flags}}
-      LD_FLAGS: ${{inputs.ld_flags}}
 
     steps:
     - name: Harden Runner
@@ -57,7 +55,6 @@ jobs:
         egress-policy: audit
 
     - uses: actions/checkout@9bb56186c3b09b4f86b1c65136769dd318469633
-      if: steps.skip_check.outputs.should_skip != 'true'
       with:
         repository: ${{inputs.repository}}
         submodules: 'recursive'
@@ -79,10 +76,12 @@ jobs:
         $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
         $vstest = Get-ChildItem -Path $vsPath -Recurse -Filter vstest.console.exe -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $vstest) { throw 'vstest.console.exe was not found' }
-        $dlls = Get-ChildItem -Path "x64/${{env:BUILD_CONFIGURATION}}" -Filter 'cts*UnitTest*.dll' | ForEach-Object { $_.FullName }
-        if (-not $dlls) { throw 'no unit test binaries were built' }
-        # the unit tests use fakes and do not open network connections; each test case is bounded to 5 minutes
-        & $vstest.FullName @dlls /Platform:x64 /InIsolation /TestCaseTimeout:300000 /Logger:"trx;LogFilePrefix=UnitTests-${{env:BUILD_CONFIGURATION}}" /ResultsDirectory:"${{github.workspace}}/TestResults"
+        $dlls = @(Get-ChildItem -LiteralPath (Join-Path $env:BUILD_PLATFORM $env:BUILD_CONFIGURATION) -File -Filter 'cts*UnitTest*.dll' |
+          ForEach-Object { $_.FullName })
+        if ($dlls.Count -eq 0) { throw 'no unit test binaries were built' }
+        $results = Join-Path $env:GITHUB_WORKSPACE 'TestResults'
+        # Bound the test session to 25 minutes so VSTest can exit before the step times out.
+        & $vstest.FullName @dlls /Platform:x64 /InIsolation "/Logger:trx;LogFilePrefix=UnitTests-$env:BUILD_CONFIGURATION" "/ResultsDirectory:$results" -- RunConfiguration.TestSessionTimeout=1500000
         if ($LASTEXITCODE -ne 0) { throw "unit tests failed (exit code $LASTEXITCODE)" }
 
     - name: Upload Test Results

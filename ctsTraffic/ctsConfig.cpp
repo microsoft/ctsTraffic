@@ -126,7 +126,7 @@ namespace ctsTraffic::ctsConfig
 	static ctNetAdapterAddresses* g_netAdapterAddresses = nullptr;
 
 	static MediaStreamSettings g_mediaStreamSettings;
-	static ctRandomTwister g_randomTwister;
+	static ctRandomTwister g_randomTwister;  // NOLINT(bugprone-throwing-static-initialization)
 
 	static HANDLE g_qosHandle = nullptr;
 	static uint32_t g_qosDscpValue = 0;
@@ -671,6 +671,12 @@ namespace ctsTraffic::ctsConfig
 			const auto* const value = ParseArgument(*foundArgument, L"-acc");
 			if (ctString::iordinal_equals(L"accept", value))
 			{
+				const auto& listeners = g_configSettings->ListenAddresses;
+				if (ranges::any_of(listeners, &ListenEndpoint::RequireAck) &&
+					ranges::any_of(listeners, [](const auto& endpoint) { return !endpoint.RequireAck; }))
+				{
+					throw invalid_argument("using both -Listen and -ListenCompat requires -Acc:AcceptEx");
+				}
 				g_configSettings->AcceptFunction = ctsSimpleAccept;
 				g_acceptFunctionName = L"accept";
 			}
@@ -1385,55 +1391,99 @@ namespace ctsTraffic::ctsConfig
 	// Parses for IP address or machine name target to use
 	// Can be comma-delimited if more than one
 	//
-	// 3 different parameters read address/name settings:
+	// Address/name options may be specified multiple times:
 	// Supports specifying the parameter multiple times:
 	//   e.g. -target:machine-a -target:machine-b
 	//
-	// -listen: (address to listen on)
+	// -listen: and -listencompat: (address to listen on, optionally with a port)
 	//   - specifying * == listen to all addresses
 	// -target: (address to connect to)
 	// -bind:   (address to bind before connecting)
 	//   - specifying * == bind to all addresses (default)
 	//
+	static void ParseForListen(vector<const wchar_t*>& args, const wchar_t* option, bool requireAck)
+	{
+		for (auto arg = args.begin(); arg != args.end();)
+		{
+			const auto* const value = ParseArgument(*arg, option);
+			if (!value)
+			{
+				++arg;
+				continue;
+			}
+
+			wstring_view host(value);
+			uint16_t port = 0;
+			auto separator = host.find(L':');
+			const bool bracketed = host.starts_with(L'[');
+			if (bracketed)
+			{
+				const auto bracket = host.find(L']');
+				if (bracket == wstring_view::npos || bracket == 1 || (bracket + 1 < host.size() && host[bracket + 1] != L':'))
+				{
+					throw invalid_argument("invalid listener address; use [IPv6]:port, for example [::1]:4444");
+				}
+				separator = bracket + 1 < host.size() ? bracket + 1 : wstring_view::npos;
+			}
+			else if (host.find_first_of(L"[]") != wstring_view::npos)
+			{
+				throw invalid_argument("invalid listener address; use [IPv6]:port, for example [::1]:4444");
+			}
+			else if (separator != host.rfind(L':'))
+			{
+				separator = wstring_view::npos;
+			}
+			if (separator != wstring_view::npos)
+			{
+				if (separator == 0 || separator + 1 == host.size())
+				{
+					throw invalid_argument("listener endpoint requires both an address and a port");
+				}
+				port = ConvertToIntegral<uint16_t>(wstring(host.substr(separator + 1)));
+				if (port == 0)
+				{
+					throw invalid_argument("listener port must be nonzero");
+				}
+				host = host.substr(0, separator);
+			}
+			if (bracketed)
+			{
+				host = host.substr(1, host.size() - 2);
+			}
+
+			if (host == L"*")
+			{
+				for (const auto family : {ADDRESS_FAMILY{AF_INET}, ADDRESS_FAMILY{AF_INET6}})
+				{
+					wil::network::socket_address address(family);
+					address.set_port(port);
+					g_configSettings->ListenAddresses.push_back({.Address = address, .RequireAck = requireAck});
+				}
+			}
+			else
+			{
+				auto addresses = ResolveNameToAddresses(wstring(host).c_str());
+				if (addresses.empty())
+				{
+					throw invalid_argument("listen value did not resolve to an IP address");
+				}
+				for (auto& address : addresses)
+				{
+					if (port != 0)
+					{
+						address.set_port(port);
+					}
+					g_configSettings->ListenAddresses.push_back({.Address = address, .RequireAck = requireAck});
+				}
+			}
+			arg = args.erase(arg);
+		}
+	}
+
 	static void ParseForAddress(vector<const wchar_t*>& args)
 	{
-		// -listen:<addr> 
-		auto foundListen = begin(args);
-		while (foundListen != end(args))
-		{
-			foundListen = ranges::find_if(args, [](const wchar_t* parameter) -> bool
-				{
-					const auto* const value = ParseArgument(parameter, L"-listen");
-					return value != nullptr;
-				});
-			if (foundListen != end(args))
-			{
-				const auto* const value = ParseArgument(*foundListen, L"-listen");
-				if (ctString::iordinal_equals(L"*", value))
-				{
-					// add both v4 and v6
-					wil::network::socket_address listenAddr(AF_INET);
-					g_configSettings->ListenAddresses.push_back(listenAddr);
-					listenAddr.reset(AF_INET6);
-					g_configSettings->ListenAddresses.push_back(listenAddr);
-				}
-				else
-				{
-					auto tempAddresses(ResolveNameToAddresses(value));
-					if (tempAddresses.empty())
-					{
-						throw invalid_argument("-listen value did not resolve to an IP address");
-					}
-					g_configSettings->ListenAddresses.insert(end(g_configSettings->ListenAddresses),
-						begin(tempAddresses), end(tempAddresses));
-				}
-				// always remove the arg from our vector
-				args.erase(foundListen);
-				// found_listen is now invalidated since we just erased what it's pointing to
-				// - reset it to begin() since we know it's not end()
-				foundListen = args.begin();
-			}
-		}
+		ParseForListen(args, L"-Listen", true);
+		ParseForListen(args, L"-ListenCompat", false);
 
 		// -target:<addr> 
 		auto foundTarget = begin(args);
@@ -1448,7 +1498,7 @@ namespace ctsTraffic::ctsConfig
 			{
 				if (!g_configSettings->ListenAddresses.empty())
 				{
-					throw invalid_argument("cannot specify both -Listen and -Target");
+					throw invalid_argument("cannot specify -Target with -Listen or -ListenCompat");
 				}
 
 				const auto* const value = ParseArgument(*foundTarget, L"-target");
@@ -1514,7 +1564,7 @@ namespace ctsTraffic::ctsConfig
 		}
 		if (!g_configSettings->ListenAddresses.empty() && !g_configSettings->BindAddresses.empty())
 		{
-			throw invalid_argument("cannot specify both -bind and -listen");
+			throw invalid_argument("cannot specify -Bind with -Listen or -ListenCompat");
 		}
 		if (g_configSettings->ListenAddresses.empty() && g_configSettings->TargetAddresses.empty())
 		{
@@ -2701,6 +2751,34 @@ namespace ctsTraffic::ctsConfig
 	}
 
 	//
+	// Listener modes must not overlap, including an explicit address covered by a wildcard.
+	//
+	static void ValidateCompatibilityListeners()
+	{
+		for (const auto& compat : g_configSettings->ListenAddresses)
+		{
+			if (compat.RequireAck)
+			{
+				continue;
+			}
+			if (PatternEngineType::Template != g_configSettings->PatternEngine || ProtocolType::TCP != g_configSettings->Protocol)
+			{
+				throw invalid_argument("-ListenCompat requires -PatternEngine:template with TCP");
+			}
+			for (const auto& ack : g_configSettings->ListenAddresses)
+			{
+				if (ack.RequireAck &&
+					compat.Address.family() == ack.Address.family() && compat.Address.port() == ack.Address.port() &&
+					(compat.Address == ack.Address || compat.Address.address_type() == NlatUnspecified ||
+						ack.Address.address_type() == NlatUnspecified))
+				{
+					throw invalid_argument("-Listen and -ListenCompat must use distinct endpoints");
+				}
+			}
+		}
+	}
+
+	//
 	// Parses for the optional maximum time to run
 	//
 	// -TimeLimit:##
@@ -2809,7 +2887,8 @@ namespace ctsTraffic::ctsConfig
 				L"\n"
 				L"The server-side and client-side may have independent settings *except* for the following\n"
 				L"   (these *must* match exactly on both the client and the server)\n"
-				L"   -Port:######  (defaults to 4444)\n"
+				L"   -Port:######  (defaults to 4444; clients must match the server's actual listening port)\n"
+				L"       A port specified on -Listen or -ListenCompat overrides -Port for that endpoint.\n"
 				L"   -Protocol:<tcp,udp>  (defaults to TCP)\n"
 				L"   -Verify:<data,connection>  (defaults to 'data' - verifies all data transferred)\n"
 				L"   -Pattern:<push,pull,pushpull,duplex>  (TCP only - defaults to push)\n"
@@ -2881,10 +2960,9 @@ namespace ctsTraffic::ctsConfig
 				L"-Shutdown:<graceful,rude>\n"
 				L"   - controls how clients terminate the TCP connection\n"
 				L"     <default> == graceful\n"
-				L"   - graceful : client will initiate a 4-way FIN with the server and wait for the server's FIN\n"
-				L"   - rude : client will immediately close the connection once it receives the 'done' response from the server\n"
-				L"          : this will deliberately tell TCP to linger for zero seconds and close the socket\n"
-				L"          : this may result in a RST instead of a FIN\n"
+				L"   - graceful : the client sends the first FIN, then waits for the server's FIN\n"
+				L"   - rude : the client closes with zero linger to send a TCP RST; it does not wait for FIN\n"
+				L"          : legacy closes after validating DONE; template closes after the server confirms ACK!\n"
 				L"-Target:<address or name>\n"
 				L"   - the IP Address, FQDN, or hostname of the server to connect\n"
 				L"     note : given a FQDN or hostname, all resolved addresses (both IPv4 and IPv6) will be used\n"
@@ -2893,9 +2971,15 @@ namespace ctsTraffic::ctsConfig
 				L"----------------------------------------------------------------------\n"
 				L"                    TCP server-only usage options                     \n"
 				L"----------------------------------------------------------------------\n"
-				L"-Listen:<address or *> [-Listen:<addr> -Listen:<addr>]\n"
-				L"   - the specific IP Address for the server-side to listen, or '*' for all IP Addresses\n"
-				L"     note : can specify multiple addresses by providing -Listen for each address\n"
+				L"-Listen:<address or *>[:port]\n"
+				L"   - listen on the specified address, or '*' for all IP addresses; repeat for multiple endpoints\n"
+				L"-ListenCompat:<address or *>[:port]\n"
+				L"   - template TCP only: listen for older clients using DONE-only framing\n"
+				L"   - use a separate endpoint from -Listen, which requires an ACK with the template engine\n"
+				L"   - using both listener modes requires AcceptEx (the default)\n"
+				L"     Both options use -Port when no endpoint port is specified. Bracket IPv6 addresses with a port.\n"
+				L"     Examples: -Listen:127.0.0.1:12345 -ListenCompat:[::1]:4444\n"
+				L"               -Listen:*:12345 -ListenCompat:*:4444\n"
 				L"-ServerExitLimit:####\n"
 				L"   - the total # of accepted connections before server gracefully exits\n"
 				L"     <default> == 0  (infinite)\n"
@@ -2951,9 +3035,9 @@ namespace ctsTraffic::ctsConfig
 				L"----------------------------------------------------------------------\n"
 				L"                    UDP server-only usage options                     \n"
 				L"----------------------------------------------------------------------\n"
-				L"-Listen:<address or *> [-Listen:<addr> -Listen:<addr>]\n"
-				L"   - the specific IP Address for the server-side to listen, or '*' for all IP Addresses\n"
-				L"     note : can specify multiple addresses by providing -Listen for each address\n"
+				L"-Listen:<address or *>[:port]\n"
+				L"   - listen on the specified address, or '*' for all IP addresses; repeat for multiple endpoints\n"
+				L"   - uses -Port when no endpoint port is specified; use [IPv6]:port for IPv6 with a port\n"
 				L"-DatagramByteSize:####\n"
 				L"   - (optional) the maximum size for each datagram to be sent\n"
 				L"     <default> = 1400 bytes\n"
@@ -3148,15 +3232,15 @@ namespace ctsTraffic::ctsConfig
 				L"            reusable; TCP will hold an closed IP:port in a TIME_WAIT statue for a period of time\n"
 				L"            only after which will it be able to be reused (default is 4 minutes)\n"
 				L"-MsgWaitAll:<on,off>\n"
-				L"   - sets the MSG_WAITALL flag when calling WSARecv for receiving data over TCP connections\n"
-				L"     this flag instructs TCP to not complete the receive request until the entire buffer is full\n"
+				L"   - controls MSG_WAITALL (WSARecv) or RIO_MSG_WAITALL (RIOReceive) for TCP payload receives\n"
+				L"     these flags wait for the requested bytes unless the stream ends or an error occurs\n"
 				L"     <default> == off for -PatternEngine:template, except on when -Verify:data and -PrePostRecvs > 1 are\n"
 				L"                  both in effect and the IO function can pass it (not -io:ReadWriteFile); always on for legacy\n"
-				L"     note : the default behavior when not specified is for TCP to indicate data up to the app per RFC\n"
-				L"            thus apps generally only set this when they know precisely the number of bytes they are expecting\n"
+				L"     note : template TCP always requests wait-all for the connection ID and fixed-size completion messages on\n"
+				L"            IOCP and RIO, regardless of this setting\n"
 				L"     note : with -PatternEngine:template, -MsgWaitAll:on cannot be combined with -io:ReadWriteFile (ReadFile cannot\n"
 				L"            pass MSG_WAITALL: the option is rejected; with -io:ReadWriteFile it is never on by default),\n"
-				L"            and an explicit -MsgWaitAll:on or off is always honored. With -Verify:data, -MsgWaitAll:on verifies each\n"
+				L"            and an explicit on or off always controls payload receives. With -Verify:data, -MsgWaitAll:on verifies each\n"
 				L"            receive on completion at its own offset (-PrePostRecvs receive buffers); -MsgWaitAll:off holds\n"
 				L"            out-of-order receives until verified (2 x -PrePostRecvs receive buffers). With -PatternEngine:legacy\n"
 				L"            the flag is always on, even after -MsgWaitAll:off. Specify -MsgWaitAll explicitly when comparing engines.\n"
@@ -3391,11 +3475,11 @@ namespace ctsTraffic::ctsConfig
 		//
 		// ensure a Port is assigned to all listening addresses and target addresses
 		//
-		for (auto& addr : g_configSettings->ListenAddresses)
+		for (auto& endpoint : g_configSettings->ListenAddresses)
 		{
-			if (addr.port() == 0x0000)
+			if (endpoint.Address.port() == 0x0000)
 			{
-				addr.set_port(g_configSettings->Port);
+				endpoint.Address.set_port(g_configSettings->Port);
 			}
 		}
 		for (auto& addr : g_configSettings->TargetAddresses)
@@ -3415,9 +3499,10 @@ namespace ctsTraffic::ctsConfig
 		// Next: gather the protocol and Pattern to be used
 		// - set the threadpool value after identifying the pattern
 		ParseForProtocol(args);
+		ParseForPatternEngine(args);
+		ValidateCompatibilityListeners();
 
 		ParseForIoPattern(args);
-		ParseForPatternEngine(args);
 		ParseForThreadpool(args);
 		// validate protocol & pattern combinations
 		if (PatternEngineType::Template == g_configSettings->PatternEngine &&
@@ -3570,7 +3655,7 @@ namespace ctsTraffic::ctsConfig
 		if (!g_configSettings->ListenAddresses.empty() && g_configSettings->LocalPortLow != 0)
 		{
 			throw invalid_argument(
-				"Cannot specify both -listen and -LocalPort. To listen on a specific port, use -Port:####");
+				"Cannot specify both a listener and -LocalPort. Use -Port:#### or specify a port on the listener endpoint.");
 		}
 		if (g_configSettings->LocalPortLow != 0)
 		{
@@ -3645,16 +3730,6 @@ namespace ctsTraffic::ctsConfig
 
 		g_configSettings->TcpShutdown = TcpShutdownType::GracefulShutdown;
 		ParseForShutdown(args);
-		// calling shutdown on connections made by WSAConnectByName fails with WSAENOTCONN
-		// thus forcing those configurations to use a 'rude' shutdown
-		if (!g_configSettings->TargetAddressStrings.empty())
-		{
-			if (g_configSettings->TcpShutdown != TcpShutdownType::HardShutdown)
-			{
-				PRINT_DEBUG_INFO(L"\t\tctsConfig: overriding -shutdown to be 'rude'\n");
-				g_configSettings->TcpShutdown = TcpShutdownType::HardShutdown;
-			}
-		}
 
 		ParseForPrePostRecvs(args);
 		ApplyMsgWaitAllDefault();
@@ -5519,6 +5594,15 @@ namespace ctsTraffic::ctsConfig
 		settingString.append(wil::str_printf<std::wstring>(
 			L"\tPatternEngine: %ws\n",
 			PatternEngineType::Template == g_configSettings->PatternEngine ? L"template" : L"legacy"));
+		if (PatternEngineType::Template == g_configSettings->PatternEngine && ProtocolType::TCP == g_configSettings->Protocol)
+		{
+			const auto& listeners = g_configSettings->ListenAddresses;
+			const bool hasCompatibility = ranges::any_of(listeners, [](const auto& endpoint) { return !endpoint.RequireAck; });
+			const bool hasAck = ranges::any_of(listeners, &ListenEndpoint::RequireAck);
+			settingString.append(wil::str_printf<std::wstring>(
+				L"\tCompletionMode: %ws\n",
+				hasCompatibility ? (hasAck ? L"mixed" : L"compatibility") : L"ack"));
+		}
 
 		settingString.append(wil::str_printf<std::wstring>(L"\tPrePostRecvs: %u\n", g_configSettings->PrePostRecvs));
 		if (ProtocolType::TCP == g_configSettings->Protocol && g_configSettings->PrePostRecvs > 1)
@@ -5686,12 +5770,16 @@ namespace ctsTraffic::ctsConfig
 		{
 			settingString.append(L"\tAccepting connections on addresses:\n");
 			wil::network::socket_address_wstring address{};
-			for (const auto& addr : g_configSettings->ListenAddresses)
+			for (const auto& endpoint : g_configSettings->ListenAddresses)
 			{
-				if (SUCCEEDED(addr.format_complete_address_nothrow(address)))
+				if (SUCCEEDED(endpoint.Address.format_complete_address_nothrow(address)))
 				{
 					settingString.append(L"\t\t");
 					settingString.append(address);
+					if (PatternEngineType::Template == g_configSettings->PatternEngine)
+					{
+						settingString.append(endpoint.RequireAck ? L" (ack)" : L" (compatibility)");
+					}
 					settingString.append(L"\n");
 				}
 			}

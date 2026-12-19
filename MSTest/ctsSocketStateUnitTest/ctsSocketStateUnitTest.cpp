@@ -59,7 +59,7 @@ using namespace std;
 
 namespace ctsTraffic
 {
-shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern()
+shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern(bool)
 {
     Logger::WriteMessage(L"ctsIOPattern::MakeIOPattern\n");
     return nullptr;

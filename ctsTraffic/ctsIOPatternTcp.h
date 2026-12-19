@@ -70,8 +70,8 @@ class ctsIoPatternTcp final : public ctsIoPatternInterface
 
 public:
     // may throw std::bad_alloc, and under RIO wil::ResultException (Buffer policy)
-    explicit ctsIoPatternTcp(const ctsIoPatternSharedBuffers& shared);
-    ~ctsIoPatternTcp() noexcept override;
+    explicit ctsIoPatternTcp(const ctsIoPatternSharedBuffers& shared, bool requireAck = true);
+    ~ctsIoPatternTcp() noexcept override = default;
 
     ctsIoPatternTcp(const ctsIoPatternTcp&) = delete;
     ctsIoPatternTcp& operator=(const ctsIoPatternTcp&) = delete;
@@ -157,7 +157,8 @@ private:
 
 template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
 ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::ctsIoPatternTcp(
-    const ctsIoPatternSharedBuffers& shared) :
+    const ctsIoPatternSharedBuffers& shared, bool requireAck) :
+    m_protocol{requireAck},
     m_pattern{m_protocol.GetMaxTransfer()},
     m_buffer{shared, ReceivePoolSize(m_pattern.ReceiveSlotCount()), m_stats.m_connectionIdentifier},
     m_verification{MakeVerification(shared, ReceivePoolSize(m_pattern.ReceiveSlotCount()))}
@@ -171,12 +172,6 @@ ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, Rate
     {
         ctsStatistics::GenerateConnectionId(m_stats);
     }
-}
-
-template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
-ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::~ctsIoPatternTcp() noexcept
-{
-    // PP10: no EndStatistics here: m_stats is destroyed with the engine, so ending it was unobservable
 }
 
 template <typename Stats, typename ProtocolTag, typename PatternTag, typename BufferPolicy, typename Verification, typename RateLimitTag, typename ProtocolPolicy>
@@ -201,6 +196,7 @@ ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verificati
 
         case details::pattern::ctsIoPatternType::RecvConnectionGuid:
             task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::ConnectionId, ctsTaskAction::Recv);
+            task.m_waitAll = true;
             break;
 
         case details::pattern::ctsIoPatternType::SendCompletion:
@@ -209,14 +205,20 @@ ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verificati
             task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::CompletionMessage, ctsTaskAction::Send);
             break;
 
+        case details::pattern::ctsIoPatternType::SendCompletionAck:
+        case details::pattern::ctsIoPatternType::SendAckConfirmation:
+            task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::CompletionMessage, ctsTaskAction::Send);
+            memcpy_s(task.m_buffer, task.m_bufferLength, details::pattern::c_completionAck, sizeof(details::pattern::c_completionAck));
+            break;
+
         case details::pattern::ctsIoPatternType::RecvCompletion:
+        case details::pattern::ctsIoPatternType::RecvCompletionAck:
+        case details::pattern::ctsIoPatternType::RecvAckConfirmation:
             EndStatistics();
             task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::CompletionMessage, ctsTaskAction::Recv);
-            // the protocol compares the first 4 received bytes with "DONE" from the start of the buffer
-            CTS_FAIL_FAST_IF_MSG(
-                task.m_bufferLength < 4 || task.m_bufferOffset != 0,
-                "ctsIoPatternTcp::InitiateIo: completion receive (length %u, offset %u) cannot hold \"DONE\"",
-                task.m_bufferLength, task.m_bufferOffset);
+            task.m_bufferOffset = m_protocol.GetCompletionReceiveOffset();
+            task.m_bufferLength -= task.m_bufferOffset;
+            task.m_waitAll = true;
             break;
 
         case details::pattern::ctsIoPatternType::GracefulShutdown:

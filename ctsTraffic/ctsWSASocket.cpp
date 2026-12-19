@@ -31,7 +31,7 @@ namespace ctsTraffic
     static std::atomic_signed_lock_free g_targetCounter{};
     static std::atomic_signed_lock_free g_portCounter{};
 
-    // ReSharper disable once CppInconsistentNaming
+    // ReSharper disable once CppUseInternalLinkage
     void ctsWSASocket(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
     {
         auto sharedSocket(weakSocket.lock());

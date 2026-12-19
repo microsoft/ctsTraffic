@@ -50,18 +50,19 @@ struct Selection
     bool m_sharedReceive;
     bool m_verify;
     bool m_waitAll;
+    bool m_requireAck;
     RateKind m_rate;
     ctsConfig::IoPatternType m_pattern;
 };
 
 template <typename Role, typename PatternTag, typename Rate, typename Verification, typename Receive, typename Registration>
-InterfacePtr MakeComposition()
+InterfacePtr MakeComposition(bool requireAck)
 {
     using Buffers = ctsIoPatternBufferPolicy<Receive, Registration>;
     if constexpr (ctsIoPatternIsValidBufferVerification<Buffers, Verification>)
     {
         return std::make_shared<ctsIoPatternTcp<ctsTcpStatistics, Role, PatternTag, Buffers, Verification, Rate>>(
-            ctsIoPatternAccessSharedBuffers());
+            ctsIoPatternAccessSharedBuffers(), requireAck);
     }
     else
     {
@@ -74,8 +75,8 @@ template <typename Role, typename PatternTag, typename Rate, typename Verificati
 InterfacePtr SelectRegistration(const Selection& s)
 {
     return s.m_rio
-        ? MakeComposition<Role, PatternTag, Rate, Verification, Receive, ctsIoPatternBuffersRio>()
-        : MakeComposition<Role, PatternTag, Rate, Verification, Receive, ctsIoPatternBuffersHeap>();
+        ? MakeComposition<Role, PatternTag, Rate, Verification, Receive, ctsIoPatternBuffersRio>(s.m_requireAck)
+        : MakeComposition<Role, PatternTag, Rate, Verification, Receive, ctsIoPatternBuffersHeap>(s.m_requireAck);
 }
 
 template <typename Role, typename PatternTag, typename Rate, typename Verification>
@@ -137,9 +138,11 @@ InterfacePtr SelectPattern(const Selection& s)
     }
 }
 
-InterfacePtr MakeTemplatePattern()
+InterfacePtr MakeTemplatePattern(bool requireAck)
 {
+    const bool listening = ctsConfig::IsListening();
     Selection selection{};
+    selection.m_requireAck = !listening || requireAck;
     selection.m_rio = WI_IsFlagSet(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO);
     selection.m_sharedReceive = ctsConfig::g_configSettings->UseSharedBuffer;
     selection.m_verify = ctsConfig::g_configSettings->ShouldVerifyBuffers;
@@ -161,17 +164,17 @@ InterfacePtr MakeTemplatePattern()
         selection.m_rate = RateKind::None;
     }
 
-    return ctsConfig::IsListening()
+    return listening
         ? SelectPattern<ctsIoPatternProtocolTcpServer>(selection)
         : SelectPattern<ctsIoPatternProtocolTcpClient>(selection);
 }
 } // namespace
 
-std::shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern()
+std::shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern(bool requireAck)
 {
     if (ctsConfig::PatternEngineType::Template == ctsConfig::g_configSettings->PatternEngine)
     {
-        return MakeTemplatePattern();
+        return MakeTemplatePattern(requireAck);
     }
 
     return ctsIoPattern::MakeIoPattern();

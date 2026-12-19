@@ -75,8 +75,9 @@ namespace details
                 }
 
                 // listen to each address
-                for (const auto& addr : g_configSettings->ListenAddresses)
+                for (const auto& endpoint : g_configSettings->ListenAddresses)
                 {
+                    const auto& addr = endpoint.Address;
                     wil::unique_socket listening{ctsConfig::CreateSocket(addr.family(), SOCK_STREAM, IPPROTO_TCP, g_configSettings->SocketFlags)};
 
                     const auto error = ctsConfig::SetPreBindOptions(listening.get(), addr);
@@ -205,7 +206,7 @@ namespace details
                 }
 
                 // successfully accepted a connection
-                acceptSocket->SetSocket(newSocket);
+                acceptSocket->SetSocket(newSocket, g_configSettings->ListenAddresses[listenerPosition].RequireAck);
                 acceptSocket->SetRemoteSockaddr(remoteAddr);
 
                 wil::network::socket_address localAddr;
@@ -251,6 +252,7 @@ namespace details
     }
 }
 
+// ReSharper disable once CppUseInternalLinkage
 void ctsSimpleAccept(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
 {
     DWORD error = 0;

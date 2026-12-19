@@ -261,7 +261,7 @@ ctsSocket::~ctsSocket() noexcept
 {
 }
 
-void ctsSocket::SetSocket(SOCKET _s) noexcept
+void ctsSocket::SetSocket(SOCKET _s, bool) noexcept
 {
     m_socket.reset(_s);
 }

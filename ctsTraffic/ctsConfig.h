@@ -94,6 +94,12 @@ namespace ctsTraffic
             Template
         };
 
+        struct ListenEndpoint
+        {
+            wil::network::socket_address Address;
+            bool RequireAck = true;
+        };
+
         enum class AffinityPolicy : std::uint8_t
         {
             PerCpu,
@@ -417,7 +423,7 @@ namespace ctsTraffic
             uint32_t ConnectionLimit = 0;
             uint32_t ConnectionThrottleLimit = 0;
 
-            std::vector<wil::network::socket_address> ListenAddresses{};
+            std::vector<ListenEndpoint> ListenAddresses{};
             std::vector<wil::network::socket_address> TargetAddresses{};
             std::vector<wil::network::socket_address> BindAddresses{};
             std::vector<std::wstring> TargetAddressStrings{};

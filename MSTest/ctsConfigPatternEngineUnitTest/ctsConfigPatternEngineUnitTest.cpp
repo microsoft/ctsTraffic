@@ -52,6 +52,7 @@ bool StartupWith(const std::vector<std::wstring>& arguments)
     (void)ctsConfig::IsTcpRateLimited();
     ctsConfig::g_configSettings->ListenAddresses.clear();
     ctsConfig::g_configSettings->TargetAddresses.clear();
+    ctsConfig::g_configSettings->TargetAddressStrings.clear();
     ctsConfig::g_configSettings->BindAddresses.clear();
     ctsConfig::g_configSettings->BurstCount.reset();
     ctsConfig::g_configSettings->BurstDelay.reset();
@@ -111,6 +112,95 @@ public:
     {
         Assert::IsTrue(StartupWith({L"-listen:127.0.0.1"}));
         Assert::AreEqual(c_legacy, Engine());
+    }
+
+    TEST_METHOD(ConnectByName_HonorsShutdownMode)
+    {
+        using Shutdown = ctsConfig::TcpShutdownType;
+        const struct
+        {
+            const wchar_t* option;
+            Shutdown expected;
+        } cases[] = {
+            {nullptr, Shutdown::GracefulShutdown},
+            {L"-Shutdown:graceful", Shutdown::GracefulShutdown},
+            {L"-Shutdown:rude", Shutdown::HardShutdown},
+            {L"-Shutdown:random", Shutdown::Random},
+        };
+        for (const auto& test : cases)
+        {
+            std::vector<std::wstring> args{L"-Target:localhost", L"-Conn:ConnectByName"};
+            if (test.option)
+            {
+                args.emplace_back(test.option);
+            }
+            Assert::IsTrue(StartupWith(args));
+            Assert::AreEqual(static_cast<int>(test.expected), static_cast<int>(ctsConfig::g_configSettings->TcpShutdown),
+                test.option ? test.option : L"default shutdown");
+        }
+    }
+
+    TEST_METHOD(ListenCompat_UsesDistinctEndpointsInOneServer)
+    {
+        Assert::IsTrue(StartupWith({L"-Listen:127.0.0.1:4444", L"-Listen:[::1]:4448", L"-Port:12345",
+            L"-ListenCompat:127.0.0.1:4445", L"-ListenCompat:[::1]:4446", L"-ListenCompat:::1", L"-PatternEngine:template"}));
+        const auto& endpoints = ctsConfig::g_configSettings->ListenAddresses;
+        Assert::AreEqual(size_t{5}, endpoints.size());
+        Assert::IsTrue(endpoints[0].RequireAck);
+        Assert::AreEqual(uint16_t{4444}, endpoints[0].Address.port());
+        Assert::IsTrue(endpoints[1].RequireAck);
+        Assert::AreEqual(uint16_t{4448}, endpoints[1].Address.port());
+        Assert::IsFalse(endpoints[2].RequireAck);
+        Assert::AreEqual(uint16_t{4445}, endpoints[2].Address.port());
+        Assert::IsFalse(endpoints[3].RequireAck);
+        Assert::AreEqual(uint16_t{4446}, endpoints[3].Address.port());
+        Assert::IsFalse(endpoints[4].RequireAck);
+        Assert::AreEqual(uint16_t{12345}, endpoints[4].Address.port());
+
+        Assert::IsTrue(StartupWith({L"-ListenCompat:127.0.0.1", L"-Port:4447", L"-PatternEngine:template"}));
+        Assert::IsTrue(ctsConfig::IsListening());
+        Assert::AreEqual(size_t{1}, endpoints.size());
+        Assert::IsFalse(endpoints[0].RequireAck);
+        Assert::AreEqual(uint16_t{4447}, endpoints[0].Address.port());
+    }
+
+    TEST_METHOD(Listen_UsesExplicitWildcardPortForBothFamilies)
+    {
+        Assert::IsTrue(StartupWith({L"-Listen:*:4444", L"-Port:12345"}));
+        const auto& endpoints = ctsConfig::g_configSettings->ListenAddresses;
+        Assert::AreEqual(size_t{2}, endpoints.size());
+        Assert::AreEqual(uint16_t{4444}, endpoints[0].Address.port());
+        Assert::AreEqual(uint16_t{4444}, endpoints[1].Address.port());
+    }
+
+    TEST_METHOD(Listen_RejectsMisplacedBracketsAndInvalidPorts)
+    {
+        Assert::ExpectException<std::invalid_argument>([] { StartupWith({L"-Listen:127.0.0.1[:4444]"}); });
+        Assert::ExpectException<std::invalid_argument>([] {
+            StartupWith({L"-ListenCompat:::1:[4444]", L"-PatternEngine:template"});
+        });
+        Assert::ExpectException<std::invalid_argument>([] { StartupWith({L"-Listen:[::1]:"}); });
+        Assert::ExpectException<std::invalid_argument>([] { StartupWith({L"-Listen:127.0.0.1:0"}); });
+        Assert::ExpectException<std::invalid_argument>([] { StartupWith({L"-Listen:127.0.0.1:65536"}); });
+    }
+
+    TEST_METHOD(ListenCompat_RejectsOverlapAndClientUse)
+    {
+        Assert::ExpectException<std::invalid_argument>([] {
+            StartupWith({L"-Listen:*", L"-ListenCompat:127.0.0.1", L"-PatternEngine:template"});
+        });
+        Assert::ExpectException<std::invalid_argument>([] {
+            StartupWith({L"-Listen:127.0.0.1", L"-ListenCompat:127.0.0.1:4445", L"-Acc:accept", L"-PatternEngine:template"});
+        });
+        Assert::ExpectException<std::invalid_argument>([] {
+            StartupWith({L"-Target:127.0.0.1", L"-ListenCompat:127.0.0.1", L"-PatternEngine:template"});
+        });
+        Assert::ExpectException<std::invalid_argument>([] {
+            StartupWith({L"-ListenCompat:127.0.0.1", L"-PatternEngine:legacy"});
+        });
+        Assert::ExpectException<std::invalid_argument>([] {
+            StartupWith({L"-Target:127.0.0.1", L"-CompletionMode:compatibility", L"-PatternEngine:template"});
+        });
     }
 
     TEST_METHOD(PatternEngine_LegacyAndTemplateAreAccepted)

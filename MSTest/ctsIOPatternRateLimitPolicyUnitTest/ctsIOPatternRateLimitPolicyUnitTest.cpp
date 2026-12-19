@@ -461,10 +461,10 @@ namespace BurstScripts
         return Sends(0, 3, 7, {0, 0, 7, 0, 0, 7}, {0, 0, 0, 7, 0, 0});
     }
 
-    // B4: the count is re-armed from the live config: 2 -> 3 during the first burst, the next cycle is 3 long
+    // B4: 2 -> 3 during the first burst changes the next legacy cycle, but not the template cycle.
     static RateScript CountReArmedFromLiveConfig()
     {
-        auto script = Sends(0, 2, 50, {0, 50, 0, 0, 50, 0}, {0, 0, 50, 0, 0, 50});
+        auto script = Sends(0, 2, 50, {0, 50, 0, 0, 50, 0}, {0, 0, 50, 0, 50, 0});
         script.m_steps[1].m_setBurstCountBefore = 3;
         return script;
     }
@@ -483,11 +483,10 @@ namespace BurstScripts
         return Sends(0, 2, 0, {0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0});
     }
 
-    // B10: the template re-arms to the live count minus one (legacy re-arms to the live count and counts the
-    // delayed send itself): count 1 raised to 2 before the second send
+    // B10: raising count 1 to 2 before the second send leaves the template delaying every send after the first.
     static RateScript CountOneRaisedToTwo()
     {
-        auto script = Sends(0, 1, 50, {50, 0, 50, 0, 50}, {0, 50, 0, 50, 0});
+        auto script = Sends(0, 1, 50, {50, 0, 50, 0, 50}, {0, 50, 50, 50, 50});
         script.m_steps[1].m_setBurstCountBefore = 2;
         return script;
     }
@@ -1507,7 +1506,7 @@ public:
         VerifyBurstDifferential(BurstScripts::ZeroDelayNeverDelays());
     }
 
-    TEST_METHOD(Differential_Burst_CountOneRaisedToTwoRearmsFromLiveCountMinusOne)
+    TEST_METHOD(Differential_Burst_CountOneRaisedToTwoOnlyChangesLegacy)
     {
         VerifyBurstDifferential(BurstScripts::CountOneRaisedToTwo());
     }

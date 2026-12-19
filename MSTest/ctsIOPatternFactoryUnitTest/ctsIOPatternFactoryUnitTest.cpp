@@ -385,6 +385,35 @@ public:
         ExerciseInterface(ctsIoPatternInterface::MakeIoPattern(), L"template");
     }
 
+    TEST_METHOD(Factory_ServerCompletionModeIsPerConnection)
+    {
+        UseTemplate(true, ctsConfig::IoPatternType::Push);
+        const auto ack = ctsIoPatternInterface::MakeIoPattern(true);
+        const auto compat = ctsIoPatternInterface::MakeIoPattern(false);
+        const auto postDone = [](const auto& pattern) {
+            const auto id = pattern->InitiateIo();
+            Assert::IsTrue(pattern->CompleteIo(id, id.m_bufferLength, NO_ERROR) == ctsIoStatus::ContinueIo);
+            uint64_t remaining = ctsConfig::GetTransferSize();
+            while (remaining > 0)
+            {
+                const auto payload = pattern->InitiateIo();
+                Assert::IsTrue(payload.m_trackIo && payload.m_bufferLength > 0 && payload.m_bufferLength <= remaining);
+                Assert::IsTrue(pattern->CompleteIo(payload, payload.m_bufferLength, NO_ERROR) == ctsIoStatus::ContinueIo);
+                remaining -= payload.m_bufferLength;
+            }
+            const auto done = pattern->InitiateIo();
+            Assert::IsTrue(done.m_ioAction == ctsTaskAction::Send && done.m_bufferType == ctsTask::BufferType::CompletionMessage);
+            return done;
+        };
+        const auto ackDone = postDone(ack);
+        const auto compatDone = postDone(compat);
+        Assert::IsTrue(compat->CompleteIo(compatDone, 0, WSAECONNRESET) == ctsIoStatus::CompletedIo);
+        Assert::IsTrue(ack->CompleteIo(ackDone, 0, WSAECONNRESET) == ctsIoStatus::ContinueIo);
+        const auto acknowledgment = ack->InitiateIo();
+        Assert::IsTrue(acknowledgment.m_ioAction == ctsTaskAction::Recv &&
+            acknowledgment.m_bufferType == ctsTask::BufferType::CompletionMessage);
+    }
+
     TEST_METHOD(GetRioBufferIdCount_HeapIsZeroOnBothEngines)
     {
         ctsConfig::g_configSettings->PatternEngine = ctsConfig::PatternEngineType::Legacy;

@@ -437,6 +437,11 @@ demonstration how the Windows OS will scale naturally._
 
 # Testing for reliability #
 
+See the [ctsTraffic wire protocol](documents/ctsTraffic_WireProtocol.md) for
+TCP completion modes and UDP MediaStream framing. A template TCP server can
+serve new clients on `-Listen` and older clients on a separate `-ListenCompat`
+endpoint in the same process.
+
 We have added features over time which we found greatly helps in
 measuring the reliability of a networking deployment. Below are examples
 of combinations of options we have found to be particularly useful in
@@ -446,6 +451,11 @@ For code changes that affect TCP Duplex I/O, cancellation, or teardown, use
 the [two-VM Duplex stress suite](documents/ctsIoPatternT_RefactorPlan.md#two-vm-duplex-stress-pilot)
 as a regression check. Run the short pilot for a quick check and the full
 Release, Debug, and Application Verifier matrix for longer validation.
+Open `supervisor-result.json` in the results folder. `Runs` shows every
+attempted smoke or matrix run with its server and client outcomes. `Workloads` adds the paired
+commands and log paths. Unexpected counts, timeouts, and process crashes
+do not stop the matrix once both guests are confirmed clean. A guest
+bugcheck or unconfirmed guest state holds the lab for investigation.
 
 # Looking for data corruption #
 

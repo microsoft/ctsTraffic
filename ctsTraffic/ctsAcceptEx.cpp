@@ -80,6 +80,7 @@ namespace ctsTraffic
                 wil::network::socket_address m_localAddr;
                 wil::network::socket_address m_remoteAddr;
                 DWORD m_lastError = 0;
+                bool m_requireAck = true;
             };
 
             // Struct to track listening sockets
@@ -87,7 +88,8 @@ namespace ctsTraffic
             struct ctsListenSocketInfo
             {
                 // constructor throws a wil::ResultException or bad_alloc on failure
-                explicit ctsListenSocketInfo(const wil::network::socket_address& addr) : m_sockaddr(addr)
+                explicit ctsListenSocketInfo(const ctsConfig::ListenEndpoint& endpoint) :
+                    m_sockaddr(endpoint.Address), m_requireAck(endpoint.RequireAck)
                 {
                     wil::unique_socket tempSocket(
                         ctsConfig::CreateSocket(m_sockaddr.family(), SOCK_STREAM, IPPROTO_TCP, g_configSettings->SocketFlags));
@@ -134,6 +136,7 @@ namespace ctsTraffic
                 std::unique_ptr<ctl::ctThreadIocp> m_iocp;
                 std::vector<std::shared_ptr<ctsAcceptSocketInfo>> m_acceptSocketInfo;
                 wil::network::socket_address m_sockaddr;
+                const bool m_requireAck;
             };
         }
 
@@ -205,13 +208,13 @@ namespace ctsTraffic
 				std::vector<std::shared_ptr<ctsListenSocketInfo>> tempListeners;
 
 				// listen to each address
-				for (const auto& addr : g_configSettings->ListenAddresses)
+				for (const auto& endpoint : g_configSettings->ListenAddresses)
 				{
 					try
 					{
 						// Make the structures for the listener and its accept sockets
-						auto listenSocketInfo(std::make_shared<ctsListenSocketInfo>(addr));
-						PRINT_DEBUG_INFO(L"\t\tListening to %ws\n", addr.format_complete_address().c_str());
+						auto listenSocketInfo(std::make_shared<ctsListenSocketInfo>(endpoint));
+						PRINT_DEBUG_INFO(L"\t\tListening to %ws\n", endpoint.Address.format_complete_address().c_str());
 						//
 						// Add PendedAcceptRequests pended AcceptEx objects per listener
 						//
@@ -412,13 +415,14 @@ namespace ctsTraffic
 			// transfer ownership of the SOCKET to the caller
 			returnDetails.m_acceptSocket = std::move(m_acceptSocket);
 			returnDetails.m_lastError = 0;
+			returnDetails.m_requireAck = listeningSocketObject->m_requireAck;
 			returnDetails.m_localAddr.reset(localAddr);
 			returnDetails.m_remoteAddr.reset(remoteAddr);
 
 			return returnDetails;
 		}
 
-		static ctsAcceptExImpl g_acceptExImpl; // NOLINT(clang-diagnostic-exit-time-destructors)
+		static ctsAcceptExImpl g_acceptExImpl; // NOLINT(clang-diagnostic-exit-time-destructors, bugprone-throwing-static-initialization)
 		// ReSharper disable once CppZeroConstantCanBeReplacedWithNullptr
 		static INIT_ONCE g_acceptExImplInitOnce = INIT_ONCE_STATIC_INIT;
 
@@ -469,7 +473,7 @@ namespace ctsTraffic
 						ctsConfig::SetPostConnectOptions(acceptedSocket.m_acceptSocket.get(), acceptedSocket.m_remoteAddr);
 
 						// socket ownership was successfully transferred
-						sharedSocket->SetSocket(acceptedSocket.m_acceptSocket.release());
+						sharedSocket->SetSocket(acceptedSocket.m_acceptSocket.release(), acceptedSocket.m_requireAck);
 						sharedSocket->SetRemoteSockaddr(acceptedSocket.m_remoteAddr);
 						sharedSocket->CompleteState(0);
 
@@ -513,7 +517,8 @@ namespace ctsTraffic
 	// - else store the weak_ptr<ctsSocket> to be fulfilled later
 	//
 	//
-	void ctsAcceptEx(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
+    // ReSharper disable once CppUseInternalLinkage
+    void ctsAcceptEx(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
 	{
 		DWORD error = 0;
 		if (!InitOnceExecuteOnce(&details::g_acceptExImplInitOnce, details::ctsAcceptExImplInitFn, &error, nullptr))
@@ -583,7 +588,7 @@ namespace ctsTraffic
 			ctsConfig::SetPostConnectOptions(acceptedConnection.m_acceptSocket.get(), acceptedConnection.m_remoteAddr);
 
 			// transferring ownership to the ctsSocket
-			sharedSocket->SetSocket(acceptedConnection.m_acceptSocket.release());
+			sharedSocket->SetSocket(acceptedConnection.m_acceptSocket.release(), acceptedConnection.m_requireAck);
 			sharedSocket->SetRemoteSockaddr(acceptedConnection.m_remoteAddr);
 			sharedSocket->CompleteState(0);
 

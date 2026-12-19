@@ -172,7 +172,7 @@ public:
 
     // Builds the engine selected by -PatternEngine for the current configuration
     // - can throw wil::ResultException on a Win32 error, and on allocation failure
-    static std::shared_ptr<ctsIoPatternInterface> MakeIoPattern();
+    static std::shared_ptr<ctsIoPatternInterface> MakeIoPattern(bool requireAck = true);
 
     virtual ~ctsIoPatternInterface() noexcept = default;
 

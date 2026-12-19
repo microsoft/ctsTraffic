@@ -40,10 +40,16 @@ enum class ctsIoPatternType : std::uint8_t
     MoreIo,
     SendCompletion,
     RecvCompletion,
+    SendCompletionAck,
+    RecvCompletionAck,
+    SendAckConfirmation,
+    RecvAckConfirmation,
     GracefulShutdown,
     HardShutdown,
     RequestFin
 };
+
+inline constexpr char c_completionAck[] = {'A', 'C', 'K', '!'};
 }
 
 
@@ -65,6 +71,11 @@ private:
         ClientRecvConnectionGuid,
         ServerSendFinalStatus,
         ClientRecvServerStatus,
+        ClientSendCompletionAck,
+        ServerRecvCompletionAck,
+        ServerSendAckConfirmation,
+        ClientRecvAckConfirmation,
+        ClientRecvAckConfirmationAfterFin,
         GracefulShutdown,
         HardShutdown,
         RequestFin,
@@ -84,11 +95,35 @@ private:
     mutable uint32_t m_lastError = c_statusIoRunning;
     // track if waiting for the prior state to complete
     mutable bool m_pendedState = false;
+    const bool m_requireAck;
+    uint32_t m_completionReceiveOffset = 0;
+
+    ctsIoPatternError ReceiveCompletion(const ctsTask& task, uint32_t bytes, const char* expected) noexcept
+    {
+        if (0 == bytes || bytes > c_completionMessageSize - m_completionReceiveOffset)
+        {
+            return ctsIoPatternError::TooFewBytes;
+        }
+        m_completionReceiveOffset += bytes;
+        if (m_completionReceiveOffset < c_completionMessageSize)
+        {
+            return ctsIoPatternError::NoError;
+        }
+        m_completionReceiveOffset = 0;
+        return memcmp(task.m_buffer, expected, c_completionMessageSize) == 0 ?
+            ctsIoPatternError::SuccessfullyCompleted : ctsIoPatternError::TooFewBytes;
+    }
 
 public:
-    ctsIoPatternProtocolPolicy() noexcept :
-        m_maxTransfer(ctsConfig::GetTransferSize())
+    explicit ctsIoPatternProtocolPolicy(bool requireAck = true) noexcept :
+        m_maxTransfer(ctsConfig::GetTransferSize()),
+        m_requireAck(requireAck)
     {
+    }
+
+    [[nodiscard]] uint32_t GetCompletionReceiveOffset() const noexcept
+    {
+        return m_completionReceiveOffset;
     }
 
     uint64_t GetRemainingTransfer() const noexcept
@@ -394,8 +429,21 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::UpdateErr
 {
     if (errorCode != 0 && !IsCompleted())
     {
-        if (InternalPatternState::RequestFin == m_internalState &&
-            (WSAETIMEDOUT == errorCode || WSAECONNRESET == errorCode || WSAECONNABORTED == errorCode))
+        // The client's RST can race the server's DONE send completion after all payload IO has completed.
+        const bool resetAfterPayload = InternalPatternState::ServerSendFinalStatus == m_internalState &&
+            m_pendedState && WSAECONNRESET == errorCode;
+        if (resetAfterPayload && m_requireAck)
+        {
+            // Only a valid ACK can establish delivery; the local send status cannot.
+            m_internalState = InternalPatternState::ServerRecvCompletionAck;
+            m_pendedState = false;
+        }
+        else if (resetAfterPayload ||
+            // A rude client can reset before the returned ACK! send completes.
+            // The client's ACK! already proved delivery of DONE.
+            (InternalPatternState::ServerSendAckConfirmation == m_internalState && m_pendedState && WSAECONNRESET == errorCode) ||
+            (InternalPatternState::RequestFin == m_internalState &&
+            (WSAECONNRESET == errorCode || (!m_requireAck && (WSAETIMEDOUT == errorCode || WSAECONNABORTED == errorCode)))))
         {
             // this is actually OK - the client may have just sent an RST instead of a graceful FIN
             m_internalState = InternalPatternState::CompletedTransfer;
@@ -421,6 +469,15 @@ inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatter
         case InternalPatternState::ClientRecvServerStatus:
             m_pendedState = true;
             return details::pattern::ctsIoPatternType::RecvCompletion;
+
+        case InternalPatternState::ClientSendCompletionAck:
+            m_pendedState = true;
+            return details::pattern::ctsIoPatternType::SendCompletionAck;
+
+        case InternalPatternState::ClientRecvAckConfirmation:
+        case InternalPatternState::ClientRecvAckConfirmationAfterFin:
+            m_pendedState = true;
+            return details::pattern::ctsIoPatternType::RecvAckConfirmation;
 
         case InternalPatternState::GracefulShutdown:
             m_pendedState = true;
@@ -454,6 +511,14 @@ inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatter
         case InternalPatternState::ServerSendFinalStatus:
             m_pendedState = true;
             return details::pattern::ctsIoPatternType::SendCompletion;
+
+        case InternalPatternState::ServerRecvCompletionAck:
+            m_pendedState = true;
+            return details::pattern::ctsIoPatternType::RecvCompletionAck;
+
+        case InternalPatternState::ServerSendAckConfirmation:
+            m_pendedState = true;
+            return details::pattern::ctsIoPatternType::SendAckConfirmation;
 
         case InternalPatternState::RequestFin:
             m_pendedState = true;
@@ -504,6 +569,16 @@ inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClien
                     break;
 
                 case InternalPatternState::ClientRecvServerStatus:
+                    if (m_requireAck)
+                    {
+                        const auto result = ReceiveCompletion(completedTask, completedTransferredBytes, c_completionMessage);
+                        if (ctsIoPatternError::SuccessfullyCompleted != result)
+                        {
+                            return result;
+                        }
+                        m_internalState = InternalPatternState::ClientSendCompletionAck;
+                        break;
+                    }
                     // process the server's returned status
                     if (completedTransferredBytes != 4)
                     {
@@ -533,9 +608,31 @@ inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClien
                     }
                     break;
 
+                case InternalPatternState::ClientSendCompletionAck:
+                    if (completedTransferredBytes != sizeof(details::pattern::c_completionAck))
+                    {
+                        return ctsIoPatternError::TooFewBytes;
+                    }
+                    m_internalState = ctsConfig::TcpShutdownType::GracefulShutdown == ctsConfig::GetShutdownType() ?
+                        InternalPatternState::GracefulShutdown : InternalPatternState::ClientRecvAckConfirmation;
+                    break;
+
+                case InternalPatternState::ClientRecvAckConfirmation:
+                case InternalPatternState::ClientRecvAckConfirmationAfterFin:
+                    {
+                        const auto result = ReceiveCompletion(completedTask, completedTransferredBytes, details::pattern::c_completionAck);
+                        if (ctsIoPatternError::SuccessfullyCompleted != result)
+                        {
+                            return result;
+                        }
+                        m_internalState = InternalPatternState::ClientRecvAckConfirmationAfterFin == m_internalState ?
+                            InternalPatternState::RequestFin : InternalPatternState::HardShutdown;
+                        break;
+                    }
+
                 case InternalPatternState::GracefulShutdown:
-                    PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::completedTask : RequestFIN\n");
-                    m_internalState = InternalPatternState::RequestFin;
+                    m_internalState = m_requireAck ?
+                        InternalPatternState::ClientRecvAckConfirmationAfterFin : InternalPatternState::RequestFin;
                     break;
 
                 case InternalPatternState::HardShutdown:
@@ -573,7 +670,8 @@ inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClien
 }
 
 template <>
-inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::CompletedTaskPerProtocol(const ctsTask&, uint32_t completedTransferredBytes) noexcept
+inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::CompletedTaskPerProtocol(
+    const ctsTask& completedTask, uint32_t completedTransferredBytes) noexcept
 {
     const auto alreadyTransferred = m_confirmedBytes + m_inFlightBytes;
     //
@@ -605,7 +703,25 @@ inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServe
                     break;
 
                 case InternalPatternState::ServerSendFinalStatus:
-                    PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::completedTask : RequestFIN\n");
+                    m_internalState = m_requireAck ? InternalPatternState::ServerRecvCompletionAck : InternalPatternState::RequestFin;
+                    break;
+
+                case InternalPatternState::ServerRecvCompletionAck:
+                    {
+                        const auto result = ReceiveCompletion(completedTask, completedTransferredBytes, details::pattern::c_completionAck);
+                        if (ctsIoPatternError::SuccessfullyCompleted != result)
+                        {
+                            return result;
+                        }
+                        m_internalState = InternalPatternState::ServerSendAckConfirmation;
+                        break;
+                    }
+
+                case InternalPatternState::ServerSendAckConfirmation:
+                    if (completedTransferredBytes != sizeof(details::pattern::c_completionAck))
+                    {
+                        return ctsIoPatternError::TooFewBytes;
+                    }
                     m_internalState = InternalPatternState::RequestFin;
                     break;
 

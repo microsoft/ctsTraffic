@@ -386,6 +386,10 @@ ScriptState g_script;
 class ScriptedProtocol
 {
 public:
+    explicit ScriptedProtocol(bool) noexcept {}
+
+    [[nodiscard]] uint32_t GetCompletionReceiveOffset() const noexcept { return 0; }
+
     [[nodiscard]] PType GetNextPatternType() const noexcept
     {
         return g_script.m_nextType;
@@ -458,7 +462,8 @@ template <typename Role>
 class ExposedProtocol : public ctsIoPatternProtocolPolicy<Role>
 {
 public:
-    ExposedProtocol() noexcept
+    explicit ExposedProtocol(bool requireAck) noexcept :
+        ctsIoPatternProtocolPolicy<Role>(requireAck)
     {
         s_last = this;
     }
@@ -622,7 +627,7 @@ public:
 
     EngineLockstep() :
         m_legacy(MakeLegacy()),
-        m_engine(std::make_unique<EngineType>(ctsIoPatternAccessSharedBuffers()))
+        m_engine(std::make_unique<EngineType>(ctsIoPatternAccessSharedBuffers(), false))
     {
     }
 
@@ -1092,7 +1097,99 @@ void EngineCompleteConnectionId(EngineType& engine)
 {
     const ctsTask id = engine.InitiateIo();
     Assert::AreEqual(ctsTask::BufferType::TcpConnectionId, id.m_bufferType, L"connection ID buffer");
+    Assert::AreEqual(id.m_ioAction == ctsTaskAction::Recv, id.m_waitAll, L"only a GUID receive requests wait-all");
     Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(id, ctsStatistics::ConnectionIdLength, NO_ERROR), L"connection ID");
+}
+
+template <typename EngineType>
+ctsTask PostAckControl(EngineType& engine, ctsTaskAction action, ctsTask::BufferType bufferType)
+{
+    const auto task = engine.InitiateIo();
+    Assert::AreEqual(action, task.m_ioAction);
+    Assert::AreEqual(bufferType, task.m_bufferType);
+    Assert::IsFalse(task.m_trackIo);
+    const bool fixedSizeReceive = action == ctsTaskAction::Recv &&
+        (bufferType == ctsTask::BufferType::CompletionMessage || bufferType == ctsTask::BufferType::TcpConnectionId);
+    Assert::AreEqual(fixedSizeReceive, task.m_waitAll, L"only fixed-size message receives request wait-all");
+    Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction, L"no second control task while one is pending");
+    Assert::AreEqual(c_lastErrorRunning, engine.GetLastPatternError(), L"a pending control task is not a terminal result");
+    return task;
+}
+
+template <typename EngineType>
+ctsTask PostAckReceive(EngineType& engine, uint32_t offset = 0)
+{
+    const auto task = PostAckControl(engine, ctsTaskAction::Recv, ctsTask::BufferType::CompletionMessage);
+    Assert::AreEqual(offset, task.m_bufferOffset);
+    Assert::AreEqual(c_completionMessageSize - offset, task.m_bufferLength);
+    return task;
+}
+
+template <typename EngineType>
+ctsTask PostAckSend(EngineType& engine, const char* message)
+{
+    const auto task = PostAckControl(engine, ctsTaskAction::Send, ctsTask::BufferType::CompletionMessage);
+    Assert::AreEqual(c_completionMessageSize, task.m_bufferLength);
+    Assert::IsTrue(memcmp(task.SendBuffer(), message, c_completionMessageSize) == 0, L"unexpected control bytes");
+    return task;
+}
+
+template <typename EngineType>
+void CompleteAckFragment(EngineType& engine, const char* frame, uint32_t offset, uint32_t length)
+{
+    const auto task = PostAckReceive(engine, offset);
+    Assert::IsTrue(length <= task.m_bufferLength);
+    memcpy_s(task.m_buffer + task.m_bufferOffset, task.m_bufferLength, frame + offset, length);
+    Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(task, length, NO_ERROR));
+    Assert::AreEqual(c_lastErrorRunning, engine.GetLastPatternError());
+}
+
+template <typename EngineType>
+void AssertAckIoFails(EngineType& engine, const ctsTask& task, uint32_t bytes, uint32_t status, uint32_t expectedError)
+{
+    Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(task, bytes, status));
+    Assert::AreEqual(expectedError, engine.GetLastPatternError());
+    Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction, L"no successor task after failure");
+}
+
+template <typename EngineType>
+void CompleteAckTestPayload(EngineType& engine, ctsTaskAction action)
+{
+    EngineCompleteConnectionId(engine);
+    const auto payload = engine.InitiateIo();
+    Assert::AreEqual(action, payload.m_ioAction);
+    Assert::IsTrue(payload.m_trackIo);
+    Assert::IsFalse(payload.m_waitAll, L"the executor applies the global setting to payload receives");
+    Assert::AreEqual(100u, payload.m_bufferLength);
+    Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(payload, 100, NO_ERROR));
+}
+
+static void ConfigureAckClient(bool graceful)
+{
+    Configure(false, ctsConfig::IoPatternType::Push, 100, 100);
+    ctsConfig::g_configSettings->TcpShutdown = graceful ?
+        ctsConfig::TcpShutdownType::GracefulShutdown : ctsConfig::TcpShutdownType::HardShutdown;
+}
+
+static void AckClientThroughAckSend(Engine<Client, Push>& engine)
+{
+    CompleteAckTestPayload(engine, ctsTaskAction::Send);
+    CompleteAckFragment(engine, "DONE", 0, c_completionMessageSize);
+    Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(PostAckSend(engine, "ACK!"), c_completionMessageSize, NO_ERROR));
+}
+
+static void AckClientThroughGracefulShutdown(Engine<Client, Push>& engine)
+{
+    const auto shutdown = PostAckControl(engine, ctsTaskAction::GracefulShutdown, ctsTask::BufferType::Null);
+    Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(shutdown, 0, NO_ERROR));
+}
+
+static void AckServerThroughConfirmationSend(Engine<Server, Push>& engine)
+{
+    CompleteAckTestPayload(engine, ctsTaskAction::Recv);
+    Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(PostAckSend(engine, "DONE"), c_completionMessageSize, NO_ERROR));
+    CompleteAckFragment(engine, "ACK!", 0, c_completionMessageSize);
+    Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(PostAckSend(engine, "ACK!"), c_completionMessageSize, NO_ERROR));
 }
 
 // PP11: a Pull client with several pended receives that verifies data (buffers of 100 bytes, 1000 byte transfer)
@@ -1717,15 +1814,379 @@ public:
         lockstep.AssertEngineCompleted(true, L"completed");
     }
 
-    TEST_METHOD(T6_ServerConnResetOnTheCompletionMessageSendFails)
+    TEST_METHOD(T6_ServerConnResetOnTheCompletionMessageSendCompletesWithSuccess)
+    {
+        Configure(true, ctsConfig::IoPatternType::Duplex, 200, 100);
+        Engine<Server, Duplex, VerifyData> engine(ctsIoPatternAccessSharedBuffers(), false);
+        EngineCompleteConnectionId(engine);
+
+        auto task = engine.InitiateIo();
+        Assert::AreEqual(ctsTaskAction::Recv, task.m_ioAction);
+        FillStream(task, 0, 100);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(task, 100, NO_ERROR));
+
+        task = engine.InitiateIo();
+        Assert::AreEqual(ctsTaskAction::Send, task.m_ioAction);
+        Assert::IsTrue(task.m_trackIo);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(task, 100, NO_ERROR));
+
+        task = engine.InitiateIo();
+        Assert::AreEqual(ctsTaskAction::Send, task.m_ioAction);
+        Assert::AreEqual(ctsTask::BufferType::CompletionMessage, task.m_bufferType);
+        Assert::AreEqual(ctsIoStatus::CompletedIo, engine.CompleteIo(task, 0, WSAECONNRESET));
+        Assert::AreEqual(c_success, engine.GetLastPatternError());
+        Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction, L"no FIN receive after the reset");
+    }
+
+    TEST_METHOD(T6_ServerConnAbortedOnTheCompletionMessageSendFails)
     {
         Configure(true, ctsConfig::IoPatternType::Push, 100, 100);
         EngineLockstep<Server, Push> lockstep;
         const auto message = ServerToSendCompletion(lockstep);
-        Assert::AreEqual(ctsIoStatus::FailedIo, lockstep.Complete(message, WSAECONNRESET, 0, L"reset completion message Send"));
-        lockstep.AssertLastError(WSAECONNRESET, L"after the reset completion message Send");
+        Assert::AreEqual(ctsIoStatus::FailedIo, lockstep.Complete(message, WSAECONNABORTED, 0, L"abort completion message Send"));
+        lockstep.AssertLastError(WSAECONNABORTED, L"after the aborted completion message Send");
         lockstep.AssertEngineCompleted(true, L"completed");
         lockstep.Post(ctsTaskAction::None, L"no FIN Recv after the failure");
+    }
+
+    TEST_METHOD(Ack_ServerRequiresValidAckEvenWhenDoneSendReportsReset)
+    {
+        for (const auto* ack : {"ACK!", "BAD!"})
+        {
+            Configure(true, ctsConfig::IoPatternType::Push, 100, 100);
+            Engine<Server, Push> engine(ctsIoPatternAccessSharedBuffers());
+            EngineCompleteConnectionId(engine);
+            const auto payload = engine.InitiateIo();
+            Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(payload, 100, NO_ERROR));
+            const auto done = engine.InitiateIo();
+            Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(done, 0, WSAECONNRESET));
+            Assert::AreEqual(c_lastErrorRunning, engine.GetLastPatternError());
+
+            auto receive = engine.InitiateIo();
+            Assert::AreEqual(ctsTaskAction::Recv, receive.m_ioAction);
+            memcpy_s(receive.m_buffer, receive.m_bufferLength, ack, 2);
+            Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(receive, 2, NO_ERROR));
+            receive = engine.InitiateIo();
+            Assert::AreEqual(2u, receive.m_bufferOffset);
+            Assert::AreEqual(2u, receive.m_bufferLength);
+            memcpy_s(receive.m_buffer + receive.m_bufferOffset, receive.m_bufferLength, ack + 2, 2);
+
+            if (ack[0] == 'B')
+            {
+                Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(receive, 2, NO_ERROR));
+                Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction);
+                continue;
+            }
+            Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(receive, 2, NO_ERROR));
+            const auto confirmation = engine.InitiateIo();
+            Assert::AreEqual(ctsTaskAction::Send, confirmation.m_ioAction);
+            Assert::IsTrue(memcmp(confirmation.SendBuffer(), "ACK!", 4) == 0);
+            Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(confirmation, 4, NO_ERROR));
+            const auto fin = engine.InitiateIo();
+            Assert::AreEqual(ctsTaskAction::Recv, fin.m_ioAction);
+            Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction);
+            Assert::AreEqual(ctsIoStatus::CompletedIo, engine.CompleteIo(fin, 0, NO_ERROR));
+            Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction, L"the server closes only after the client FIN");
+        }
+    }
+
+    TEST_METHOD(Ack_ServerToleratesRudeResetDuringConfirmationOrFinalReceive)
+    {
+        for (const bool confirmationSent : {false, true})
+        {
+            Configure(true, ctsConfig::IoPatternType::Push, 100, 100);
+            Engine<Server, Push> engine(ctsIoPatternAccessSharedBuffers());
+            EngineCompleteConnectionId(engine);
+            Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(engine.InitiateIo(), 100, NO_ERROR));
+            Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(engine.InitiateIo(), 4, NO_ERROR));
+            const auto ack = engine.InitiateIo();
+            memcpy_s(ack.m_buffer, ack.m_bufferLength, "ACK!", 4);
+            Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(ack, 4, NO_ERROR));
+            auto task = engine.InitiateIo();
+            Assert::AreEqual(ctsTaskAction::Send, task.m_ioAction);
+            if (confirmationSent)
+            {
+                Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(task, 4, NO_ERROR));
+                task = engine.InitiateIo();
+                Assert::AreEqual(ctsTaskAction::Recv, task.m_ioAction);
+            }
+            Assert::AreEqual(ctsIoStatus::CompletedIo, engine.CompleteIo(task, 0, WSAECONNRESET));
+            Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction);
+        }
+    }
+
+    TEST_METHOD(Ack_ServerRejectsFinInsteadOfAck)
+    {
+        Configure(true, ctsConfig::IoPatternType::Push, 100, 100);
+        Engine<Server, Push> engine(ctsIoPatternAccessSharedBuffers());
+        EngineCompleteConnectionId(engine);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(engine.InitiateIo(), 100, NO_ERROR));
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(engine.InitiateIo(), 4, NO_ERROR));
+        Assert::AreEqual(ctsIoStatus::FailedIo, engine.CompleteIo(engine.InitiateIo(), 0, NO_ERROR));
+        Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction);
+    }
+
+    TEST_METHOD(Ack_ClientInitiatesGracefulFinOrRudeReset)
+    {
+        for (const bool graceful : {true, false})
+        {
+            ConfigureAckClient(graceful);
+            Engine<Client, Push> engine(ctsIoPatternAccessSharedBuffers());
+            CompleteAckTestPayload(engine, ctsTaskAction::Send);
+            CompleteAckFragment(engine, "DONE", 0, 1);
+            CompleteAckFragment(engine, "DONE", 1, 2);
+            CompleteAckFragment(engine, "DONE", 3, 1);
+            Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(PostAckSend(engine, "ACK!"), c_completionMessageSize, NO_ERROR));
+            if (graceful)
+            {
+                AckClientThroughGracefulShutdown(engine);
+            }
+            CompleteAckFragment(engine, "ACK!", 0, 2);
+            CompleteAckFragment(engine, "ACK!", 2, 2);
+            const auto close = PostAckControl(engine, graceful ? ctsTaskAction::Recv : ctsTaskAction::HardShutdown,
+                graceful ? ctsTask::BufferType::Static : ctsTask::BufferType::Null);
+            Assert::AreEqual(ctsIoStatus::CompletedIo, engine.CompleteIo(close, 0, NO_ERROR));
+            Assert::AreEqual(c_success, engine.GetLastPatternError());
+            Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction, L"rude never posts a FIN receive");
+        }
+    }
+
+    TEST_METHOD(Ack_ClientRejectsShortOrZeroConnectionGuid)
+    {
+        for (const auto bytes : {0u, ctsStatistics::ConnectionIdLength - 1})
+        {
+            ConfigureAckClient(true);
+            Engine<Client, Push> engine(ctsIoPatternAccessSharedBuffers());
+            const auto id = PostAckControl(engine, ctsTaskAction::Recv, ctsTask::BufferType::TcpConnectionId);
+            AssertAckIoFails(engine, id, bytes, NO_ERROR, c_lastErrorNoGuid);
+        }
+    }
+
+    TEST_METHOD(ServerPreservesGuidSendErrorInBothModes)
+    {
+        for (const auto requireAck : {false, true})
+        {
+            for (const uint32_t status : {WSAECONNRESET, ERROR_OPERATION_ABORTED})
+            {
+                Configure(true, ctsConfig::IoPatternType::Push, 100, 100);
+                Engine<Server, Push> engine(ctsIoPatternAccessSharedBuffers(), requireAck);
+                const auto id = PostAckControl(engine, ctsTaskAction::Send, ctsTask::BufferType::TcpConnectionId);
+                AssertAckIoFails(engine, id, 0, status, status);
+            }
+        }
+    }
+
+    TEST_METHOD(Ack_ServerWaitsForAllOutstandingPayloadBeforeDone)
+    {
+        Configure(true, ctsConfig::IoPatternType::Push, 200, 100);
+        ctsConfig::g_configSettings->PrePostRecvs = 2;
+        Engine<Server, Push> engine(ctsIoPatternAccessSharedBuffers());
+        EngineCompleteConnectionId(engine);
+        const auto first = engine.InitiateIo();
+        const auto second = engine.InitiateIo();
+        for (const auto& task : {first, second})
+        {
+            Assert::AreEqual(ctsTaskAction::Recv, task.m_ioAction);
+            Assert::IsTrue(task.m_trackIo);
+        }
+        Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(second, 100, NO_ERROR));
+        Assert::AreEqual(ctsTaskAction::None, engine.InitiateIo().m_ioAction, L"DONE waits for the last payload completion");
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(first, 100, NO_ERROR));
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(PostAckSend(engine, "DONE"), c_completionMessageSize, NO_ERROR));
+        CompleteAckFragment(engine, "ACK!", 0, c_completionMessageSize);
+        Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(PostAckSend(engine, "ACK!"), c_completionMessageSize, NO_ERROR));
+        const auto fin = PostAckControl(engine, ctsTaskAction::Recv, ctsTask::BufferType::Static);
+        Assert::AreEqual(ctsIoStatus::CompletedIo, engine.CompleteIo(fin, 0, NO_ERROR));
+    }
+
+    TEST_METHOD(Ack_ServerShortDoneStillRequiresAckAndOtherSendErrorsFail)
+    {
+        for (const uint32_t status : {0u, static_cast<uint32_t>(WSAECONNABORTED), static_cast<uint32_t>(ERROR_OPERATION_ABORTED)})
+        {
+            Configure(true, ctsConfig::IoPatternType::Push, 100, 100);
+            Engine<Server, Push> engine(ctsIoPatternAccessSharedBuffers());
+            CompleteAckTestPayload(engine, ctsTaskAction::Recv);
+            const auto done = PostAckSend(engine, "DONE");
+            if (status != NO_ERROR)
+            {
+                AssertAckIoFails(engine, done, 0, status, status);
+            }
+            else
+            {
+                Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(done, 2, NO_ERROR));
+                AssertAckIoFails(engine, PostAckReceive(engine), 0, NO_ERROR, c_lastErrorTooFew);
+            }
+        }
+    }
+
+    TEST_METHOD(Ack_ClientRejectsMalformedTruncatedOrFailedControlReceives)
+    {
+        constexpr struct
+        {
+            uint32_t prefix;
+            uint32_t status;
+            const char* invalidFrame;
+        } cases[] = {
+            {0, NO_ERROR, nullptr},
+            {2, NO_ERROR, nullptr},
+            {0, WSAECONNRESET, nullptr},
+            {2, WSAECONNRESET, nullptr},
+            {0, ERROR_OPERATION_ABORTED, nullptr},
+            {2, ERROR_OPERATION_ABORTED, nullptr},
+            {0, NO_ERROR, "OKAY"},
+        };
+        for (const bool graceful : {false, true})
+        {
+            for (const bool waitingForReturnedAck : {false, true})
+            {
+                for (const auto& test : cases)
+                {
+                    ConfigureAckClient(graceful);
+                    Engine<Client, Push> engine(ctsIoPatternAccessSharedBuffers());
+                    if (waitingForReturnedAck)
+                    {
+                        AckClientThroughAckSend(engine);
+                        if (graceful)
+                        {
+                            AckClientThroughGracefulShutdown(engine);
+                        }
+                    }
+                    else
+                    {
+                        CompleteAckTestPayload(engine, ctsTaskAction::Send);
+                    }
+                    if (test.prefix != 0)
+                    {
+                        CompleteAckFragment(engine, waitingForReturnedAck ? "ACK!" : "DONE", 0, test.prefix);
+                    }
+                    const auto task = PostAckReceive(engine, test.prefix);
+                    if (test.invalidFrame)
+                    {
+                        memcpy_s(task.m_buffer, task.m_bufferLength, test.invalidFrame, c_completionMessageSize);
+                    }
+                    AssertAckIoFails(engine, task, test.invalidFrame ? c_completionMessageSize : 0, test.status,
+                        test.status == NO_ERROR ? c_lastErrorTooFew : test.status);
+                }
+            }
+        }
+    }
+
+    TEST_METHOD(Ack_SurplusByteAfterDoneCorruptsTheNextClientFrame)
+    {
+        constexpr char wireBytes[] = "DONE!ACK!";
+        for (const bool graceful : {false, true})
+        {
+            ConfigureAckClient(graceful);
+            Engine<Client, Push> engine(ctsIoPatternAccessSharedBuffers());
+            CompleteAckTestPayload(engine, ctsTaskAction::Send);
+            CompleteAckFragment(engine, wireBytes, 0, c_completionMessageSize);
+            Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(PostAckSend(engine, "ACK!"), c_completionMessageSize, NO_ERROR));
+            if (graceful)
+            {
+                AckClientThroughGracefulShutdown(engine);
+            }
+            const auto frame = PostAckReceive(engine);
+            memcpy_s(frame.m_buffer, frame.m_bufferLength, wireBytes + c_completionMessageSize, c_completionMessageSize);
+            AssertAckIoFails(engine, frame, c_completionMessageSize, NO_ERROR, c_lastErrorTooFew);
+        }
+    }
+
+    TEST_METHOD(Ack_ServerRejectsTruncationOrErrorDuringAckReceive)
+    {
+        for (const uint32_t doneStatus : {0u, static_cast<uint32_t>(WSAECONNRESET)})
+        {
+            for (const uint32_t status : {0u, static_cast<uint32_t>(WSAECONNRESET), static_cast<uint32_t>(ERROR_OPERATION_ABORTED)})
+            {
+                for (const uint32_t prefix : {0u, 2u})
+                {
+                    Configure(true, ctsConfig::IoPatternType::Push, 100, 100);
+                    Engine<Server, Push> engine(ctsIoPatternAccessSharedBuffers());
+                    CompleteAckTestPayload(engine, ctsTaskAction::Recv);
+                    const auto done = PostAckSend(engine, "DONE");
+                    Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(done, doneStatus == NO_ERROR ? c_completionMessageSize : 0, doneStatus));
+                    if (prefix != 0)
+                    {
+                        CompleteAckFragment(engine, "ACK!", 0, prefix);
+                    }
+                    AssertAckIoFails(engine, PostAckReceive(engine, prefix), 0, status, status == NO_ERROR ? c_lastErrorTooFew : status);
+                }
+            }
+        }
+    }
+
+    TEST_METHOD(Ack_ShortOrFailedAckSendsDoNotAdvance)
+    {
+        for (const uint32_t status : {0u, static_cast<uint32_t>(WSAECONNABORTED), static_cast<uint32_t>(ERROR_OPERATION_ABORTED)})
+        {
+            const uint32_t completedBytes = status == NO_ERROR ? 2 : 0;
+            const uint32_t expected = status == NO_ERROR ? c_lastErrorTooFew : status;
+            for (const bool graceful : {false, true})
+            {
+                ConfigureAckClient(graceful);
+                Engine<Client, Push> engine(ctsIoPatternAccessSharedBuffers());
+                CompleteAckTestPayload(engine, ctsTaskAction::Send);
+                CompleteAckFragment(engine, "DONE", 0, c_completionMessageSize);
+                AssertAckIoFails(engine, PostAckSend(engine, "ACK!"), completedBytes, status, expected);
+            }
+
+            Configure(true, ctsConfig::IoPatternType::Push, 100, 100);
+            Engine<Server, Push> engine(ctsIoPatternAccessSharedBuffers());
+            CompleteAckTestPayload(engine, ctsTaskAction::Recv);
+            Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(PostAckSend(engine, "DONE"), c_completionMessageSize, NO_ERROR));
+            CompleteAckFragment(engine, "ACK!", 0, c_completionMessageSize);
+            AssertAckIoFails(engine, PostAckSend(engine, "ACK!"), completedBytes, status, expected);
+        }
+    }
+
+    TEST_METHOD(Ack_ClientShutdownFailuresDoNotAdvance)
+    {
+        for (const bool graceful : {false, true})
+        {
+            ConfigureAckClient(graceful);
+            Engine<Client, Push> engine(ctsIoPatternAccessSharedBuffers());
+            AckClientThroughAckSend(engine);
+            if (!graceful)
+            {
+                CompleteAckFragment(engine, "ACK!", 0, c_completionMessageSize);
+            }
+            const auto shutdown = PostAckControl(engine, graceful ? ctsTaskAction::GracefulShutdown : ctsTaskAction::HardShutdown,
+                ctsTask::BufferType::Null);
+            const uint32_t status = graceful ? WSAENOTCONN : WSAEINVAL;
+            AssertAckIoFails(engine, shutdown, 0, status, status);
+        }
+    }
+
+    TEST_METHOD(Ack_ExtraBytesOrUnexpectedErrorsOnFinalReceiveFail)
+    {
+        for (const uint32_t status : {0u, static_cast<uint32_t>(WSAECONNRESET), static_cast<uint32_t>(ERROR_OPERATION_ABORTED)})
+        {
+            ConfigureAckClient(true);
+            Engine<Client, Push> engine(ctsIoPatternAccessSharedBuffers());
+            AckClientThroughAckSend(engine);
+            AckClientThroughGracefulShutdown(engine);
+            CompleteAckFragment(engine, "ACK!", 0, c_completionMessageSize);
+            const auto fin = PostAckControl(engine, ctsTaskAction::Recv, ctsTask::BufferType::Static);
+            if (status == NO_ERROR)
+            {
+                fin.m_buffer[fin.m_bufferOffset] = '!';
+            }
+            AssertAckIoFails(engine, fin, status == NO_ERROR ? 1 : 0, status, status == NO_ERROR ? c_lastErrorTooMany : status);
+        }
+
+        for (const uint32_t status : {0u, static_cast<uint32_t>(WSAECONNABORTED), static_cast<uint32_t>(WSAETIMEDOUT),
+                 static_cast<uint32_t>(WSAENETRESET), static_cast<uint32_t>(ERROR_OPERATION_ABORTED)})
+        {
+            Configure(true, ctsConfig::IoPatternType::Push, 100, 100);
+            Engine<Server, Push> engine(ctsIoPatternAccessSharedBuffers());
+            AckServerThroughConfirmationSend(engine);
+            const auto fin = PostAckControl(engine, ctsTaskAction::Recv, ctsTask::BufferType::Static);
+            if (status == NO_ERROR)
+            {
+                fin.m_buffer[fin.m_bufferOffset] = '!';
+            }
+            AssertAckIoFails(engine, fin, status == NO_ERROR ? 1 : 0, status, status == NO_ERROR ? c_lastErrorTooMany : status);
+        }
     }
 
     TEST_METHOD(T7_PushClientMatchesTheLegacyEngine)

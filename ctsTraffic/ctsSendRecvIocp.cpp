@@ -29,8 +29,9 @@ using ctsTraffic::ctsConfig::g_configSettings;
 
 namespace ctsTraffic
 {
-    // forward declaration
-    void ctsSendRecvIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
+    static uint32_t ctsSendRecvInitiateIo(
+        const std::shared_ptr<ctsSocket>& sharedSocket,
+        const ctsSocket::SocketReference& lockedSocket) noexcept;
 
     namespace
     {
@@ -45,6 +46,22 @@ namespace ctsTraffic
         };
     }
 
+    static ctsSendRecvStatus ctsSendRecvCompleteTask(
+        ctsIoPatternInterface& pattern, const ctsTask& task, uint32_t transferred, uint32_t error) noexcept
+    {
+        switch (const auto status = pattern.CompleteIo(task, transferred, error))
+        {
+        case ctsIoStatus::ContinueIo:
+            return {};
+        case ctsIoStatus::CompletedIo:
+            return {.m_ioDone = true};
+        case ctsIoStatus::FailedIo:
+            return {.m_ioErrorCode = pattern.GetLastPatternError(), .m_ioDone = true};
+        default:
+            FAIL_FAST_MSG("ctsSendRecvIocp: unknown ctsSocket::IOStatus - %d\n", status);
+        }
+    }
+
     // IO Threadpool completion callback 
     static void ctsSendRecvCompletionCallback(
         _In_ OVERLAPPED* pOverlapped,
@@ -57,7 +74,7 @@ namespace ctsTraffic
             return;
         }
 
-        int gle = NO_ERROR;
+        uint32_t gle = NO_ERROR;
 
         // hold a reference on the socket
         const auto lockedSocket = sharedSocket->AcquireSocketLock();
@@ -91,7 +108,7 @@ namespace ctsTraffic
         const char* functionName = ctsTaskAction::Send == task.m_ioAction ? "WSASend" : "WSARecv";
         if (gle != NO_ERROR)
         {
-            PRINT_DEBUG_INFO(L"\t\tIO Failed: %hs (%d) [ctsSendRecvIocp]\n", functionName, gle);
+            PRINT_DEBUG_INFO(L"\t\tIO Failed: %hs (%u) [ctsSendRecvIocp]\n", functionName, gle);
         }
 
         if (lockedPattern)
@@ -101,7 +118,7 @@ namespace ctsTraffic
             {
             case ctsIoStatus::ContinueIo:
                 // more IO is requested from the protocol : invoke the new IO call while holding a ref-count to the prior IO
-                ctsSendRecvIocp(weakSocket);
+                gle = ctsSendRecvInitiateIo(sharedSocket, lockedSocket);
                 break;
 
             case ctsIoStatus::CompletedIo:
@@ -113,7 +130,7 @@ namespace ctsTraffic
                 // write out the error to the error log since the protocol sees this as a hard error
                 ctsConfig::PrintErrorIfFailed(functionName, gle);
                 // protocol sees this as a failure : capture the error the protocol recorded
-                gle = static_cast<int>(lockedPattern->GetLastPatternError());
+                gle = lockedPattern->GetLastPatternError();
                 break;
 
             default:
@@ -141,12 +158,8 @@ namespace ctsTraffic
         // if we no longer have a valid socket return early
         if (INVALID_SOCKET == socket)
         {
-            returnStatus.m_ioErrorCode = WSAECONNABORTED;
-            returnStatus.m_ioStarted = false;
-            returnStatus.m_ioDone = true;
-            // even if the socket was closed we still must complete the IO request
-            sharedPattern->CompleteIo(nextIo, 0, returnStatus.m_ioErrorCode);
-            return returnStatus;
+            const auto status = ctsSendRecvCompleteTask(*sharedPattern, nextIo, 0, WSAECONNABORTED);
+            return status.m_ioDone ? status : ctsSendRecvStatus{.m_ioErrorCode = WSAECONNABORTED, .m_ioDone = true};
         }
 
         if (ctsTaskAction::GracefulShutdown == nextIo.m_ioAction)
@@ -160,15 +173,14 @@ namespace ctsTraffic
             {
                 PRINT_DEBUG_INFO(L"\t\tIO successfully called shutdown(SD_SEND) (%d) [ctsSendRecvIocp]\n", returnStatus.m_ioErrorCode);
             }
-            returnStatus.m_ioDone = sharedPattern->CompleteIo(nextIo, 0, returnStatus.m_ioErrorCode) != ctsIoStatus::ContinueIo;
-            returnStatus.m_ioStarted = false;
+            return ctsSendRecvCompleteTask(*sharedPattern, nextIo, 0, returnStatus.m_ioErrorCode);
         }
         else if (ctsTaskAction::HardShutdown == nextIo.m_ioAction)
         {
             // pass through -1 to force an RST with the closesocket
-            returnStatus.m_ioErrorCode = sharedSocket->CloseSocket(static_cast<uint32_t>(SOCKET_ERROR));
-            returnStatus.m_ioDone = sharedPattern->CompleteIo(nextIo, 0, returnStatus.m_ioErrorCode) != ctsIoStatus::ContinueIo;
-            returnStatus.m_ioStarted = false;
+            const auto error = sharedSocket->CloseSocket(static_cast<uint32_t>(SOCKET_ERROR));
+            const auto status = ctsSendRecvCompleteTask(*sharedPattern, nextIo, 0, error);
+            return status.m_ioDone ? status : ctsSendRecvStatus{.m_ioErrorCode = WSAECONNABORTED, .m_ioDone = true};
         }
         else
         {
@@ -202,7 +214,8 @@ namespace ctsTraffic
                 else
                 {
                     functionName = "WSARecv";
-                    DWORD flags = g_configSettings->Options & ctsConfig::OptionType::MsgWaitAll ? MSG_WAITALL : 0;
+                    const bool waitAll = nextIo.m_waitAll || (g_configSettings->Options & ctsConfig::OptionType::MsgWaitAll);
+                    DWORD flags = waitAll ? MSG_WAITALL : 0;
                     if (WSARecv(socket, &wsaBuffer, 1, nullptr, &flags, pOverlapped, nullptr) != 0)
                     {
                         returnStatus.m_ioErrorCode = WSAGetLastError();
@@ -223,7 +236,6 @@ namespace ctsTraffic
                 else
                 {
                     // process the completion if the API call failed, or if it succeeded, and we're handling the completion inline, 
-                    returnStatus.m_ioStarted = false;
                     // determine # of bytes transferred, if any
                     DWORD bytesTransferred = 0;
                     if (NO_ERROR == returnStatus.m_ioErrorCode)
@@ -242,51 +254,19 @@ namespace ctsTraffic
 
                     // must cancel the IOCP TP since IO is not pended
                     ioThreadPool->cancel_request(pOverlapped);
-                    // call back to the socket to see if it wants more IO
-                    switch (const ctsIoStatus protocolStatus = sharedPattern->CompleteIo(nextIo, bytesTransferred, returnStatus.m_ioErrorCode))
-                    {
-                    case ctsIoStatus::ContinueIo:
-                        // The protocol layer wants to transfer more data
-                        // if the prior IO request failed, the protocol wants to ignore the error
-                        returnStatus.m_ioErrorCode = NO_ERROR;
-                        returnStatus.m_ioDone = false;
-                        break;
-
-                    case ctsIoStatus::CompletedIo:
-                        // The protocol layer has successfully complete all IO on this connection
-                        // if the prior IO request failed, the protocol wants to ignore the error
-                        returnStatus.m_ioErrorCode = NO_ERROR;
-                        returnStatus.m_ioDone = true;
-                        break;
-
-                    case ctsIoStatus::FailedIo:
-                        // write out the error
-                        ctsConfig::PrintErrorIfFailed(functionName, sharedPattern->GetLastPatternError());
-                        // the protocol acknowledged the failure - socket is done with IO
-                        returnStatus.m_ioErrorCode = sharedPattern->GetLastPatternError();
-                        returnStatus.m_ioDone = true;
-                        break;
-
-                    default:
-                        FAIL_FAST_MSG("ctsSendRecvIocp: unknown ctsSocket::IOStatus - %d\n", protocolStatus);
-                    }
+                    returnStatus = ctsSendRecvCompleteTask(*sharedPattern, nextIo, bytesTransferred, returnStatus.m_ioErrorCode);
+                    ctsConfig::PrintErrorIfFailed(functionName, returnStatus.m_ioErrorCode);
                 }
             }
             catch (...)
             {
-                returnStatus.m_ioErrorCode = ctsConfig::PrintThrownException();
-                returnStatus.m_ioDone = sharedPattern->CompleteIo(nextIo, 0, returnStatus.m_ioErrorCode) != ctsIoStatus::ContinueIo;
-                returnStatus.m_ioStarted = false;
+                return ctsSendRecvCompleteTask(*sharedPattern, nextIo, 0, ctsConfig::PrintThrownException());
             }
         }
 
         return returnStatus;
     }
 
-    //
-    // This is the callback for the threadpool timer.
-    // Processes the given task and then calls ctsSendRecvIocp function to deal with any additional tasks
-    //
     static void ctsSendRecvTimerCallback(const std::weak_ptr<ctsSocket>& weakSocket, const ctsTask& nextIo) noexcept
     {
         // attempt to get a reference to the socket
@@ -301,6 +281,10 @@ namespace ctsTraffic
         const auto lockedPattern = lockedSocket.GetPattern();
         if (!lockedPattern)
         {
+            if (sharedSocket->DecrementIo() == 0)
+            {
+                sharedSocket->CompleteState(WSAECONNABORTED);
+            }
             return;
         }
         // if lockedSocket has an INVALID_SOCKET, continue below to ctsSendRecvProcessTask
@@ -310,7 +294,7 @@ namespace ctsTraffic
         sharedSocket->IncrementIo();
 
         // run the ctsIOTask (next_io) that was scheduled through the TP timer
-        const ctsSendRecvStatus status = ctsSendRecvProcessTask(lockedSocket.GetSocket(), sharedSocket, lockedPattern, nextIo);
+        const auto status = ctsSendRecvProcessTask(lockedSocket.GetSocket(), sharedSocket, lockedPattern, nextIo);
         // if no IO was started, decrement the IO counter
         if (!status.m_ioStarted)
         {
@@ -321,49 +305,26 @@ namespace ctsTraffic
                     "The ref-count of the ctsSocket object (%p) fell to zero during a scheduled callback", sharedSocket.get());
             }
         }
-        // continue requesting IO if this connection still isn't done with all IO after scheduling the prior IO
-        if (!status.m_ioDone)
-        {
-            ctsSendRecvIocp(weakSocket);
-        }
-        // finally decrement the IO that was counted for this IO that was completed async
+        const auto ioError = status.m_ioDone ? status.m_ioErrorCode : ctsSendRecvInitiateIo(sharedSocket, lockedSocket);
+        // Release the reference taken when the task was scheduled.
         if (sharedSocket->DecrementIo() == 0)
         {
             // if we have no more IO pended, complete the state
-            sharedSocket->CompleteState(status.m_ioErrorCode);
+            sharedSocket->CompleteState(ioError);
         }
     }
 
-    // The function registered with ctsConfig
-    void ctsSendRecvIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
+    // Issues IO under the caller's socket lock; the caller owns finalization.
+    static uint32_t ctsSendRecvInitiateIo(
+        const std::shared_ptr<ctsSocket>& sharedSocket,
+        const ctsSocket::SocketReference& lockedSocket) noexcept
     {
-        // attempt to get a reference to the socket
-        const auto sharedSocket(weakSocket.lock());
-        if (!sharedSocket)
-        {
-            return;
-        }
-
-        // hold a reference on the socket
-        const auto lockedSocket = sharedSocket->AcquireSocketLock();
         const auto lockedPattern = lockedSocket.GetPattern();
-        if (!lockedPattern)
+        const auto socket = lockedSocket.GetSocket();
+        if (!lockedPattern || INVALID_SOCKET == socket)
         {
-            return;
+            return WSAECONNABORTED;
         }
-        // if lockedSocket has an INVALID_SOCKET, continue below to ctsSendRecvProcessTask
-        // where it's handled appropriately
-
-        //
-        // loop until failure or initiate_io returns None
-        //
-        // IO is always done in the ctsProcessIOTask function,
-        // - either synchronously or scheduled through a timer object
-        //
-        // The IO ref-count must be incremented here to hold an IO count on the socket
-        // - so that we won't inadvertently call complete_state() while IO is still being scheduled
-        //
-        sharedSocket->IncrementIo();
 
         ctsSendRecvStatus status{};
         while (!status.m_ioDone)
@@ -384,38 +345,43 @@ namespace ctsTraffic
                 try
                 {
                     sharedSocket->SetTimer(nextIo, ctsSendRecvTimerCallback);
-                    status.m_ioStarted = true; // IO started in the context of keeping the count incremented
-                    status.m_ioDone = true;
+                    status = {.m_ioDone = true, .m_ioStarted = true};
                 }
                 catch (...)
                 {
                     // the task was not scheduled: return it to the pattern, as ctsSendRecvProcessTask does
-                    status.m_ioErrorCode = ctsConfig::PrintThrownException();
-                    status.m_ioDone = lockedPattern->CompleteIo(nextIo, 0, status.m_ioErrorCode) != ctsIoStatus::ContinueIo;
-                    status.m_ioStarted = false;
+                    status = ctsSendRecvCompleteTask(*lockedPattern, nextIo, 0, ctsConfig::PrintThrownException());
                 }
             }
             else
             {
-                status = ctsSendRecvProcessTask(lockedSocket.GetSocket(), sharedSocket, lockedPattern, nextIo);
+                status = ctsSendRecvProcessTask(socket, sharedSocket, lockedPattern, nextIo);
             }
 
             // if no IO was started, decrement the IO counter
             if (!status.m_ioStarted)
             {
-                // since IO is not pended, remove the ref-count
-                if (0 == sharedSocket->DecrementIo())
-                {
-                    // this should never be zero as we are holding a reference outside the loop
-                    FAIL_FAST_MSG(
-                        "The ctsSocket (%p) ref-count fell to zero while this function was holding a reference", sharedSocket.get());
-                }
+                sharedSocket->DecrementIo();
             }
         }
-        // decrement IO at the end to release the ref-count held before the loop
-        if (0 == sharedSocket->DecrementIo())
+        return status.m_ioErrorCode;
+    }
+
+    // The function registered with ctsConfig
+    // ReSharper disable once CppUseInternalLinkage
+    void ctsSendRecvIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
+    {
+        const auto sharedSocket = weakSocket.lock();
+        if (!sharedSocket)
         {
-            sharedSocket->CompleteState(status.m_ioErrorCode);
+            return;
+        }
+
+        const auto lockedSocket = sharedSocket->AcquireSocketLock();
+        const auto ioError = ctsSendRecvInitiateIo(sharedSocket, lockedSocket);
+        if (sharedSocket->GetPendedIoCount() == 0)
+        {
+            sharedSocket->CompleteState(ioError);
         }
     }
 } // namespace

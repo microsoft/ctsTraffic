@@ -86,6 +86,26 @@ implementation sequence, coverage requirements and future product work. The
 [code flow](ctsTraffic_CodeFlow.md) describe the current product; update their
 affected sections when implementation changes those facts.
 
+### Static-analysis review guidance
+
+- Keep IO counts, protocol decisions, and Win32/Winsock statuses separate
+  even when they have the same underlying type. Zero outstanding IO permits
+  finalization; it does not imply success. Read the count under the socket
+  lock. For setup failures before any task completes, test the status that
+  reaches the parent, not just the executor's call to `CompleteState`.
+- Snapshot related options together when a policy is constructed. Do not
+  reload an optional setting from global configuration after validating a
+  different copy. The template burst policy captures both count and delay.
+  Keep legacy behavior distinct in differential tests.
+- Use named aggregate members when positional values obscure intent, such
+  as a listener's `RequireAck`. Forward forwarding references across helper
+  boundaries with `std::forward`; default an empty destructor.
+- Check declarations and call sites before accepting an internal-linkage
+  suggestion for an executor entry point. The configuration selects these
+  functions from another translation unit. Keep suppressions local; a
+  throwing-static-initialization suppression is not proof that startup
+  cannot fail.
+
 ## Architecture findings
 
 The relevant flow is configuration -> broker -> socket state -> socket ->
@@ -542,6 +562,14 @@ Restore dependencies only if required by a missing-dependency failure.
 Use existing compiler warnings-as-errors and configured analysis settings.
 No new test framework or toolchain change is part of this refactor.
 
+For a short end-to-end repro, use the internal debug level
+`-ConsoleVerbosity:6` on both peers and save each console stream separately
+with its arguments and exit code. The trace shows protocol state transitions
+and I/O results (for example, whether the client actually called
+`shutdown(SD_SEND)`). Level 6 is intentionally not listed in public help.
+Keep the connection count and duration small; do not use it for long stress
+or performance runs.
+
 Treat `TestScripts\ctsTraffic_acceptance_test.cmd` and
 `ctsTraffic_io_validation.cmd` as scenario references, not unattended runners:
 the former launches a debugger, pauses, and has RIO calls after an early
@@ -583,10 +611,15 @@ unit tests plus a short targeted smoke run when it touches runtime behavior.
    `ctsTraffic_acceptance_test.cmd client`. The optional second argument
    `debug` lowers the connection count from 100 to 1 for a trial run. Run
    files accumulate in the current directory, so use a fresh directory per run.
-4. **Scripts.** `TestScripts\ctsTraffic_acceptance_test.cmd` is the baseline and
-   is never modified. Every run uses a temporary copy (legacy, template, and
-   the verifier-named variants of each) kept in the run directory outside the
-   tracked tree; the copies and the run output must not be committed.
+4. **Current TCP acceptance.** The batch retains the same 60 active cases
+   per peer. Run `server ack` and `client ack` for the current template build,
+   then `server compat` and `client compat` for the current server and the
+   checked-in x64 2.0.4.0 client. The compatibility server uses `-ListenCompat`;
+   the released client receives no template arguments. Set
+   `CTS_ACCEPTANCE_EXE` to the current executable in both consoles. In the
+   AppVerifier flavor, point it at `ctsTraffic_verifier.exe`: both current
+   peers run under AppVerifier, never the released client. Keep each run's
+   output in a separate directory outside the tracked tree.
 
 **Flavors (6).**
 
@@ -749,10 +782,42 @@ when those changes warrant overnight validation.
 shows the opt-in template TCP RIO Duplex matrix without contacting the lab. On
 `ctsRel-A` and `ctsRel-B`, run preflight with the pinned build and lab inputs,
 then a short `-Mode Baseline -Row 5 -BaselineConnections 1` pilot. Full `-Mode
-All` runs Release, Debug, and Release with Application Verifier; each flavor
-must pass its lease-loss rehearsal, smoke test, and six controls before six
-fault rows. Use the `EvidenceRoot` in the durable admission record to locate
-`supervisor-result.json`, `controller-result.json`, and the peer evidence. This
+All` runs Release, Debug, and Release with Application Verifier. After the
+lease-loss safety rehearsal, each flavor schedules smoke, six controls, then
+six fault runs. Unexpected counts, nonzero exits, timeouts, and ctsTraffic
+crashes fail the affected run, not the schedule. The runner collects evidence
+(including a process dump on a crash), confirms cleanup on both guests, and
+continues without retrying that run. A guest bugcheck stops the suite and leaves
+the guest untouched for investigation. An unclassified reboot, lost guest
+contact, or unconfirmed cleanup also blocks launches; see `GuestIncidents`
+and `StopReason`. The runner saves its JSON and peer evidence in the `RunId`
+subfolder of the configured `-EvidenceRoot`. Per-peer `Logs` lists the
+available log paths.
+The supervisor JSON includes `FieldDescriptions`, an in-file guide to the
+run, row, workload, peer, and connection total fields.
+`Runs` lists attempts in execution order with the verdict, counts, and
+process outcome for each peer.
+Smoke is identified as `Phase: Smoke` even when its settings come from row 5.
+The supervisor JSON's `Workloads` array groups each server with every client
+that targeted it, by server worker ID, including failed rows and replacement
+clients. Each workload includes a `Result` even if it did not pass the runner's
+checks. The result reports each peer's connection totals, process outcome,
+and observed exit code separately from the workload verdict. `BUGCHECK` means
+an observed peer was interrupted by a confirmed guest blue-screen reboot;
+a plain reboot or lost contact is not enough to assign that outcome.
+A timeout means the watchdog expired, not that a hang was proven. The report does not grade
+whether a particular pacing timer was pending or canceled at teardown.
+Each workload identifies the flavor, row, and recorded phase. Older
+requests omit phase and server worker ID when those values weren't recorded.
+Lease rehearsals
+are listed separately under `Rehearsals`; unmatched clients are listed under
+`UnpairedClients` rather than assigned to a server by guesswork. Each peer entry includes its
+guest `Executable` and `Arguments`, any collected exit receipt, and the host
+paths of available logs. `ConnectionTotals` reports successes, total failures,
+and the network/protocol error breakdown from the peer's final connection-log
+summary. It is `null` if no unique summary is available; this is not a zero
+count. A recorded command without a receipt does not prove that the process
+started. This
 matrix is a subset of Stage T. Preserve evidence and reconcile uncertain
 cleanup on both guests before retrying.
 
@@ -817,6 +882,44 @@ deadlines can end a worker earlier. The lease-loss rehearsal uses a shorter
   The legacy engine is neither removed nor made non-default in this milestone.
 
 ## Subsequent product work and decisions
+
+### Template TCP completion wire modes
+
+**Revised 2026-12-17.** Select the template TCP completion handshake by
+server endpoint: `-Listen` for ACK clients, `-ListenCompat` for older clients.
+One process can host both endpoints with AcceptEx. New template clients
+always use ACK and have no compatibility option. Do not negotiate or fall
+back automatically. Compatibility preserves the old framing, not the
+legacy `ctsIOPattern` engine.
+
+- **ACK (default):** After both sides finish payload I/O, the server sends
+  `DONE` (four ASCII bytes). The client validates it and sends `ACK!`
+  (four ASCII bytes). The server
+  counts success only after it reads and validates that `ACK`; a local send
+  completion alone is not proof of delivery. A valid `ACK` can establish
+  delivery even if the local `DONE` send reports `10054`. A missing,
+  malformed, or timed-out `ACK` cannot pass. A silent peer is bounded by the
+  existing workload timeout; this handshake adds no per-message timer.
+  After validating the client's `ACK!`, the server returns `ACK!`, then
+  waits for the client's FIN or RST. A graceful client sends the first FIN
+  after sending `ACK!` and reads the returned `ACK!` before the server FIN.
+  A rude client waits only for the returned `ACK!` before resetting, so a
+  local ACK send completion is never used as proof that the server received
+  it. The server does not actively close
+  the connection and therefore avoids taking the normal `TIME_WAIT` role.
+- **Compatibility (explicit):** The server sends `DONE` and does not wait for
+  an application-level `ACK`. It accepts `WSAECONNRESET` (`10054`) on the
+  pending `DONE` send only after all payload I/O has completed. This is a
+  compatibility success, not proof of `DONE` delivery. Resets during payload
+  I/O and other errors on the `DONE` send still fail. After a successful
+  `DONE` send, the server posts one final receive for FIN or RST, independent
+  of payload receive depth.
+
+See the [wire protocol](ctsTraffic_WireProtocol.md) for byte-level framing.
+Record the mode of each endpoint in the settings output. Cover valid ACK, missing or
+invalid ACK, rude shutdown ordering, no fallback on mode mismatch, and the
+narrow Compatibility reset exception. Replay the two-VM RIO Duplex row 2 in
+both modes; check both peers' counts and exit codes.
 
 | Item | Proposed disposition / decision point |
 | --- | --- |
@@ -1004,9 +1107,10 @@ also in the base `4468b80`; "branch" means this branch introduced it.
 
 Product and build:
 
-- `.github\workflows\reusable-build.yml:82,85`: `${{env:BUILD_CONFIGURATION}}`
-  is not valid expression syntax (it must be `env.BUILD_CONFIGURATION`), so the
-  unit-test step cannot run as written. High; branch.
+- `.github\workflows\reusable-build.yml:82,85` used invalid GitHub expression
+  syntax and an unsupported VSTest switch. Resolved: the test step reads the
+  workflow environment in PowerShell and sets the VSTest session timeout
+  through runsettings.
 - `ctsTraffic\ctsConfig.cpp:859-909`: with `-PatternEngine:template`,
   `MsgWaitAll` defaults to off unless `-Verify:data` and `-PrePostRecvs` > 1;
   legacy always forces it on. The executors apply the flag to every receive,
@@ -1016,12 +1120,14 @@ Product and build:
   connection ID (`:338-345`). The server's DONE follows the payload in the byte
   stream and can straddle a segment boundary, so a template client can fail a
   good connection. Likelihood not measured. Medium; branch.
-- `ctsTraffic\ctsRioIocp.cpp:244-345` (setup) and `:165-238` (cleanup): when
-  one-time RIO setup fails after the thread array is allocated (out of memory,
-  `CreateThread` or `RIONotify` failure), the array guard frees and nulls
-  `g_pRioWorkerThreads` (`:314-317`), then `DeleteAllCompletionQueues` reads
-  it for `g_rioWorkerThreadCount` entries (access violation), and the CQ and
-  IOCP are closed twice (separate guards plus `:220-231`). Medium; pre-existing.
+- `ctsTraffic\ctsRioIocp.cpp`: one-time RIO setup used overlapping rollback
+  guards, so a failed setup could free the worker array before joining the
+  workers and close the CQ and IOCP twice. Resolved: one rollback stops and
+  joins the workers that started, releases the remaining resources once, and
+  preserves the setup error. `CompleteState` now forwards that error when the
+  pattern is still running, rather than replacing it with `c_statusIoRunning`.
+  The executor test injects a first-notify failure and verifies that a retry
+  can receive data; the socket test checks the status forwarded to the parent.
 - `ctsTraffic\ctsIOPatternTcp.h:324-329`: the zero-byte success rule (Q24) does
   not take effect with the real protocol policy. `CompletedTask`
   (`ctsIOPatternProtocolPolicy.hpp:376-377`) has already recorded `NO_ERROR`
@@ -1030,13 +1136,11 @@ Product and build:
   configuration (`-transfer 0` is rejected); the Q24 unit tests use a scripted
   protocol and miss it, and the comment at `ctsIOPatternTcp.h:322-323`
   overclaims. Low (latent); branch.
-- `ctsTraffic\ctsRioIocp.cpp:706-725`: `InitiateRequest` is documented to
-  return the pended-IO count but returns `WSAECONNABORTED` on the early exit
-  for a closed socket or missing pattern. The caller at `:628` stores the
-  returned IO count in `error`, which reaches `CompleteState(error)` at `:655`;
-  no visible effect was found. The early exit is reachable only when a close
-  races between construction and the first request; the new caller
-  `RunTimerTask` (`:682`) ignores the return and is correct. Low; pre-existing.
+- `ctsTraffic\ctsRioIocp.cpp`: `InitiateRequest` used to mix a pended-IO
+  count, a no-work sentinel and `WSAECONNABORTED`; the completion callback
+  sometimes passed the count as a status. Resolved: initiation returns
+  nothing; the actual outstanding count controls finalization, and the pattern
+  supplies the completion result.
 - `ctsTraffic\ctsIOPatternProtocolPolicy.hpp:338`: the received 37-byte
   connection ID is not checked for a terminating NUL (legacy is the same).
   Low; pre-existing.
@@ -1049,9 +1153,12 @@ Product and build:
   stores read-only storage (the shared read-only send buffer, UDP literals) in
   the mutable `char* m_buffer`, so the type permits a write to read-only
   memory. Low; branch.
-- `ctsTraffic\ctsReadWriteIocp.cpp:197-203`: when `SetTimer` throws, `ioError`
-  stays set even if `CompleteIo` returns `ContinueIo`; the IO failure path at
-  `:263-268` clears it in that case. Low; branch.
+- `ctsTraffic\ctsReadWriteIocp.cpp`: `InitiateIo` returned an error, not a
+  count, but its local count sentinel could skip finalization when no IO was
+  posted. An inline timer or request-setup failure could also stop the loop
+  even after `CompleteIo` returned `ContinueIo`. Resolved: the caller checks
+  the actual count under the socket lock, and the posting loop honors the
+  pattern's result on all inline paths.
 - `ctsTraffic\ctsSendRecvIocp.cpp:302-305`: the timer callback returns without
   releasing the IO count when the pattern is gone. Informational; pre-existing.
 
@@ -1102,3 +1209,52 @@ base (the last socket-state reference dropping on the timer thread) cannot
 occur at `4b32f04`, because `ThreadPoolTimerCallback` holds the socket lock
 across the callback (`ctsSocket.cpp:402-415`); this also covers the new RIO
 and ReadWrite timers.
+
+## Known issues from TCP Duplex loopback
+
+Both issues are open. They reproduced on the x64 Debug build with fixed-size
+control receive wait-all and on the earlier acceptance binary without that change,
+on both Windows builds tested (`26300.9457` and `29728.1000`).
+
+For either repro, run two instances using the same build and a free loopback
+port. Pass `-PatternEngine:template -Pattern:duplex -MsgWaitAll:off -Port:<port>`
+and the case-specific options to both. Start the server with `-Listen:127.0.0.1`
+and `-ServerExitLimit:<N>`. Start the client with `-Target:127.0.0.1`,
+`-Connections:<N>`, `-Iterations:1`, and the specified shutdown mode.
+
+### RIO small buffers fail with automatic send backlog
+
+- **Repro:** `-io:rioiocp -Buffer:127 -Transfer:1026`, omit `-PrePostSends`
+  (RIO defaults to `0`), and use `N=3` and client `-Shutdown:graceful`.
+- **Observed:** All three connections failed on both peers before payload, with
+  `WSAEFAULT` (`10014`, reported as HRESULT `0x8007271E`). Both peers passed
+  with RIO and `-PrePostSends:1`, and with IOCP and `-PrePostSends:0`.
+  The RIO automatic-depth path sizes the send pool for 132,105 registrations
+  per connection at this buffer size; the exact failing call and cause are
+  not confirmed.
+- **Coverage gap:** The [overnight acceptance runner](../TestScripts/ctsTraffic_AcceptanceOvernight.ps1)
+  (`normal-rioiocp-duplex`, `rate-rioiocp-defaultposts`) and the
+  [pacing runtime test](../TestScripts/ctsTraffic_PacingRuntimeTest.ps1)
+  (`R4-rioiocp-defaultposts`) exercise automatic RIO send depth with
+  4,096-byte buffers, not 127. The [Duplex stress runner](../TestScripts/ctsTraffic_DuplexStress.ps1)
+  uses `-PrePostSends:8` and `-Buffer:[32768,65536]`.
+
+### ReadWriteFile server intermittently fails rude shutdown
+
+- **Repro:** `-io:ReadWriteFile -Buffer:65536 -Transfer:262144 -PrePostSends:1`,
+  with `N=10` and client `-Shutdown:rude`. Run five batches to exercise the
+  intermittent failure.
+- **Observed:** After the full payload transferred, the server intermittently
+  reported `ERROR_NETNAME_DELETED` (`64`); all clients passed. In 50 connections
+  per build, the server saw 8 errors on the newer binary and 4 on the earlier
+  binary on Windows build `26300.9457`, versus 9 and 18 on `29728.1000`.
+  ReadWriteFile with graceful shutdown and IOCP with rude shutdown passed.
+  The exact failing teardown operation is not yet known.
+- **Coverage gap:** The overnight runner exercises ReadWriteFile Duplex with
+  data verification (including `normal-readwritefile-duplex`), but uses the
+  default graceful shutdown.
+  The active [ACK/compat acceptance batch](../TestScripts/ctsTraffic_acceptance_test.cmd)
+  exercises rude shutdown with IOCP, not ReadWriteFile.
+
+The reproductions were run with a separate diagnostic loopback script, not by
+the checked-in acceptance or stress suites.

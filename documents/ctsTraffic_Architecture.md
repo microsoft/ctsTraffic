@@ -164,11 +164,12 @@ around raw data transfer:
 - Verification policies: `ctsIoPatternVerifyNone`; the **queued** `ctsIoPatternVerifyData`
   (`-MsgWaitAll:off`); and `ctsIoPatternVerifyDataWaitAll` (`-MsgWaitAll:on` with `-io:iocp` or
   `-io:rioiocp`). The factory (`ctsIOPatternFactory.cpp`) selects one.
-- `-MsgWaitAll` default (template only): off, except on when `-Verify:data`, `-PrePostRecvs` > 1 and the
+- `-MsgWaitAll` default for template payload receives: off, except on when `-Verify:data`, `-PrePostRecvs` > 1 and the
   IO function is not `-io:ReadWriteFile` (`ApplyMsgWaitAllDefault`, `ctsConfig.cpp`); explicit on/off is
   always honored. With ReadWriteFile the default is off, so `-Verify:data -PrePostRecvs` > 1 uses the
   queued policy and the 2N pool (the banner says so). Legacy always forces the flag on; compare engines
-  with `-MsgWaitAll` explicit.
+  with `-MsgWaitAll` explicit. Template TCP separately requests wait-all for the fixed-size
+  connection ID and completion message receives on IOCP and RIO.
 - Queued policy: each posted receive is registered in posting order. A receive that completes before
   an earlier one is *held*, not copied: it keeps its receive slot leased and is verified when every
   earlier receive has completed, at the actual running stream offset (partial receives therefore verify
@@ -223,6 +224,11 @@ Every IOCP path supports an optimization: when a Winsock call completes inline
 result immediately, instead of waiting for the IOCP callback. Otherwise the
 `ctThreadIocp` callback runs later on a TP thread. Both funnel into the same
 `CompleteIo` → maybe start more IO → `DecrementIo` → on zero, `CompleteState`.
+
+The outstanding count decides **when** to complete, not **which status** to
+report. `CompleteState` prefers a terminal pattern result but preserves a
+nonzero executor error if the pattern is still running. In RIO, this matters
+when the first `RIONotify` fails before any task is posted.
 
 ## 5. UDP media-stream subsystem
 

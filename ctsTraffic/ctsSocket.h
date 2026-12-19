@@ -96,7 +96,7 @@ public:
     //
     // A no-fail operation
     //
-    void SetSocket(SOCKET socket) noexcept;
+    void SetSocket(SOCKET socket, bool requireAck = true) noexcept;
 
     //
     // Safely closes the encapsulated socket 
@@ -226,6 +226,7 @@ private:
     wil::network::socket_address m_targetSockaddr;
 
     uint32_t m_ioCount = 0L;
+    bool m_requireAck = true;
 
     // m_lock must be held; runs the pending task, if any
     void RunTimerTask() noexcept;

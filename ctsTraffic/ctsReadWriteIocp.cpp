@@ -27,7 +27,10 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctsTraffic
 {
-void ctsReadWriteIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
+static uint32_t ctsReadWriteIocpInitiateIo(
+    const std::shared_ptr<ctsSocket>& sharedSocket,
+    const ctsSocket::SocketReference& lockedSocket,
+    _In_opt_ const ctsTask* pResumedTask = nullptr) noexcept;
 
 // IO Threadpool completion callback 
 static void ctsReadWriteIocpIoCompletionCallback(
@@ -81,7 +84,7 @@ static void ctsReadWriteIocpIoCompletionCallback(
             case ctsIoStatus::ContinueIo:
                 // more IO is requested from the protocol
                 // - invoke the new IO call while holding a ref-count to the prior IO
-                ctsReadWriteIocp(weakSocket);
+                readwriteStatus = ctsReadWriteIocpInitiateIo(sharedSocket, lockedSocket);
                 break;
 
             case ctsIoStatus::CompletedIo:
@@ -113,36 +116,53 @@ static void ctsReadWriteIocpIoCompletionCallback(
 
 static void ctsReadWriteIocpTimerCallback(const std::weak_ptr<ctsSocket>& weakSocket, const ctsTask& task) noexcept;
 
-// Initiates IO until failure or InitiateIo returns None
+// Issues IO under the caller's socket lock and returns an error status, never an IO count.
 // - pResumedTask: a delayed task whose delay has elapsed; it is issued first, as is (it is never delayed again)
-// Returns the IO error; calls CompleteState if no IO is left pended
-static uint32_t ctsReadWriteIocpInitiateIo(const std::weak_ptr<ctsSocket>& weakSocket, _In_opt_ const ctsTask* pResumedTask) noexcept
+static uint32_t ctsReadWriteIocpInitiateIo(
+    const std::shared_ptr<ctsSocket>& sharedSocket,
+    const ctsSocket::SocketReference& lockedSocket,
+    const ctsTask* pResumedTask) noexcept
 {
-    // must get a reference to the socket and the IO pattern
-    const auto sharedSocket(weakSocket.lock());
-    if (!sharedSocket)
-    {
-        return WSAECONNABORTED;
-    }
-
-    // hold a reference on the socket
-    const auto lockedSocket = sharedSocket->AcquireSocketLock();
     const auto lockedPattern = lockedSocket.GetPattern();
     if (!lockedPattern)
     {
         return WSAECONNABORTED;
     }
 
-    // can't initialize to zero - zero indicates to complete_state()
-    long ioCount = -1;
     uint32_t ioError = NO_ERROR;
 
-    auto socket = lockedSocket.GetSocket();
+    const auto socket = lockedSocket.GetSocket();
     if (socket != INVALID_SOCKET)
     {
         auto ioDone = false;
+        const auto completeInline = [&](const ctsTask& task, const char* functionName = nullptr) noexcept {
+            switch (const auto status = lockedPattern->CompleteIo(task, 0, ioError))
+            {
+                case ctsIoStatus::ContinueIo:
+                    ioError = NO_ERROR;
+                    break;
+
+                case ctsIoStatus::CompletedIo:
+                    ioError = NO_ERROR;
+                    ioDone = true;
+                    break;
+
+                case ctsIoStatus::FailedIo:
+                    if (functionName)
+                    {
+                        ctsConfig::PrintErrorIfFailed(functionName, ioError);
+                    }
+                    ioError = lockedPattern->GetLastPatternError();
+                    ioDone = true;
+                    break;
+
+                default:
+                    FAIL_FAST_MSG("ctsReadWriteIocp: unknown ctsSocket::IOStatus - %d\n", status);
+            }
+        };
+
         // loop until failure or initiate_io returns None
-        while (!ioDone && NO_ERROR == ioError)
+        while (!ioDone)
         {
             // each loop requests the next task, after the resumed task (if any) is issued
             const bool resumed = pResumedTask != nullptr;
@@ -150,9 +170,7 @@ static uint32_t ctsReadWriteIocpInitiateIo(const std::weak_ptr<ctsSocket>& weakS
             pResumedTask = nullptr;
             if (ctsTaskAction::None == nextIo.m_ioAction)
             {
-                // nothing failed, just no more IO right now
-                ioDone = true;
-                continue;
+                break;
             }
 
             if (ctsTaskAction::GracefulShutdown == nextIo.m_ioAction)
@@ -167,7 +185,7 @@ static uint32_t ctsReadWriteIocpInitiateIo(const std::weak_ptr<ctsSocket>& weakS
                     PRINT_DEBUG_INFO(L"\t\tIO successfully called shutdown(SD_SEND) [ctsReadWriteIocp]\n");
                 }
 
-                ioDone = lockedPattern->CompleteIo(nextIo, 0, ioError) != ctsIoStatus::ContinueIo;
+                completeInline(nextIo);
                 continue;
             }
 
@@ -175,15 +193,13 @@ static uint32_t ctsReadWriteIocpInitiateIo(const std::weak_ptr<ctsSocket>& weakS
             {
                 // pass through -1 to force an RST with the closesocket
                 ioError = sharedSocket->CloseSocket(static_cast<uint32_t>(SOCKET_ERROR));
-                socket = INVALID_SOCKET;
-
-                ioDone = lockedPattern->CompleteIo(nextIo, 0, ioError) != ctsIoStatus::ContinueIo;
-                continue;
+                completeInline(nextIo);
+                return ioDone ? ioError : WSAECONNABORTED;
             }
 
             // else we need to initiate another IO
             // add-ref the IO about to start
-            ioCount = sharedSocket->IncrementIo();
+            sharedSocket->IncrementIo();
 
             if (!resumed && nextIo.m_timeOffsetMilliseconds > 0)
             {
@@ -198,8 +214,8 @@ static uint32_t ctsReadWriteIocpInitiateIo(const std::weak_ptr<ctsSocket>& weakS
                 {
                     // the task was not scheduled: return it to the pattern
                     ioError = ctsConfig::PrintThrownException();
-                    ioCount = sharedSocket->DecrementIo();
-                    ioDone = lockedPattern->CompleteIo(nextIo, 0, ioError) != ctsIoStatus::ContinueIo;
+                    sharedSocket->DecrementIo();
+                    completeInline(nextIo);
                 }
                 continue;
             }
@@ -211,7 +227,9 @@ static uint32_t ctsReadWriteIocpInitiateIo(const std::weak_ptr<ctsSocket>& weakS
                 // these are the only calls which can throw in this function
                 ioThreadPool = sharedSocket->GetIocpThreadpool();
                 pOverlapped = ioThreadPool->new_request(
-                    [weakSocket, nextIo](OVERLAPPED* pCallbackOverlapped) noexcept { ctsReadWriteIocpIoCompletionCallback(pCallbackOverlapped, weakSocket, nextIo); });
+                    [weakSocket = std::weak_ptr(sharedSocket), nextIo](OVERLAPPED* pCallbackOverlapped) noexcept {
+                        ctsReadWriteIocpIoCompletionCallback(pCallbackOverlapped, weakSocket, nextIo);
+                    });
             }
             catch (...)
             {
@@ -221,8 +239,8 @@ static uint32_t ctsReadWriteIocpInitiateIo(const std::weak_ptr<ctsSocket>& weakS
             // if an exception prevented this IO from initiating,
             if (ioError != NO_ERROR)
             {
-                ioCount = sharedSocket->DecrementIo();
-                ioDone = lockedPattern->CompleteIo(nextIo, 0, ioError) != ctsIoStatus::ContinueIo;
+                sharedSocket->DecrementIo();
+                completeInline(nextIo);
                 continue;
             }
 
@@ -254,37 +272,12 @@ static uint32_t ctsReadWriteIocpInitiateIo(const std::weak_ptr<ctsSocket>& weakS
                 // must cancel the IOCP TP if the IO call fails
                 ioThreadPool->cancel_request(pOverlapped);
                 // decrement the IO count since it was not pended
-                ioCount = sharedSocket->DecrementIo();
+                sharedSocket->DecrementIo();
 
                 const char* functionName = ctsTaskAction::Send == nextIo.m_ioAction ? "WriteFile" : "ReadFile";
                 PRINT_DEBUG_INFO(L"\t\tIO Failed: %hs (%u) [ctsReadWriteIocp]\n", functionName, ioError);
 
-                // call back to the socket to inform it that the call failed to see if it wants to request more IO
-                switch (const ctsIoStatus protocolStatus = lockedPattern->CompleteIo(nextIo, 0, ioError))
-                {
-                    case ctsIoStatus::ContinueIo:
-                        // the protocol wants to ignore the error and send more data
-                        ioError = NO_ERROR;
-                        ioDone = false;
-                        break;
-
-                    case ctsIoStatus::CompletedIo:
-                        // the protocol wants to ignore the error but is done with IO
-                        ioError = NO_ERROR;
-                        ioDone = true;
-                        break;
-
-                    case ctsIoStatus::FailedIo:
-                        // print the error on failure
-                        ctsConfig::PrintErrorIfFailed(functionName, ioError);
-                    // the protocol acknowledged the failure - socket is done with IO
-                        ioError = static_cast<int>(lockedPattern->GetLastPatternError());
-                        ioDone = true;
-                        break;
-
-                    default:
-                        FAIL_FAST_MSG("ctsReadWriteIocp: unknown ctsSocket::IOStatus - %d\n", protocolStatus);
-                }
+                completeInline(nextIo, functionName);
             }
         }
     }
@@ -298,11 +291,6 @@ static uint32_t ctsReadWriteIocpInitiateIo(const std::weak_ptr<ctsSocket>& weakS
         }
     }
 
-    if (0 == ioCount)
-    {
-        // complete the ctsSocket if we have no IO pended
-        sharedSocket->CompleteState(ioError);
-    }
     return ioError;
 }
 
@@ -315,7 +303,8 @@ static void ctsReadWriteIocpTimerCallback(const std::weak_ptr<ctsSocket>& weakSo
         return;
     }
 
-    const uint32_t ioError = ctsReadWriteIocpInitiateIo(weakSocket, &task);
+    const auto lockedSocket = sharedSocket->AcquireSocketLock();
+    const auto ioError = ctsReadWriteIocpInitiateIo(sharedSocket, lockedSocket, &task);
 
     // release the IO count taken when the task was scheduled
     if (sharedSocket->DecrementIo() == 0)
@@ -325,8 +314,20 @@ static void ctsReadWriteIocpTimerCallback(const std::weak_ptr<ctsSocket>& weakSo
 }
 
 // The registered function with ctsConfig
+// ReSharper disable once CppUseInternalLinkage
 void ctsReadWriteIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
 {
-    ctsReadWriteIocpInitiateIo(weakSocket, nullptr);
+    const auto sharedSocket = weakSocket.lock();
+    if (!sharedSocket)
+    {
+        return;
+    }
+
+    const auto lockedSocket = sharedSocket->AcquireSocketLock();
+    const auto ioError = ctsReadWriteIocpInitiateIo(sharedSocket, lockedSocket);
+    if (sharedSocket->GetPendedIoCount() == 0)
+    {
+        sharedSocket->CompleteState(ioError);
+    }
 }
 } // namespace

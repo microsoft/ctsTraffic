@@ -58,10 +58,37 @@ inline std::wstring ToString<wil::network::socket_address>(const wil::network::s
 ///
 namespace ctsTraffic
 {
-shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern()
+static DWORD g_printedSocketError = NO_ERROR;
+static bool g_printedPatternStatistics = false;
+
+class CompletionPattern final : public ctsIoPatternInterface
+{
+public:
+    explicit CompletionPattern(uint32_t error) noexcept : m_error(error) {}
+
+    void PrintStatistics(const wil::network::socket_address&, const wil::network::socket_address&) noexcept override
+    {
+        g_printedSocketError = m_error;
+        g_printedPatternStatistics = true;
+    }
+    void PrintTcpInfo(const wil::network::socket_address&, const wil::network::socket_address&, SOCKET) noexcept override {}
+    uint32_t GetLastPatternError() const noexcept override { return m_error; }
+    void SetIdealSendBacklog(uint32_t) noexcept override {}
+    size_t GetRioBufferIdCount() const noexcept override { return 0; }
+    ctsTask InitiateIo() noexcept override { return {}; }
+    ctsIoStatus CompleteIo(const ctsTask&, uint32_t, uint32_t) noexcept override { return ctsIoStatus::FailedIo; }
+
+private:
+    uint32_t m_error;
+};
+
+static shared_ptr<ctsIoPatternInterface> g_socketPattern;
+static DWORD g_socketStateError = NO_ERROR;
+
+shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern(bool)
 {
     Logger::WriteMessage(L"ctsIOPattern::MakeIOPattern\n");
-    return nullptr;
+    return std::move(g_socketPattern);
 }
 
 [[nodiscard]] wil::cs_leave_scope_exit ctsIoPattern::AcquireIoPatternLock() const noexcept
@@ -69,8 +96,9 @@ shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern()
     return {};
 }
 
-void ctsSocketState::CompleteState(DWORD) noexcept
+void ctsSocketState::CompleteState(DWORD error) noexcept
 {
+    g_socketStateError = error;
     Logger::WriteMessage(L"ctsSocketState::complete_state\n");
 }
 
@@ -125,8 +153,9 @@ namespace ctsConfig
         Logger::WriteMessage(L"ctsConfig::PrintConnectionResults(ctsUdpStatistics)\n");
     }
 
-    void PrintConnectionResults(uint32_t) noexcept
+    void PrintConnectionResults(uint32_t error) noexcept
     {
+        g_printedSocketError = error;
         Logger::WriteMessage(L"ctsConfig::PrintConnectionResults(error)\n");
     }
 
@@ -198,6 +227,42 @@ public:
     {
         delete ctsConfig::g_configSettings;
         WSACleanup();
+    }
+
+    TEST_METHOD(CompleteStatePreservesSetupErrorUntilPatternHasAResult)
+    {
+        const auto sends = ctsConfig::g_configSettings->PrePostSends;
+        const auto restoreSends = wil::scope_exit([sends]() noexcept { ctsConfig::g_configSettings->PrePostSends = sends; });
+        ctsConfig::g_configSettings->PrePostSends = 1;
+        const auto parent = make_shared<ctsSocketState>(weak_ptr<ctsSocketBroker>{});
+
+        const struct
+        {
+            uint32_t patternError;
+            DWORD executorError;
+            DWORD expected;
+            bool printPatternStatistics;
+        } cases[] = {
+            {c_statusIoRunning, WSAEINVAL, WSAEINVAL, false},
+            {WSAECONNRESET, WSAEINVAL, WSAECONNRESET, true},
+            {NO_ERROR, WSAEINVAL, NO_ERROR, true},
+            {c_statusIoRunning, NO_ERROR, c_statusIoRunning, true},
+            {c_statusIoRunning, c_statusIoRunning, c_statusIoRunning, true},
+        };
+        for (const auto& test : cases)
+        {
+            const auto socket = make_shared<ctsSocket>(parent);
+            g_socketPattern = make_shared<CompletionPattern>(test.patternError);
+            socket->SetIoPattern();
+            g_socketStateError = ERROR_GEN_FAILURE;
+            socket->CompleteState(test.executorError);
+            Assert::AreEqual(test.expected, g_socketStateError);
+            g_printedSocketError = ERROR_GEN_FAILURE;
+            g_printedPatternStatistics = false;
+            socket->PrintPatternResults(g_socketStateError);
+            Assert::AreEqual(test.expected, g_printedSocketError);
+            Assert::AreEqual(test.printPatternStatistics, g_printedPatternStatistics);
+        }
     }
 
     TEST_METHOD(SocketGuardReturnsSocket)

@@ -72,7 +72,7 @@ namespace ctsTraffic
         return {std::move(lock), lockedSocketValue, m_pattern};
     }
 
-    void ctsSocket::SetSocket(SOCKET socket) noexcept
+    void ctsSocket::SetSocket(SOCKET socket, bool requireAck) noexcept
     {
         const auto lock = m_lock.lock();
 
@@ -81,6 +81,7 @@ namespace ctsTraffic
             "ctsSocket::set_socket trying to set a SOCKET (%Iu) when it has already been set in this object (%Iu)",
             socket, m_socket.get());
 
+        m_requireAck = requireAck;
         m_socket.reset(socket);
     }
 
@@ -123,20 +124,25 @@ namespace ctsTraffic
         return m_tpIocp;
     }
 
+    // A real executor error takes precedence only if the pattern has no terminal result.
+    static bool ShouldUsePatternResult(uint32_t executorError, uint32_t patternError) noexcept
+    {
+        return c_statusIoRunning != patternError || NO_ERROR == executorError || c_statusIoRunning == executorError;
+    }
+
     void ctsSocket::PrintPatternResults(uint32_t lastError) const noexcept
     {
-        if (m_pattern)
         {
             const auto lock = m_lock.lock();
-            m_pattern->PrintStatistics(
-                GetLocalSockaddr(),
-                GetRemoteSockaddr());
+            if (m_pattern && ShouldUsePatternResult(lastError, m_pattern->GetLastPatternError()))
+            {
+                m_pattern->PrintStatistics(GetLocalSockaddr(), GetRemoteSockaddr());
+                return;
+            }
         }
-        else
-        {
-            // failed during socket creation, bind, or connect
-            ctsConfig::PrintConnectionResults(lastError);
-        }
+
+        // Setup failed before the pattern could record a result.
+        ctsConfig::PrintConnectionResults(lastError);
     }
 
     void ctsSocket::CompleteState(DWORD errorCode) const noexcept
@@ -150,8 +156,11 @@ namespace ctsTraffic
 
             if (m_pattern)
             {
-                // get the pattern's last_error
-                recordedError = m_pattern->GetLastPatternError();
+                const auto patternError = m_pattern->GetLastPatternError();
+                if (ShouldUsePatternResult(errorCode, patternError))
+                {
+                    recordedError = patternError;
+                }
                 // no longer allow any more callbacks
                 m_pattern->RegisterCallback(nullptr);
             }
@@ -187,7 +196,7 @@ namespace ctsTraffic
 
     void ctsSocket::SetIoPattern()
     {
-        m_pattern = ctsIoPatternInterface::MakeIoPattern();
+        m_pattern = ctsIoPatternInterface::MakeIoPattern(m_requireAck);
         if (!m_pattern)
         {
             // in test scenarios

@@ -126,8 +126,7 @@ Once `IoFunction` (e.g. `ctsSendRecvIocp`) is invoked with the socket:
 ```
 ctsSendRecvIocp(weak_ptr<ctsSocket>)
  ├─ auto ref = socket->AcquireSocketLock()      // SOCKET + locked ctsIoPattern
- ├─ socket->IncrementIo()                        // hold the connection open
- └─ loop:
+ ├─ status = initiate IO under the lock:
       task = pattern->InitiateIo()               // next ctsTask
       switch task.action:
         None                → break (no more work right now)
@@ -141,7 +140,7 @@ ctsSendRecvIocp(weak_ptr<ctsSocket>)
               cancel request
               status = CompleteIo(task, bytes, error)   // process immediately
       ...
-   finally: if DecrementIo()==0 and no more IO → CompleteState(patternError)
+ └─ if GetPendedIoCount()==0 → CompleteState(status)
 ```
 
 ### Completion callback (per pended IO)
@@ -150,13 +149,22 @@ ctsSendRecvIocp(weak_ptr<ctsSocket>)
 IOCP TP callback:
  ├─ WSAGetOverlappedResult → bytes, status
  ├─ status = pattern->CompleteIo(task, bytes, status)
- ├─ if status == ContinueIo → issue more IO (same loop as above)
- └─ if DecrementIo()==0 → socket->CompleteState(pattern->GetLastPatternError())
+ ├─ if protocol says ContinueIo → use the status from issuing more IO
+ └─ if DecrementIo()==0 → socket->CompleteState(status)
 ```
 
-`ctsReadWriteIocp` (ReadFile/WriteFile) and `ctsRioIocp` (Registered IO) follow
-the same pattern → CompleteIo → refcount → CompleteState contract; RIO differs
-only in using a dedicated RIO completion queue bridged to an IOCP wakeup thread.
+The SendRecv timer callback follows the same rule: it keeps its timer reference
+while posting more work and passes the resulting status on the last release.
+An inline failure the pattern tolerates is not carried into the next post.
+
+`ctsReadWriteIocp` (ReadFile/WriteFile) and `ctsRioIocp` (Registered IO) use the
+same completion contract. The ReadWrite posting helper returns an error status,
+not the outstanding count. RIO uses a dedicated completion queue bridged to an
+IOCP wakeup thread; its `InitiateRequest` posts work but returns no status.
+Both startup paths check the outstanding count under the socket lock; the
+completion and timer callbacks check it after releasing their own IO reference.
+If RIO setup fails before the pattern records a result, `CompleteState`
+forwards the setup error, not the pattern's running sentinel.
 
 ## 5. The pattern engine: InitiateIo / CompleteIo (`ctsIOPattern.cpp`)
 

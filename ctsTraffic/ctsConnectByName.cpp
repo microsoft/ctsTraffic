@@ -35,6 +35,7 @@ namespace ctsTraffic
     //
     // Its intended use is either for UDP sockets, or for very few concurrent connections
     //
+    // ReSharper disable once CppUseInternalLinkage
     void ctsConnectByName(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
     {
         // attempt to get a reference to the socket

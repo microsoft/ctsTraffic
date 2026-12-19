@@ -14,8 +14,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #pragma once
 
 // cpp headers
-#include <algorithm>
 #include <cstdint>
+#include <utility>
 #include <vector>
 // ctl headers
 #include <ctFailfast.hpp>
@@ -164,7 +164,7 @@ public:
     template <typename Release>
     [[nodiscard]] bool Verify(const ctsTask& task, uint32_t bytes, Release&& release) noexcept
     {
-        return Resolve(task, bytes, true, release);
+        return Resolve(task, bytes, true, std::forward<Release>(release));
     }
 
     [[nodiscard]] bool Verify(const ctsTask& task, uint32_t bytes) noexcept
@@ -176,7 +176,7 @@ public:
     template <typename Release>
     [[nodiscard]] bool SkipReceive(const ctsTask& task, Release&& release) noexcept
     {
-        return Resolve(task, 0, false, release);
+        return Resolve(task, 0, false, std::forward<Release>(release));
     }
 
     [[nodiscard]] bool SkipReceive(const ctsTask& task) noexcept

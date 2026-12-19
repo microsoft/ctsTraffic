@@ -11,12 +11,15 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 */
 
-// Executor failure cases for delayed (paced) sends: compiles the real ctsSendRecvIocp.cpp and ctsReadWriteIocp.cpp
-// against link-time fakes of the ctsSocket and ctsIoPattern members they call. Real loopback TCP sockets carry the IO.
+// Compiles the real executors against link-time fakes of the ctsSocket and ctsIoPattern members they call.
+// Real loopback TCP sockets carry the IO.
 
 #include <sdkddkver.h>
 #include "CppUnitTest.h"
 
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -46,6 +49,8 @@ namespace ctsTraffic
 {
 void ctsSendRecvIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ctsReadWriteIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
+void ctsRioIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
+void ResetRioIocpForTest() noexcept;
 
 using TimerCallback = std::function<void(std::weak_ptr<ctsSocket>, const ctsTask&)>;
 
@@ -65,10 +70,23 @@ struct ExecutorScript
         TimerCallback m_callback;
     };
 
+    struct RioReceive
+    {
+        RIO_BUF m_buffer;
+        DWORD m_flags;
+    };
+
     std::mutex m_lock;
+    std::condition_variable m_changed;
     std::deque<ctsTask> m_tasks;
     uint32_t m_initiateCount = 0;
+    bool m_serialIo = false;
+    bool m_ioPending = false;
+    bool m_failOnCompletionError = false;
     std::vector<Completion> m_completions;
+    std::vector<RioReceive> m_rioReceives;
+    bool m_failSecondRioReceive = false;
+    uint32_t m_rioCompletionQueueCloses = 0;
     ctsIoStatus m_completeResult = ctsIoStatus::FailedIo;
     uint32_t m_lastPatternError = 0;
     bool m_setTimerThrows = false;
@@ -76,9 +94,42 @@ struct ExecutorScript
     uint32_t m_completeStateCount = 0;
     DWORD m_completeStateError = 0;
     uint32_t m_ioCountAtCompleteState = 0;
+    int m_abortiveCloseError = 0;
+    uint32_t m_abortiveCloseCount = 0;
 };
 
 ExecutorScript* g_script = nullptr;
+LPFN_RIORECEIVE g_receive = nullptr;
+LPFN_RIOCLOSECOMPLETIONQUEUE g_closeCompletionQueue = nullptr;
+
+INT PASCAL FailRioNotify(RIO_CQ) noexcept
+{
+    return WSAEINVAL;
+}
+
+void PASCAL RecordRioCompletionQueueClose(RIO_CQ queue) noexcept
+{
+    ++g_script->m_rioCompletionQueueCloses;
+    g_closeCompletionQueue(queue);
+    SetLastError(ERROR_INVALID_HANDLE);
+}
+
+BOOL PASCAL RecordRioReceive(RIO_RQ queue, PRIO_BUF buffer, ULONG count, DWORD flags, PVOID context) noexcept
+{
+    {
+        const auto lock = std::scoped_lock(g_script->m_lock);
+        if (count == 1)
+        {
+            g_script->m_rioReceives.push_back({*buffer, flags});
+            if (g_script->m_failSecondRioReceive && g_script->m_rioReceives.size() == 2)
+            {
+                WSASetLastError(WSAEINVAL);
+                return FALSE;
+            }
+        }
+    }
+    return g_receive(queue, buffer, count, flags, context);
+}
 
 ///
 /// ctsIoPattern fakes
@@ -102,6 +153,11 @@ public:
     {
         const auto lock = std::scoped_lock(g_script->m_lock);
         return g_script->m_lastPatternError;
+    }
+
+    [[nodiscard]] size_t GetRioBufferIdCount() const noexcept override
+    {
+        return 2; // The connection GUID and completion message registrations of a TCP pattern.
     }
 
 private:
@@ -138,12 +194,13 @@ ctsTask ctsIoPattern::InitiateIo() noexcept
 {
     const auto lock = std::scoped_lock(g_script->m_lock);
     ++g_script->m_initiateCount;
-    if (g_script->m_tasks.empty())
+    if (g_script->m_tasks.empty() || (g_script->m_serialIo && g_script->m_ioPending))
     {
         return {};
     }
     const ctsTask task = g_script->m_tasks.front();
     g_script->m_tasks.pop_front();
+    g_script->m_ioPending = true;
     return task;
 }
 
@@ -151,6 +208,13 @@ ctsIoStatus ctsIoPattern::CompleteIo(const ctsTask& originalTask, uint32_t curre
 {
     const auto lock = std::scoped_lock(g_script->m_lock);
     g_script->m_completions.push_back({.m_task = originalTask, .m_bytes = currentTransfer, .m_status = statusCode});
+    g_script->m_ioPending = false;
+    g_script->m_changed.notify_all();
+    if (g_script->m_failOnCompletionError && statusCode != NO_ERROR)
+    {
+        g_script->m_lastPatternError = statusCode;
+        return ctsIoStatus::FailedIo;
+    }
     return g_script->m_completeResult;
 }
 
@@ -176,17 +240,29 @@ _No_competing_thread_ ctsSocket::~ctsSocket() noexcept
     return {std::move(lock), lockedSocketValue, m_pattern};
 }
 
-void ctsSocket::SetSocket(SOCKET socket) noexcept
+void ctsSocket::SetSocket(SOCKET socket, bool) noexcept
 {
     const auto lock = m_lock.lock();
     m_socket.reset(socket);
 }
 
-int ctsSocket::CloseSocket(uint32_t) noexcept
+int ctsSocket::CloseSocket(uint32_t errorCode) noexcept
 {
-    const auto lock = m_lock.lock();
+    const auto socketLock = m_lock.lock();
+    int status = 0;
+    if (m_socket && errorCode == static_cast<uint32_t>(SOCKET_ERROR))
+    {
+        const auto lock = std::scoped_lock(g_script->m_lock);
+        ++g_script->m_abortiveCloseCount;
+        status = g_script->m_abortiveCloseError;
+    }
     m_socket.reset();
-    return 0;
+    return status;
+}
+
+const wil::network::socket_address& ctsSocket::GetRemoteSockaddr() const noexcept
+{
+    return m_targetSockaddr;
 }
 
 const std::shared_ptr<ctl::ctThreadIocp>& ctsSocket::GetIocpThreadpool()
@@ -206,6 +282,7 @@ void ctsSocket::CompleteState(DWORD errorCode) const noexcept
     ++g_script->m_completeStateCount;
     g_script->m_completeStateError = errorCode;
     g_script->m_ioCountAtCompleteState = m_ioCount;
+    g_script->m_changed.notify_all();
 }
 
 void ctsSocket::SetIoPattern()
@@ -257,6 +334,10 @@ namespace ctsConfig
     }
 
     void PrintErrorIfFailed(_In_ PCSTR, uint32_t) noexcept
+    {
+    }
+
+    void PrintException(DWORD, _In_ PCWSTR, _In_ PCWSTR) noexcept
     {
     }
 
@@ -370,6 +451,48 @@ public:
         Assert::AreEqual(2u, InitiateCount(), L"ContinueIo: exactly one more task is requested (the script returns None)");
         Assert::AreEqual(0u, connection.m_socket->GetPendedIoCount(), L"IO count back to its prior value");
         AssertCompleteStateOnce();
+        Assert::AreEqual(0ul, g_script->m_completeStateError, L"a tolerated timer error must not reach CompleteState");
+    }
+
+    TEST_METHOD(SendRecvCompletionPropagatesFollowOnPostingFailure)
+    {
+        char buffer[4]{};
+        Connection connection;
+        const auto recv = FixedSizeReceive(buffer);
+        const auto delayed = DelayedSend(connection);
+        Script({recv, delayed}, ctsIoStatus::ContinueIo, true);
+        g_script->m_failOnCompletionError = true;
+        g_script->m_serialIo = true;
+
+        ctsSendRecvIocp(connection.m_socket);
+        Assert::AreEqual(3, send(connection.m_peer.get(), "ACK", 3, 0));
+
+        const auto failure = WaitForCompletion(1);
+        AssertSameTask(delayed, failure.m_task);
+        Assert::AreEqual(static_cast<uint32_t>(WSAENOBUFS), failure.m_status);
+        WaitForCompleteState();
+        Assert::AreEqual(static_cast<DWORD>(WSAENOBUFS), g_script->m_completeStateError);
+    }
+
+    TEST_METHOD(SendRecvTimerPropagatesFollowOnPostingFailure)
+    {
+        Connection connection;
+        // A synchronous task leaves only the timer's reference while the next post is attempted.
+        const ctsTask shutdown{.m_timeOffsetMilliseconds = c_delayMs, .m_ioAction = ctsTaskAction::GracefulShutdown};
+        const auto delayed = DelayedSend(connection);
+        Script({shutdown, delayed}, ctsIoStatus::ContinueIo, false);
+        g_script->m_failOnCompletionError = true;
+
+        ctsSendRecvIocp(connection.m_socket);
+        Assert::AreEqual(size_t{1}, TimerCount());
+        g_script->m_setTimerThrows = true;
+        FireTimer(0, connection.m_socket);
+
+        const auto failure = WaitForCompletion(1);
+        AssertSameTask(delayed, failure.m_task);
+        Assert::AreEqual(static_cast<uint32_t>(WSAENOBUFS), failure.m_status);
+        WaitForCompleteState();
+        Assert::AreEqual(static_cast<DWORD>(WSAENOBUFS), g_script->m_completeStateError);
     }
 
     TEST_METHOD(X2_SendRecvSetTimerThrowsWithOtherIoPendingKeepsTheCount)
@@ -414,6 +537,7 @@ public:
         Assert::AreEqual(0u, completion.m_bytes);
         Assert::AreEqual(0u, connection.m_socket->GetPendedIoCount(), L"IO count back to 0");
         AssertCompleteStateOnce();
+        Assert::AreEqual(static_cast<DWORD>(WSAECONNABORTED), g_script->m_completeStateError);
         connection.AssertPeerReceivedNoData();
     }
 
@@ -437,7 +561,220 @@ public:
         AssertCompleteStateOnce();
     }
 
+    TEST_METHOD(ReadWriteContinuesWhenPatternToleratesTimerFailure)
+    {
+        Connection connection;
+        const auto delayed = DelayedSend(connection);
+        Script({delayed}, ctsIoStatus::ContinueIo, true);
+
+        ctsReadWriteIocp(connection.m_socket);
+
+        AssertReturnedOnceWithError(delayed);
+        Assert::AreEqual(2u, InitiateCount(), L"ContinueIo: request the next task");
+        AssertCompleteStateOnce();
+        Assert::AreEqual(0ul, g_script->m_completeStateError);
+    }
+
+    TEST_METHOD(ReadWriteWithNoOutstandingIoCompletesImmediately)
+    {
+        Connection connection;
+
+        ctsReadWriteIocp(connection.m_socket);
+
+        Assert::AreEqual(1u, InitiateCount());
+        AssertCompleteStateOnce();
+    }
+
+    TEST_METHOD(SendRecvGracefulShutdownFailureCompletesTheTaskWithZeroBytes)
+    {
+        auto socketState = std::make_shared<ctsSocket>(std::weak_ptr<ctsSocketState>{});
+        wil::unique_socket unconnected(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        Assert::IsTrue(!!unconnected);
+        socketState->SetSocket(unconnected.release());
+        socketState->SetIoPattern();
+        AssertShutdownFailure(socketState, ctsTaskAction::GracefulShutdown, WSAENOTCONN);
+        Assert::AreEqual(0u, g_script->m_abortiveCloseCount);
+    }
+
+    TEST_METHOD(SendRecvHardShutdownFailureCompletesTheTaskWithZeroBytes)
+    {
+        Connection connection;
+        g_script->m_abortiveCloseError = WSAEINVAL;
+        AssertShutdownFailure(connection.m_socket, ctsTaskAction::HardShutdown, WSAEINVAL);
+        Assert::AreEqual(1u, g_script->m_abortiveCloseCount);
+    }
+
+    TEST_METHOD(SendRecvWaitsForFixedSizeReceiveWithGlobalWaitAllOff)
+    {
+        char buffer[4] = {'A'};
+        Connection connection;
+        AssertFixedSizeReceiveWaits(connection, FixedSizeReceive(buffer), ctsSendRecvIocp);
+    }
+
+    TEST_METHOD(RioWaitsForFixedSizeReceiveWithGlobalWaitAllOff)
+    {
+        char buffer[4] = {'A'};
+        WithRioReceiveBuffer(buffer, sizeof buffer, [&](const Connection& connection, RIO_BUFFERID id) {
+            auto task = FixedSizeReceive(buffer);
+            task.m_rioBufferid = id;
+            AssertFixedSizeReceiveWaits(connection, task, ctsRioIocp);
+
+            const auto lock = std::scoped_lock(g_script->m_lock);
+            Assert::AreEqual(size_t{1}, g_script->m_rioReceives.size());
+            const auto& submitted = g_script->m_rioReceives.front();
+            Assert::IsTrue(submitted.m_buffer.BufferId == id);
+            Assert::AreEqual(1ul, submitted.m_buffer.Offset);
+            Assert::AreEqual(3ul, submitted.m_buffer.Length);
+            Assert::AreEqual(static_cast<DWORD>(RIO_MSG_WAITALL), submitted.m_flags);
+        });
+    }
+
+    TEST_METHOD(RioInitializationRollsBackWhenFirstNotifyFailsAndCanRetry)
+    {
+        const auto& rio = ctsConfig::g_configSettings->rioFunctions;
+        Assert::IsTrue(static_cast<bool>(rio), L"RIO extension table available");
+        auto* const table = const_cast<RIO_EXTENSION_FUNCTION_TABLE*>(rio.operator->());
+        const auto notify = table->RIONotify;
+        g_closeCompletionQueue = table->RIOCloseCompletionQueue;
+        table->RIOCloseCompletionQueue = RecordRioCompletionQueueClose;
+        table->RIONotify = FailRioNotify;
+        const auto cleanup = wil::scope_exit([&]() {
+            ResetRioIocpForTest();
+            table->RIONotify = notify;
+            table->RIOCloseCompletionQueue = g_closeCompletionQueue;
+        });
+
+        {
+            Connection connection(WSA_FLAG_REGISTERED_IO);
+            ctsRioIocp(connection.m_socket);
+            AssertCompleteStateOnce();
+            Assert::AreEqual(static_cast<DWORD>(WSAEINVAL), g_script->m_completeStateError);
+            Assert::AreEqual(1u, g_script->m_rioCompletionQueueCloses, L"close the failed queue only once");
+            Assert::AreEqual(0u, InitiateCount(), L"no socket I/O before initialization succeeds");
+        }
+
+        table->RIONotify = notify;
+        g_script->m_completeStateCount = 0;
+        char buffer[4] = {'A'};
+        WithRioReceiveBuffer(buffer, sizeof buffer, [&](const Connection& retry, RIO_BUFFERID id) {
+            auto task = FixedSizeReceive(buffer);
+            task.m_rioBufferid = id;
+            AssertFixedSizeReceiveWaits(retry, task, ctsRioIocp);
+            Assert::AreEqual(0ul, g_script->m_completeStateError);
+            Assert::AreEqual(1u, g_script->m_rioCompletionQueueCloses, L"the retry keeps its queue open");
+        });
+    }
+
+    TEST_METHOD(RioSynchronousFollowOnFailureCompletesWithPatternError)
+    {
+        char buffer[4]{};
+        WithRioReceiveBuffer(buffer, sizeof buffer, [&](const Connection& connection, RIO_BUFFERID id) {
+            auto task = FixedSizeReceive(buffer);
+            task.m_rioBufferid = id;
+            Script({task, task}, ctsIoStatus::ContinueIo, false);
+            g_script->m_serialIo = true;
+            g_script->m_failSecondRioReceive = true;
+            g_script->m_failOnCompletionError = true;
+
+            ctsRioIocp(connection.m_socket);
+            Assert::AreEqual(3, send(connection.m_peer.get(), "ACK", 3, 0));
+            const auto failed = WaitForCompletion(1);
+            Assert::AreEqual(static_cast<uint32_t>(WSAEINVAL), failed.m_status);
+            Assert::AreEqual(0u, failed.m_bytes);
+            WaitForCompleteState();
+            Assert::AreEqual(static_cast<DWORD>(WSAEINVAL), g_script->m_completeStateError);
+        });
+    }
+
+    TEST_METHOD(RioWithNoOutstandingIoCompletesImmediately)
+    {
+        const auto stopRio = wil::scope_exit([]() { ResetRioIocpForTest(); });
+        Connection connection(WSA_FLAG_REGISTERED_IO);
+
+        ctsRioIocp(connection.m_socket);
+
+        Assert::AreEqual(1u, InitiateCount());
+        AssertCompleteStateOnce();
+    }
+
+    TEST_METHOD(ReadWriteReturnsPartialFixedSizeReceiveWithoutWaitAll)
+    {
+        char buffer[4] = {'A'};
+        Connection connection;
+        const auto task = FixedSizeReceive(buffer);
+        Script({task}, ctsIoStatus::CompletedIo, false);
+        Assert::AreEqual(1, send(connection.m_peer.get(), "C", 1, 0));
+        ctsReadWriteIocp(connection.m_socket);
+
+        const auto completion = WaitForCompletion(0);
+        AssertSameTask(task, completion.m_task);
+        Assert::AreEqual(0u, completion.m_status);
+        Assert::AreEqual(1u, completion.m_bytes);
+        Assert::IsTrue(memcmp(buffer, "AC", 2) == 0);
+        WaitForCompleteState();
+    }
+
+    TEST_METHOD(RioSplitControlReceiveUsesRegisteredBufferAndRemainingLength)
+    {
+        char buffer[4]{};
+        WithRioReceiveBuffer(buffer, sizeof buffer, [&](const Connection& connection, RIO_BUFFERID id) {
+            AssertRioSplitReceive(connection, id, buffer);
+        });
+    }
+
 private:
+    struct Connection;
+
+    static void AssertRioSplitReceive(const Connection& connection, RIO_BUFFERID id, char (&buffer)[4])
+    {
+
+        ctsTask expected[sizeof buffer]{};
+        for (uint32_t i = 0; i < sizeof buffer; ++i)
+        {
+            auto& task = expected[i];
+            task.m_ioAction = ctsTaskAction::Recv;
+            task.m_buffer = buffer;
+            task.m_bufferOffset = i;
+            task.m_bufferLength = static_cast<uint32_t>(sizeof buffer) - i;
+            task.m_rioBufferid = id;
+            task.m_bufferType = ctsTask::BufferType::CompletionMessage;
+            g_script->m_tasks.push_back(task);
+        }
+        g_script->m_completeResult = ctsIoStatus::ContinueIo;
+        g_script->m_serialIo = true;
+        ctsRioIocp(connection.m_socket);
+
+        const char message[] = "ACK!";
+        for (size_t i = 0; i < sizeof buffer; ++i)
+        {
+            if (i + 1 == sizeof buffer)
+            {
+                const auto lock = std::scoped_lock(g_script->m_lock);
+                g_script->m_completeResult = ctsIoStatus::CompletedIo;
+            }
+            // Only release one stream byte at a time; the next receive cannot consume it early.
+            Assert::AreEqual(1, send(connection.m_peer.get(), message + i, 1, 0));
+            const auto completion = WaitForCompletion(i);
+            AssertSameTask(expected[i], completion.m_task);
+            Assert::AreEqual(1u, completion.m_bytes);
+            Assert::AreEqual(0u, completion.m_status);
+            Assert::IsTrue(memcmp(buffer, message, i + 1) == 0, L"RIO writes each byte at its registered offset");
+        }
+        WaitForCompleteState();
+        Assert::AreEqual(0ul, g_script->m_completeStateError);
+        Assert::AreEqual(sizeof buffer, CompletionCount());
+        const auto lock = std::scoped_lock(g_script->m_lock);
+        Assert::AreEqual(sizeof buffer, g_script->m_rioReceives.size());
+        for (size_t i = 0; i < sizeof buffer; ++i)
+        {
+            const auto& submitted = g_script->m_rioReceives[i];
+            Assert::IsTrue(submitted.m_buffer.BufferId == id);
+            Assert::AreEqual(static_cast<ULONG>(i), submitted.m_buffer.Offset);
+            Assert::AreEqual(static_cast<ULONG>(sizeof buffer - i), submitted.m_buffer.Length);
+            Assert::AreEqual(0ul, submitted.m_flags);
+        }
+    }
+
     static constexpr uint32_t c_sendLength = 10;
     static constexpr int64_t c_delayMs = 50;
 
@@ -448,7 +785,7 @@ private:
         wil::unique_socket m_peer;
         char m_buffer[c_sendLength]{};
 
-        Connection()
+        explicit Connection(DWORD socketFlags = 0)
         {
             wil::unique_socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
             Assert::IsTrue(!!listener, L"fixture: listen socket");
@@ -460,7 +797,7 @@ private:
             int length = sizeof address;
             Assert::AreEqual(0, getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &length), L"fixture: getsockname");
 
-            wil::unique_socket client(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED));
+            wil::unique_socket client(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED | socketFlags));
             Assert::IsTrue(!!client, L"fixture: client socket");
             Assert::AreEqual(0, connect(client.get(), reinterpret_cast<sockaddr*>(&address), sizeof address), L"fixture: connect");
             m_peer.reset(accept(listener.get(), nullptr, nullptr));
@@ -508,6 +845,58 @@ private:
         }
     };
 
+    template <typename Test>
+    static void WithRioReceiveBuffer(char* buffer, DWORD length, Test test)
+    {
+        Assert::IsTrue(static_cast<bool>(ctsConfig::g_configSettings->rioFunctions), L"RIO extension table available");
+        const auto& rio = ctsConfig::g_configSettings->rioFunctions;
+        const auto id = rio->RIORegisterBuffer(buffer, length);
+        Assert::IsTrue(id != RIO_INVALID_BUFFERID, L"registered the receive buffer");
+        const auto deregister = wil::scope_exit([&]() { rio->RIODeregisterBuffer(id); });
+        auto* const table = const_cast<RIO_EXTENSION_FUNCTION_TABLE*>(rio.operator->());
+        g_receive = table->RIOReceive;
+        table->RIOReceive = RecordRioReceive;
+        const auto restoreReceive = wil::scope_exit([&]() { table->RIOReceive = g_receive; });
+        const auto stopRio = wil::scope_exit([]() { ResetRioIocpForTest(); });
+        Connection connection(WSA_FLAG_REGISTERED_IO);
+        test(connection, id);
+    }
+
+    static ctsTask FixedSizeReceive(char (&buffer)[4])
+    {
+        return {
+            .m_buffer = buffer,
+            .m_bufferLength = 3,
+            .m_bufferOffset = 1,
+            .m_ioAction = ctsTaskAction::Recv,
+            .m_bufferType = ctsTask::BufferType::CompletionMessage,
+            .m_waitAll = true
+        };
+    }
+
+    static void AssertFixedSizeReceiveWaits(const Connection& connection, const ctsTask& task,
+        void (*executor)(const std::weak_ptr<ctsSocket>&) noexcept)
+    {
+        Assert::IsFalse((ctsConfig::g_configSettings->Options & ctsConfig::MsgWaitAll) != 0);
+        Script({task}, ctsIoStatus::CompletedIo, false);
+        Assert::AreEqual(1, send(connection.m_peer.get(), "C", 1, 0));
+        executor(connection.m_socket);
+        {
+            auto lock = std::unique_lock(g_script->m_lock);
+            Assert::IsFalse(g_script->m_changed.wait_for(lock, std::chrono::milliseconds(200),
+                [] { return !g_script->m_completions.empty() || g_script->m_completeStateCount != 0; }),
+                L"the executor must not complete after receiving only the first byte");
+        }
+        Assert::AreEqual(2, send(connection.m_peer.get(), "K!", 2, 0));
+        const auto completion = WaitForCompletion(0);
+        AssertSameTask(task, completion.m_task);
+        Assert::AreEqual(0u, completion.m_status);
+        Assert::AreEqual(task.m_bufferLength, completion.m_bytes);
+        Assert::IsTrue(memcmp(task.m_buffer, "ACK!", 4) == 0);
+        WaitForCompleteState();
+        Assert::AreEqual(size_t{1}, CompletionCount());
+    }
+
     static ctsTask DelayedSend(Connection& connection)
     {
         ctsTask task{};
@@ -539,6 +928,26 @@ private:
     {
         const auto lock = std::scoped_lock(g_script->m_lock);
         return g_script->m_completions.size();
+    }
+
+    static ExecutorScript::Completion WaitForCompletion(size_t index)
+    {
+        auto lock = std::unique_lock(g_script->m_lock);
+        Assert::IsTrue(g_script->m_changed.wait_for(lock, std::chrono::seconds(5),
+            [index] { return g_script->m_completions.size() > index || g_script->m_completeStateCount != 0; }),
+            L"timed out waiting for the receive");
+        Assert::IsTrue(g_script->m_completions.size() > index, L"the executor stopped before completing the receive");
+        return g_script->m_completions.at(index);
+    }
+
+    static void WaitForCompleteState()
+    {
+        {
+            auto lock = std::unique_lock(g_script->m_lock);
+            Assert::IsTrue(g_script->m_changed.wait_for(lock, std::chrono::seconds(5),
+                [] { return g_script->m_completeStateCount != 0; }), L"the final receive drained");
+        }
+        AssertCompleteStateOnce();
     }
 
     static ExecutorScript::Completion CompletionAt(size_t index)
@@ -575,6 +984,9 @@ private:
         Assert::AreEqual(expected.m_ioAction, actual.m_ioAction, L"same task: action");
         Assert::IsTrue(expected.m_buffer == actual.m_buffer, L"same task: buffer");
         Assert::AreEqual(expected.m_bufferLength, actual.m_bufferLength, L"same task: length");
+        Assert::AreEqual(expected.m_bufferOffset, actual.m_bufferOffset, L"same task: offset");
+        Assert::IsTrue(expected.m_rioBufferid == actual.m_rioBufferid, L"same task: RIO buffer ID");
+        Assert::AreEqual(expected.m_waitAll, actual.m_waitAll, L"same task: wait-all");
         Assert::AreEqual(expected.m_timeOffsetMilliseconds, actual.m_timeOffsetMilliseconds, L"same task: delay");
     }
 
@@ -585,6 +997,18 @@ private:
         AssertSameTask(expected, completion.m_task);
         Assert::AreNotEqual(0u, completion.m_status, L"returned with a nonzero status");
         Assert::AreEqual(0u, completion.m_bytes, L"no bytes transferred");
+    }
+
+    static void AssertShutdownFailure(const std::shared_ptr<ctsSocket>& socket, ctsTaskAction action, DWORD expected)
+    {
+        const ctsTask shutdown{.m_ioAction = action};
+        Script({shutdown, ctsTask{.m_ioAction = ctsTaskAction::Recv}}, ctsIoStatus::FailedIo, false);
+        ctsSendRecvIocp(socket);
+        AssertReturnedOnceWithError(shutdown);
+        Assert::AreEqual(static_cast<uint32_t>(expected), CompletionAt(0).m_status);
+        Assert::AreEqual(1u, InitiateCount(), L"no receive after shutdown fails");
+        AssertCompleteStateOnce();
+        Assert::AreEqual(static_cast<DWORD>(WSAENOBUFS), g_script->m_completeStateError, L"report the error chosen by the pattern");
     }
 
     static void AssertCompleteStateOnce()

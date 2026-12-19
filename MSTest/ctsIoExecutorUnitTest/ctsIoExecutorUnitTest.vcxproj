@@ -363,6 +363,9 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="..\..\ctsTraffic\ctsReadWriteIocp.cpp" />
+    <ClCompile Include="..\..\ctsTraffic\ctsRioIocp.cpp">
+      <PreprocessorDefinitions>CTSTRAFFIC_UNIT_TESTS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <ClCompile Include="..\..\ctsTraffic\ctsSendRecvIocp.cpp" />
     <ClCompile Include="ctsIoExecutorUnitTest.cpp" />
   </ItemGroup>

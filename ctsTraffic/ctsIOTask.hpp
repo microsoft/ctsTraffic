@@ -60,6 +60,9 @@ struct ctsTask
     // (internal) flag if this IO request is tracked and verified
     bool m_trackIo = false;
 
+    // Request wait-all for a fixed-size receive, independent of the payload setting.
+    bool m_waitAll = false;
+
     void SetSendBuffer(const char* buffer) noexcept
     {
         m_buffer = const_cast<char*>(buffer); // NOLINT(cppcoreguidelines-pro-type-const-cast)
