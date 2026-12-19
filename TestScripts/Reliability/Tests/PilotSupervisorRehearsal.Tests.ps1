@@ -1,6 +1,8 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'PilotHarnessFixture.ps1')
+    Initialize-PilotHarnessProcessInterop
     $script:RehearsalSource = Join-Path $PSScriptRoot '..\src\PilotSupervisorRehearsal.ps1'
     . $script:RehearsalSource
     $script:RehearsalAttemptId = 'a' * 32
@@ -68,37 +70,48 @@ BeforeAll {
 
     function Invoke-BoundedRehearsalHarness([string]$Path, [switch]$SuppressWriteHoldSignal,
         [int]$MillisecondsPerPilotSecond = 12, [string]$HarnessPath = $script:RehearsalHarness) {
+        Assert-PilotHarnessCustody
+        $evidence = New-PilotHarnessCaseDirectory
         $arguments = '-NoProfile -NonInteractive -File "{0}" -JournalPath "{1}" -MillisecondsPerPilotSecond {2} -HoldWriteKind Client' -f
             $HarnessPath, $Path, $MillisecondsPerPilotSecond
         if ($SuppressWriteHoldSignal) { $arguments += ' -SuppressWriteHoldSignal' }
-        $start = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path, $arguments)
+        $image = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' })
+        $start = [Diagnostics.ProcessStartInfo]::new($image, $arguments)
         $start.UseShellExecute = $false
         $start.CreateNoWindow = $true
         $start.RedirectStandardOutput = $true
         $start.RedirectStandardError = $true
         $child = [Diagnostics.Process]::Start($start)
+        $handle = $null
         try {
+            $handle = $child.SafeHandle
             $stdout = $child.StandardOutput.ReadToEndAsync()
             $stderr = $child.StandardError.ReadToEndAsync()
+            [IO.File]::WriteAllText((Join-Path $evidence 'original-created.txt'),
+                [string][CtsPilotHarnessProcess]::Created($handle))
             if (-not $child.WaitForExit(40000)) { throw 'Offline rehearsal failed to exit before its 40-second test bound.' }
+            if (-not $stdout.Wait(1000) -or -not $stderr.Wait(1000)) { throw 'Offline rehearsal output did not settle.' }
+            [IO.File]::WriteAllText((Join-Path $evidence 'stdout.json'), $stdout.Result)
+            [IO.File]::WriteAllText((Join-Path $evidence 'stderr.txt'), $stderr.Result)
             if ($child.ExitCode -ne 0) { throw "Offline rehearsal failed: $($stderr.GetAwaiter().GetResult())" }
             $stdout.GetAwaiter().GetResult() | ConvertFrom-Json -ErrorAction Stop
         }
         finally {
-            if (-not $child.HasExited) { Stop-Process -Id $child.Id -Force }
-            $child.Dispose()
+            Complete-PilotHarnessProcess $child $handle $evidence
         }
     }
 
     function New-DelayedDecisionHarness([string]$FixtureRoot) {
+        Assert-PilotHarnessCustody
+        Assert-PilotHarnessScratch $TestDrive $FixtureRoot
         $sourceDirectory = Join-Path $FixtureRoot 'src'
         $supportDirectory = Join-Path $FixtureRoot 'support'
         $null = [IO.Directory]::CreateDirectory($sourceDirectory)
         $null = [IO.Directory]::CreateDirectory($supportDirectory)
         $source = Join-Path $sourceDirectory 'PilotSupervisorRehearsal.ps1'
         $harness = Join-Path $supportDirectory 'Invoke-PilotSupervisorRehearsal.ps1'
-        [IO.File]::Copy($script:RehearsalSource, $source)
-        [IO.File]::Copy($script:RehearsalHarness, $harness)
+        Copy-PilotHarnessWritableFile $script:RehearsalSource $source $FixtureRoot
+        Copy-PilotHarnessWritableFile $script:RehearsalHarness $harness $FixtureRoot
         [IO.File]::AppendAllText($source, [Environment]::NewLine + @'
 $script:OriginalRehearsalUpdate = (Get-Command Update-CtsPilotRehearsal -CommandType Function).ScriptBlock
 $script:DecisionDelayReceipt = Join-Path $PSScriptRoot 'decision-delay-ms.txt'

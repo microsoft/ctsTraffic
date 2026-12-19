@@ -1,6 +1,7 @@
 # Reliability Automation Status
 
-Last reviewed: **2026-12-18** at `ae07fa7`. Current handoff only; dated
+Last reviewed: **2026-12-18** at `b306ecc` plus the `h271` offline harness
+overlay. Current handoff only; dated
 evidence belongs in [tooling results](history/tooling-results.md). The
 [readiness plan](end-to-end-readiness-plan.md) owns phases and gates; the
 [completion roadmap](completion-roadmap.md) orders the remaining work.
@@ -98,13 +99,16 @@ then exercised that model in a separate process with a real scratch journal.
 The December 16 local IPC and journal-custody tranches and December 18
 [integrated offline actor fixture](../../TestScripts/Reliability/INTERNALS.md#integrated-offline-actor-fixture)
 are now present. They use inert actors and are not wired into the finite
-runner. The offline qualification target is `552f546..ae07fa7`; earlier
-slice results do not cover this batch. The integrated fixture requires an
-unelevated runner and a dedicated existing fixed-drive scratch directory.
-The current terminal is elevated, so the integrated tests were not run.
-Production custody, the durable host-wide launch block, and run-bound guardian
-stop and evidence paths remain unimplemented; these are not staffing
-requirements.
+runner. The pinned `h271` offline harness passed its selected tests in
+unelevated PowerShell 7 and Windows PowerShell 5.1, with documented skips.
+**Offline qualification is blocked by six confirmed correctness defects.**
+See the [next-iteration repair checklist and evidence](history/tooling-results.md#2026-12-18---finite-ipv4-offline-harness-handoff)
+for VLT-02, VLT-03, BH-01, BH-03, BH-05, and BH-06. VLT-01 and BH-02
+are closed; BH-04 duplicates VLT-02. The
+[bounded security review](../../SECURITY-REVIEW.md) recorded no confirmed
+vulnerabilities; it did not clear these correctness blockers.
+Production custody, the durable host-wide launch block, and run-bound
+guardian stop and evidence paths remain unimplemented.
 
 **Clock policy changed by operator approval on 2026-12-14.** The current
 [read-only baseline](deliverables/clock-alignment.md#validation-only-workflow)
@@ -159,18 +163,18 @@ multi-day testing.
 
 ## Next steps
 
-1. In an authorized unelevated session, qualify the pinned offline batch in
-   Windows PowerShell 5.1 and PowerShell 7 with `Live` and `Share` excluded.
-   Start with `PilotOfflineIntegrated.Tests.ps1`, `PilotFiniteFence.Tests.ps1`
-   and `PilotRunner.Tests.ps1`. Explicitly opt in to the integrated suite
-   with `CTS_PILOT_INTEGRATED_SCRATCH` pointing to owned scratch outside the
-   repo and lab; otherwise the suite skips. Retain the exact source pin and
-   results for independent review. Then implement the production
-   supervisor/guardian and durable launch block without bypassing the
-   existing refusals. Prepare replacement binary provenance in parallel.
-   Connected benign qualification, replacement-binary qualification, setup
-   rehearsal and the finite IPv4 pilot each need separate approval. Do not
-   reuse the saved clock result or retry an uncertain start.
+1. In the next authorized offline iteration, assign a different revision
+   owner to fix the six blockers and a separate tester to cover their
+   failure paths. Requalify the pinned revision in unelevated Windows
+   PowerShell 5.1 and PowerShell 7 with `Live` and `Share` excluded. Use
+   dedicated owned scratch outside the repo and lab for actor tests, and
+   exercise the default invocation without that opt-in. Preserve evidence
+   and stop if custody is uncertain. Independently re-review the stable
+   revision before production integration. Keep `-Apply` disabled; no lab
+   contact is authorized. Production integration, connected benign
+   qualification, replacement-binary qualification, setup rehearsal, and the
+   live pilot remain separate gates. Do not reuse the saved clock result or
+   retry an uncertain start.
 2. Resolve or explicitly disposition the intermittent atomic-evidence
    failure before relying on unattended clock operations. Any system-wide
    trace needs separate bounded privacy/storage authorization.

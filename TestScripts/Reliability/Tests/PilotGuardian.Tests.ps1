@@ -1,6 +1,8 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot 'PilotHarnessFixture.ps1')
+    Initialize-PilotHarnessProcessInterop
     $script:GuardianPath = (Resolve-Path (Join-Path $PSScriptRoot '..\support\PilotGuardian.ps1')).Path
     $script:SelfJobPath = Join-Path (Split-Path -Parent $script:GuardianPath) 'PilotSelfJob.cs'
     $script:WindowsPowerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -52,6 +54,8 @@ BeforeAll {
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+. $env:CTS_GUARDIAN_TEST_HELPER
+Initialize-PilotHarnessProcessInterop
 $directory = Split-Path -Parent $env:CTS_GUARDIAN_TEST_SPEC
 $spec = Get-Content -LiteralPath $env:CTS_GUARDIAN_TEST_SPEC -Raw | ConvertFrom-Json
 Add-Type -Path $env:CTS_GUARDIAN_TEST_SELF_JOB_SOURCE
@@ -69,11 +73,9 @@ function Start-InertTestProcess([string]$Command) {
 }
 function Remove-InertTestProcess($Process) {
     if ($null -eq $Process) { return }
-    try {
-        if (-not $Process.WaitForExit(0)) { $Process.Kill() }
-        if (-not $Process.WaitForExit(10000)) { throw 'Inert test process did not exit.' }
-    }
-    finally { $Process.Dispose() }
+    $held = $null
+    try { $held = $Process.SafeHandle }
+    finally { Complete-PilotHarnessProcess $Process $held $directory }
 }
 '@
         $fixture = @'
@@ -89,11 +91,11 @@ try {
     }
     $child = Start-InertTestProcess $command
     # Keep a separate handle to the exact fixture child across the guardian's disposal of its Process object.
-    $witness = [Diagnostics.Process]::GetProcessById($child.Id)
-    if ($witness.SafeHandle.IsInvalid -or $witness.HasExited) { throw 'Inert test child is not live.' }
+    $witness = [CtsPilotHarnessProcess]::Retain($child.SafeHandle)
+    if ([CtsPilotHarnessProcess]::Wait($witness, 0)) { throw 'Inert test child is not live.' }
     $fixtureIdentity = [ordered]@{
-        processId = $witness.Id
-        childStartFileTime = '0x{0:x16}' -f $witness.StartTime.ToUniversalTime().ToFileTimeUtc()
+        processId = $child.Id
+        childStartFileTime = '0x{0:x16}' -f [CtsPilotHarnessProcess]::Created($witness)
     }
     $initialHeartbeat = [DateTime]::UtcNow.AddSeconds(-[int]$env:CTS_GUARDIAN_TEST_HEARTBEAT_AGE)
     [IO.File]::SetLastWriteTimeUtc($heartbeatPath, $initialHeartbeat)
@@ -104,18 +106,25 @@ try {
         $process = $child
 '@
         $finish = @'
-    $fixtureIdentity.childExitedAtCloseout = $witness.WaitForExit(0)
+    $fixtureIdentity.childExitedAtCloseout = [CtsPilotHarnessProcess]::Wait($witness, 0)
     $fixtureIdentity.controlAliveAtCloseout = $null -ne $control -and -not $control.WaitForExit(0)
     $fixtureIdentity.initialHeartbeatUtc = $initialHeartbeat.ToString('o')
     [IO.File]::WriteAllText((Join-Path $directory 'fixture-observations.json'), ($fixtureIdentity | ConvertTo-Json -Compress))
 }
 finally {
     try {
-        if ($null -ne $witness) { Remove-InertTestProcess $witness }
-        else { Remove-InertTestProcess $child }
+        if ($null -ne $witness) {
+            try {
+                if (-not [CtsPilotHarnessProcess]::Wait($witness, 0)) { [CtsPilotHarnessProcess]::Terminate($witness) }
+                if (-not [CtsPilotHarnessProcess]::Wait($witness, 10000)) { throw 'Original inert child did not exit.' }
+            }
+            finally { $witness.Dispose() }
+            $child.Dispose()
+        } else { Remove-InertTestProcess $child }
     }
     finally { Remove-InertTestProcess $control }
 }
+[IO.File]::WriteAllText((Join-Path $directory 'fixture-settled.txt'), 'settled')
 if ($reason -ne 'Exited') { exit 1 }
 '@
         # This is a separate test host. The fixture creates its own process and supplies only its object to the extracted code.
@@ -124,6 +133,7 @@ if ($reason -ne 'Exited') { exit 1 }
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($program))
         $info = New-GuardianProcessInfo "-EncodedCommand $encoded"
         $info.EnvironmentVariables['CTS_GUARDIAN_TEST_SPEC'] = $SpecPath
+        $info.EnvironmentVariables['CTS_GUARDIAN_TEST_HELPER'] = Join-Path $PSScriptRoot 'PilotHarnessFixture.ps1'
         $info.EnvironmentVariables['CTS_GUARDIAN_TEST_SELF_JOB_SOURCE'] = $script:SelfJobPath
         $info.EnvironmentVariables['CTS_GUARDIAN_TEST_MODE'] = $Mode
         $info.EnvironmentVariables['CTS_GUARDIAN_TEST_HEARTBEAT_AGE'] = [string]$InitialHeartbeatAge
@@ -139,8 +149,7 @@ if ($reason -ne 'Exited') { exit 1 }
             [switch]$ExistingStdout
         )
         if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
-        $directory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
-        $null = New-Item -ItemType Directory -Path $directory
+        $directory = New-PilotHarnessCaseDirectory
         $minimum = if ($ResourceBreach) { [long]::MaxValue } else { 1 }
         $spec = [ordered]@{
             role = 'client'; executable = (Join-Path $directory 'not-a-launch-provider.exe'); arguments = @()
@@ -167,12 +176,31 @@ if ($reason -ne 'Exited') { exit 1 }
 
         $info = if ($Mode -eq 'Entry') {
             # The maintained launcher requires Windows PowerShell, even when Pester runs under pwsh.
-            New-GuardianProcessInfo ('-File "{0}" -SpecPath "{1}"' -f $script:GuardianPath, $specPath) $script:WindowsPowerShellPath
+            $original = New-GuardianProcessInfo ('-File "{0}" -SpecPath "{1}"' -f $script:GuardianPath, $specPath) $script:WindowsPowerShellPath
+            $denied = [Diagnostics.Process]::Start($original)
+            $deniedHandle = $null
+            try {
+                $deniedHandle = $denied.SafeHandle
+                $deniedError = $denied.StandardError.ReadToEndAsync()
+                if (-not [CtsPilotHarnessProcess]::Wait($deniedHandle, 10000) -or -not $deniedError.Wait(1000) -or
+                    $denied.ExitCode -ne 1 -or $deniedError.Result -notlike '*Guardian requires a non-root C:*' -or
+                    [IO.File]::Exists($eventsPath) -or [IO.File]::Exists($resultPath)) {
+                    throw 'Unmodified guardian did not refuse the D: guest path before creating evidence.'
+                }
+            }
+            finally { Complete-PilotHarnessProcess $denied $deniedHandle $directory }
+            $entry = Join-Path $directory 'PilotGuardian.ps1'
+            Copy-PilotHarnessWritableFile $script:SelfJobPath (Join-Path $directory 'PilotSelfJob.cs') $directory
+            $body = Convert-PilotHarnessGuestDrive ([IO.File]::ReadAllText($script:GuardianPath)) 'directory' $directory
+            [IO.File]::WriteAllText($entry, $body, [Text.UTF8Encoding]::new($true))
+            New-GuardianProcessInfo ('-File "{0}" -SpecPath "{1}"' -f $entry, $specPath) $script:WindowsPowerShellPath
         } else {
             New-GuardianPostStartInfo $specPath $Mode $(if ($Mode -eq 'AgedHeartbeat') { 5 } else { 0 })
         }
         $runner = [Diagnostics.Process]::Start($info)
+        $runnerHandle = $null
         try {
+            $runnerHandle = $runner.SafeHandle
             $runnerErrors = $runner.StandardError.ReadToEndAsync()
             if ($Mode -in 'MissingHeartbeat', 'Stop') {
                 $deadline = [Diagnostics.Stopwatch]::StartNew()
@@ -205,11 +233,10 @@ if ($reason -ne 'Exited') { exit 1 }
             }
         }
         finally {
-            if (-not $runner.WaitForExit(0)) {
-                $runner.Kill()
-                if (-not $runner.WaitForExit(10000)) { throw 'Guardian test host could not be stopped.' }
+            Complete-PilotHarnessProcess $runner $runnerHandle $directory
+            if ($Mode -ne 'Entry' -and -not [IO.File]::Exists((Join-Path $directory 'fixture-settled.txt'))) {
+                Set-PilotHarnessCustodyBlock $directory
             }
-            $runner.Dispose()
         }
     }
 

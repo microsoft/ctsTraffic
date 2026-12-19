@@ -3,19 +3,20 @@
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
     . (Join-Path $PSScriptRoot 'PilotTrackedProcessFixture.ps1')
+    Initialize-PilotHarnessProcessInterop
 }
 
 Describe 'session-owned guardian stop request' {
     BeforeEach {
-        $script:Directory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
-        $null = New-Item -ItemType Directory -Path $script:Directory
+        Assert-PilotHarnessCustody
+        $script:Directory = New-PilotHarnessCaseDirectory
         $script:PreviousRegistry = Get-Variable -Name CtsReliabilityPilotProcesses -Scope Global -ErrorAction SilentlyContinue
         $script:PreviousRegistryValue = if ($null -ne $script:PreviousRegistry) { $script:PreviousRegistry.Value }
         $global:CtsReliabilityPilotProcesses = @{}
     }
 
     AfterEach {
-        try { Clear-TestTrackedProcesses }
+        try { Clear-TestTrackedProcesses $script:Directory }
         finally {
             if ($null -eq $script:PreviousRegistry) { Remove-Variable -Name CtsReliabilityPilotProcesses -Scope Global }
             else { $global:CtsReliabilityPilotProcesses = $script:PreviousRegistryValue }
@@ -30,6 +31,10 @@ Describe 'session-owned guardian stop request' {
         $requestPath = Join-Path $script:Directory "stop-$stopToken.request"
         $stdout = Join-Path $script:Directory 'stand-in-stdout.txt'
         $stderr = Join-Path $script:Directory 'stand-in-stderr.txt'
+        $original = & (Get-Module CtsReliability) { $script:CtsPilotGuardianStopScript }
+        $offlineStop = [scriptblock]::Create((Convert-PilotHarnessGuestDrive $original.ToString() 'Directory' $script:Directory))
+        { & $original $script:Directory Client $guardianToken 1 $stopToken } | Should -Throw '*Invalid guardian stop request*'
+        if ([IO.File]::Exists($requestPath)) { throw 'Original guest guard wrote a request to D:.' }
         [IO.File]::WriteAllText($specPath, (@{ role = 'client'; stopToken = $stopToken } | ConvertTo-Json))
         $command = '$limit=[Diagnostics.Stopwatch]::StartNew(); while (-not [IO.File]::Exists(''{0}'')) {{ if ($limit.Elapsed.TotalSeconds -ge 60) {{ exit 2 }}; Start-Sleep -Milliseconds 50 }}; [Console]::Out.Write("stand-in saw request"); exit 7' -f $requestPath.Replace("'", "''")
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
@@ -39,25 +44,25 @@ Describe 'session-owned guardian stop request' {
             "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $scriptPath -SpecPath $specPath"
         InModuleScope CtsReliability -Parameters @{
             Directory = $script:Directory; GuardianToken = $guardianToken; StopToken = $stopToken
-            ProcessId = $processId; SpecPath = $specPath; Stdout = $stdout
+            ProcessId = $processId; SpecPath = $specPath; Stdout = $stdout; OfflineStop = $offlineStop
         } {
-            param($Directory, $GuardianToken, $StopToken, $ProcessId, $SpecPath, $Stdout)
+            param($Directory, $GuardianToken, $StopToken, $ProcessId, $SpecPath, $Stdout, $OfflineStop)
             (& $script:CtsPilotProcessScript 'Status' $guardianToken '' @() '' '' 5000 $processId).Exited | Should -BeFalse
             $requestPath = Join-Path $Directory "stop-$stopToken.request"
-            { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken ($processId + 1) $stopToken } |
+            { & $OfflineStop $Directory Client $guardianToken ($processId + 1) $stopToken } |
                 Should -Throw '*identity or pinned handle*'
-            { & $script:CtsPilotGuardianStopScript $Directory Server $guardianToken $processId $stopToken } |
+            { & $OfflineStop $Directory Server $guardianToken $processId $stopToken } |
                 Should -Throw '*staged specification*'
-            { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $processId ('c' * 32) } |
+            { & $OfflineStop $Directory Client $guardianToken $processId ('c' * 32) } |
                 Should -Throw '*staged specification*'
-            { & $script:CtsPilotGuardianStopScript $Directory Client ('c' * 32) $processId $stopToken } |
+            { & $OfflineStop $Directory Client ('c' * 32) $processId $stopToken } |
                 Should -Throw '*not tracked by this session*'
             $originalSpec = [IO.File]::ReadAllText($specPath)
             $malformedSpec = $originalSpec | ConvertFrom-Json
             $malformedSpec.stopToken = @($stopToken, $stopToken)
             try {
                 [IO.File]::WriteAllText($specPath, ($malformedSpec | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
-                { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $processId $stopToken } |
+                { & $OfflineStop $Directory Client $guardianToken $processId $stopToken } |
                     Should -Throw '*staged specification*'
             }
             finally { [IO.File]::WriteAllText($specPath, $originalSpec, [Text.UTF8Encoding]::new($false)) }
@@ -65,30 +70,30 @@ Describe 'session-owned guardian stop request' {
             $arguments = $record.Process.StartInfo.Arguments
             $record.Process.StartInfo.Arguments = '-NoProfile'
             try {
-                { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $processId $stopToken } |
+                { & $OfflineStop $Directory Client $guardianToken $processId $stopToken } |
                     Should -Throw '*not the expected guardian*'
             }
             finally { $record.Process.StartInfo.Arguments = $arguments }
             $record.HandlePinned = $false
             try {
-                { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $processId $stopToken } |
+                { & $OfflineStop $Directory Client $guardianToken $processId $stopToken } |
                     Should -Throw '*identity or pinned handle*'
             }
             finally { $record.HandlePinned = $true }
             Test-Path -LiteralPath $requestPath | Should -BeFalse
 
-            $receipt = & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $processId $stopToken
+            $receipt = & $OfflineStop $Directory Client $guardianToken $processId $stopToken
             $receipt.Path | Should -Be $requestPath
             $receipt.GuardianProcessId | Should -Be $processId
             (Get-Item -LiteralPath $requestPath).Length | Should -Be 0
-            { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $processId $stopToken } |
+            { & $OfflineStop $Directory Client $guardianToken $processId $stopToken } |
                 Should -Throw '*already exists*do not retry*'
             $record.Process.WaitForExit(30000) | Should -BeTrue
             $nextToken = [guid]::NewGuid().ToString('N')
             $spec = Get-Content -LiteralPath $specPath -Raw | ConvertFrom-Json
             $spec.stopToken = $nextToken
             [IO.File]::WriteAllText($specPath, ($spec | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
-            { & $script:CtsPilotGuardianStopScript $Directory Client $guardianToken $processId $nextToken } |
+            { & $OfflineStop $Directory Client $guardianToken $processId $nextToken } |
                 Should -Throw '*already exited*'
             Test-Path -LiteralPath (Join-Path $Directory "stop-$nextToken.request") | Should -BeFalse
             $handle = $record.PinnedHandle

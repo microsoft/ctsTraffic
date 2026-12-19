@@ -1,3 +1,6 @@
+. (Join-Path $PSScriptRoot 'PilotHarnessFixture.ps1')
+Initialize-PilotHarnessProcessInterop
+
 function New-TestTrackedProcess {
     param([string]$Token, [string]$Arguments, [string]$Stdout, [string]$Stderr)
 
@@ -29,7 +32,16 @@ function New-TestTrackedProcess {
         return $process.Id
     }
     catch {
-        if ($started -and -not $process.HasExited) { $process.Kill(); $null = $process.WaitForExit(10000) }
+        if ($started) {
+            try {
+                if (-not $record.PinnedHandle) { throw 'Original fixture handle unavailable.' }
+                if (-not [CtsPilotHarnessProcess]::Wait($record.PinnedHandle, 0)) { [CtsPilotHarnessProcess]::Terminate($record.PinnedHandle) }
+                if (-not [CtsPilotHarnessProcess]::Wait($record.PinnedHandle, 10000)) { throw 'Original fixture handle did not signal.' }
+            }
+            catch { Set-PilotHarnessCustodyBlock ([IO.Path]::GetDirectoryName($Stdout)) }
+            finally { Remove-TestTrackedRecord $record }
+            throw
+        }
         Remove-TestTrackedRecord $record
         throw
     }
@@ -43,17 +55,26 @@ function Remove-TestTrackedRecord($Record) {
     $Record.Process.Dispose()
 }
 
-function Clear-TestTrackedProcesses {
+function Clear-TestTrackedProcesses([string]$Evidence = $TestDrive) {
+    $uncertain = $false
     foreach ($record in $global:CtsReliabilityPilotProcesses.Values) {
         try {
-            if (-not $record.Process.HasExited) { $record.Process.Kill() }
-            if (-not $record.Process.WaitForExit(10000)) { throw 'Fixture did not exit.' }
+            if (-not [CtsPilotHarnessProcess]::Wait($record.PinnedHandle, 0)) {
+                [CtsPilotHarnessProcess]::Terminate($record.PinnedHandle)
+            }
+            if (-not [CtsPilotHarnessProcess]::Wait($record.PinnedHandle, 10000)) { throw 'Original fixture handle did not signal.' }
             foreach ($task in $record.StdoutTask, $record.StderrTask) {
                 if ($null -ne $task) {
                     try { $null = $task.Wait(10000) } catch { } # Capture failure is an intentional test input.
+                    if (-not $task.IsCompleted) { throw 'Fixture capture did not settle.' }
                 }
             }
         }
-        finally { Remove-TestTrackedRecord $record }
+        catch { $uncertain = $true }
+        finally {
+            try { Remove-TestTrackedRecord $record }
+            catch { $uncertain = $true }
+        }
     }
+    if ($uncertain) { Set-PilotHarnessCustodyBlock $Evidence }
 }

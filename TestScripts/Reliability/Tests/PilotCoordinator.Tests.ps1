@@ -914,6 +914,22 @@ Describe 'coordinated pilot workers' {
     }
 
     It 'passes a split layout through coordination and bound closeout with mocked guest operations' {
+        if (Get-Module Hyper-V) { throw 'Offline coordinator case requires Hyper-V to remain unloaded.' }
+        $fixtureModule = Get-Module CtsReliability
+        & $fixtureModule {
+            if (Test-Path Function:script:Get-VM) { throw 'Existing module-local Get-VM fixture.' }
+            function script:Get-VM { throw 'Offline split layout reached Get-VM.' }
+        }
+        try {
+            Invoke-SplitLayoutFixture
+        }
+        finally {
+            & $fixtureModule { Remove-Item Function:script:Get-VM }
+            if (Get-Module Hyper-V) { throw 'Offline coordinator case loaded Hyper-V.' }
+        }
+    }
+
+    BeforeAll { ${function:Invoke-SplitLayoutFixture} = {
         Mock -ModuleName CtsReliability New-CtsPilotRunDirectory {
             [IO.Path]::Combine($RootPath, "pilot-$Token")
         }
@@ -922,8 +938,7 @@ Describe 'coordinated pilot workers' {
                 Outcome = 'Transferred'; GuestPath = $Path
                 HostPath = (Join-Path $HostRunDirectory ("artifact-$([guid]::NewGuid().ToString('N'))"))
                 Bytes = 12L; Sha256 = 'B' * 64; Error = $null
-            }
-        }
+        } }
         Mock -ModuleName CtsReliability Invoke-CtsPilotWerCleanup {
             [pscustomobject]@{ Outcome = 'Completed'; Copies = @() }
         }
@@ -936,13 +951,11 @@ Describe 'coordinated pilot workers' {
         Mock -ModuleName CtsReliability Get-CtsPilotSystemDumpInventory {
             [pscustomobject]@{ Target = $GuestSession.Target; Guest = $GuestSession.Target.ToUpperInvariant(); BootUtc = '2026-01-01T00:00:00Z' }
         }
-        Mock -ModuleName CtsReliability Get-VM { [pscustomobject]@{ Name = $Name; Id = [guid]::NewGuid() } }
         Mock -ModuleName CtsReliability Get-CtsPilotRebootSample {
             $guest = $GuestSession.Target.ToUpperInvariant()
             [pscustomobject]@{
                 Guest = $guest; ObservedUtc = '2026-01-01T00:00:00Z'
                 LatestXml = "<Event><System><Provider Name='Microsoft-Windows-Kernel-General'/><EventID>12</EventID><EventRecordID>100</EventRecordID><Channel>System</Channel><Computer>$guest</Computer></System></Event>"
-            }
         }
         $guestA = [pscustomobject]@{ VMName = 'ctsRel-A'; Target = 'ctsRel-A'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
         $guestB = [pscustomobject]@{ VMName = 'ctsRel-B'; Target = 'ctsRel-B'; Channel = 'Direct'; Session = [pscustomobject]@{}; LogPath = '' }
@@ -1031,6 +1044,8 @@ Describe 'coordinated pilot workers' {
         Should -Invoke -ModuleName CtsReliability Copy-CtsPilotGuestArtifactToHost -Times 26 -Exactly
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotWerInventory -Times 2 -Exactly
         Should -Invoke -ModuleName CtsReliability Get-CtsPilotSystemDumpInventory -Times 2 -Exactly
+            }
+        }
     }
 
     It 'rejects identical VMs or tokens before either worker starts' {

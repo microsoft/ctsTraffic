@@ -4,6 +4,44 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2026-12-18 - Finite IPv4 offline harness handoff
+
+**Blocked; carry these six correctness fixes into the next offline
+iteration.** Review scope: base `552f54698f42e29f275870c84e870a520349f70f`
+through `b306eccb8b08ad82563e34e5ddd5119916f0665f` plus the tested `h271`
+harness overlay. Paths below are relative to `TestScripts/Reliability`.
+
+| ID | Confirmed defect | Next-iteration acceptance check |
+|---|---|---|
+| VLT-02 (also BH-04) | `Tests/Invoke-CtsReliabilityTests.ps1:94-113`: without integrated scratch, an actor-capable test host can exit without a custody marker or completion summary and the runner still starts the next edition. | In both edition orders, simulate markerless host loss with inert controls. The runner must preserve evidence, report unconfirmed custody, and not start the next edition. A marker-backed failure is a separate case. |
+| VLT-03 | `Tests/PilotHarnessFixture.ps1:17`: unconditional setup in affected suites rejects ordinary Windows `TEMP` outside the protected D: scratch root. | With default `TEMP` and no opt-in, unaffected tests run and protected-scratch cases explicitly skip. With validated owned scratch, those cases run; neither mode silently redirects writes or weakens the path guard. |
+| BH-01 | `offline/Invoke-PilotOfflineIntegratedFixture.ps1:759-788`: after a forward fails, the relay can drop a committed start it has not yet recorded and then suppress that role's matching stop. | With the original supervisor live and the stop window open, force a forwarding fault before the relay records a committed client start. Route its matching one-shot stop without resuming ordinary forwarding or admitting a new start. Preserve identity and cutoff checks. |
+| BH-03 | `offline/Invoke-PilotOfflineIntegratedFixture.ps1:795-801`: a writer claim send can fail while the supervisor publishes `STARTUPREJECT`, leaving the exact refusal unread. Admission still fails closed. | Force the send failure with the refusal pending. Retain the exact refusal if it is received within the existing budget; otherwise report that it was not proven. No admission or journal append. |
+| BH-05 | `Tests/PilotOfflineHost.Tests.ps1:118-139,354-383`: a signalled host handle with unsettled redirected output can still lead to scratch deletion and another actor launch. | Exercise a drain timeout with the original host already exited. Unless custody is independently proven, preserve scratch, signal uncertainty, and block further actor launches. |
+| BH-06 | `Tests/PilotGuardianStop.Tests.ps1:10-23`: teardown can act on the caller's global process registry if setup fails before installing the case registry. | Fail setup before registry installation with an inert caller-owned registry. Verify teardown leaves it and its entries untouched. On successful setup, clean up only the exact registry the case installed. |
+
+Vault verified these dispositions against the frozen source. The earlier
+server-exit fence defect (VLT-01) and cutoff loss snapshot defect (BH-02)
+are closed. The new blockers were established by source review, not by
+failing runs of the listed acceptance checks.
+
+The affected and focused selections had **456 passes / 2 skips** in
+PowerShell 7 and **457 passes / 1 skip** in Windows PowerShell 5.1, with no
+failures. Those totals include all 18 OfflineHost cases per edition. The
+separate harness contracts passed **6/6 per edition**. Both editions ran
+unelevated with Pester 6.2.0, excluding Live and Share; the skips reflect
+unsupported-token coverage and a Desktop-only encoding case. The seven
+selected Clock cases passed in each edition. A controlled sharing failure
+blocked readiness and preserved evidence; the historical intermittent clock
+replacement failure was not reproduced and its cause remains unresolved.
+
+Local evidence: `D:\cts-pilot-scratch\h271-20261219T010159Z\evidence.txt`,
+`evidence-index.json`, and the linked `h270` results. The snapshot manifest
+SHA-256 is `ED7606D1650ED5593A66B753585CC1749BF9162FF8FB72FB6D259A564AA5FE5B`.
+No lab contact occurred. Keep `-Apply` disabled. Fixes, independent
+regressions, dual-edition requalification, and independent re-review are
+pending; this handoff is not approval for production activation or a live run.
+
 ## 2026-12-15 - Standalone offline host and journal
 
 The standalone process uses an existing-only scratch journal and keeps

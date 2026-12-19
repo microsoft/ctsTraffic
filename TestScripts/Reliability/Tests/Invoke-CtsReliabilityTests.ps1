@@ -46,8 +46,11 @@ function ConvertTo-PsLiteral([string[]]$Values) { '@(' + (($Values | ForEach-Obj
 $summaries = foreach ($exe in $Edition) {
     $xml = Join-Path $runDirectory "$exe.nunit.xml"
     $json = Join-Path $runDirectory "$exe.summary.json"
+    $marker = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+        (Join-Path $runDirectory "$exe.custody-block"))
     $child = @"
 `$ErrorActionPreference = 'Stop'
+`$env:CTS_PILOT_HARNESS_CUSTODY_MARKER = '$($marker -replace "'", "''")'
 Import-Module Pester -MinimumVersion 5.0
 `$c = New-PesterConfiguration
 `$c.Run.Path = $(ConvertTo-PsLiteral $Path)
@@ -89,7 +92,7 @@ exit 0
         continue
     }
     & $exe -NoProfile -NonInteractive -Command $child | Out-Host
-    if ($LASTEXITCODE -eq 4 -or
+    if ($LASTEXITCODE -eq 4 -or (Test-Path -LiteralPath $marker) -or
         ($env:CTS_PILOT_INTEGRATED_SCRATCH -and ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $json)))) {
         $custodyBlocked = $true
     }

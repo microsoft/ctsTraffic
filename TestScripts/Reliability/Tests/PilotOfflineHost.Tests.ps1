@@ -3,6 +3,9 @@
 # path accepted by the host; evidence need not satisfy the journal path grammar.
 Describe 'Standalone offline pilot host' -Tag 'OfflineHost' -Skip:(-not ($env:CTS_PILOT_OFFLINE_EVIDENCE -and $env:CTS_PILOT_OFFLINE_SCRATCH)) {
     BeforeAll {
+        . (Join-Path $PSScriptRoot 'PilotHarnessFixture.ps1')
+        Assert-PilotHarnessCustody
+        Initialize-PilotHarnessProcessInterop
         if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
         $evidenceRoot = (Resolve-Path -LiteralPath $env:CTS_PILOT_OFFLINE_EVIDENCE -ErrorAction Stop).ProviderPath
         $scratchRoot = (Resolve-Path -LiteralPath $env:CTS_PILOT_OFFLINE_SCRATCH -ErrorAction Stop).ProviderPath
@@ -96,19 +99,22 @@ Describe 'Standalone offline pilot host' -Tag 'OfflineHost' -Skip:(-not ($env:CT
             $process = [Diagnostics.Process]::new()
             $process.StartInfo = $start
             $timer = [Diagnostics.Stopwatch]::StartNew()
-            $handle = [IntPtr]::Zero
+            Assert-PilotHarnessCustody
+            $handle = $null
+            $started = $false
             $timedOut = $false
             try {
-                if (-not $process.Start()) { throw 'Fixture host did not start.' }
-                $handle = $process.Handle
-                $actualBootstrap = '{0}|{1}' -f $process.Id, $process.StartTime.ToUniversalTime().ToFileTimeUtc()
+                $started = $process.Start()
+                if (-not $started) { throw 'Fixture host did not start.' }
+                $handle = $process.SafeHandle
+                $actualBootstrap = '{0}|{1}' -f $process.Id, [CtsPilotHarnessProcess]::Created($handle)
                 $bootstrap = if ($OriginalBootstrap) { $OriginalBootstrap } else { $actualBootstrap }
                 $stdout = $process.StandardOutput.ReadToEndAsync()
                 $stderr = $process.StandardError.ReadToEndAsync()
                 $process.StandardInput.WriteLine($bootstrap)
                 $process.StandardInput.Close()
                 $timedOut = -not $process.WaitForExit(55000)
-                if ($timedOut -and -not $process.HasExited -and $process.Handle -eq $handle) { $process.Kill() }
+                if ($timedOut -and -not [CtsPilotHarnessProcess]::Wait($handle, 0)) { [CtsPilotHarnessProcess]::Terminate($handle) }
                 if (-not $process.WaitForExit(5000) -or -not $stdout.Wait(5000) -or -not $stderr.Wait(5000)) {
                     throw "Fixture host did not exit or close redirected streams: $Label"
                 }
@@ -129,11 +135,8 @@ Describe 'Standalone offline pilot host' -Tag 'OfflineHost' -Skip:(-not ($env:CT
                 return $result
             }
             finally {
-                if ($handle -ne [IntPtr]::Zero -and -not $process.HasExited -and $process.Handle -eq $handle) {
-                    $process.Kill()
-                    $null = $process.WaitForExit(5000)
-                }
-                $process.Dispose()
+                if ($started) { Complete-PilotHarnessProcess $process $handle $Fixture.Scratch 5000 }
+                else { $process.Dispose() }
             }
         }
 
@@ -150,11 +153,14 @@ Describe 'Standalone offline pilot host' -Tag 'OfflineHost' -Skip:(-not ($env:CT
             $root = Join-Path $Fixture.Scratch 'probe'
             $offline = Join-Path $root 'offline'
             $src = Join-Path $root 'src'
+            Assert-PilotHarnessScratch $Fixture.Scratch $offline $scratchRoot
+            Assert-PilotHarnessScratch $Fixture.Scratch $src $scratchRoot
             $null = New-Item -ItemType Directory -Path $offline, $src -ErrorAction Stop
-            Copy-Item -LiteralPath (Join-Path $offlinePath 'PilotOfflineJournal.ps1'),
-                (Join-Path $offlinePath 'PilotOfflineSupervisor.ps1') -Destination $offline -ErrorAction Stop
+            foreach ($name in 'PilotOfflineJournal.ps1', 'PilotOfflineSupervisor.ps1') {
+                Copy-PilotHarnessWritableFile (Join-Path $offlinePath $name) (Join-Path $offline $name) $Fixture.Scratch $scratchRoot
+            }
             $helper = Join-Path (Split-Path -Parent $offlinePath) 'src\PilotSupervisorRehearsal.ps1'
-            Copy-Item -LiteralPath $helper -Destination $src -ErrorAction Stop
+            Copy-PilotHarnessWritableFile $helper (Join-Path $src 'PilotSupervisorRehearsal.ps1') $Fixture.Scratch $scratchRoot
             $script = Join-Path $offline 'Invoke-PilotOfflineHost.ps1'
             $hostBytes = [IO.File]::ReadAllBytes($hostPath)
             $hostText = [Text.Encoding]::UTF8.GetString($hostBytes).TrimStart([char]0xfeff)
@@ -345,10 +351,12 @@ $kind = [string]$effect.Kind
     }
 
     BeforeEach {
+        Assert-PilotHarnessCustody
         $caseName = 'host-' + [guid]::NewGuid().ToString('N').Substring(0, 16)
         $caseDir = Join-Path $evidenceRoot $caseName
         $null = New-Item -ItemType Directory -Path $caseDir -ErrorAction Stop
         $scratch = Join-Path $scratchRoot $caseName
+        Assert-PilotHarnessScratch $scratchRoot $scratch $scratchRoot
         $null = New-Item -ItemType Directory -Path $scratch -ErrorAction Stop
         Set-FixtureAcl $scratch -Directory
         $path = Join-Path $scratch 'state.pilot-journal'
@@ -364,14 +372,14 @@ $kind = [string]$effect.Kind
     }
 
     AfterEach {
-        if ($scratch -and [IO.Directory]::Exists($scratch)) {
+        if (-not $env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK -and $scratch -and [IO.Directory]::Exists($scratch)) {
             $resolved = (Resolve-Path -LiteralPath $scratch -ErrorAction Stop).ProviderPath
             if ($resolved -cne (Join-Path $scratchRoot $caseName) -or
                 [IO.Path]::GetDirectoryName($resolved) -cne $scratchRoot -or
                 ([IO.File]::GetAttributes($resolved) -band [IO.FileAttributes]::ReparsePoint)) {
                 throw "Refusing to delete unverified scratch: $resolved"
             }
-            [IO.Directory]::Delete($resolved, $true)
+            Remove-PilotHarnessScratchTree $resolved $scratchRoot
         }
     }
 
