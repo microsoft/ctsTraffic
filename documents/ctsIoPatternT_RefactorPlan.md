@@ -2,12 +2,54 @@
 
 ## Current state and next action
 
-**Status (2026-12-20).** The template TCP engine `ctsIoPatternTcp` is
-complete and selectable with `-PatternEngine:template`; legacy `ctsIoPattern`
+**Handoff (2026-12-20, 23:32 PST).** Work is paused after Stage 2 UDP
+phase 5 scripted lockstep testing, before production hookup. The target is
+`C:\Users\khorton\source\repos\ctsTraffic_refactor`, branch
+`user/khorton/iopattern_refactor`, HEAD
+`0b857999f7ee1cb385669de32c1c0cd6fc7ea581`. This commit includes the
+Stage 1 focused timer tests and the prior Markdown handoff; no push was
+performed in this work. The four UDP test files below are intentionally
+staged by Keith and are not committed. This plan update is unstaged.
+
+- `MSTest\ctsIOPatternUdpUnitTest\ctsIOPatternUdpEngineUnitTest.cpp`
+- `MSTest\ctsIOPatternUdpUnitTest\ctsIOPatternUdpUnitTest.cpp`
+- `MSTest\ctsIOPatternUdpUnitTest\ctsIOPatternUdpUnitTest.vcxproj`
+- `MSTest\ctsIOPatternUdpUnitTest\ctsIOPatternUdpLegacyTestShims.h` (new)
+
+The staged binary diff against HEAD has SHA-256
+`63DEF2D922A326FA10AF0B316A91FEEA6D122303AEE9B25EF911802B44A03A82`.
+Preserve the staged/unstaged split and recheck the snapshot before resuming.
+An independent Debug x64 build ran 60/60 UDP tests, including
+`UdpLockstep_ServerPacedFrames`, `UdpLockstep_ServerIssuedFrameError`,
+`UdpLockstep_ClientMixedFrames` and `UdpLockstep_ClientAllLost`. They compare
+against compiled unchanged legacy sources using a test-only clock and timer
+shim; Q14 and Q22 intentional differences are asserted, not treated as
+regressions. They do not prove real timer concurrency, teardown, Q25 lock
+ordering, live traffic behavior or phase 7 acceptance.
+
+Vault and security-SDL passed the original full review. Bug Hunter's timer
+cancellation-observability candidate was rejected as a phase 5 defect, with
+the teardown coverage limitation retained. A separate tester fixed the
+confirmed jitter-vector allocation risk, and Vault passed targeted re-review
+on the stable staged snapshot and closed `BH-UDP5-02`. The built-in
+security-review candidate scan was not run: it was unavailable as a sidebar
+worker. The advisory Agency review was not run because its plugin was not
+installed. Neither is a passing result. The independent build artifacts and
+the staged snapshot are under this session's local
+`C:\Users\khorton\.copilot\session-state\2b0cd4ef-a236-4db8-bab4-c09dedf168b3\files\`
+directory; they are not checked into the repository.
+
+**Next action:** obtain separate explicit approval before phase 6 production
+hookup. Do not start phase 7 live or lab work without its applicable approval.
+No UDP commit or push is authorized by this handoff. The two Stage 1 loopback
+findings remain open as described below; their root causes are not established.
+
+**Earlier TCP validation status (2026-12-20).** The template TCP engine
+`ctsIoPatternTcp` is complete and selectable with `-PatternEngine:template`; legacy `ctsIoPattern`
 stays the default and the comparison baseline. The work is in
 `C:\Users\khorton\source\repos\ctsTraffic_refactor` (branch
-`user/khorton/iopattern_refactor`), with implementation and validation pinned
-to `bef4e90` (tree `04407729d99a83dd5a190f3156e89fcdb3c6f5cc`). Q11, Q12 and
+`user/khorton/iopattern_refactor`), with that earlier implementation and
+validation pinned to `bef4e90` (tree `04407729d99a83dd5a190f3156e89fcdb3c6f5cc`). Q11, Q12 and
 the Q24/Q25 work described below are committed in `4b32f04`. Source file:line
 citations in historical sections refer to `4fa7a1c` unless stated otherwise.
 
@@ -84,7 +126,7 @@ differences. The opt-in TCP milestone is not full legacy replacement.
 | --- | --- |
 | 0. Reconcile the handoff | Pin test evidence to the build/tree and classify historical findings as closed, open, or deferred. Keep the all-flavor confirmation distinct from the scope of the saved artifacts and from Stage T. |
 | 1. Close TCP validation gaps without the lab | Recheck the [two loopback failures](#known-issues-from-tcp-duplex-loopback) on pinned binaries: small buffers with automatic RIO send backlog, and intermittent ReadWriteFile rude shutdown. Reconcile timer cancellation and exactly-once completion against existing coverage; add focused cases for confirmed gaps. Record results and disposition any remaining findings. Do not sign off Stage T here. |
-| 2. Finish UDP migration | Complete [phase 5](#phases) lockstep against compiled legacy, including task, status, counter and jitter evidence that accounts for intentional differences. With explicit user approval, do phase 6 production hookup and demonstrate timer cancellation and destruction outside the socket lock (Q25). Finish phase 7 with matched same-engine loopback and cross-machine runs, including lossy traffic; if cross-machine validation needs the deferred lab, carry that part into stage 3. |
+| 2. Finish UDP migration | Preserve the completed [phase 5](#phases) scripted lockstep evidence and the review limitations in the handoff above. With explicit user approval, do phase 6 production hookup and demonstrate timer cancellation and destruction outside the socket lock (Q25). Finish phase 7 with matched same-engine loopback and cross-machine runs, including lossy traffic; if cross-machine validation needs the deferred lab, carry that part into stage 3. |
 | 3. Unblock lab preflight and complete Stage T | When authorized, resolve the ACL API/host mismatch without relaxing protection, then run preflight and the [short two-VM pilot](#two-vm-duplex-stress-pilot) before the full matrix. Confirm cleanup on both guests. The template/RIO Duplex suite is a subset: use the [implementation batches](#implementation-batches) row T criteria for the socket timer race and both engines across the required executors and patterns. Every workload must meet its watchdog and expected abort outcomes, with exactly-once completion and no hang, crash, fail-fast, or assert. |
 | 4. Measure before optimizing | Agree on hardware, workloads, and tolerances before matched same-engine runs. Record throughput, CPU cost, per-connection memory, and binary size. Keep Q9 (per-IO OVERLAPPED allocation) and Q10 (RIO send-ID lookup) deferred unless measured results justify them. Keep the ASan follow-up after the Release x64 Application Verifier stress pass separate from performance evidence. |
 | 5. Approve rollout and rollback | Review TCP and UDP correctness, reliability, and performance against the criteria together. Agree on rollout, rollback, and the retained older-client `-ListenCompat` contract before changing defaults or removing legacy. |
@@ -1044,10 +1086,16 @@ UDP-only (new headers under `ctsTraffic\`, all in
 4. **Engine classes** `ctsIoPatternUdpClient`/`ctsIoPatternUdpServer`
    (done) over fake services; the production timer and
    services belong to the hookup phase; interface comment updates likewise.
-5. **Lockstep differential** (next) against compiled legacy
+5. **Lockstep differential** against compiled legacy
    `ctsIOPatternMediaStream.cpp`/`ctsIOPattern.cpp`: the same scripted
    `InitiateIo`/`CompleteIo` sequence and a fake clock drive both, comparing
-   tasks, errors, global counters and jitter entries.
+   tasks, errors, global counters and jitter entries. Four server/client
+   lockstep cases passed in an independent Debug x64 run with all 56 existing
+   UDP tests. The test changes are staged, not committed. Vault and SDL
+   passed the original full review; Vault passed the targeted review of the
+   subsequent fixture correction. The built-in security candidate scan was
+   not run because it was unavailable as a sidebar worker. Real timer
+   teardown, production hookup and live acceptance are not covered here.
 6. **Hookup** (needs explicit user approval): factory and config acceptance of
    `-PatternEngine:template` for UDP, help text, banner, Q13/Q14 decisions
    applied. The UDP executors (`ctsMediaStream*`) are shared and unchanged.
@@ -1302,15 +1350,11 @@ They do not prove cancellation or exactly-once completion, and the lack of a
 bug fix alone does not block Stage 1.
 
 - `MSTest\ctsSocketUnitTest\ctsSocketUnitTest.cpp:421-577` counts tagged real-threadpool callbacks and covers scheduling contention, drain-before-return and rejection after `Shutdown`. Contenders join before `Shutdown`; there is no forced expiry-vs-final-destruction race or executor `CompleteIo` identity check.
-- `MSTest\ctsIoExecutorUnitTest\ctsIoExecutorUnitTest.cpp:427-512` checks one same-task, zero-byte return on SendRecv `SetTimer` throw, plus closure/count behavior. `:517-576` uses scripted ReadWriteFile timers for close-before-fire and `SetTimer` failure, returning the same task once; it does not cancel real pended OS IO. The RIO receive, posting-failure and control-IO tests (`:619-775`) do not cover RIO timer failure or cancellation.
-- Socket-state fake hook counts and pacing process outcomes do not prove per-task identity or cancellation. This inventory inspected existing tests without running any named cases; the 3,172 aggregate does not establish any named result.
+- Before the focused additions, `MSTest\ctsIoExecutorUnitTest\ctsIoExecutorUnitTest.cpp` covered SendRecv `SetTimer` failure and scripted ReadWriteFile close-before-fire and `SetTimer` failure, but not the corresponding SendRecv close or RIO timer paths. Socket-state fake hook counts and pacing process outcomes alone do not prove per-task identity or cancellation; the historical 3,172 aggregate does not establish any named result.
 
-Stage 1 stays open until the focused cases are implemented or explicitly
-dispositioned: the SendRecv equivalent of ReadWriteFile X4, and RIO `SetTimer`
-throw and close-before-manual-fire in the existing executor fixture. Without a
-new production seam, check one matching task return with zero bytes and the
-expected error, no payload, a decremented count, and one final state completion
-only at zero. Distinguish actual posted IO from queued timer tasks by identity.
-Real timer expiry racing with `Shutdown` and destruction, real pended IO, and
-RIO context reclamation and teardown stress remain Stage T; the row T race
-test is planned, not implemented or run.
+The focused SendRecv close-before-fire and RIO `SetTimer` failure and
+close-before-fire cases and a fixture cleanup case were added and passed.
+They use manually fired fake timers, not real pended OS IO. Real timer expiry
+racing with `Shutdown` and destruction,
+real pended IO, and RIO context reclamation and teardown stress remain Stage T;
+the row T race test is planned, not implemented or run.

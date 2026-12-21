@@ -35,8 +35,16 @@
     </ProjectConfiguration>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\ctsTraffic\ctsIOPattern.cpp" />
+    <ClCompile Include="..\..\ctsTraffic\ctsIOPatternMediaStream.cpp">
+      <ForcedIncludeFiles>$(MSBuildProjectDirectory)\ctsIOPatternUdpLegacyTestShims.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
+      <PreprocessorDefinitions>CTSTRAFFIC_UDP_LEGACY_CLIENT_TU;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <ClCompile Include="ctsIOPatternUdpUnitTest.cpp" />
     <ClCompile Include="ctsIOPatternUdpEngineUnitTest.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="ctsIOPatternUdpLegacyTestShims.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="packages.config" />

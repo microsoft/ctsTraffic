@@ -26,14 +26,6 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace ctsTraffic;
 using namespace ctsTraffic::details::pattern;
 
-// the legacy protocol header reads the datagram size from the configuration; the tests compare against its default
-const ctsConfig::MediaStreamSettings& ctsConfig::GetMediaStream() noexcept
-{
-    static MediaStreamSettings returnSettings{};
-    returnSettings.DatagramMaxSize = 1400;
-    return returnSettings;
-}
-
 namespace
 {
 constexpr uint32_t c_maxDatagram = 1400;
