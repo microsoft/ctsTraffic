@@ -1,16 +1,17 @@
 # Plan: establish the legacy IO-pattern behavior contract
 
-## Resume here before implementation
+## Completed prerequisite; resume in the refactor plan
 
 **Status: the deliverable below is complete at
 [ctsIoPattern_BehaviorContract.md](ctsIoPattern_BehaviorContract.md),
 independently challenged, and the refactor plan is reconciled with it. Q3 and
 Q7 are decided. Implementation batch 1 is committed (`66c2e9a`); the
-[refactor plan](ctsIoPatternT_RefactorPlan.md) tracks current status and next
-steps.**
+[refactor plan](ctsIoPatternT_RefactorPlan.md#remaining-work-and-exit-criteria)
+tracks current status and next steps.**
 
-**Original next action: perform a deeper source investigation and write the behavior
-specification described below. Do not start source implementation first.**
+The rest of this file is the original 2026-12-06 investigation plan, kept
+for context. Its instruction to complete the behavior specification before
+implementation was a prerequisite, not a remaining step.
 
 Saved 2026-12-06 before reboot at Keith Horton's request.
 Work only in `C:\Users\khorton\source\repos\ctsTraffic_refactor`.
@@ -18,11 +19,11 @@ The inspected source baseline is
 `4468b8085b6ac58c531596216f10e812287174ea`; verify the checkout and preserve
 existing changes when resuming.
 
-The [refactor plan](ctsIoPatternT_RefactorPlan.md) is a proposed roadmap,
-not a sufficient implementation specification. No source changes, builds,
-unit-test execution, or network testing have been performed for this effort.
-This prerequisite authorizes documentation and read-only investigation, not
-source implementation or runtime operations.
+At intake, the refactor plan was a proposed roadmap, not a sufficient
+implementation specification. No source changes, builds, unit-test
+execution, or network testing had been performed at that point. This
+prerequisite covered documentation and read-only investigation, not source
+implementation or runtime operations.
 
 ## What is already understood, and what is not
 

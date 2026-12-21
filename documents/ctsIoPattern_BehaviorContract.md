@@ -16,9 +16,12 @@
   Questions marked decided there are implemented as stated; the remaining
   ones need the user's agreement before the work they gate.
 - **Status.** The template TCP engine and the UDP engine classes (unhooked
-  from the factory and config) are implemented; the refactor plan's "Current
-  state and next action" owns the status. Statements in the legacy
-  subsections describe the unchanged legacy code at the pinned revision.
+  from the factory and config) are implemented. The
+  [refactor plan](ctsIoPatternT_RefactorPlan.md#remaining-work-and-exit-criteria)
+  owns the current sequence, acceptance evidence and remaining gates. The
+  legacy subsections describe the code at this contract's pinned revision;
+  see the [wire protocol](ctsTraffic_WireProtocol.md) for the later template
+  TCP ACK and Compatibility modes.
 - **Separation of legacy and proposal.** Each area has a **Legacy (current)**
   subsection and, where relevant, a **Proposed contract** subsection.
   Pre-existing legacy defects are listed separately (§13) and are not folded
@@ -1605,9 +1608,9 @@ this also changes legacy.
   Restoring the template's own codes later is tracked in the refactor plan's
   "Subsequent product work and decisions" table.
 - **U2. Decided 2026-12-09:** batch 2 removes the draft's UDP specialization
-  of the Protocol policy and its unit tests (Q7). Restoring a legacy-aligned
-  UDP specialization is tracked in the refactor plan's "Subsequent product
-  work and decisions" table.
+  of the Protocol policy and its unit tests for the TCP-first milestone (Q7).
+  The proposed legacy-aligned specialization is superseded by separate template
+  UDP client and server engines in the [UDP engine plan](ctsIoPatternT_RefactorPlan.md#udp-engine-plan).
 - **U3. Decided 2026-12-09:** completions that arrive after CompletedTransfer
   are handled exactly as legacy handles them. Refines Q5: legacy fails fast
   only where such a completion reaches `CompletedTask`; a failed control
