@@ -12,6 +12,16 @@ loss/jitter. It is deliberately built to demonstrate Winsock best-practice,
 scalable IO models. It supports **TCP** and a custom **UDP media-stream**
 protocol, and can act as either **client** (connect out) or **server** (listen).
 
+### Design goals
+
+- **Reliable and diagnosable:** produce accurate results and report failures
+  clearly, including when networks or resources change.
+- **Scalable:** scale down to small devices, up to high-throughput servers, and
+  out to many concurrent connections.
+- **Representative and configurable:** demonstrate practical Winsock IO
+  models efficiently across protocols, workloads and deployment sizes, rather
+  than optimize only for a microbenchmark.
+
 ## 2. Design philosophy: a pluggable, function-pointer-driven engine
 
 The core of ctsTraffic is a small, generic engine that is completely decoupled
@@ -52,6 +62,14 @@ pointers, the same state machine drives every IO model.
           Duplex (TCP)            - SendRecvIocp / ReadWriteIocp / RioIocp
         - MediaStream Cli/Srv     - MediaStream client/server
 ```
+
+| Component | Responsibility and contract |
+| --------- | --------------------------- |
+| `ctsSocketBroker` | Starts and replenishes connection states; receives their IO-start and close notifications. |
+| `ctsSocketState` | Advances each connection through its stages, creates its socket and IO pattern, and processes `CompleteState`. |
+| `ctsSocket` | Owns the socket and pattern, guards access, accounts for outstanding IO, and forwards completion to its state. |
+| `ctsIoPattern` | Supplies tasks through `InitiateIo` and processes results through `CompleteIo`. |
+| IO functors | Execute tasks, account for outstanding IO, and notify the socket when their stage completes. |
 
 ### 3.1 Entry point — `ctsTraffic.cpp`
 `wmain` performs `WSAStartup`, calls `ctsConfig::Startup` (parses args, wires
@@ -121,6 +139,9 @@ async engine.
   (`SetTimer`).
 - `IncrementIo()/DecrementIo()` reference-count outstanding IO so the connection
   is only completed when the last IO finishes.
+- When `PrePostSends` is zero, `SetIoPattern()` starts best-effort ideal send
+  backlog (ISB) notifications. Successful queries update the pattern's ISB,
+  informing how much send data to keep outstanding.
 - `CompleteState(error)` forwards to the parent `ctsSocketState`.
 - `CloseSocket()` is the only allowed way to close; direct `closesocket()` by
   callers is forbidden (would desync container state).
@@ -164,11 +185,10 @@ scheduled/rate-limited sends), a buffer-type tag, and a `trackIo` flag
 
 ## 4. IO functors (the "how")
 
-All functors share the same contract: they are invoked with a
-`weak_ptr<ctsSocket>`, they drive the pattern via `InitiateIo`/`CompleteIo`,
-they reference-count with `IncrementIo`/`DecrementIo`, and they call
-`ctsSocket::CompleteState()` when their stage is done. See `ctsTCPFunctions.h`
-for declarations.
+Functors are invoked with a `weak_ptr<ctsSocket>` and report stage completion
+through `ctsSocket::CompleteState()`. IO functors additionally drive the
+pattern via `InitiateIo`/`CompleteIo` and account for outstanding IO with
+`IncrementIo`/`DecrementIo`. See `ctsTCPFunctions.h` for declarations.
 
 - **Socket creation** — `ctsWSASocket.cpp`: creates the socket via
   `ctsConfig::CreateSocket`, applies pre-bind options, optional dual-mode IPv6,

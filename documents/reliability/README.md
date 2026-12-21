@@ -10,6 +10,9 @@ stack using ctsTraffic. Each run must identify its topology, workload, verifier
 configuration, duration, fault model, acceptance criteria, and collected
 artifacts so that results can be reproduced and compared.
 
+For ctsTraffic's design goals and component contracts, see its
+[architecture](../ctsTraffic_Architecture.md).
+
 Current scope, in brief (each item is defined in the linked document):
 
 - **Topology:** two Hyper-V VMs on one Private switch first, then three, up to

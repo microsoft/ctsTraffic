@@ -5,6 +5,8 @@ overlay. Current handoff only; dated
 evidence belongs in [tooling results](history/tooling-results.md). The
 [readiness plan](end-to-end-readiness-plan.md) owns phases and gates; the
 [completion roadmap](completion-roadmap.md) orders the remaining work.
+Product design goals and component contracts are in the
+[ctsTraffic architecture](../ctsTraffic_Architecture.md).
 
 ## Current lab
 
