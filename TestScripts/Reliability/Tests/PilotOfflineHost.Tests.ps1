@@ -79,7 +79,8 @@ Describe 'Standalone offline pilot host' -Tag 'OfflineHost' -Skip:(-not ($env:CT
         function Invoke-FixtureHost($Fixture, [string]$Label, [string[]]$Fault = @(),
                 [string]$OriginalBootstrap, [string]$Path = $Fixture.Path,
                 [string]$Script = $hostPath, [switch]$AllowStderr,
-                [int]$Lease = 250000, [int]$ListenerLease = 150000) {
+                [int]$Lease = 250000, [int]$ListenerLease = 150000,
+                [int]$DrainTimeoutMilliseconds = 5000) {
             $runId = [guid]::NewGuid()
             $start = [Diagnostics.ProcessStartInfo]::new()
             $start.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -103,6 +104,7 @@ Describe 'Standalone offline pilot host' -Tag 'OfflineHost' -Skip:(-not ($env:CT
             $handle = $null
             $started = $false
             $timedOut = $false
+            $streamsSettled = $false
             try {
                 $started = $process.Start()
                 if (-not $started) { throw 'Fixture host did not start.' }
@@ -115,9 +117,10 @@ Describe 'Standalone offline pilot host' -Tag 'OfflineHost' -Skip:(-not ($env:CT
                 $process.StandardInput.Close()
                 $timedOut = -not $process.WaitForExit(55000)
                 if ($timedOut -and -not [CtsPilotHarnessProcess]::Wait($handle, 0)) { [CtsPilotHarnessProcess]::Terminate($handle) }
-                if (-not $process.WaitForExit(5000) -or -not $stdout.Wait(5000) -or -not $stderr.Wait(5000)) {
+                if (-not $process.WaitForExit(5000) -or -not $stdout.Wait($DrainTimeoutMilliseconds) -or -not $stderr.Wait($DrainTimeoutMilliseconds)) {
                     throw "Fixture host did not exit or close redirected streams: $Label"
                 }
+                $streamsSettled = $true
                 $result = @{
                     ExitCode = $process.ExitCode; RunId = $runId; ActualBootstrap = $actualBootstrap
                     SentBootstrap = $bootstrap; ElapsedMilliseconds = $timer.ElapsedMilliseconds
@@ -135,8 +138,15 @@ Describe 'Standalone offline pilot host' -Tag 'OfflineHost' -Skip:(-not ($env:CT
                 return $result
             }
             finally {
-                if ($started) { Complete-PilotHarnessProcess $process $handle $Fixture.Scratch 5000 }
-                else { $process.Dispose() }
+                try {
+                    if ($started) { Complete-PilotHarnessProcess $process $handle $Fixture.Scratch 5000 }
+                    else { $process.Dispose() }
+                }
+                finally {
+                    if ($started -and -not $streamsSettled -and -not $env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) {
+                        Set-PilotHarnessCustodyBlock $Fixture.Scratch
+                    }
+                }
             }
         }
 
@@ -636,5 +646,159 @@ $kind = [string]$effect.Kind
                 [IO.File]::GetLastWriteTimeUtc($journal) | Should -Be $before[$journal].LastWrite
             }
         }
+    }
+
+    It 'latches custody, preserves scratch, and blocks further actor launches when redirected output fails to drain after host exit (BH-05)' -Skip:($env:CTS_PILOT_OFFLINE_REGRESSIONS_ONLY -eq 'R3') {
+        if ($env:CTS_PILOT_OFFLINE_HOST_BH05_INNER -eq '1') {
+            $handoffPath = $env:CTS_PILOT_OFFLINE_HOST_BH05_HANDOFF
+            $statePath = $env:CTS_PILOT_OFFLINE_HOST_BH05_STATE
+            $syntheticHost = Join-Path $fixture.Evidence 'bh05-synthetic-host.ps1'
+            [IO.File]::WriteAllText($syntheticHost, @"
+`$null = [Console]::In.ReadLine()
+`$psi = [Diagnostics.ProcessStartInfo]::new(
+    (Join-Path `$env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoLogo -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"')
+`$psi.UseShellExecute = `$false
+`$psi.CreateNoWindow = `$true
+`$grandchild = [Diagnostics.Process]::Start(`$psi)
+try {
+    [IO.File]::WriteAllText('$($handoffPath.Replace("'", "''"))',
+        ('{0}|{1}' -f `$grandchild.Id, `$grandchild.StartTime.ToUniversalTime().ToFileTimeUtc()))
+}
+finally { `$grandchild.Dispose() }
+exit 0
+"@)
+            $caughtMessage = ''
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                $null = Invoke-FixtureHost $fixture 'bh05-drain-timeout' -Script $syntheticHost -AllowStderr
+            }
+            catch { $caughtMessage = $_.Exception.Message }
+            $sw.Stop()
+            [ordered]@{
+                ScratchPath = $fixture.Scratch
+                JournalPath = $fixture.Path
+                CaughtMessage = $caughtMessage
+                ElapsedMilliseconds = $sw.ElapsedMilliseconds
+                EnvBlockAfterInvoke = $env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK
+            } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $statePath -Encoding UTF8
+            return
+        }
+
+        $nestedScratchRoot = Join-Path $fixture.Scratch 'bh05-scratch'
+        $nestedEvidenceRoot = Join-Path $fixture.Evidence 'bh05-evidence'
+        $null = New-Item -ItemType Directory -Path $nestedScratchRoot, $nestedEvidenceRoot -ErrorAction Stop
+        Set-FixtureAcl $nestedScratchRoot -Directory
+        $handoffPath = Join-Path $fixture.Evidence 'bh05-grandchild.pin'
+        $statePath = Join-Path $fixture.Evidence 'bh05-state.json'
+        $reportPath = Join-Path $fixture.Evidence 'bh05-report.json'
+        $markerPath = Join-Path $fixture.Evidence 'bh05.custody-block'
+        $selfPath = $PSCommandPath
+        $fixtureHelper = Join-Path $PSScriptRoot 'PilotHarnessFixture.ps1'
+        $image = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' })
+
+        $inner = @"
+`$ErrorActionPreference = 'Stop'
+Import-Module Pester -MinimumVersion 5.0
+. '$($fixtureHelper.Replace("'", "''"))'
+`$grandchildTerminated = `$false
+`$grandchildPid = 0
+try {
+    `$c = New-PesterConfiguration
+    `$c.Run.Path = '$($selfPath.Replace("'", "''"))'
+    `$c.Run.PassThru = `$true
+    `$c.Filter.FullName = '*fails to drain after host exit (BH-05)*'
+    `$c.Output.Verbosity = 'None'
+    `$r = Invoke-Pester -Configuration `$c
+    `$state = Get-Content -LiteralPath '$($statePath.Replace("'", "''"))' -Raw | ConvertFrom-Json
+    `$nextBlocked = `$false
+    `$nextError = ''
+    try { Assert-PilotHarnessCustody }
+    catch {
+        `$nextBlocked = `$true
+        `$nextError = `$_.Exception.Message
+    }
+    `$scratchPreserved = [IO.Directory]::Exists(`$state.ScratchPath)
+    `$journalPreserved = [IO.File]::Exists(`$state.JournalPath)
+    `$markerExists = [IO.File]::Exists('$($markerPath.Replace("'", "''"))')
+    `$markerContent = if (`$markerExists) { (Get-Content -LiteralPath '$($markerPath.Replace("'", "''"))' -Raw).Trim() } else { '' }
+    `$envBlockAfter = `$env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK
+}
+finally {
+    if ([IO.File]::Exists('$($handoffPath.Replace("'", "''"))')) {
+        `$pin = (Get-Content -LiteralPath '$($handoffPath.Replace("'", "''"))' -Raw).Trim().Split('|')
+        `$grandchildPid = [int]`$pin[0]
+        `$expectedCreated = [long]`$pin[1]
+        try {
+            `$gp = [Diagnostics.Process]::GetProcessById(`$grandchildPid)
+            try {
+                if (`$gp.StartTime.ToUniversalTime().ToFileTimeUtc() -eq `$expectedCreated) {
+                    if (-not `$gp.HasExited) { `$gp.Kill() }
+                    `$grandchildTerminated = `$gp.WaitForExit(5000)
+                }
+            }
+            finally { `$gp.Dispose() }
+        }
+        catch [ArgumentException] { `$grandchildTerminated = `$true }
+    }
+}
+[ordered]@{
+    ScratchPath = `$state.ScratchPath
+    JournalPath = `$state.JournalPath
+    CaughtMessage = `$state.CaughtMessage
+    ElapsedMilliseconds = `$state.ElapsedMilliseconds
+    EnvBlockAfterInvoke = `$state.EnvBlockAfterInvoke
+    EnvBlockAfterAfterEach = `$envBlockAfter
+    ScratchPreserved = `$scratchPreserved
+    JournalPreserved = `$journalPreserved
+    MarkerExists = `$markerExists
+    MarkerContent = `$markerContent
+    NextActorBlocked = `$nextBlocked
+    NextActorError = `$nextError
+    GrandchildPid = `$grandchildPid
+    GrandchildTerminated = `$grandchildTerminated
+} | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath '$($reportPath.Replace("'", "''"))' -Encoding UTF8
+exit 0
+"@
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
+        $start = [Diagnostics.ProcessStartInfo]::new($image, "-NoProfile -NonInteractive -EncodedCommand $encoded")
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        $start.WorkingDirectory = $fixture.Evidence
+        $start.EnvironmentVariables['CTS_PILOT_OFFLINE_HOST_BH05_INNER'] = '1'
+        $start.EnvironmentVariables['CTS_PILOT_OFFLINE_HOST_BH05_HANDOFF'] = $handoffPath
+        $start.EnvironmentVariables['CTS_PILOT_OFFLINE_HOST_BH05_STATE'] = $statePath
+        $start.EnvironmentVariables['CTS_PILOT_OFFLINE_SCRATCH'] = $nestedScratchRoot
+        $start.EnvironmentVariables['CTS_PILOT_OFFLINE_EVIDENCE'] = $nestedEvidenceRoot
+        $start.EnvironmentVariables['CTS_PILOT_HARNESS_SCRATCH'] = $nestedScratchRoot
+        $start.EnvironmentVariables['CTS_PILOT_HARNESS_CUSTODY_MARKER'] = $markerPath
+        $start.EnvironmentVariables.Remove('CTS_PILOT_INTEGRATED_CUSTODY_BLOCK')
+        $child = [Diagnostics.Process]::Start($start)
+        $handle = $null
+        try {
+            $handle = $child.SafeHandle
+            $stdout = $child.StandardOutput.ReadToEndAsync()
+            $stderr = $child.StandardError.ReadToEndAsync()
+            if (-not $child.WaitForExit(60000) -or -not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) {
+                throw 'BH-05 nested host drain-timeout test did not settle.'
+            }
+            $child.ExitCode | Should -Be 0 -Because "nested BH-05 harness must complete cleanly; stderr: $($stderr.Result)"
+            $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+            $report.GrandchildPid | Should -BeGreaterThan 0
+            $report.GrandchildTerminated | Should -BeTrue -Because 'synthetic inert grandchild must be deterministically terminated with zero leak'
+            $report.ElapsedMilliseconds | Should -BeGreaterOrEqual 4500 -Because 'original host exited immediately while stdout drain waited the full timeout'
+            $report.CaughtMessage | Should -Match 'Fixture custody unconfirmed'
+            $report.EnvBlockAfterInvoke | Should -BeExactly $report.ScratchPath
+            $report.EnvBlockAfterAfterEach | Should -BeExactly $report.ScratchPath
+            $report.MarkerExists | Should -BeTrue
+            $report.MarkerContent | Should -BeExactly $report.ScratchPath
+            $report.ScratchPreserved | Should -BeTrue -Because 'AfterEach must preserve scratch when redirected output fails to drain'
+            $report.JournalPreserved | Should -BeTrue
+            $report.NextActorBlocked | Should -BeTrue -Because 'further actor launches must be blocked by Assert-PilotHarnessCustody'
+            $report.NextActorError | Should -Match 'Earlier fixture custody is unconfirmed'
+        }
+        finally { Complete-PilotHarnessProcess $child $handle $fixture.Evidence }
     }
 }

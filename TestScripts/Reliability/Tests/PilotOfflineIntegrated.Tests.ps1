@@ -435,11 +435,293 @@ function Find-FixtureProbeLine([string]$Pattern) {
     if ($hits.Count -ne 1) { throw "Fixture probe anchor is ambiguous or missing: $Pattern" }
     $hits[0]
 }
-if ($env:CTS_INTEGRATED_READY_CLOSE -or $env:CTS_INTEGRATED_READY_LIVE_FAULT) {
+if ($env:CTS_INTEGRATED_READY_CLOSE -or $env:CTS_INTEGRATED_READY_LIVE_FAULT -or
+    $env:CTS_INTEGRATED_BH01_MODE -or $env:CTS_INTEGRATED_BH03_MODE) {
     $target = $env:CTS_INTEGRATED_FIXTURE
     $source = [IO.File]::ReadAllLines($target)
     $stopWrite = Find-FixtureProbeLine '^\s*(?:else \{\s*)?\$stopTasks\[\$endpointRole\] = \$slot\.BeginStop'
     $nativeWrite = Find-FixtureProbeLine '^\s*if \(\$Watch.ElapsedMilliseconds -ge 32000\) \{ \$Evidence.Fault'
+}
+if ($env:CTS_INTEGRATED_BH01_MODE) {
+    $global:ctsBh01 = @{ Mode = $env:CTS_INTEGRATED_BH01_MODE; ForwardsAfterFault = @(); ClientStops = @(); FaultInjected = $false }
+    $afterReadLine = 1 + (Find-FixtureProbeLine '^\s*\$line = \$read\.GetAwaiter\(\)\.GetResult\(\)')
+    $ordinaryWrite = Find-FixtureProbeLine '^\s*\$bytes = \[CtsReliability.PilotOfflineCustody\]::Frame\(\$Line\)'
+    $closeout = Find-FixtureProbeLine '^\s*\$report \| Add-Member -NotePropertyMembers @\{ Run = \$run; Attempt = \$attempt;'
+    $afterRolesLoop = Find-FixtureProbeLine '^\s*if \(\$null -ne \$report\) \{ break \}'
+    $null = Set-PSBreakpoint -Script $target -Line $nativeWrite -Action {
+        try {
+            $trace = $global:ctsBh01
+            if (-not $trace.FaultInjected) { return }
+            $line = Get-Variable -Scope 1 -Name Line -ValueOnly
+            $trace.ForwardsAfterFault += $line
+            if ($trace.ContainsKey('FaultedLine')) { return }
+            $evidence = Get-Variable -Scope 1 -Name Evidence -ValueOnly
+            $adapter = Get-Variable -Scope 1 -Name Supervisor
+            if ($evidence.Role -cne 'Server' -or $evidence.Kind -cne 'Exit') { return }
+            $trace.FaultedLine = $line
+            $trace.SupervisorLiveAtFault = -not $adapter.Value.HasExited
+            $adapter.Value = $null
+        } catch { $global:ctsBh01.ProbeError = $_.ToString() }
+    }
+    $null = Set-PSBreakpoint -Script $target -Line $ordinaryWrite -Action {
+        if ($global:ctsBh01.ContainsKey('FaultedLine')) {
+            $global:ctsBh01.ForwardsAfterFault += Get-Variable -Scope 1 -Name Line -ValueOnly
+        }
+    }
+    $null = Set-PSBreakpoint -Script $target -Line $afterReadLine -Action {
+        try {
+            $trace = $global:ctsBh01
+            $role = Get-Variable -Scope 1 -Name role -ValueOnly
+            if ($role -cne 'Supervisor') { return }
+            $lineVar = Get-Variable -Scope 1 -Name line
+            $val = $lineVar.Value
+            if ($null -eq $val) { return }
+            if (-not $trace.FaultInjected) {
+                $slots = Get-Variable -Scope 1 -Name slots -ValueOnly
+                $clientKey = $slots.Client.Key
+                if ($val -cne "STARTRECORDED|$clientKey") { return }
+                $actors = Get-Variable -Scope 1 -Name actors -ValueOnly
+                $started = Get-Variable -Scope 1 -Name started -ValueOnly
+                $trace.ClientKey = $clientKey
+                $trace.ClientStartedBeforeFault = $started.ContainsKey('Client')
+                $trace.SupervisorLiveBeforeFault = -not $actors.Supervisor.HasExited
+                $actors.ServerChild.Kill()
+                $null = $actors.ServerChild.WaitForExit(2000)
+                $trace.FaultInjected = $true
+                $trace.DeferredStart = $val
+                # Defer processing STARTRECORDED|<clientKey> until after Server Exit evidence forwarding fails.
+                $lineVar.Value = $null
+                return
+            }
+            if (-not $trace.ContainsKey('FaultedLine')) { return }
+            $clientKey = $trace.ClientKey
+            if ($trace.Mode -ceq 'WrongStartIdentity' -and $val -ceq "STARTRECORDED|$clientKey") {
+                $parts = $clientKey.Split('|')
+                $parts[$parts.Length - 1] = [string]([long]$parts[$parts.Length - 1] - 1)
+                $lineVar.Value = 'STARTRECORDED|' + ($parts -join '|')
+                $trace.TamperedStart = $lineVar.Value
+            }
+            elseif ($trace.Mode -ceq 'WrongStopIdentity' -and $val -ceq "STOP|$clientKey") {
+                $parts = $clientKey.Split('|')
+                $parts[$parts.Length - 1] = [string]([long]$parts[$parts.Length - 1] - 1)
+                $lineVar.Value = 'STOP|' + ($parts -join '|')
+                $trace.TamperedStop = $lineVar.Value
+            }
+            elseif ($trace.Mode -ceq 'ExpiredCutoff' -and $val -ceq "STOP|$clientKey") {
+                $watch = Get-Variable -Scope 1 -Name watch -ValueOnly
+                $budgetVar = Get-Variable -Scope 1 -Name relayBudget
+                $trace.SavedBudget = $budgetVar.Value
+                $budgetVar.Value = $watch.ElapsedMilliseconds
+                $trace.ExpiredAtStop = $true
+            }
+        } catch { $global:ctsBh01.ProbeError = $_.ToString() }
+    }
+    $null = Set-PSBreakpoint -Script $target -Line $afterRolesLoop -Action {
+        $trace = $global:ctsBh01
+        if ($trace.ContainsKey('DeferredStart')) {
+            $reads = Get-Variable -Scope 1 -Name reads -ValueOnly
+            $reads['Supervisor'] = [Threading.Tasks.Task]::FromResult([string]$trace.DeferredStart)
+            $trace.Remove('DeferredStart')
+        }
+        if ($trace.Mode -ceq 'ExpiredCutoff' -and $trace.ContainsKey('SavedBudget')) {
+            (Get-Variable -Scope 1 -Name relayBudget).Value = $trace.SavedBudget
+            $trace.Remove('SavedBudget')
+        }
+    }
+    $null = Set-PSBreakpoint -Script $target -Line $stopWrite -Action {
+        try {
+            $endpointRole = Get-Variable -Scope 1 -Name endpointRole -ValueOnly
+            if ($endpointRole -cne 'Client') { return }
+            $actors = Get-Variable -Scope 1 -Name actors -ValueOnly
+            $fail = Get-Variable -Scope 1 -Name evidenceForwardingFailure -ValueOnly
+            $global:ctsBh01.ClientStops += @{
+                Frame = Get-Variable -Scope 1 -Name line -ValueOnly
+                OwnerLive = -not $actors.Supervisor.HasExited
+                Failure = if ($fail) { $fail.Fault } else { '' }
+            }
+        } catch { $global:ctsBh01.ProbeError = $_.ToString() }
+    }
+    $null = Set-PSBreakpoint -Script $target -Line $closeout -Action {
+        try {
+            $actors = Get-Variable -Scope 1 -Name actors -ValueOnly
+            $slots = Get-Variable -Scope 1 -Name slots -ValueOnly
+            $started = Get-Variable -Scope 1 -Name started -ValueOnly
+            $tasks = Get-Variable -Scope 1 -Name stopTasks -ValueOnly
+            $task = $tasks['Client']
+            if ($task -and -not $task.IsCompleted) { $null = $task.Wait(2000) }
+            $global:ctsBh01.ClientStartedAtCloseout = $started.ContainsKey('Client')
+            $global:ctsBh01.ClientStopTaskPresent = $tasks.ContainsKey('Client')
+            $global:ctsBh01.ClientReply = if ($task -and $task.Status -eq 'RanToCompletion') { $task.Result } else { '' }
+            $global:ctsBh01.ClientStopSent = $slots.Client.Sent
+            $global:ctsBh01.ClientLiveAtCloseout = -not $actors.ClientChild.HasExited
+        } catch { $global:ctsBh01.ProbeError = $_.ToString() }
+    }
+}
+if ($env:CTS_INTEGRATED_BH03_MODE) {
+    Add-Type -TypeDefinition @"
+using System.IO;
+using System.Threading.Tasks;
+
+public sealed class CtsClaimCloseProbe {
+    private readonly Stream input;
+    public CtsClaimCloseProbe(Stream input) { this.input = input; }
+    public Task WriteAsync(byte[] bytes, int offset, int count) {
+        return input.WriteAsync(bytes, offset, count);
+    }
+    public async Task FlushAsync() {
+        await input.FlushAsync().ConfigureAwait(false);
+        throw new IOException("BH03 controlled closed claim flush");
+    }
+}
+"@
+    $global:ctsBh03 = @{ Mode = $env:CTS_INTEGRATED_BH03_MODE; ClaimAttempted = $false; HelloAttempted = $false; RejectForwarded = $false }
+    $readCheck = Find-FixtureProbeLine '^\s*if \(\$null -eq \$read -or -not \$read\.IsCompleted\) \{ continue \}'
+    $legacyWrite = Find-FixtureProbeLine '^\s*if \(-not \$stream\.WriteAsync\(\$bytes, 0, \$bytes\.Length\)\.Wait'
+    $closeout = Find-FixtureProbeLine '^\s*\$report \| Add-Member -NotePropertyMembers @\{ Run = \$run; Attempt = \$attempt;'
+    $null = Set-PSBreakpoint -Script $target -Line $readCheck -Action {
+        try {
+            $trace = $global:ctsBh03
+            $role = Get-Variable -Scope 1 -Name role -ValueOnly
+            $readVar = Get-Variable -Scope 1 -Name read
+            $actors = Get-Variable -Scope 1 -Name actors -ValueOnly
+            if ($trace.Mode -ceq 'HelloBlockedRace') {
+                if ($role -ceq 'Requester' -and -not $trace.ContainsKey('SupervisorExitedBeforeHello')) {
+                    # Defer Requester OBSERVED until Writer REJECT has closed Supervisor with RESULT|Blocked.
+                    $readVar.Value = $null
+                    return
+                }
+                if ($role -cne 'Supervisor') { return }
+                if (-not $trace.HelloAttempted) {
+                    if ($trace.RejectForwarded -and -not $trace.ContainsKey('SupervisorExitedBeforeHello')) {
+                        $null = $actors.Supervisor.WaitForExit(10000)
+                        if ($null -ne $readVar.Value) { $null = $readVar.Value.Wait(5000) }
+                        $trace.SupervisorExitedBeforeHello = $actors.Supervisor.HasExited
+                        $trace.SupervisorExitCode = if ($actors.Supervisor.HasExited) { $actors.Supervisor.ExitCode } else { -1 }
+                        $trace.PendingSupervisorLine = if ($null -ne $readVar.Value -and $readVar.Value.IsCompleted) { $readVar.Value.Result } else { '' }
+                    }
+                    # Defer consuming RESULT|Blocked so HELLO runs against the closed supervisor stdin first.
+                    $readVar.Value = $null
+                }
+                return
+            }
+            if ($trace.Mode -in 'HelloRefusalPending', 'HelloEofWithoutRefusal') {
+                if ($role -ceq 'Writer' -and -not $trace.HelloAttempted) {
+                    # Defer Writer CLAIM so Receiver+Requester wire step 1 sends HELLO first.
+                    $readVar.Value = $null
+                    return
+                }
+                if ($role -cne 'Supervisor') { return }
+                if ($trace.Mode -ceq 'HelloRefusalPending' -and -not $trace.HelloAttempted) {
+                    if (-not $trace.ContainsKey('SupervisorExitedBeforeHello')) {
+                        $null = $actors.Supervisor.WaitForExit(10000)
+                        if ($null -ne $readVar.Value) { $null = $readVar.Value.Wait(5000) }
+                        $trace.SupervisorExitedBeforeHello = $actors.Supervisor.HasExited
+                        $trace.SupervisorExitCode = if ($actors.Supervisor.HasExited) { $actors.Supervisor.ExitCode } else { -1 }
+                        $trace.PendingSupervisorLine = if ($null -ne $readVar.Value -and $readVar.Value.IsCompleted) { $readVar.Value.Result } else { '' }
+                    }
+                    # Defer consuming STARTUPREJECT so HELLO runs against the closed supervisor stdin first.
+                    $readVar.Value = $null
+                }
+                return
+            }
+            if ($role -cne 'Supervisor') { return }
+            if ($trace.Mode -ceq 'RefusalPending' -and -not $trace.ClaimAttempted) {
+                $null = $actors.Supervisor.WaitForExit(10000)
+                if ($null -ne $readVar.Value) { $null = $readVar.Value.Wait(5000) }
+                $trace.SupervisorExitedBeforeClaim = $actors.Supervisor.HasExited
+                $trace.SupervisorExitCode = if ($actors.Supervisor.HasExited) { $actors.Supervisor.ExitCode } else { -1 }
+                $trace.PendingSupervisorLine = if ($null -ne $readVar.Value -and $readVar.Value.IsCompleted) { $readVar.Value.Result } else { '' }
+                # Defer consuming STARTUPREJECT so Writer's CLAIM send runs against the closed supervisor stdin first.
+                $readVar.Value = $null
+            }
+            elseif ($trace.Mode -ceq 'BudgetExpired' -and $trace.ClaimAttempted) {
+                # Model a live supervisor that emits no STARTUPREJECT before the relay budget expires.
+                $readVar.Value = $null
+            }
+            elseif ($trace.Mode -ceq 'UnexpectedOutput' -and $trace.ClaimAttempted -and -not $trace.ContainsKey('InjectedUnexpected')) {
+                $trace.InjectedUnexpected = $true
+                $readVar.Value = [Threading.Tasks.Task]::FromResult('UNEXPECTED|FRAME')
+            }
+        } catch { $global:ctsBh03.ProbeError = $_.ToString() }
+    }
+    $null = Set-PSBreakpoint -Script $target -Line $legacyWrite -Action {
+        try {
+            $trace = $global:ctsBh03
+            $line = Get-Variable -Scope 1 -Name Line -ValueOnly
+            if ($trace.Mode -ceq 'HelloBlockedRace') {
+                if ($line.StartsWith('REJECT|', [StringComparison]::Ordinal)) {
+                    $trace.RejectForwarded = $true
+                    $trace.RejectLine = $line
+                    return
+                }
+                if (-not $line.StartsWith('HELLO|', [StringComparison]::Ordinal)) { return }
+                $trace.HelloAttempted = $true
+                $trace.HelloLine = $line
+                $streamVar = Get-Variable -Scope 1 -Name stream
+                if ($PSVersionTable.PSEdition -eq 'Desktop') {
+                    # Desktop managed pipe stream can acknowledge a small write to a closed anonymous pipe.
+                    $streamVar.Value = [CtsClaimCloseProbe]::new($streamVar.Value)
+                }
+                return
+            }
+            if ($trace.Mode -in 'HelloRefusalPending', 'HelloEofWithoutRefusal') {
+                if (-not $line.StartsWith('HELLO|', [StringComparison]::Ordinal)) { return }
+                $trace.HelloAttempted = $true
+                $trace.HelloLine = $line
+                $proc = Get-Variable -Scope 1 -Name Process -ValueOnly
+                $streamVar = Get-Variable -Scope 1 -Name stream
+                if ($trace.Mode -ceq 'HelloRefusalPending') {
+                    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+                        # Desktop managed pipe stream can acknowledge a small write to a closed anonymous pipe.
+                        $streamVar.Value = [CtsClaimCloseProbe]::new($streamVar.Value)
+                    }
+                }
+                elseif ($trace.Mode -ceq 'HelloEofWithoutRefusal') {
+                    if (-not $proc.HasExited) {
+                        $proc.Kill()
+                        $null = $proc.WaitForExit(2000)
+                    }
+                    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+                        $streamVar.Value = [CtsClaimCloseProbe]::new($streamVar.Value)
+                    }
+                }
+                return
+            }
+            if (-not $line.StartsWith('CLAIM|', [StringComparison]::Ordinal)) { return }
+            $trace.ClaimAttempted = $true
+            $trace.ClaimLine = $line
+            $proc = Get-Variable -Scope 1 -Name Process -ValueOnly
+            $streamVar = Get-Variable -Scope 1 -Name stream
+            if ($trace.Mode -ceq 'RefusalPending') {
+                if ($PSVersionTable.PSEdition -eq 'Desktop') {
+                    # Desktop managed pipe stream can acknowledge a small write to a closed anonymous pipe.
+                    $streamVar.Value = [CtsClaimCloseProbe]::new($streamVar.Value)
+                }
+            }
+            elseif ($trace.Mode -ceq 'EofWithoutRefusal') {
+                if (-not $proc.HasExited) {
+                    $proc.Kill()
+                    $null = $proc.WaitForExit(2000)
+                }
+                if ($PSVersionTable.PSEdition -eq 'Desktop') {
+                    $streamVar.Value = [CtsClaimCloseProbe]::new($streamVar.Value)
+                }
+            }
+            elseif ($trace.Mode -in 'BudgetExpired', 'UnexpectedOutput') {
+                $streamVar.Value = [CtsClaimCloseProbe]::new($streamVar.Value)
+                if ($trace.Mode -ceq 'BudgetExpired') {
+                    $watch = Get-Variable -Scope 2 -Name watch -ValueOnly
+                    (Get-Variable -Scope 2 -Name relayBudget).Value = $watch.ElapsedMilliseconds + 150L
+                }
+            }
+        } catch { $global:ctsBh03.ProbeError = $_.ToString() }
+    }
+    $null = Set-PSBreakpoint -Script $target -Line $closeout -Action {
+        $fail = Get-Variable -Scope 1 -Name claimForwardFailure -ErrorAction Ignore
+        $global:ctsBh03.ClaimForwardFailureCaught = ($null -ne $fail -and $null -ne $fail.Value)
+        $startupFail = Get-Variable -Scope 1 -Name startupForwardFailure -ErrorAction Ignore
+        $global:ctsBh03.StartupForwardFailureCaught = ($null -ne $startupFail -and $null -ne $startupFail.Value)
+    }
 }
 if ($env:CTS_INTEGRATED_READY_LIVE_FAULT) {
     $global:ctsLiveReady = @{ Forwards = @(); Stops = @() }
@@ -602,6 +884,14 @@ finally {
     if ($env:CTS_INTEGRATED_READY_CLOSE) {
         [IO.File]::WriteAllText((Join-Path $PWD.ProviderPath 'ready-close.json'),
             (ConvertTo-Json -Compress -Depth 7 -InputObject $global:ctsReady))
+    }
+    if ($env:CTS_INTEGRATED_BH01_MODE) {
+        [IO.File]::WriteAllText((Join-Path $PWD.ProviderPath 'bh01-trace.json'),
+            (ConvertTo-Json -Compress -Depth 7 -InputObject $global:ctsBh01))
+    }
+    if ($env:CTS_INTEGRATED_BH03_MODE) {
+        [IO.File]::WriteAllText((Join-Path $PWD.ProviderPath 'bh03-trace.json'),
+            (ConvertTo-Json -Compress -Depth 7 -InputObject $global:ctsBh03))
     }
     $identity.Dispose()
     $process.Dispose()
@@ -1241,6 +1531,307 @@ finally {
                 }
                 if (-not $case.Settled) { $safety.Uncertain = $true }
             }
+        }
+    }
+
+    It 'routes the committed client one-shot stop after a forwarding fault without resuming ordinary forwarding or admitting a new start (BH-01)' {
+        $start = New-IntegratedStart BothRoles
+        $start.EnvironmentVariables['CTS_INTEGRATED_BH01_MODE'] = 'NormalPostFault'
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = $start
+        $case.Settled = $false
+        try {
+            if (-not $process.Start()) { throw 'BH-01 fixture did not start.' }
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(60000) -or -not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) {
+                throw 'Unconfirmed BH-01 fixture exit or drain.'
+            }
+            $process.ExitCode | Should -Be 0 -Because "BH-01 fixture should complete cleanly; stderr: $($stderr.Result)"
+            $stderr.Result | Should -BeNullOrEmpty
+            $r = (ConvertFrom-Json -InputObject $stdout.Result -ErrorAction Stop).Report
+            foreach ($role in 'Supervisor','Writer','Receiver','Requester','ServerChild','ClientChild') {
+                Assert-ActorExited $r.OriginalPins.$role
+            }
+            $case.Settled = $true
+            $trace = Get-Content -LiteralPath (Join-Path $case.Work 'bh01-trace.json') -Raw | ConvertFrom-Json
+            $trace.ProbeError | Should -BeNullOrEmpty
+            $trace.FaultInjected | Should -BeTrue
+            $trace.ClientStartedBeforeFault | Should -BeFalse -Because 'the forwarding fault must precede relay recording of STARTRECORDED for Client'
+            $trace.SupervisorLiveBeforeFault | Should -BeTrue
+            $trace.SupervisorLiveAtFault | Should -BeTrue
+            $r.EvidenceForwardingFailure.Role | Should -BeExactly 'Server'
+            $r.EvidenceForwardingFailure.Kind | Should -BeExactly 'Exit'
+            $r.EvidenceForwardingFailure.Fault | Should -BeExactly 'Adapter'
+            @($trace.ForwardsAfterFault) | Should -HaveCount 1 -Because 'ordinary forwarding must not resume after the forwarding fault'
+            $trace.ForwardsAfterFault[0] | Should -BeExactly $trace.FaultedLine
+            $trace.ClientStartedAtCloseout | Should -BeTrue
+            $trace.ClientStopSent | Should -BeTrue -Because 'the committed client role must receive its matching one-shot STOP'
+            $trace.ClientReply | Should -BeExactly 'DELIVERED'
+            $trace.ClientLiveAtCloseout | Should -BeFalse -Because 'the inert client child must exit upon receiving its exact STOP'
+            @($trace.ClientStops) | Should -HaveCount 1
+            $trace.ClientStops[0].Frame | Should -BeExactly "STOP|$($trace.ClientKey)"
+            $trace.ClientStops[0].OwnerLive | Should -BeTrue
+            $trace.ClientStops[0].Failure | Should -BeExactly 'Adapter'
+            $r.Writes | Should -Be 5
+            $r.ServerStart | Should -BeTrue
+            $r.ClientStart | Should -BeTrue
+            Assert-StopRoles $r @('Server', 'Client')
+            Assert-AnchoredWindow $r
+            Assert-IntegratedJournal $r 5
+        }
+        finally {
+            $process.Dispose()
+            if (-not $case.Settled) { $safety.Uncertain = $true }
+        }
+    }
+
+    It 'preserves identity and cutoff checks during post-fault stop routing (<Mode>) (BH-01)' -ForEach @(
+        @{ Mode = 'WrongStartIdentity' }
+        @{ Mode = 'WrongStopIdentity' }
+        @{ Mode = 'ExpiredCutoff' }
+    ) {
+        $start = New-IntegratedStart BothRoles
+        $start.EnvironmentVariables['CTS_INTEGRATED_BH01_MODE'] = $Mode
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = $start
+        $case.Settled = $false
+        try {
+            if (-not $process.Start()) { throw "BH-01 $Mode fixture did not start." }
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(60000) -or -not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) {
+                throw "Unconfirmed BH-01 $Mode fixture exit or drain."
+            }
+            $process.ExitCode | Should -Be 0 -Because "BH-01 $Mode should close out cleanly; stderr: $($stderr.Result)"
+            $stderr.Result | Should -BeNullOrEmpty
+            $r = (ConvertFrom-Json -InputObject $stdout.Result -ErrorAction Stop).Report
+            foreach ($role in 'Supervisor','Writer','Receiver','Requester','ServerChild','ClientChild') {
+                Assert-ActorExited $r.OriginalPins.$role
+            }
+            $case.Settled = $true
+            $trace = Get-Content -LiteralPath (Join-Path $case.Work 'bh01-trace.json') -Raw | ConvertFrom-Json
+            $trace.ProbeError | Should -BeNullOrEmpty
+            $trace.FaultInjected | Should -BeTrue
+            $trace.ClientStartedBeforeFault | Should -BeFalse
+            $trace.ClientStopSent | Should -BeFalse -Because "$Mode must never dispatch STOP to the client slot"
+            @($trace.ClientStops) | Should -HaveCount 0
+            @($trace.ForwardsAfterFault) | Should -HaveCount 1
+            if ($Mode -eq 'WrongStartIdentity') {
+                $trace.TamperedStart | Should -Not -BeNullOrEmpty
+                $trace.ClientStartedAtCloseout | Should -BeFalse
+                $trace.ClientStopTaskPresent | Should -BeFalse
+            }
+            elseif ($Mode -eq 'WrongStopIdentity') {
+                $trace.TamperedStop | Should -Not -BeNullOrEmpty
+                $trace.ClientStartedAtCloseout | Should -BeTrue
+                $trace.ClientStopTaskPresent | Should -BeFalse
+            }
+            else {
+                $trace.ExpiredAtStop | Should -BeTrue
+                $trace.ClientStartedAtCloseout | Should -BeTrue
+                $trace.ClientStopTaskPresent | Should -BeTrue
+                $trace.ClientReply | Should -BeExactly 'UNAVAILABLE'
+            }
+            Assert-IntegratedJournal $r 5
+        }
+        finally {
+            $process.Dispose()
+            if (-not $case.Settled) { $safety.Uncertain = $true }
+        }
+    }
+
+    It 'retains the exact StartupRejected refusal when Writer CLAIM send fails against closed supervisor stdin (BH-03)' {
+        $start = New-IntegratedStart WrongWriterPin
+        $start.EnvironmentVariables['CTS_INTEGRATED_BH03_MODE'] = 'RefusalPending'
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = $start
+        $case.Settled = $false
+        try {
+            if (-not $process.Start()) { throw 'BH-03 refusal fixture did not start.' }
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(60000) -or -not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) {
+                throw 'Unconfirmed BH-03 refusal fixture exit or drain.'
+            }
+            $trace = Get-Content -LiteralPath (Join-Path $case.Work 'bh03-trace.json') -Raw | ConvertFrom-Json
+            $trace.ProbeError | Should -BeNullOrEmpty
+            $trace.ClaimAttempted | Should -BeTrue -Because 'Writer CLAIM send must execute against closed supervisor stdin'
+            $trace.SupervisorExitedBeforeClaim | Should -BeTrue
+            $trace.SupervisorExitCode | Should -Be 0
+            $trace.PendingSupervisorLine | Should -BeExactly 'STARTUPREJECT|Writer'
+            $process.ExitCode | Should -Be 0 -Because "relay must retain pending STARTUPREJECT after CLAIM send failure; stderr: $($stderr.Result)"
+            $stderr.Result | Should -BeNullOrEmpty
+            $r = (ConvertFrom-Json -InputObject $stdout.Result -ErrorAction Stop).Report
+            foreach ($role in 'Supervisor','Writer','Receiver','Requester','ServerChild','ClientChild') {
+                Assert-ActorExited $r.OriginalPins.$role
+            }
+            $case.Settled = $true
+            $trace.ClaimForwardFailureCaught | Should -BeTrue
+            $r.Decision | Should -BeExactly 'StartupRejected'
+            $r.Abort | Should -BeExactly 'Writer'
+            $r.Anchor | Should -Be -1
+            $r.Writes | Should -Be 0
+            $r.ServerStart | Should -BeFalse
+            $r.ClientStart | Should -BeFalse
+            Assert-IntegratedJournal $r 0
+        }
+        finally {
+            $process.Dispose()
+            if (-not $case.Settled) { $safety.Uncertain = $true }
+        }
+    }
+
+    It 'fails closed without admission or journal append when Writer CLAIM send fails and refusal is not proven (<Mode>) (BH-03)' -ForEach @(
+        @{ Mode = 'EofWithoutRefusal'; ExpectedError = 'Writer claim send failed and no supervisor startup refusal was proven within the relay budget' }
+        @{ Mode = 'BudgetExpired'; ExpectedError = 'Writer claim send failed and no supervisor startup refusal was proven within the relay budget' }
+        @{ Mode = 'UnexpectedOutput'; ExpectedError = 'Unexpected integrated supervisor output after writer claim send failed' }
+    ) {
+        $start = New-IntegratedStart BothRoles
+        $start.EnvironmentVariables['CTS_INTEGRATED_BH03_MODE'] = $Mode
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = $start
+        $case.Settled = $false
+        try {
+            if (-not $process.Start()) { throw "BH-03 $Mode fixture did not start." }
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(60000) -or -not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) {
+                throw "Unconfirmed BH-03 $Mode fixture exit or drain."
+            }
+            $case.Settled = $true
+            $trace = Get-Content -LiteralPath (Join-Path $case.Work 'bh03-trace.json') -Raw | ConvertFrom-Json
+            $trace.ProbeError | Should -BeNullOrEmpty
+            $trace.ClaimAttempted | Should -BeTrue
+            $process.ExitCode | Should -Not -Be 0 -Because "$Mode must fail closed without admission"
+            $stdout.Result | Should -BeNullOrEmpty
+            $stderr.Result | Should -Match ([regex]::Escape($ExpectedError))
+            Assert-FileBytes $case.Leaf $case.Genesis
+        }
+        finally {
+            $process.Dispose()
+            if (-not $case.Settled) { $safety.Uncertain = $true }
+        }
+    }
+
+    It 'retains the exact StartupRejected refusal when HELLO send fails against closed supervisor stdin (BH-R1-01)' {
+        $start = New-IntegratedStart WrongWriterPin
+        $start.EnvironmentVariables['CTS_INTEGRATED_BH03_MODE'] = 'HelloRefusalPending'
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = $start
+        $case.Settled = $false
+        try {
+            if (-not $process.Start()) { throw 'BH-R1-01 HELLO refusal fixture did not start.' }
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(60000) -or -not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) {
+                throw 'Unconfirmed BH-R1-01 HELLO refusal fixture exit or drain.'
+            }
+            $trace = Get-Content -LiteralPath (Join-Path $case.Work 'bh03-trace.json') -Raw | ConvertFrom-Json
+            $trace.ProbeError | Should -BeNullOrEmpty
+            $trace.HelloAttempted | Should -BeTrue -Because 'HELLO send must execute against closed supervisor stdin'
+            $trace.ClaimAttempted | Should -BeFalse -Because 'Writer CLAIM must be deferred so HELLO triggers the closed-stdin failure'
+            $trace.SupervisorExitedBeforeHello | Should -BeTrue
+            $trace.SupervisorExitCode | Should -Be 0
+            $trace.PendingSupervisorLine | Should -BeExactly 'STARTUPREJECT|Writer'
+            $process.ExitCode | Should -Be 0 -Because "relay must retain pending STARTUPREJECT after HELLO send failure; stderr: $($stderr.Result)"
+            $stderr.Result | Should -BeNullOrEmpty
+            $r = (ConvertFrom-Json -InputObject $stdout.Result -ErrorAction Stop).Report
+            foreach ($role in 'Supervisor','Writer','Receiver','Requester','ServerChild','ClientChild') {
+                Assert-ActorExited $r.OriginalPins.$role
+            }
+            $case.Settled = $true
+            $trace.StartupForwardFailureCaught | Should -BeTrue
+            $trace.ClaimForwardFailureCaught | Should -BeFalse
+            $r.Decision | Should -BeExactly 'StartupRejected'
+            $r.Abort | Should -BeExactly 'Writer'
+            $r.Anchor | Should -Be -1
+            $r.Writes | Should -Be 0
+            $r.ServerStart | Should -BeFalse
+            $r.ClientStart | Should -BeFalse
+            Assert-IntegratedJournal $r 0
+        }
+        finally {
+            $process.Dispose()
+            if (-not $case.Settled) { $safety.Uncertain = $true }
+        }
+    }
+
+    It 'fails closed without admission or journal append when HELLO send fails and supervisor closes stdout without STARTUPREJECT (BH-R1-01)' {
+        $start = New-IntegratedStart BothRoles
+        $start.EnvironmentVariables['CTS_INTEGRATED_BH03_MODE'] = 'HelloEofWithoutRefusal'
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = $start
+        $case.Settled = $false
+        try {
+            if (-not $process.Start()) { throw 'BH-R1-01 HELLO EOF fixture did not start.' }
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(60000) -or -not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) {
+                throw 'Unconfirmed BH-R1-01 HELLO EOF fixture exit or drain.'
+            }
+            $case.Settled = $true
+            $trace = Get-Content -LiteralPath (Join-Path $case.Work 'bh03-trace.json') -Raw | ConvertFrom-Json
+            $trace.ProbeError | Should -BeNullOrEmpty
+            $trace.HelloAttempted | Should -BeTrue
+            $trace.ClaimAttempted | Should -BeFalse
+            $process.ExitCode | Should -Not -Be 0 -Because 'HELLO broken pipe without STARTUPREJECT must fail closed without admission'
+            $stdout.Result | Should -BeNullOrEmpty
+            $stderr.Result | Should -Match ([regex]::Escape('Startup forward send failed and no supervisor startup refusal was proven within the relay budget'))
+            Assert-FileBytes $case.Leaf $case.Genesis
+        }
+        finally {
+            $process.Dispose()
+            if (-not $case.Settled) { $safety.Uncertain = $true }
+        }
+    }
+
+    It 'retains the frozen Blocked report when dirty-store REJECT closes supervisor before HELLO send (BH-R2-01)' {
+        $dirtyBytes = [byte[]]($case.Genesis + [byte]0xFF)
+        [IO.File]::WriteAllBytes($case.Leaf, $dirtyBytes)
+        $start = New-IntegratedStart BothRoles
+        $start.EnvironmentVariables['CTS_INTEGRATED_BH03_MODE'] = 'HelloBlockedRace'
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = $start
+        $case.Settled = $false
+        try {
+            if (-not $process.Start()) { throw 'BH-R2-01 HELLO blocked race fixture did not start.' }
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(60000) -or -not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) {
+                throw 'Unconfirmed BH-R2-01 HELLO blocked race fixture exit or drain.'
+            }
+            $trace = Get-Content -LiteralPath (Join-Path $case.Work 'bh03-trace.json') -Raw | ConvertFrom-Json
+            $trace.ProbeError | Should -BeNullOrEmpty
+            $trace.RejectForwarded | Should -BeTrue -Because "dirty store must forward REJECT to supervisor before HELLO; stderr: $($stderr.Result)"
+            $trace.RejectLine | Should -Match '\AREJECT\|[A-Za-z]+\z'
+            $trace.HelloAttempted | Should -BeTrue -Because 'HELLO send must execute against closed supervisor stdin'
+            $trace.ClaimAttempted | Should -BeFalse -Because 'dirty store must emit REJECT rather than CLAIM'
+            $trace.SupervisorExitedBeforeHello | Should -BeTrue
+            $trace.SupervisorExitCode | Should -Be 0
+            $trace.PendingSupervisorLine | Should -Match '\ARESULT\|\{'
+            $process.ExitCode | Should -Be 0 -Because "relay must retain frozen Blocked RESULT after HELLO send failure; stderr: $($stderr.Result)"
+            $stderr.Result | Should -BeNullOrEmpty
+            $r = (ConvertFrom-Json -InputObject $stdout.Result -ErrorAction Stop).Report
+            foreach ($role in 'Supervisor','Writer','Receiver','Requester','ServerChild','ClientChild') {
+                Assert-ActorExited $r.OriginalPins.$role
+            }
+            $case.Settled = $true
+            $trace.StartupForwardFailureCaught | Should -BeTrue
+            $trace.ClaimForwardFailureCaught | Should -BeFalse
+            $r.Decision | Should -BeExactly 'Blocked'
+            $r.Anchor | Should -Be -1
+            $r.Writes | Should -Be 0
+            $r.ServerDispatch | Should -BeFalse
+            $r.ServerStart | Should -BeFalse
+            $r.ClientDispatch | Should -BeFalse
+            $r.ClientStart | Should -BeFalse
+            Assert-StopRoles $r @()
+            Assert-FileBytes $case.Leaf $dirtyBytes
+        }
+        finally {
+            $process.Dispose()
+            if (-not $case.Settled) { $safety.Uncertain = $true }
         }
     }
 }

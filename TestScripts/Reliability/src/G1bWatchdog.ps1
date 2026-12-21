@@ -110,12 +110,12 @@ function Update-CtsG1bStopState {
         -not (Test-CtsG1bNonnegativeInteger $sequence) -or $sequence -ne ($State.sequence + 1) -or
         -not (Test-CtsG1bNonnegativeInteger $now) -or $now -lt $State.elapsedMs -or
         $kind -isnot [string] -or $kind -cnotin @(
-            'Tick', 'StartConfirmed', 'StartUnknown', 'NormalStop', 'BudgetExhausted', 'RequestAcknowledged', 'TrackedIdentityLost', 'ExitProven')) {
+            'Tick', 'StartConfirmed', 'StartUnknown', 'NormalStop', 'BudgetExhausted', 'AbortStop', 'RequestAcknowledged', 'TrackedIdentityLost', 'ExitProven')) {
         throw 'Invalid, stale, or mismatched G1B stop event.'
     }
     $waiting = $State.phase -ceq 'AwaitingStart'
     if (($kind -cin @('StartConfirmed', 'StartUnknown') -and -not $waiting) -or
-        ($kind -cin @('NormalStop', 'BudgetExhausted') -and $State.phase -cne 'Running') -or
+        ($kind -cin @('NormalStop', 'BudgetExhausted', 'AbortStop') -and $State.phase -cne 'Running') -or
         ($kind -cin @('ExitProven', 'TrackedIdentityLost', 'RequestAcknowledged') -and $waiting)) {
         throw 'G1B event is not valid in the current phase.'
     }
@@ -125,6 +125,15 @@ function Update-CtsG1bStopState {
             if ($value -isnot [bool] -or -not $value) {
                 throw 'Normal G1B stop requires confirmed client exit, completed S5 quiescence, and completed S5 capture.'
             }
+        }
+    }
+    $abortReason = $null
+    if ($kind -ceq 'AbortStop') {
+        $abortReason = Get-CtsPropValue $Event 'abortReason'
+        if ($abortReason -isnot [string] -or $abortReason -cnotin @(
+                'S5NotQuiescent', 'EndpointCrash', 'RebootDetected', 'ClientOverrun',
+                'ListenerLost', 'CaptureFailed', 'CaptureOverrun', 'IntervalOverrun', 'AdapterException')) {
+            throw 'Invalid G1B abort stop reason.'
         }
     }
     $budget = Get-CtsG1bWatchdogBudget
@@ -205,12 +214,13 @@ function Update-CtsG1bStopState {
             else { $next.forcedAcknowledged = $true }
             $next.pendingIntentId = $null
             $next.pendingRequestSequence = $null
-        } elseif ($kind -cin @('NormalStop', 'BudgetExhausted') -and -not $next.watchdogExpired) {
+        } elseif ($kind -cin @('NormalStop', 'BudgetExhausted', 'AbortStop') -and -not $next.watchdogExpired) {
             $next.phase = 'GracefulWait'
             $next.gracefulRequested = $true
             $next.forceAtMs = $now + $budget.gracefulStopMs
             $next.stopUnknownAtMs = $now + $budget.stopReserveMs
             if ($kind -ceq 'BudgetExhausted') { $next.runOutcome = 'BudgetExhausted' }
+            elseif ($kind -ceq 'AbortStop' -and $null -eq $next.runOutcome) { $next.runOutcome = $abortReason }
             $intentKind = 'GracefulStop'
         }
         if ($null -ne $next.stopOutcome) {

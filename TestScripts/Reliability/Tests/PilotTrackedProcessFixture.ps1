@@ -55,25 +55,27 @@ function Remove-TestTrackedRecord($Record) {
     $Record.Process.Dispose()
 }
 
-function Clear-TestTrackedProcesses([string]$Evidence = $TestDrive) {
+function Clear-TestTrackedProcesses([string]$Evidence = $TestDrive, [hashtable]$Registry = $global:CtsReliabilityPilotProcesses) {
     $uncertain = $false
-    foreach ($record in $global:CtsReliabilityPilotProcesses.Values) {
-        try {
-            if (-not [CtsPilotHarnessProcess]::Wait($record.PinnedHandle, 0)) {
-                [CtsPilotHarnessProcess]::Terminate($record.PinnedHandle)
-            }
-            if (-not [CtsPilotHarnessProcess]::Wait($record.PinnedHandle, 10000)) { throw 'Original fixture handle did not signal.' }
-            foreach ($task in $record.StdoutTask, $record.StderrTask) {
-                if ($null -ne $task) {
-                    try { $null = $task.Wait(10000) } catch { } # Capture failure is an intentional test input.
-                    if (-not $task.IsCompleted) { throw 'Fixture capture did not settle.' }
+    if ($null -ne $Registry) {
+        foreach ($record in $Registry.Values) {
+            try {
+                if (-not [CtsPilotHarnessProcess]::Wait($record.PinnedHandle, 0)) {
+                    [CtsPilotHarnessProcess]::Terminate($record.PinnedHandle)
+                }
+                if (-not [CtsPilotHarnessProcess]::Wait($record.PinnedHandle, 10000)) { throw 'Original fixture handle did not signal.' }
+                foreach ($task in $record.StdoutTask, $record.StderrTask) {
+                    if ($null -ne $task) {
+                        try { $null = $task.Wait(10000) } catch { } # Capture failure is an intentional test input.
+                        if (-not $task.IsCompleted) { throw 'Fixture capture did not settle.' }
+                    }
                 }
             }
-        }
-        catch { $uncertain = $true }
-        finally {
-            try { Remove-TestTrackedRecord $record }
             catch { $uncertain = $true }
+            finally {
+                try { Remove-TestTrackedRecord $record }
+                catch { $uncertain = $true }
+            }
         }
     }
     if ($uncertain) { Set-PilotHarnessCustodyBlock $Evidence }

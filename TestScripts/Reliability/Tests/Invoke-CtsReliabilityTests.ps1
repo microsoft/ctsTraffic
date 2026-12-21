@@ -43,6 +43,51 @@ $isElevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsI
 
 function ConvertTo-PsLiteral([string[]]$Values) { '@(' + (($Values | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ',') + ')' }
 
+function Assert-CtsReliabilitySummarySchema($Summary, [string]$ExpectedEdition) {
+    if ($Summary -isnot [pscustomobject]) { throw 'Completion summary root must be a JSON object.' }
+    foreach ($name in 'edition', 'psVersion', 'pesterVersion', 'passed', 'failed', 'skipped', 'notRun', 'durationSeconds', 'failedTests', 'files') {
+        if ($null -eq $Summary.PSObject.Properties[$name]) { throw "Completion summary is missing required property '$name'." }
+    }
+    if ($Summary.edition -isnot [string] -or $Summary.edition -cne $ExpectedEdition) {
+        throw "Completion summary edition '$($Summary.edition)' does not match expected '$ExpectedEdition'."
+    }
+    if ($Summary.psVersion -isnot [string] -or $Summary.pesterVersion -isnot [string]) {
+        throw 'Completion summary version fields must be strings.'
+    }
+    foreach ($countProp in 'passed', 'failed', 'skipped', 'notRun') {
+        $countValue = $Summary.$countProp
+        if (($countValue -isnot [int] -and $countValue -isnot [long]) -or $countValue -lt 0) {
+            throw "Completion summary property '$countProp' must be a non-negative integer."
+        }
+    }
+    $duration = $Summary.durationSeconds
+    if ($duration -isnot [int] -and $duration -isnot [long] -and $duration -isnot [double] -and $duration -isnot [decimal]) {
+        throw 'Completion summary durationSeconds must be numeric.'
+    }
+    if ($null -eq $Summary.failedTests -or $Summary.failedTests -isnot [Array]) {
+        throw 'Completion summary failedTests must be an array.'
+    }
+    foreach ($item in $Summary.failedTests) {
+        if ($item -isnot [string]) { throw 'Completion summary failedTests entries must be strings.' }
+    }
+    if ($null -eq $Summary.files -or $Summary.files -isnot [Array]) {
+        throw 'Completion summary files must be an array.'
+    }
+    foreach ($entry in $Summary.files) {
+        if ($entry -isnot [pscustomobject]) { throw 'Completion summary files entries must be objects.' }
+        foreach ($prop in 'file', 'total', 'passed', 'failed', 'skipped', 'notRun') {
+            if ($null -eq $entry.PSObject.Properties[$prop]) { throw "Completion summary file entry is missing '$prop'." }
+        }
+        if ($entry.file -isnot [string]) { throw 'Completion summary file entry name must be a string.' }
+        foreach ($countProp in 'total', 'passed', 'failed', 'skipped', 'notRun') {
+            $countValue = $entry.$countProp
+            if (($countValue -isnot [int] -and $countValue -isnot [long]) -or $countValue -lt 0) {
+                throw "Completion summary file entry '$countProp' must be a non-negative integer."
+            }
+        }
+    }
+}
+
 $summaries = foreach ($exe in $Edition) {
     $xml = Join-Path $runDirectory "$exe.nunit.xml"
     $json = Join-Path $runDirectory "$exe.summary.json"
@@ -92,19 +137,29 @@ exit 0
         continue
     }
     & $exe -NoProfile -NonInteractive -Command $child | Out-Host
-    if ($LASTEXITCODE -eq 4 -or (Test-Path -LiteralPath $marker) -or
-        ($env:CTS_PILOT_INTEGRATED_SCRATCH -and ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $json)))) {
+    if ($LASTEXITCODE -eq 4 -or $LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $marker) -or -not (Test-Path -LiteralPath $json)) {
         $custodyBlocked = $true
     }
     if (Test-Path -LiteralPath $json) {
         try {
-            $summary = Get-Content -LiteralPath $json -Raw | ConvertFrom-Json
-            if ($summary.integratedCustodyBlock) { $custodyBlocked = $true }
+            $raw = Get-Content -LiteralPath $json -Raw -ErrorAction Stop
+            if ([string]::IsNullOrWhiteSpace($raw) -or -not $raw.TrimStart().StartsWith('{', [StringComparison]::Ordinal)) {
+                throw 'Completion summary must be a non-empty JSON object.'
+            }
+            $summary = $raw | ConvertFrom-Json -ErrorAction Stop
+            Assert-CtsReliabilitySummarySchema $summary $exe
+            $blockProp = $summary.PSObject.Properties['integratedCustodyBlock']
+            if ($null -ne $blockProp -and $blockProp.Value) { $custodyBlocked = $true }
             $summary
         } catch {
-            if (-not ($custodyBlocked -or $env:CTS_PILOT_INTEGRATED_SCRATCH)) { throw }
             $custodyBlocked = $true
-            Write-Warning "$exe completion summary was not readable: $_"
+            Write-Warning "$exe completion summary was invalid or unreadable: $_"
+            [pscustomobject]@{
+                edition = $exe; psVersion = 'n/a'; pesterVersion = 'n/a'
+                passed = 0; failed = 0; skipped = 0; notRun = 0; durationSeconds = 0
+                failedTests = @("$exe completion summary was invalid or unreadable (exit $LASTEXITCODE): $_")
+                files = @()
+            }
         }
     }
     else { [pscustomobject]@{ edition = $exe; psVersion = 'n/a'; pesterVersion = 'n/a'; passed = 0; failed = 0; skipped = 0; notRun = 0; durationSeconds = 0; failedTests = @("$exe run produced no summary (exit $LASTEXITCODE)"); files = @() } }

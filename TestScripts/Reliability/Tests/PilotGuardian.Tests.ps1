@@ -1,5 +1,10 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 
+BeforeDiscovery {
+    . (Join-Path $PSScriptRoot 'PilotHarnessFixture.ps1')
+    $script:PilotHarnessScratchOptIn = Test-PilotHarnessScratchOptIn
+}
+
 BeforeAll {
     . (Join-Path $PSScriptRoot 'PilotHarnessFixture.ps1')
     Initialize-PilotHarnessProcessInterop
@@ -176,7 +181,8 @@ if ($reason -ne 'Exited') { exit 1 }
 
         $info = if ($Mode -eq 'Entry') {
             # The maintained launcher requires Windows PowerShell, even when Pester runs under pwsh.
-            $original = New-GuardianProcessInfo ('-File "{0}" -SpecPath "{1}"' -f $script:GuardianPath, $specPath) $script:WindowsPowerShellPath
+            $deniedSpecPath = if ($directory -match '^[Cc]:\\') { Join-Path (Join-Path $directory '.') 'spec.json' } else { $specPath }
+            $original = New-GuardianProcessInfo ('-File "{0}" -SpecPath "{1}"' -f $script:GuardianPath, $deniedSpecPath) $script:WindowsPowerShellPath
             $denied = [Diagnostics.Process]::Start($original)
             $deniedHandle = $null
             try {
@@ -185,7 +191,7 @@ if ($reason -ne 'Exited') { exit 1 }
                 if (-not [CtsPilotHarnessProcess]::Wait($deniedHandle, 10000) -or -not $deniedError.Wait(1000) -or
                     $denied.ExitCode -ne 1 -or $deniedError.Result -notlike '*Guardian requires a non-root C:*' -or
                     [IO.File]::Exists($eventsPath) -or [IO.File]::Exists($resultPath)) {
-                    throw 'Unmodified guardian did not refuse the D: guest path before creating evidence.'
+                    throw 'Unmodified guardian did not refuse the non-canonical or non-C: guest path before creating evidence.'
                 }
             }
             finally { Complete-PilotHarnessProcess $denied $deniedHandle $directory }
@@ -269,7 +275,7 @@ if ($reason -ne 'Exited') { exit 1 }
     }
 }
 
-Describe 'maintained guardian entry (no reservation provider)' {
+Describe 'maintained guardian entry (no reservation provider)' -Skip:(-not $script:PilotHarnessScratchOptIn) {
     It 'refuses a valid launch request and closes out without starting a child' {
         $r = Invoke-GuardianCase
         Assert-GuardianCloseout $r 'GuardianError' $null
@@ -299,7 +305,7 @@ Describe 'maintained guardian entry (no reservation provider)' {
 }
 
 # PilotJob.Tests.ps1 covers abrupt test-host death; the maintained entry cannot create a child for that case.
-Describe 'extracted guardian post-start policy (inert fixture child, no live launch)' {
+Describe 'extracted guardian post-start policy (inert fixture child, no live launch)' -Skip:(-not $script:PilotHarnessScratchOptIn) {
     It 'retains the original nonzero child exit and drains both output streams' {
         $r = Invoke-GuardianCase -Mode Exit7
         Assert-GuardianCloseout $r 'Exited' 7

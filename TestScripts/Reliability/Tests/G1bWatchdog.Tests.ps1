@@ -371,4 +371,92 @@ Describe 'G1B stop state' {
         $exited.state.terminal | Should -BeTrue
         $exited.state.stopOutcome | Should -BeExactly $expected
     }
+
+    Context 'AbortStop' {
+        It 'transitions Running to GracefulWait for <reason> and escalates at +30s and +60s' -ForEach @(
+            @{ reason = 'S5NotQuiescent' }
+            @{ reason = 'EndpointCrash' }
+            @{ reason = 'RebootDetected' }
+            @{ reason = 'ClientOverrun' }
+            @{ reason = 'ListenerLost' }
+            @{ reason = 'CaptureFailed' }
+            @{ reason = 'CaptureOverrun' }
+            @{ reason = 'IntervalOverrun' }
+            @{ reason = 'AdapterException' }
+        ) {
+            $grace = Send-G1bStopEvent $running AbortStop 200000 @{ abortReason = $reason }
+            $grace.intent | Should -Not -BeNullOrEmpty
+            $grace.intent.kind | Should -BeExactly 'GracefulStop'
+            $grace.state.phase | Should -BeExactly 'GracefulWait'
+            $grace.state.runOutcome | Should -BeExactly $reason
+            $grace.state.acceptanceEligible | Should -BeFalse
+            $grace.state.gracefulRequested | Should -BeTrue
+            $grace.state.forceAtMs | Should -Be 230000
+            $grace.state.stopUnknownAtMs | Should -Be 260000
+            $grace.state.terminal | Should -BeFalse
+
+            $beforeForce = Send-G1bStopEvent $grace.state Tick 229999
+            $beforeForce.intent | Should -BeNullOrEmpty
+            $beforeForce.state.phase | Should -BeExactly 'GracefulWait'
+
+            $force = Send-G1bStopEvent $beforeForce.state Tick 230000
+            $force.intent | Should -Not -BeNullOrEmpty
+            $force.intent.kind | Should -BeExactly 'ForcedStop'
+            $force.state.phase | Should -BeExactly 'ForcedWait'
+            $force.state.forcedRequested | Should -BeTrue
+            $force.state.runOutcome | Should -BeExactly $reason
+            $force.state.acceptanceEligible | Should -BeFalse
+
+            $beforeUnknown = Send-G1bStopEvent $force.state Tick 259999
+            $beforeUnknown.intent | Should -BeNullOrEmpty
+            $beforeUnknown.state.terminal | Should -BeFalse
+
+            $unknown = Send-G1bStopEvent $beforeUnknown.state Tick 260000
+            $unknown.intent | Should -BeNullOrEmpty
+            $unknown.state.phase | Should -BeExactly 'Terminal'
+            $unknown.state.stopOutcome | Should -BeExactly 'StopUnknown'
+            $unknown.state.stopUnknownReason | Should -BeExactly 'DeadlineElapsed'
+            $unknown.state.runOutcome | Should -BeExactly $reason
+            $unknown.state.acceptanceEligible | Should -BeFalse
+            $unknown.state.terminal | Should -BeTrue
+        }
+
+        It 'rejects missing or invalid abortReason (<label>)' -ForEach @(
+            @{ label = 'missing'; fields = @{} }
+            @{ label = 'null'; fields = @{ abortReason = $null } }
+            @{ label = 'empty'; fields = @{ abortReason = '' } }
+            @{ label = 'unknown'; fields = @{ abortReason = 'NotARealAbortReason' } }
+            @{ label = 'wrong-case'; fields = @{ abortReason = 's5notquiescent' } }
+            @{ label = 'non-string'; fields = @{ abortReason = 42 } }
+        ) {
+            { Send-G1bStopEvent $running AbortStop 200000 $fields } | Should -Throw '*abort stop reason*'
+        }
+
+        It 'rejects AbortStop in AwaitingStart, GracefulWait, and after Terminal' {
+            { Send-G1bStopEvent $initial AbortStop 5000 @{ abortReason = 'EndpointCrash' } } |
+                Should -Throw '*not valid in the current phase*'
+
+            $grace = Send-G1bStopEvent $running AbortStop 200000 @{ abortReason = 'EndpointCrash' }
+            { Send-G1bStopEvent $grace.state AbortStop 201000 @{ abortReason = 'RebootDetected' } } |
+                Should -Throw '*not valid in the current phase*'
+
+            $ack = Send-G1bStopEvent $grace.state RequestAcknowledged 201000 (Get-G1bAckFields $grace.intent)
+            $done = Send-G1bStopEvent $ack.state ExitProven 205000 @{ exitCode = 0; summary = 'Aborted cleanly' }
+            $done.state.terminal | Should -BeTrue
+            { Send-G1bStopEvent $done.state AbortStop 206000 @{ abortReason = 'ClientOverrun' } } |
+                Should -Throw '*G1B stop event*'
+        }
+
+        It 'lets WatchdogExpired win when AbortStop arrives at elapsedMs = 6000000' {
+            $expired = Send-G1bStopEvent $running AbortStop 6000000 @{ abortReason = 'ClientOverrun' }
+            $expired.intent | Should -BeNullOrEmpty
+            $expired.state.watchdogExpired | Should -BeTrue
+            $expired.state.runOutcome | Should -BeExactly 'WatchdogExpired'
+            $expired.state.phase | Should -BeExactly 'WatchdogWait'
+            $expired.state.acceptanceEligible | Should -BeFalse
+            $expired.state.forceAtMs | Should -Be 6030000
+            $expired.state.stopUnknownAtMs | Should -Be 6060000
+            $expired.state.terminal | Should -BeFalse
+        }
+    }
 }

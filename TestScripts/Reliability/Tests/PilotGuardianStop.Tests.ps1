@@ -1,25 +1,42 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 
+BeforeDiscovery {
+    . (Join-Path $PSScriptRoot 'PilotHarnessFixture.ps1')
+    $script:PilotHarnessScratchOptIn = Test-PilotHarnessScratchOptIn
+}
+
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
     . (Join-Path $PSScriptRoot 'PilotTrackedProcessFixture.ps1')
     Initialize-PilotHarnessProcessInterop
 }
 
-Describe 'session-owned guardian stop request' {
+Describe 'session-owned guardian stop request' -Skip:(-not $script:PilotHarnessScratchOptIn) {
     BeforeEach {
+        $script:Directory = $null
+        $script:PreviousRegistry = $null
+        $script:PreviousRegistryValue = $null
+        $script:CaseRegistry = $null
+        $script:RegistryInstalled = $false
         Assert-PilotHarnessCustody
         $script:Directory = New-PilotHarnessCaseDirectory
         $script:PreviousRegistry = Get-Variable -Name CtsReliabilityPilotProcesses -Scope Global -ErrorAction SilentlyContinue
         $script:PreviousRegistryValue = if ($null -ne $script:PreviousRegistry) { $script:PreviousRegistry.Value }
-        $global:CtsReliabilityPilotProcesses = @{}
+        $script:CaseRegistry = @{}
+        $global:CtsReliabilityPilotProcesses = $script:CaseRegistry
+        $script:RegistryInstalled = $true
     }
 
     AfterEach {
-        try { Clear-TestTrackedProcesses $script:Directory }
+        if (-not $script:RegistryInstalled) { return }
+        try { Clear-TestTrackedProcesses $script:Directory $script:CaseRegistry }
         finally {
-            if ($null -eq $script:PreviousRegistry) { Remove-Variable -Name CtsReliabilityPilotProcesses -Scope Global }
+            if ($null -eq $script:PreviousRegistry) {
+                Remove-Variable -Name CtsReliabilityPilotProcesses -Scope Global -ErrorAction SilentlyContinue
+            }
             else { $global:CtsReliabilityPilotProcesses = $script:PreviousRegistryValue }
+            $script:RegistryInstalled = $false
+            $script:CaseRegistry = $null
         }
     }
 
@@ -33,8 +50,14 @@ Describe 'session-owned guardian stop request' {
         $stderr = Join-Path $script:Directory 'stand-in-stderr.txt'
         $original = & (Get-Module CtsReliability) { $script:CtsPilotGuardianStopScript }
         $offlineStop = [scriptblock]::Create((Convert-PilotHarnessGuestDrive $original.ToString() 'Directory' $script:Directory))
-        { & $original $script:Directory Client $guardianToken 1 $stopToken } | Should -Throw '*Invalid guardian stop request*'
-        if ([IO.File]::Exists($requestPath)) { throw 'Original guest guard wrote a request to D:.' }
+        { & $original 'Z:\pilot-non-c-refusal' Client $guardianToken 1 $stopToken } | Should -Throw '*Invalid guardian stop request*'
+        if ($script:Directory -notmatch '^[Cc]:\\') {
+            { & $original $script:Directory Client $guardianToken 1 $stopToken } | Should -Throw '*Invalid guardian stop request*'
+        }
+        else {
+            { & $original $script:Directory Client $guardianToken 1 $stopToken } | Should -Throw '*not tracked by this session*'
+        }
+        if ([IO.File]::Exists($requestPath)) { throw 'Original guest guard wrote a request unexpectedly.' }
         [IO.File]::WriteAllText($specPath, (@{ role = 'client'; stopToken = $stopToken } | ConvertTo-Json))
         $command = '$limit=[Diagnostics.Stopwatch]::StartNew(); while (-not [IO.File]::Exists(''{0}'')) {{ if ($limit.Elapsed.TotalSeconds -ge 60) {{ exit 2 }}; Start-Sleep -Milliseconds 50 }}; [Console]::Out.Write("stand-in saw request"); exit 7' -f $requestPath.Replace("'", "''")
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))

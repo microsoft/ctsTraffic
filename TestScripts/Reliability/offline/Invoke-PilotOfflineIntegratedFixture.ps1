@@ -692,6 +692,8 @@ try {
     $negotiated = @{}; $offered = @{}; $barriers = @{}
     $wedged = $false
     $evidenceForwardingFailure = $null
+    $claimForwardFailure = $null
+    $startupForwardFailure = $null
     $pendingCloseSend = $null
     $relayBudget = 32000L
     while ($null -eq $report -and $watch.ElapsedMilliseconds -lt $relayBudget) {
@@ -718,7 +720,7 @@ try {
         }
         if ($evidenceForwardingFailure -and $null -ne $probe -and $probe.IsCompleted) { $probe = $null }
         foreach ($role in 'Supervisor','Writer','Receiver','Requester') {
-            if ($evidenceForwardingFailure -and $role -cne 'Supervisor') { continue }
+            if (($evidenceForwardingFailure -or $startupForwardFailure) -and $role -cne 'Supervisor') { continue }
             if ($role -ceq 'Supervisor' -and $FixtureCase -ceq 'CloseDuringEvidence' -and
                 $stopTasks.ContainsKey('Client') -and -not $stopSent.ContainsKey('Client')) { continue }
             $read = $reads[$role]
@@ -726,16 +728,32 @@ try {
             $line = $read.GetAwaiter().GetResult()
             if ($null -eq $line) { $reads[$role] = $null; continue }
             if ($role -ceq 'Supervisor') {
-                if ($line.StartsWith('RESULT|', [StringComparison]::Ordinal)) {
-                    $stopDispatch.Cancel()
-                    $report = Read-CtsPilotIntegratedFrozenReport $line.Substring(7)
-                    break
-                }
                 if ($line -cmatch '\ASTARTUPREJECT\|(Provisioner|Writer|Receiver|Requester|ServerEndpoint|ClientEndpoint)\z') {
                     $stopDispatch.Cancel()
                     if ($evidenceForwardingFailure) { throw 'Unexpected startup refusal during evidence closeout.' }
                     $report = [pscustomobject]@{ Decision = 'StartupRejected'; Abort = $Matches[1]; Anchor = -1
                         Writes = 0; ServerStart = $false; ClientStart = $false }
+                    break
+                }
+                if ($startupForwardFailure) {
+                    if (-not $claimForwardFailure -and $line.StartsWith('RESULT|', [StringComparison]::Ordinal)) {
+                        $candidate = Read-CtsPilotIntegratedFrozenReport $line.Substring(7)
+                        if ($candidate.Decision -ceq 'Blocked' -and $candidate.Anchor -eq -1 -and
+                            -not $candidate.ServerDispatch -and -not $candidate.ServerStart -and
+                            -not $candidate.ClientDispatch -and -not $candidate.ClientStart) {
+                            $stopDispatch.Cancel()
+                            $report = $candidate
+                            break
+                        }
+                    }
+                    if ($claimForwardFailure) {
+                        throw "Unexpected integrated supervisor output after writer claim send failed: $($claimForwardFailure.Exception.Message)"
+                    }
+                    throw "Unexpected integrated supervisor output after startup forward send failed: $($startupForwardFailure.Exception.Message)"
+                }
+                if ($line.StartsWith('RESULT|', [StringComparison]::Ordinal)) {
+                    $stopDispatch.Cancel()
+                    $report = Read-CtsPilotIntegratedFrozenReport $line.Substring(7)
                     break
                 }
                 if (-not $evidenceForwardingFailure -and $line -cmatch '\AWRITE\|[1-5]\|[ -~]+\z') {
@@ -756,10 +774,10 @@ try {
                     $matched = $false
                     foreach ($endpointRole in 'Server','Client') {
                         $slot = $slots[$endpointRole]
-                        if (-not $evidenceForwardingFailure -and $line -ceq "STARTRECORDED|$($slot.Key)" -and
+                        if ($line -ceq "STARTRECORDED|$($slot.Key)" -and
                             -not $started.ContainsKey($endpointRole)) {
                             $started[$endpointRole] = $true; $matched = $true
-                            if ($endpointRole -ceq 'Server') {
+                            if (-not $evidenceForwardingFailure -and $endpointRole -ceq 'Server') {
                                 if ($FixtureCase -ceq 'LossAfterStart') { $actors.Requester.Kill() }
                                 elseif ($FixtureCase -ceq 'ProvisionerDeath') { $witness.Write('StartBoundary', 1) }
                                 elseif ($FixtureCase -ceq 'WedgedReport') {
@@ -795,11 +813,27 @@ try {
             elseif ($role -ceq 'Writer') {
                 if (-not (Confirm-CtsIntegratedRelay Writer)) { $reads.Writer = $null; continue }
                 if ($line -ceq 'BARRIER|Writer' -and $FixtureCase -ceq 'HoldWriter') { $barriers.Writer = $true }
-                elseif ($line -cmatch "\ACLAIM\|$run\|$attempt\|$EnrollmentDigest\z" -or
-                    $line -cmatch '\A(?:RECEIPT\|[1-5]\|[ -~]+|REJECT\|[A-Za-z]+)\z') {
+                elseif ($line -cmatch "\ACLAIM\|$run\|$attempt\|$EnrollmentDigest\z") {
+                    try { Send-CtsIntegratedActor $actors.Supervisor $line }
+                    catch {
+                        $claimForwardFailure = $_
+                        $startupForwardFailure = $_
+                        $reads.Writer = $null
+                        continue
+                    }
+                }
+                elseif ($line -cmatch '\ARECEIPT\|[1-5]\|[ -~]+\z') {
                     Send-CtsIntegratedActor $actors.Supervisor $line
                     if ($FixtureCase -ceq 'SaturateAck' -and $line.StartsWith('RECEIPT|3|', [StringComparison]::Ordinal)) {
                         for ($n = 0; $n -lt 4; $n++) { Send-CtsIntegratedActor $actors.Supervisor $line }
+                    }
+                }
+                elseif ($line -cmatch '\AREJECT\|[A-Za-z]+\z') {
+                    try { Send-CtsIntegratedActor $actors.Supervisor $line }
+                    catch {
+                        $startupForwardFailure = $_
+                        $reads.Writer = $null
+                        continue
                     }
                 }
                 else { throw 'Unexpected original writer output.' }
@@ -814,7 +848,12 @@ try {
                     if ($Matches[1] -eq '1' -and -not $negotiated.ContainsKey($role)) {
                         $negotiated[$role] = $true
                         if ($negotiated.ContainsKey('Receiver') -and $negotiated.ContainsKey('Requester')) {
-                            Send-CtsIntegratedActor $actors.Supervisor "HELLO|$session"
+                            try { Send-CtsIntegratedActor $actors.Supervisor "HELLO|$session" }
+                            catch {
+                                $startupForwardFailure = $_
+                                $reads[$role] = $null
+                                continue
+                            }
                         }
                     }
                 }
@@ -832,7 +871,7 @@ try {
             $reads[$role] = [CtsReliability.PilotOfflineCustody]::ReadAsync($actors[$role].StandardOutput.BaseStream)
         }
         if ($null -ne $report) { break }
-        if ($evidenceForwardingFailure) {
+        if ($evidenceForwardingFailure -or $startupForwardFailure) {
             if ($null -eq $reads.Supervisor) { break }
             [Threading.Thread]::Sleep(2)
             continue
@@ -897,7 +936,16 @@ try {
         }
         [Threading.Thread]::Sleep(2)
     }
-    if ($null -eq $report -or ($evidenceForwardingFailure -and $report.Decision -ceq 'Blocked') -or
+    if ($null -eq $report) {
+        if ($claimForwardFailure) {
+            throw "Writer claim send failed and no supervisor startup refusal was proven within the relay budget: $($claimForwardFailure.Exception.Message)"
+        }
+        if ($startupForwardFailure) {
+            throw "Startup forward send failed and no supervisor startup refusal was proven within the relay budget: $($startupForwardFailure.Exception.Message)"
+        }
+        throw 'No closeout report from the original supervisor; preserve the enrolled evidence.'
+    }
+    if (($evidenceForwardingFailure -and $report.Decision -ceq 'Blocked') -or
         -not $actors.Supervisor.WaitForExit(2000) -or $actors.Supervisor.ExitCode -ne 0) {
         throw 'No closeout report from the original supervisor; preserve the enrolled evidence.'
     }

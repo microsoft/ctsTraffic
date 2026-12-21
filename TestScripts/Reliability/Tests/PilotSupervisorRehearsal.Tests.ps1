@@ -1,5 +1,10 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 
+BeforeDiscovery {
+    . (Join-Path $PSScriptRoot 'PilotHarnessFixture.ps1')
+    $script:PilotHarnessScratchOptIn = Test-PilotHarnessScratchOptIn
+}
+
 BeforeAll {
     . (Join-Path $PSScriptRoot 'PilotHarnessFixture.ps1')
     Initialize-PilotHarnessProcessInterop
@@ -103,13 +108,14 @@ BeforeAll {
 
     function New-DelayedDecisionHarness([string]$FixtureRoot) {
         Assert-PilotHarnessCustody
-        Assert-PilotHarnessScratch $TestDrive $FixtureRoot
         $sourceDirectory = Join-Path $FixtureRoot 'src'
         $supportDirectory = Join-Path $FixtureRoot 'support'
-        $null = [IO.Directory]::CreateDirectory($sourceDirectory)
-        $null = [IO.Directory]::CreateDirectory($supportDirectory)
         $source = Join-Path $sourceDirectory 'PilotSupervisorRehearsal.ps1'
         $harness = Join-Path $supportDirectory 'Invoke-PilotSupervisorRehearsal.ps1'
+        Assert-PilotHarnessScratch $FixtureRoot $source
+        Assert-PilotHarnessScratch $FixtureRoot $harness
+        $null = [IO.Directory]::CreateDirectory($sourceDirectory)
+        $null = [IO.Directory]::CreateDirectory($supportDirectory)
         Copy-PilotHarnessWritableFile $script:RehearsalSource $source $FixtureRoot
         Copy-PilotHarnessWritableFile $script:RehearsalHarness $harness $FixtureRoot
         [IO.File]::AppendAllText($source, [Environment]::NewLine + @'
@@ -127,6 +133,55 @@ function Update-CtsPilotRehearsal {
 }
 '@)
         $harness
+    }
+
+    function Test-RehearsalJunctionRefusal([ValidateSet('writer', 'harness')][string]$EntryPoint, [string]$Root) {
+        $Root | Should -Match '\A[A-Za-z]:\\'
+        [IO.DriveInfo]::new([IO.Path]::GetPathRoot($Root)).DriveType | Should -Be ([IO.DriveType]::Fixed)
+        for ($directory = [IO.DirectoryInfo]::new($Root); $null -ne $directory; $directory = $directory.Parent) {
+            [bool]($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) | Should -BeFalse
+        }
+        $target = Join-Path $Root "$EntryPoint-journal-target"
+        $junction = Join-Path $Root "$EntryPoint-journal-junction"
+        $null = [IO.Directory]::CreateDirectory($target)
+        $actualJournal = Join-Path $target 'redirected.pilot-journal'
+        $genesis = New-CtsPilotRehearsalFrame -Kind Genesis
+        [IO.File]::WriteAllBytes($actualJournal, $genesis)
+        $receipts = @()
+        $result = $null
+        try {
+            $null = New-Item -ItemType Junction -Path $junction -Target $target -ErrorAction Stop
+            $presentedJournal = Join-Path $junction 'redirected.pilot-journal'
+            if ($EntryPoint -eq 'writer') {
+                $state = New-RehearsalTestState
+                $receipts = @(Invoke-RehearsalFixtureWrite $presentedJournal (Start-RehearsalAttempt $state))
+            }
+            else { $result = Invoke-BoundedRehearsalHarness $presentedJournal }
+        }
+        finally {
+            if ([IO.Directory]::Exists($junction) -and
+                ([IO.File]::GetAttributes($junction) -band [IO.FileAttributes]::ReparsePoint)) {
+                [IO.Directory]::Delete($junction, $false)
+            }
+        }
+
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($actualJournal)) | Should -BeExactly ([Convert]::ToBase64String($genesis))
+        if ($EntryPoint -eq 'writer') {
+            $receipts.Count | Should -Be 1
+            $receipts[0].Kind | Should -BeExactly 'PersistFailed'
+            $receipts[0].Reason | Should -Match 'reparse point'
+            $null = Send-RehearsalEvent $state 1 $receipts[0]
+            $state.Outcome | Should -BeExactly 'Blocked'
+        }
+        else {
+            $result.Outcome | Should -BeExactly 'Blocked'
+            $result.AbortReason | Should -BeExactly 'PersistenceFailed'
+            $result.Server.Consumed | Should -BeFalse
+            $result.Client.Consumed | Should -BeFalse
+            $failure = @($result.Timeline | Where-Object Kind -eq 'PersistenceFailed')
+            $failure.Count | Should -Be 1
+            $failure[0].Detail | Should -Match 'reparse point'
+        }
     }
 }
 
@@ -272,57 +327,14 @@ Describe 'offline pilot supervisor admission' {
 }
 
 Describe 'offline pilot supervisor fixture journal' {
-    It 'refuses a journal under a local directory junction through the <EntryPoint> without changing its target' -ForEach @(
-        @{ EntryPoint = 'writer' }
-        @{ EntryPoint = 'harness' }
-    ) {
-        if ($EntryPoint -eq 'harness' -and $env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
-        $TestDrive | Should -Match '\A[A-Za-z]:\\'
-        [IO.DriveInfo]::new([IO.Path]::GetPathRoot($TestDrive)).DriveType | Should -Be ([IO.DriveType]::Fixed)
-        for ($directory = [IO.DirectoryInfo]::new($TestDrive); $null -ne $directory; $directory = $directory.Parent) {
-            [bool]($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) | Should -BeFalse
-        }
-        $target = Join-Path $TestDrive "$EntryPoint-journal-target"
-        $junction = Join-Path $TestDrive "$EntryPoint-journal-junction"
-        $null = [IO.Directory]::CreateDirectory($target)
-        $actualJournal = Join-Path $target 'redirected.pilot-journal'
-        $genesis = New-CtsPilotRehearsalFrame -Kind Genesis
-        [IO.File]::WriteAllBytes($actualJournal, $genesis)
-        $receipts = @()
-        $result = $null
-        try {
-            $null = New-Item -ItemType Junction -Path $junction -Target $target -ErrorAction Stop
-            $presentedJournal = Join-Path $junction 'redirected.pilot-journal'
-            if ($EntryPoint -eq 'writer') {
-                $state = New-RehearsalTestState
-                $receipts = @(Invoke-RehearsalFixtureWrite $presentedJournal (Start-RehearsalAttempt $state))
-            }
-            else { $result = Invoke-BoundedRehearsalHarness $presentedJournal }
-        }
-        finally {
-            if ([IO.Directory]::Exists($junction) -and
-                ([IO.File]::GetAttributes($junction) -band [IO.FileAttributes]::ReparsePoint)) {
-                [IO.Directory]::Delete($junction, $false)
-            }
-        }
+    It 'refuses a journal under a local directory junction through the writer without changing its target' {
+        Test-RehearsalJunctionRefusal 'writer' $TestDrive
+    }
 
-        [Convert]::ToBase64String([IO.File]::ReadAllBytes($actualJournal)) | Should -BeExactly ([Convert]::ToBase64String($genesis))
-        if ($EntryPoint -eq 'writer') {
-            $receipts.Count | Should -Be 1
-            $receipts[0].Kind | Should -BeExactly 'PersistFailed'
-            $receipts[0].Reason | Should -Match 'reparse point'
-            $null = Send-RehearsalEvent $state 1 $receipts[0]
-            $state.Outcome | Should -BeExactly 'Blocked'
-        }
-        else {
-            $result.Outcome | Should -BeExactly 'Blocked'
-            $result.AbortReason | Should -BeExactly 'PersistenceFailed'
-            $result.Server.Consumed | Should -BeFalse
-            $result.Client.Consumed | Should -BeFalse
-            $failure = @($result.Timeline | Where-Object Kind -eq 'PersistenceFailed')
-            $failure.Count | Should -Be 1
-            $failure[0].Detail | Should -Match 'reparse point'
-        }
+    It 'refuses a journal under a local directory junction through the harness without changing its target' -Skip:(-not $script:PilotHarnessScratchOptIn) {
+        Assert-PilotHarnessCustody
+        $caseDir = New-PilotHarnessCaseDirectory
+        Test-RehearsalJunctionRefusal 'harness' $caseDir
     }
 
     It 'fails admission without creating or changing a <Damage> journal' -ForEach @(
@@ -482,7 +494,7 @@ Describe 'offline pilot supervisor decision and closeout' {
     }
 }
 
-Describe 'offline pilot supervisor local harness' {
+Describe 'offline pilot supervisor local harness' -Skip:(-not $script:PilotHarnessScratchOptIn) {
     BeforeEach {
         if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) { throw 'Earlier integrated actor custody is unconfirmed; no further fixture started.' }
     }
@@ -491,7 +503,8 @@ Describe 'offline pilot supervisor local harness' {
         @{ Scenario = 'both holds observed'; SuppressSignal = $false }
         @{ Scenario = 'the writer hold unobserved'; SuppressSignal = $true }
     ) {
-        $path = Join-Path $TestDrive "$Scenario.pilot-journal"
+        $caseDir = New-PilotHarnessCaseDirectory
+        $path = Join-Path $caseDir 'rehearsal.pilot-journal'
         [IO.File]::WriteAllBytes($path, (New-CtsPilotRehearsalFrame -Kind Genesis))
 
         $scale = 12
@@ -553,7 +566,7 @@ Describe 'offline pilot supervisor local harness' {
     }
 
     It 'rejects an on-time decision sample when reducer completion is late' {
-        $fixture = Join-Path $TestDrive 'late-decision'
+        $fixture = New-PilotHarnessCaseDirectory
         $harness = New-DelayedDecisionHarness $fixture
         $journal = Join-Path $fixture 'late-decision.pilot-journal'
         [IO.File]::WriteAllBytes($journal, (New-CtsPilotRehearsalFrame -Kind Genesis))

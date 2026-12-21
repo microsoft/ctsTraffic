@@ -1,7 +1,9 @@
 # Reliability Automation Status
 
-Last reviewed: **2026-12-18** at `b306ecc` plus the `h271` offline harness
-overlay. Current handoff only; dated
+Last reviewed: **2026-12-21** at `bd4fafc` plus uncommitted overnight
+Stage 1 (`h271` offline harness fixes) and Stage 4 (offline G1B snapshot,
+quiescence, leak characterization, and series orchestrator) changes.
+Current handoff only; dated
 evidence belongs in [tooling results](history/tooling-results.md). The
 [readiness plan](end-to-end-readiness-plan.md) owns phases and gates; the
 [completion roadmap](completion-roadmap.md) orders the remaining work.
@@ -66,14 +68,26 @@ This was a point-in-time check, not a workload approval. See
 
 ## Blockers and limitations
 
-**Offline AMD64 G1B planner and stop model:** The v2 IPv4 planner supports
-host `D:\ctsReliability` and guest `C:\ctsReliability`. The 100-minute
-watchdog and bounded stop ladder produce data-only intents. Both planner
-versions still report `ExecutionUnsupported`: there is no live adapter,
-durable intent consumption, or capture-bound calibration. The final
-[mock validation and re-review](history/tooling-results.md#2026-12-15---offline-g1b-planner-and-stop-model)
-passed for the pinned code in both PowerShell editions. Agency Review was not
-run because the plugin was unavailable. The batch is published at `254c2e7`.
+**Offline AMD64 G1B planner, stop model, and offline series engine:** The
+v2 IPv4 planner supports host `D:\ctsReliability` and guest
+`C:\ctsReliability`. The 100-minute watchdog and bounded stop ladder
+produce data-only intents (`G1bWatchdog.ps1` now also supports `AbortStop`
+with a 9-value allowlist). An uncommitted Stage 4 offline G1B engine
+(`G1bSnapshotQuiescence.ps1`, `G1bSeriesOrchestrator.ps1`, and 5 new
+`CtsReliability.psm1` exports) now implements snapshot bundles with
+signed-integer `PagedDiff`/`NonPagedDiff` fields,
+fixed-anchor 3×60 s idle noise schedules, continuous quiescence gating,
+characterization/approved-threshold leak analysis, and handle-relative
+Win32 artifact persistence (`G1bSecureArtifactStore`), with
+`validForCalibration = $false` on synthetic offline runs. Both live
+planner versions still report `ExecutionUnsupported`: there is no live
+adapter, durable intent consumption, or capture-bound calibration. The
+[Stage 4 offline validation and re-review](history/tooling-results.md#2026-12-21---stage-4-offline-g1b-snapshot-quiescence-leak-characterization-and-series-orchestrator)
+achieved unanimous 4/4 reviewer PASS (`Vault`, `bug-hunter`,
+`security-sdl`, `security-review`) through R4 and passed all 140 G1B tests
+in both PowerShell editions (uncommitted). Agency Review was not run
+because the plugin was unavailable. The earlier planner batch is published
+at `254c2e7`.
 
 **Finite IPv4 pilot: selected as the next checkpoint; live run not
 authorized.** The operator packet is
@@ -103,12 +117,19 @@ The December 16 local IPC and journal-custody tranches and December 18
 are now present. They use inert actors and are not wired into the finite
 runner. The pinned `h271` offline harness passed its selected tests in
 unelevated PowerShell 7 and Windows PowerShell 5.1, with documented skips.
-**Offline qualification is blocked by six confirmed correctness defects.**
-See the [next-iteration repair checklist and evidence](history/tooling-results.md#2026-12-18---finite-ipv4-offline-harness-handoff)
-for VLT-02, VLT-03, BH-01, BH-03, BH-05, and BH-06. VLT-01 and BH-02
-are closed; BH-04 duplicates VLT-02. The
-[bounded security review](../../SECURITY-REVIEW.md) recorded no confirmed
-vulnerabilities; it did not clear these correctness blockers.
+**All six confirmed `h271` offline harness correctness defects** (`VLT-02`
+/ `BH-04`, `VLT-03`, `BH-01`, `BH-03`, `BH-05`, and `BH-06`) are now fixed
+in the uncommitted Stage 1 working tree and passed unanimous 4/4
+independent re-review (`Vault`, `bug-hunter`, `security-sdl`,
+`security-review`), dual-edition default-`TEMP` checks, and full owned-scratch
+qualification in PowerShell 7 (Windows PowerShell 5.1 owned-scratch Pass 2
+still hit the pre-existing `Actor input flush stalled.` custody latch in
+`PilotOfflineIntegrated.Tests.ps1`, while 14/14 targeted integrated
+regression cases passed); see
+[Stage 1 results](history/tooling-results.md#2026-12-21---stage-1-h271-offline-harness-correctness-fixes)
+and the earlier
+[repair checklist](history/tooling-results.md#2026-12-18---finite-ipv4-offline-harness-handoff).
+`VLT-01` and `BH-02` were closed earlier.
 Production custody, the durable host-wide launch block, and run-bound
 guardian stop and evidence paths remain unimplemented.
 
@@ -165,28 +186,26 @@ multi-day testing.
 
 ## Next steps
 
-1. In the next authorized offline iteration, assign a different revision
-   owner to fix the six blockers and a separate tester to cover their
-   failure paths. Requalify the pinned revision in unelevated Windows
-   PowerShell 5.1 and PowerShell 7 with `Live` and `Share` excluded. Use
-   dedicated owned scratch outside the repo and lab for actor tests, and
-   exercise the default invocation without that opt-in. Preserve evidence
-   and stop if custody is uncertain. Independently re-review the stable
-   revision before production integration. Keep `-Apply` disabled; no lab
-   contact is authorized. Production integration, connected benign
-   qualification, replacement-binary qualification, setup rehearsal, and the
-   live pilot remain separate gates. Do not reuse the saved clock result or
-   retry an uncertain start.
+1. Review and commit the uncommitted Stage 1 (`h271` 6-defect fix) and
+   Stage 4 (offline G1B snapshot/quiescence/leak/orchestrator) working-tree
+   changes (all three R3 advisory items were closed and re-reviewed in R4;
+   see [tooling results](history/tooling-results.md#2026-12-21---stage-4-offline-g1b-snapshot-quiescence-leak-characterization-and-series-orchestrator)).
+   Keep `-Apply` disabled; no lab contact is authorized. Production
+   custody, durable host-wide launch block, connected benign qualification,
+   replacement-binary qualification, setup rehearsal, and the live pilot
+   remain separate gates. Do not reuse the saved clock result or retry an
+   uncertain start.
 2. Resolve or explicitly disposition the intermittent atomic-evidence
    failure before relying on unattended clock operations. Any system-wide
    trace needs separate bounded privacy/storage authorization.
 3. Implement and validate consistent host-root selection and explicit
    scratch/log routing if approved; preserve the distinction between host
    and guest roots.
-4. Continue the [G1B runner work](scenarios/goal1b-execution.md): build the
-   series controller, measurement and quiescence engine, and durable guardian
-   adapter around the offline model. Calibration requires separately approved
-   live series.
+4. Continue the [G1B runner work](scenarios/goal1b-execution.md): wire a
+   live transport/process adapter and durable guardian onto the offline
+   G1B series engine once separately authorized. Calibration requires
+   separately approved live series (`validForCalibration` remains `$false`
+   for synthetic offline runs).
 
 Earlier reference-lab work, including successful finite pilots and crash
 capture, remains historical. See [tooling results](history/tooling-results.md)

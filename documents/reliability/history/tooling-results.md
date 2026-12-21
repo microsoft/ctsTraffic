@@ -4,6 +4,127 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2026-12-21 - Stage 4 offline G1B snapshot, quiescence, leak characterization, and series orchestrator
+
+**Uncommitted offline implementation; unanimous 4/4 R4 reviewer PASS.**
+Base commit: `bd4fafc6d83a37f4e55d1c9e9f5115c9b35976ca` on branch
+`docs/windows-networking-reliability-plan`. Paths below are relative to
+`TestScripts/Reliability`. Zero Hyper-V/VM/PowerShell Direct contact;
+`ExecutionUnsupported` on the live planner/runner remains untouched;
+`D:` was not touched on this host (all test scratch stayed under
+`C:\ctsReliability\cts-pilot-scratch` and cleaned to `0` items).
+
+**Files added/modified (7 Stage 4 files, frozen R4 manifest SHA-256
+`FF6C9FDAC5DF00343427407FCB07EB0387E6E7F414D0BA723CFDDB980287FE01`):**
+- `CtsReliability.psm1` (76 lines; +5 exports: `New-CtsG1bSnapshotBundle`,
+  `Invoke-CtsG1bIdleNoiseSchedule`, `Test-CtsG1bQuiescence`,
+  `Get-CtsG1bLeakSeriesAnalysis`, `Invoke-CtsG1bOfflineSeries`).
+- `src/G1bWatchdog.ps1` (247 lines; +`AbortStop` event with 9-value
+  `abortReason` allowlist).
+- `src/G1bSnapshotQuiescence.ps1` (1,523 lines, new: signed
+  `PagedDiff`/`NonPagedDiff` snapshot bundles, fixed-anchor 3×60 s idle
+  noise schedule with `IntervalOverrun` detection, continuous quiescence
+  gate with exit-code and observation-gap checks, characterization and
+  approved-threshold leak analysis with `AvailableBytes` decrease, client
+  `G1B-04` steady-state and peak trends, unit-qualified
+  `<Tag>.bytes`/`<Tag>.counts` overrides, and ordinal tag tracking).
+- `src/G1bSeriesOrchestrator.ps1` (1,883 lines, new: `PlanOnly` default,
+  `-Apply` strict approval gate, 100% handle-relative Win32
+  `G1bSecureArtifactStore` using `ntdll!NtCreateFile`,
+  `ntdll!NtSetInformationFile(FileRenameInformation=10)` with
+  `ReplaceIfExists=FALSE` and architecture-minimum zeroed struct sizing,
+  fixed 44-char temp leaf naming, `SetFileInformationByHandle(FileDispositionInfo=4)`,
+  protected owner+SYSTEM+Administrators DACLs, canonical GUID path checks,
+  and same-handle read-back SHA-256 verification; step-driven client
+  polling, 5 s sampling, `G1bWatchdog` stop ladder, `try/catch/finally`
+  partial closeout, non-self-referential `closeout.json`, and provenance
+  split keeping `validForCalibration = $false` on synthetic runs).
+- `Tests/G1bWatchdog.Tests.ps1` (462 lines, 47 tests),
+  `Tests/G1bSnapshotQuiescence.Tests.ps1` (1,087 lines, 52 tests),
+  `Tests/G1bSeriesOrchestrator.Tests.ps1` (1,388 lines, 41 tests).
+
+**Unelevated verification (`IsAdmin=False`, Pester 6.2.0):**
+- Stage 4 G1B suites (3 files): **140 passed, 0 failed, 0 skipped** in
+  both `pwsh` 7.7.1 and `powershell` 5.1.29728.1003 (`G1bSeriesOrchestrator`
+  41/41 also verified on 32-bit WOW64 `powershell` 5.1).
+- Targeted 9-file qualification (`Clock`, `G1bSeriesOrchestrator`,
+  `G1bSnapshotQuiescence`, `G1bWatchdog`, `PilotReservationCustody`,
+  `PilotRunner`, `PoolTag`, `ScenarioPlan`, `TrafficOutput`):
+  - `pwsh` 7.7.1 (R4): **522 passed, 0 failed, 0 skipped, 1 NotRun**
+    (Live/Elevated `PoolTag` test).
+  - `powershell` 5.1: passed **519/519** (`1` Live `NotRun`) on R3; on R4,
+    all Stage 4 files passed (`140/140`) before a pre-existing single-process
+    PS 5.1 CLR crash (`0xE0434352`) inside `PilotReservationCustody.Tests.ps1`
+    when chained after `G1bWatchdog.Tests.ps1` (`PilotReservationCustody`
+    alone and `G1bSeriesOrchestrator + PilotReservationCustody` passed; Run 2
+    also reproduced the pre-existing intermittent `Clock.Tests.ps1:2968`
+    failure).
+- Full 72-file offline suite (`Invoke-CtsReliabilityTests.ps1 -ExcludeLive`,
+  measured at R3):
+  - `pwsh` 7.7.1: **1,877 passed, 10 failed, 148 skipped, 25 NotRun**
+    (`Live`/`Share` only). **0 failures in Stage 1 or Stage 4 files.** All
+    10 failures are pre-existing non-Stage-1/non-Stage-4 issues:
+    `PilotOfflineExecutableCustody.Tests.ps1:13` (9 fails when
+    `CTS_PILOT_CUSTODY_TEST_SCRATCH_BASE` is unset) and
+    `PilotCoordinator.Tests.ps1:917` (1 fail because earlier test files in
+    the same Pester process autoloaded `Hyper-V`).
+  - `powershell` 5.1: single-process 72-file run hit the same pre-existing
+    CLR crash (`0xE0434352`, exit `4`) after file 50
+    (`PilotRebootRecovery.Tests.ps1`).
+
+**Independent review history:**
+- Plan gate (`rubber-duck`, 2 reviews — cap reached): 14 findings folded
+  into the implementation contract.
+- Review R1: 14 confirmed findings remediated; R2: Vault PASS, 5 remaining
+  findings (`SEC-S4-01`, `BH-S4-R2-01..04`) remediated and regression-tested
+  in R3 (unanimous 4/4 R3 PASS; R3 manifest SHA-256
+  `9F6770E789933B2202D43EC2B36DBE9CFF29DB2BA9F819926607E53631556CA5`).
+- Review R4 (post-review no-write check `7/7`): closed all 3 R3 advisory
+  items (`R4-01` `RenameHandleRelative` min `FILE_RENAME_INFORMATION` struct
+  size + zero-init for 1-char leaf names; `R4-02` fixed 44-char temp leaf
+  name for 204..240-char leaf names; `R4-03` `CheckListener`
+  `$clientDeadlineMs` guard before `StartClient`) with 3 new regression
+  tests. Verdicts: **Vault PASS** (`pwsh` 7 + 64-bit & 32-bit WOW64 PS 5.1),
+  **`bug-hunter` PASS** (0 new bugs; verified PS 5.1 `LongPathsEnabled=0`),
+  **`security-sdl` PASS** (`SEC-S4-01` preserved, SHA-256 verified),
+  **`security-review` PASS** (0 vulnerabilities). **Agency Review: not run
+  (advisory; no plugins installed).**
+
+**Remaining notes (no open Stage 4 defects):**
+1. Spec/size-growth note: `G1bSnapshotQuiescence.ps1` (1,523 lines) and
+   `G1bSeriesOrchestrator.ps1` (1,883 lines) grew beyond initial pre-review
+   size estimates due to the 14 `rubber-duck` requirements and the Win32
+   handle-relative `G1bSecureArtifactStore` required to close `SEC-S4-01`.
+2. Live-validation debt: synthetic offline runs keep
+   `validForCalibration = $false`; live G1B execution, calibration
+   thresholds, and durable guardian integration remain separate authorized
+   gates.
+
+## 2026-12-21 - Stage 1 h271 offline harness correctness fixes
+
+**Uncommitted offline fixes; unanimous 4/4 R3 reviewer PASS.** All six
+confirmed `h271` defects (`VLT-02`/`BH-04`, `VLT-03`, `BH-01`, `BH-03`,
+`BH-05`, `BH-06`) were fixed across 11 modified files
+(`Invoke-CtsReliabilityTests.ps1`, `PilotHarnessFixture.ps1`,
+`PilotTrackedProcessFixture.ps1`, `PilotGuardianStop.Tests.ps1`,
+`Invoke-PilotOfflineIntegratedFixture.ps1`, `PilotOfflineHost.Tests.ps1`,
+`PilotHarnessContracts.Tests.ps1`, `PilotOfflineIntegrated.Tests.ps1`,
+`PilotGuardian.Tests.ps1`, `PilotJob.Tests.ps1`,
+`PilotSupervisorRehearsal.Tests.ps1`), pinned by `stage1-r3.patch`
+(SHA-256 `364C6B136263701F1809104D7F265CB3557F2AAC0941C690A32C3318077A4685`).
+Unelevated Build qualification (`IsAdmin=False`, Pester 6.2.0): Pass 1
+(default `TEMP`) passed **26 passed, 0 failed, 98 skipped** in both
+`pwsh` 7.7.1 and `powershell` 5.1.29728.1003; Pass 2 (owned scratch) passed
+**124/124** in `pwsh` 7.7.1, while `powershell` 5.1.29728.1003 passed
+**82/82** across the 6 harness/host suites and exited `4` (**83 passed, 41
+failed**) after `PilotOfflineIntegrated.Tests.ps1` hit the pre-existing
+`Invoke-PilotOfflineIntegratedFixture.ps1:538` (`Actor input flush stalled.`)
+custody latch (with **14/14** targeted `PilotOfflineIntegrated` regression
+cases verified separately in `powershell` 5.1). Unanimous 4/4 R3 review
+passed (`Vault`, `bug-hunter`, `security-sdl`, `security-review`). **Agency
+Review: not run (advisory; no plugins installed).** Zero lab/VM contact;
+`-Apply` remains disabled (`ExecutionUnsupported`).
+
 ## 2026-12-18 - Finite IPv4 offline harness handoff
 
 **Blocked; carry these six correctness fixes into the next offline
