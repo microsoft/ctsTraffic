@@ -32,6 +32,11 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctsTraffic
 {
+namespace details::pattern
+{
+class ctsIoPatternUdpProductionServices;
+}
+
 //
 // forward declare ctsSocketState
 // - can't include ctsSocketState.h in this header to avoid circular declarations
@@ -111,12 +116,13 @@ public:
 
     //
     // Provides access to the IOCP ThreadPool associated with the SOCKET
-    // - if not already association with the TP, will associate on the first call
+    // - if not already associated with the TP, will associate on the first call
+    // - returns nullptr when the socket is closed (INVALID_SOCKET) or Shutdown() has been called
     //
     // This can fail under low-resource conditions
     // - can throw std::bad_alloc or wil::ResultException
     //
-    const std::shared_ptr<ctl::ctThreadIocp>& GetIocpThreadpool();
+    [[nodiscard]] std::shared_ptr<ctl::ctThreadIocp> GetIocpThreadpool();
 
     //
     // Callers are expected to call this when their 'stage' is complete for this SOCKET
@@ -138,9 +144,10 @@ public:
     void SetRemoteSockaddr(const wil::network::socket_address& targetAddress) noexcept;
 
     //
-    // Get/Set the ctsIOPattern
+    // Creates the ctsIoPattern
     //
     void SetIoPattern();
+    [[nodiscard]] bool IsShutdown() const noexcept;
 
     //
     // methods for functors to use for ref-counting the # of IO they have issued on this socket
@@ -187,8 +194,9 @@ private:
     friend class ctsSocketState;
     void Shutdown() noexcept;
 
-    // ctsIoPattern is given friend-access to acquire the socket lock
+    // ctsIoPattern and ctsIoPatternUdpProductionServices are given friend-access to acquire the socket lock
     friend class ctsIoPattern;
+    friend class details::pattern::ctsIoPatternUdpProductionServices;
 
     auto AcquireLock() const noexcept
     {
@@ -205,10 +213,9 @@ private:
     // maintain a weak-reference to the parent and child
     std::weak_ptr<ctsSocketState> m_parent;
     // maintain a shared_ptr to the pattern
-    std::shared_ptr<ctsIoPatternInterface> m_pattern;
+    _Guarded_by_(m_lock) std::shared_ptr<ctsIoPatternInterface> m_pattern;
 
-    /// only guarded when returning to the caller
-    std::shared_ptr<ctl::ctThreadIocp> m_tpIocp;
+    _Guarded_by_(m_lock) std::shared_ptr<ctl::ctThreadIocp> m_tpIocp;
 
     struct TimerTask
     {
@@ -220,7 +227,7 @@ private:
     // - no queue or ordering is needed: D1 bounds the depth at one, and SetTimer throws on a second task
     _Guarded_by_(m_lock) wil::unique_threadpool_timer m_tpTimer;
     _Guarded_by_(m_lock) std::optional<TimerTask> m_timerTask;
-    _Guarded_by_(m_lock) bool m_timerShutdown = false;
+    _Guarded_by_(m_lock) bool m_shutdown = false;
 
     wil::network::socket_address m_localSockaddr;
     wil::network::socket_address m_targetSockaddr;
@@ -228,8 +235,11 @@ private:
     uint32_t m_ioCount = 0L;
     bool m_requireAck = true;
 
+    // m_lock must be held; closes m_socket if open
+    _Requires_lock_held_(m_lock) int CloseSocketUnderLock(uint32_t errorCode) noexcept;
+
     // m_lock must be held; runs the pending task, if any
-    void RunTimerTask() noexcept;
+    _Requires_lock_held_(m_lock) void RunTimerTask() noexcept;
 
     static void NTAPI ThreadPoolTimerCallback(PTP_CALLBACK_INSTANCE, PVOID pContext, PTP_TIMER) noexcept;
 };

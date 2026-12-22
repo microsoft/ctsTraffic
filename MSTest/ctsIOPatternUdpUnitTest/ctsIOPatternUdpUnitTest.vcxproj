@@ -40,6 +40,7 @@
       <ForcedIncludeFiles>$(MSBuildProjectDirectory)\ctsIOPatternUdpLegacyTestShims.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
       <PreprocessorDefinitions>CTSTRAFFIC_UDP_LEGACY_CLIENT_TU;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+    <ClCompile Include="..\..\ctsTraffic\ctsIOPatternUdpServices.cpp" />
     <ClCompile Include="ctsIOPatternUdpUnitTest.cpp" />
     <ClCompile Include="ctsIOPatternUdpEngineUnitTest.cpp" />
   </ItemGroup>

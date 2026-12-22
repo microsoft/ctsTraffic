@@ -3,31 +3,44 @@
     Executable-level runtime tests for paced (delayed) sends: -RateLimit and -BurstCount/-BurstDelay.
 
 .DESCRIPTION
-    For each IO model (iocp, readwritefile, rioiocp) runs a built ctsTraffic.exe as a loopback
-    server (127.0.0.1, -ServerExitLimit:1) and a client (-Connections:1 -Iterations:1), one
-    server/client pair per case, and checks exit codes, error output and elapsed time.
+    Purpose:
+      Standalone loopback runtime test runner executing 12 server/client cases across
+      all three IO models (iocp, readwritefile, rioiocp) on 127.0.0.1 (-ServerExitLimit:1,
+      -Connections:1 -Iterations:1) to verify pacing timing and data integrity outside a
+      debugger:
+      - R1-<io> (-RateLimit:100000 -RateLimitPeriod:100, -Buffer:10000, -Transfer:400000):
+        budget per quantum is 10000 bytes (40 sends -> 3900 ms nominal; lower bound
+        3800 ms allowing one quantum for initial alignment).
+      - R2-<io> (-BurstCount:2 -BurstDelay:500, -Buffer:1000, -Transfer:10000):
+        10 sends = 5 bursts; asserts client elapsed time >= 2000 ms.
+      - R3-prepostsends & R3-duplex (iocp): verifies completion within timeout for
+        -PrePostSends:2 with a rate and bidirectional Duplex rate limiting.
+      - R4-<io> & R4-rioiocp-defaultposts: Duplex with rate limit on both peers,
+        -Verify:data, -Buffer:4096 (non-multiple of 10000 B quantum), and -PrePostSends:2
+        (or default ISB/pre-posts for R4-rioiocp-defaultposts) so receive completions
+        interleave with delayed sends and any reordering fails data verification.
 
-    R1  -RateLimit: elapsed >= the lower bound derived from the rate-limit policy.
-        Budget per quantum = rate x RateLimitPeriod / 1000 = 100000 x 100 / 1000 = 10000 bytes.
-        With -Buffer equal to the budget, the first send goes at once and every later send is
-        delayed to the start of the next quantum (ctsIOPatternRateLimitPolicy.hpp, the
-        "have sent at least a full quantum" branch), so send k is issued no earlier than
-        (k - 1) x 100 ms after the first quantum starts. 40 sends -> 3900 ms; the bound
-        allows one quantum (100 ms) for the first quantum starting before the first send.
-    R2  -BurstCount:2 -BurstDelay:500: 10 sends; legacy burst semantics delay the 2nd, 4th, ... sends,
-        so there are 5 bursts and elapsed >= (5 - 1) x 500 ms = 2000 ms.
-    Elapsed is measured around the client process; an unpaced run on loopback takes ~0.8 s, so
-    both bounds are well above it.
-    R3  iocp only: -PrePostSends:2 with a rate, and -Pattern:Duplex with a rate (both sides paced),
-        complete before the timeout.
-    R4  each IO model: Duplex with the rate on both sides, -Verify:data, -Buffer:4096 and
-        -PrePostSends:2. The budget (10000) is not a multiple of the buffer, so after a delayed send
-        the carried-over bytes are under the budget and the next send is undelayed; receive
-        completions keep the executor asking for IO while the delayed send waits, so a reordered
-        send would fail data verification on the peer. (Push alone does not exercise this on
-        loopback: sends complete inline and the executor stops its loop after scheduling a timer.)
-        R4-rioiocp-defaultposts repeats the rioiocp case without -PrePostSends (default ISB-driven
-        sends and pre-posted receives).
+    Preconditions:
+      - Windows PowerShell 5.1 or PowerShell 7+ (uses Process.Kill($true) on PS 7+ and
+        taskkill.exe /F /T fallback on PS 5.1); no elevation required.
+      - Built x64 ctsTraffic.exe at <repoRoot>\x64\<Configuration>\ctsTraffic.exe
+        (-Configuration is Release by default, or Debug; throws if missing).
+      - Ephemeral 127.0.0.1 TCP ports available and IPGlobalProperties.GetActiveTcpListeners()
+        accessible for non-intrusive server-readiness polling.
+      - Must be run without CDB attached so wall-clock elapsed measurements reflect
+        uninstrumented pacing.
+
+    Post-conditions:
+      - Prints per-case progress lines, a formatted summary table (Case, Result, ElapsedMs,
+        MinMs, Name, Detail), and pass count to stdout.
+      - Creates -LogDirectory (default <repoRoot>\x64\PacingRuntimeTest\<Configuration>)
+        and persistently writes <CaseId>.server.{stdout,stderr}.txt and (when launched)
+        <CaseId>.client.{stdout,stderr}.txt.
+      - Waits up to -TimeoutSeconds (default 60) for client and 10 s after client exit
+        for server, killing timed-out process trees and disposing all Process objects in
+        finally.
+      - Exit code 0 if all selected cases pass (both peers exit 0, empty stderr, and
+        elapsed >= MinMs), or 1 if any case fails.
 
 .PARAMETER Configuration
     Build configuration of the x64 ctsTraffic.exe to run: Debug or Release.

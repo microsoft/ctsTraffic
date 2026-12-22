@@ -3,13 +3,39 @@
     Executable-level config tests for -RateLimit range parsing.
 
 .DESCRIPTION
-    Runs a built ctsTraffic.exe as a TCP server bound to 127.0.0.1 with a short
-    -TimeLimit, one process per case, and checks the exit code and the console
-    output. No client ever connects.
+    Purpose:
+      Standalone executable-level configuration test runner executing 24 cases (T1-T16,
+      including subcases) against one or more built ctsTraffic.exe binaries as short-lived
+      TCP servers bound to 127.0.0.1 (-TimeLimit:<TimeLimitMs>, no client connects) to
+      validate -RateLimit and -RateLimitPeriod parsing, range checks, and 64-bit overflow
+      guards.
+      - Valid cases (single positive rates, positive ranges, int64 boundary maxima for
+        period 100 and 1000, and non-positive/zero rates) must exit 0, emit no
+        "Invalid argument specified" stderr, print "Configured Settings", and print the
+        exact "Sending throughput rate limited down to ..." stdout line (or omit it for
+        non-positive rates).
+      - Rejected cases (inverted ranges, zero low [0,10], minimum-budget failures in both
+        argument orders, mixed-sign [-5,1000] rejected before BurstDelay exclusion,
+        BurstDelay conflict control, and signed int64 multiplication overflows including
+        INT64_MIN * -1 and 2 * INT64_MIN) must exit 13 (ERROR_INVALID_DATA), print no
+        "Configured Settings" block, and emit the exact expected stderr line.
 
-    Valid cases must exit 0 and print the expected "Configured Settings" line
-    (stdout). Rejected cases must exit 13 (ERROR_INVALID_DATA) and print the
-    specific "Invalid argument specified: <reason>" line (stderr).
+    Preconditions:
+      - Windows PowerShell 5.1 or PowerShell 7+ (uses Process.Kill($true) on PS 7+ and
+        taskkill.exe /F /T fallback on PS 5.1); no elevation required.
+      - Built ctsTraffic.exe binaries at -ExePath (defaults to both x64\Release\ctsTraffic.exe
+        and x64\Debug\ctsTraffic.exe under the repository root; throws if any is missing).
+      - Free ephemeral TCP loopback ports on 127.0.0.1.
+
+    Post-conditions:
+      - Prints a formatted table of case results and pass/total summary to stdout.
+      - Creates -LogDirectory (default <repoRoot>\x64\RateLimitConfigTest) and persistently
+        writes <BuildLabel>-<CaseId>.stdout.txt and <BuildLabel>-<CaseId>.stderr.txt for
+        every executed case.
+      - Terminates timed-out process trees and disposes all child Process objects in
+        finally.
+      - Exit code 0 if all selected cases pass, 1 if any case fails; throws if a requested
+        ctsTraffic.exe path does not exist.
 
 .PARAMETER ExePath
     One or more ctsTraffic.exe paths to test. Defaults to x64\Release and

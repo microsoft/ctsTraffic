@@ -2,47 +2,41 @@
 
 ## Current state and next action
 
-**Handoff (2026-12-20, 23:32 PST).** Work is paused after Stage 2 UDP
-phase 5 scripted lockstep testing, before production hookup. The target is
+**Handoff (2026-12-21, Workstreams 1, 2a, and 3a complete — local working tree ready for commit & push).** The target is
 `C:\Users\khorton\source\repos\ctsTraffic_refactor`, branch
-`user/khorton/iopattern_refactor`, HEAD
-`0b857999f7ee1cb385669de32c1c0cd6fc7ea581`. This commit includes the
-Stage 1 focused timer tests and the prior Markdown handoff; no push was
-performed in this work. The four UDP test files below are intentionally
-staged by Keith and are not committed. This plan update is unstaged.
+`user/khorton/iopattern_refactor`. **Workstream 1** (UDP phase 6 production
+hookup + Stage T offline prep) is complete and verified across all four build
+configurations (`Debug`/`Release` × `x64`/`Win32`): 0 compiler/linker/MSBuild
+warnings, 0 `/analyze` warnings in new files, 23/23 MSTest DLLs × 4 configs =
+**3,296/3,296 passing tests** (824/824 per config, 0 failed, 0 skipped), and
+`TestScripts\ctsTraffic_AclCompatibilityTest.ps1` passing on both Windows
+PowerShell 5.1 and PowerShell 7. Full Squad Review Gate + Targeted Re-Review
+Gate passed unanimously (`vault`, `security-sdl`, `security-review`), closing
+UDP ConnectionId NUL-termination/bounded-formatting (`SEC-W1-01`), non-positive
+QPF & `PrintJitterUpdate` `_TRUNCATE` hardening (`SEC-W1-02`), and single-flight
+`ctsSocketState::ThreadPoolWorker` self-deadlock prevention (`BH-W1-01`).
 
-- `MSTest\ctsIOPatternUdpUnitTest\ctsIOPatternUdpEngineUnitTest.cpp`
-- `MSTest\ctsIOPatternUdpUnitTest\ctsIOPatternUdpUnitTest.cpp`
-- `MSTest\ctsIOPatternUdpUnitTest\ctsIOPatternUdpUnitTest.vcxproj`
-- `MSTest\ctsIOPatternUdpUnitTest\ctsIOPatternUdpLegacyTestShims.h` (new)
+**Workstream 2a** (localhost loopback validation) passed **42/42 paired runs**
+plus **6/6 negative config checks**: UDP phase 7 matched `legacy`/`template`
+Release & Debug runs (0 dropped/errors, finite jitter CSVs, live Q22 fix
+`SenderQpf=10000000` vs legacy `655360000000`), TCP `-RateLimit` pacing parity
+within `<0.3%` across `iocp`/`ReadWriteFile`/`RioIocp` plus `-BurstCount`/
+`-BurstDelay` cadence, and 24/24 supplemental RIO (G13) & `ReadWriteFile`
+Push/Pull/Duplex Release & Debug acceptance runs.
 
-The staged binary diff against HEAD has SHA-256
-`63DEF2D922A326FA10AF0B316A91FEEA6D122303AEE9B25EF911802B44A03A82`.
-Preserve the staged/unstaged split and recheck the snapshot before resuming.
-An independent Debug x64 build ran 60/60 UDP tests, including
-`UdpLockstep_ServerPacedFrames`, `UdpLockstep_ServerIssuedFrameError`,
-`UdpLockstep_ClientMixedFrames` and `UdpLockstep_ClientAllLost`. They compare
-against compiled unchanged legacy sources using a test-only clock and timer
-shim; Q14 and Q22 intentional differences are asserted, not treated as
-regressions. They do not prove real timer concurrency, teardown, Q25 lock
-ordering, live traffic behavior or phase 7 acceptance.
+**Workstream 3a** (isolated x64 AddressSanitizer build & loopback fault tests)
+compiled cleanly (`/fsanitize=address`, 0 warnings/errors) and passed **15/15
+`template/template` runs** (7 TCP Duplex/UDP controls + 8 mid-stream hard-kill
+and `-TimeLimit:2000` teardown fault cases across `iocp`/`ReadWriteFile`/
+`RioIocp`/UDP) with **0 ASan findings, 0 crashes, and 0 hangs**.
 
-Vault and security-SDL passed the original full review. Bug Hunter's timer
-cancellation-observability candidate was rejected as a phase 5 defect, with
-the teardown coverage limitation retained. A separate tester fixed the
-confirmed jitter-vector allocation risk, and Vault passed targeted re-review
-on the stable staged snapshot and closed `BH-UDP5-02`. The built-in
-security-review candidate scan was not run: it was unavailable as a sidebar
-worker. The advisory Agency review was not run because its plugin was not
-installed. Neither is a passing result. The independent build artifacts and
-the staged snapshot are under this session's local
-`C:\Users\khorton\.copilot\session-state\2b0cd4ef-a236-4db8-bab4-c09dedf168b3\files\`
-directory; they are not checked into the repository.
-
-**Next action:** obtain separate explicit approval before phase 6 production
-hookup. Do not start phase 7 live or lab work without its applicable approval.
-No UDP commit or push is authorized by this handoff. The two Stage 1 loopback
-findings remain open as described below; their root causes are not established.
+**Next action:** Keith Horton reviews and commits Workstream 1 locally (session
+shell policy denies `git add`/`git commit`), pushes when ready, then authorizes
+**Workstream 2b** (two-VM lab `ctsRel-A`/`ctsRel-B`: `-Mode All`, cross-machine
+UDP, full Stage T teardown) and **Workstream 3b** (matched performance
+benchmarks). Open TCP/UDP pre-existing product bugs and review findings remain
+deferred to **Workstream 5** (the very end). Do not start two-VM lab runs,
+default changes, legacy retirement, or pushes without explicit authorization.
 
 **Earlier TCP validation status (2026-12-20).** The template TCP engine
 `ctsIoPatternTcp` is complete and selectable with `-PatternEngine:template`; legacy `ctsIoPattern`
@@ -120,17 +114,20 @@ the baseline and default until the template meets the agreed correctness,
 reliability and performance criteria, accounting for documented intentional
 differences. The opt-in TCP milestone is not full legacy replacement.
 
-### Remaining work and exit criteria
+### Remaining work and exit criteria (grouped execution order, 2026-12-21)
 
-| Stage | Work and exit criteria |
+Remaining work is grouped into five workstreams to minimize build, test, and
+review cycles. Per Keith Horton (2026-12-21), open TCP product bugs and review
+findings are moved to **Workstream 5** (after all `ctsTraffic` updates and
+legacy retirement are complete).
+
+| Workstream | Grouped scope and exit criteria |
 | --- | --- |
-| 0. Reconcile the handoff | Pin test evidence to the build/tree and classify historical findings as closed, open, or deferred. Keep the all-flavor confirmation distinct from the scope of the saved artifacts and from Stage T. |
-| 1. Close TCP validation gaps without the lab | Recheck the [two loopback failures](#known-issues-from-tcp-duplex-loopback) on pinned binaries: small buffers with automatic RIO send backlog, and intermittent ReadWriteFile rude shutdown. Reconcile timer cancellation and exactly-once completion against existing coverage; add focused cases for confirmed gaps. Record results and disposition any remaining findings. Do not sign off Stage T here. |
-| 2. Finish UDP migration | Preserve the completed [phase 5](#phases) scripted lockstep evidence and the review limitations in the handoff above. With explicit user approval, do phase 6 production hookup and demonstrate timer cancellation and destruction outside the socket lock (Q25). Finish phase 7 with matched same-engine loopback and cross-machine runs, including lossy traffic; if cross-machine validation needs the deferred lab, carry that part into stage 3. |
-| 3. Unblock lab preflight and complete Stage T | When authorized, resolve the ACL API/host mismatch without relaxing protection, then run preflight and the [short two-VM pilot](#two-vm-duplex-stress-pilot) before the full matrix. Confirm cleanup on both guests. The template/RIO Duplex suite is a subset: use the [implementation batches](#implementation-batches) row T criteria for the socket timer race and both engines across the required executors and patterns. Every workload must meet its watchdog and expected abort outcomes, with exactly-once completion and no hang, crash, fail-fast, or assert. |
-| 4. Measure before optimizing | Agree on hardware, workloads, and tolerances before matched same-engine runs. Record throughput, CPU cost, per-connection memory, and binary size. Keep Q9 (per-IO OVERLAPPED allocation) and Q10 (RIO send-ID lookup) deferred unless measured results justify them. Keep the ASan follow-up after the Release x64 Application Verifier stress pass separate from performance evidence. |
-| 5. Approve rollout and rollback | Review TCP and UDP correctness, reliability, and performance against the criteria together. Agree on rollout, rollback, and the retained older-client `-ListenCompat` contract before changing defaults or removing legacy. |
-| 6. Retire legacy and close the branch | Remove legacy in a separate reviewed change. Decide the disposition of `-PatternEngine`, run the affected final regression and compatibility checks, and update CLI help, README, architecture, code flow and any affected wire documentation. Keep unrelated post-parity cleanup separate. |
+| **1. Offline code & test-harness prep** *(Done — 2026-12-21)* | **(1a) UDP phase 6 production hookup:** implemented production `ctsIOPatternUdpServices.{h,cpp}` (`.cpp`-scoped singleton & `thread_local` self-wait guard) and threadpool `ctsIoPatternUdpTimer`, added UDP headers/sources to `ctsTraffic.vcxproj`/filters, wired `ctsIoPatternUdpClient`/`ctsIoPatternUdpServer` into `ctsIOPatternFactory.cpp`, enabled `-PatternEngine:template` for UDP/MediaStream in `ctsConfig.cpp`, enforced two-phase Q25 outside-lock `Shutdown()` and single-flight `ctsSocketState::ThreadPoolWorker` (`BH-W1-01`), and hardened UDP `ConnectionId` NUL-termination/`%.36hs` (`SEC-W1-01`) + QPF/jitter formatting (`SEC-W1-02`). **(1b) Stage T offline prep:** fixed PowerShell 5.1/7.0/7.1+ ACL read & atomic directory creation across `ctsTraffic_DuplexStress.ps1`, `ctsTraffic_AcceptancePeer.ps1`, `ctsTraffic_DuplexGuestSetup.ps1`, and `ctsTraffic_DuplexVm.ps1` (verified by `ctsTraffic_AclCompatibilityTest.ps1` on PS 5.1 & pwsh 7), and added concurrent `ctsSocketUnitTest` & `ctsSocketStateUnitTest` teardown/timer race tests. *Verified:* 4-config build (0 warnings), 3,296/3,296 MSTest passes, unanimous Squad review PASS. |
+| **2. Live loopback & two-VM lab validation** *(2a Done — 2026-12-21; 2b requires lab approval)* | **(2a) Loopback sweep *(Done)*:** 42/42 paired runs + 6/6 negative config checks passed (UDP phase 7 `legacy`/`template` Release & Debug + jitter CSV + live Q22 fix, TCP `-RateLimit` `<0.3%` parity + `-BurstCount`/`-BurstDelay` timing, and 24/24 RIO G13 & `ReadWriteFile` Push/Pull/Duplex Release & Debug). **(2b) Two-VM lab (`ctsRel-A`/`ctsRel-B`) & high-concurrency shutdown chaos *(remaining)*:** guest setup and preflight, short [two-VM pilot](#two-vm-duplex-stress-pilot), full `-Mode All` (Release, Debug, Release + AppVerifier), cross-machine UDP (including lossy links), full Stage T process-level teardown matrix across both engines, all three TCP executors (`iocp`, `readwritefile`, `rioiocp`), and Push/Pull/Duplex, **plus dedicated high-concurrency randomized abrupt-shutdown chaos stress** (hundreds to thousands of concurrent TCP and UDP connections interrupted repeatedly at randomly chosen short intervals via `-TimeLimit`, Ctrl-C/console break, and peer kills across Debug, Release, Release + AppVerifier, and x64 ASan so `ctsSocket::Shutdown()`, `ctsSocketState::Shutdown()`, `ctsSocketBroker`, and all child patterns/executors are hammered in every transient state: `Creating`, `Connecting`, `InitiatingIo`, mid-timer, mid-IO, and `Closing`). Confirm cleanup on both guests; every workload meets its watchdog and expected abort outcomes with exactly-once completion and no hang, crash, fail-fast, assert, or verifier/ASan error. |
+| **3. ASan & performance validation** *(3a Done — 2026-12-21; 3b remaining)* | **(3a) x64 AddressSanitizer *(Done)*:** isolated x64 ASan build compiled cleanly (0 warnings/errors) and passed 15/15 `template/template` loopback runs (7 TCP Duplex/UDP controls + 8 mid-stream hard-kill & `-TimeLimit:2000` teardown fault cases across `iocp`/`ReadWriteFile`/`RioIocp`/UDP, AppVerifier disabled) with 0 ASan errors, 0 crashes, and 0 hangs. **(3b) Performance benchmarks *(remaining)*:** agree on hardware, workloads, explicit `-MsgWaitAll`, and regression tolerances, then run matched same-engine benchmarks recording throughput, CPU cost, per-connection memory, and binary size. Keep Q9 (per-IO `OVERLAPPED` allocation) and Q10 (RIO send-ID lookup) deferred unless measured results justify them. |
+| **4. Rollout approval, legacy retirement & final docs** | Review TCP and UDP correctness, Stage T reliability, and performance evidence together; approve default switch, rollback, and the retained older-client `-ListenCompat` contract. In a separate reviewed change, retire legacy `ctsIoPattern` / `ctsIoPatternState` / `ctsIOPatternMediaStream` — moving the single `INIT_ONCE` shared-buffer storage (`g_ctsIoPatternInitializer` and `ctsIoPatternAccessSharedBuffers()`) into its own `.cpp` so it is never duplicated across translation units, and decoupling `ctsIOPatternProtocolPolicy.hpp` from `ctsIOPatternState.hpp`. Decide the disposition of `-PatternEngine`, run final regression and `-ListenCompat` compatibility checks, and update CLI help, `README.md`, architecture, code flow, and wire documentation. |
+| **5. Final open-bug & review-finding triage** *(deferred to end)* | Investigate and disposition the [two confirmed Stage 1 TCP loopback findings](#known-issues-from-tcp-duplex-loopback) (RIO small-buffer automatic-depth `WSAEFAULT` and intermittent `ReadWriteFile` server rude-shutdown `ERROR_NETNAME_DELETED`), the `-MsgWaitAll:off` short control-receive risk, the latent TCP Q24 zero-byte success path (`ctsIOPatternTcp.h`), pre-existing UDP server missing `EndStatistics()` on successful completion (`BH-W1-02`, leaving `m_endTime == 0` / `BitsPerSecond [0]` in both legacy and template), `ctsIOTask` typed-accessor adoption/SAL cleanup, minor `TestScripts` fixes (`-CaseId` comma splitting, KeepAlive idle-timing check, loopback bind), the pre-existing intermittent `ctsSocketBrokerUnitTest` Release failure, and optional post-parity cleanup (PP3-PP9, PP12-PP15). |
 
 Builds, test execution, live traffic, lab operations, and publication still
 require their applicable authorization. Refresh acceptance at runtime-affecting
@@ -939,7 +936,24 @@ deadlines can end a worker earlier. The lease-loss rehearsal uses a shorter
   passing. All new tests actually execute; unrun scenarios remain unverified.
 - The row T teardown stress passes for both engines: no hang, crash,
   fail-fast or assert when sockets are cancelled and destroyed with IO and
-  delayed sends pending.
+  delayed sends pending. Because `ctsSocket::Shutdown()`,
+  `ctsSocketState::Shutdown()`, and `ctsSocketBroker` teardown were modified,
+  Stage T explicitly includes **high-concurrency randomized abrupt-shutdown
+  chaos stress** before rollout approval:
+  - Spin up **hundreds to thousands of concurrent connections** (e.g.,
+    256–2,000+ sockets across TCP `iocp`, `ReadWriteFile`, `RioIocp` in
+    Push/Pull/Duplex with pacing/burst timers, and multi-connection UDP
+    MediaStream with active start/renderer/send timers).
+  - Repeatedly interrupt client and/or server processes on **randomly chosen
+    short timers** (e.g., randomized 50 ms–3,000 ms windows using `-TimeLimit`,
+    console Ctrl-C/`CTRL_BREAK_EVENT` graceful-abort signals, and asymmetric
+    peer kills) across dozens of rounds so `ctsSocket` and its children are
+    destroyed mid-`Creating`, mid-`Connecting`, mid-`InitiatingIo`, mid-timer
+    callback, mid-IO completion, and mid-`Closing`.
+  - Pass across **Debug, Release, Release + Application Verifier
+    (PageHeap/Locks/Handles), and x64 AddressSanitizer** (ASan separately with
+    AppVerifier disabled) with zero deadlocks/hangs, zero crashes/AVs, zero
+    fail-fasts/asserts, zero verifier/ASan errors, and bounded clean exit.
 - Measured throughput, CPU cost, per-connection memory, and binary size are
   reported for representative equivalent runs. Define acceptable regression
   limits before measurements; compile-time composition alone is not proof of

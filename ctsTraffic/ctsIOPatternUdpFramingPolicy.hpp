@@ -136,6 +136,7 @@ public:
         }
 
         memcpy(connectionId.data(), datagram.data() + c_udpFramingFlagBytes, c_udpFramingConnectionIdBytes);
+        connectionId[c_udpFramingConnectionIdBytes - 1] = '\0';
         return true;
     }
 

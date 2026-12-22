@@ -1,6 +1,63 @@
 <#
 .SYNOPSIS
     Opt-in two-VM backend for ctsTraffic_DuplexStress.ps1; no provisioning or policy mutation.
+
+.DESCRIPTION
+    Purpose:
+      Multi-mode Two-VM execution backend for ctsTraffic_DuplexStress.ps1:
+      - -Library: dot-sourced helper library exposing Invoke-DuplexTwoVm, Invoke-VmController,
+        Invoke-VmGuest, evidence grouping, and dump validation (also dot-sourced by
+        ctsTraffic_DuplexVmControllerTest.ps1).
+      - -Internal Controller: host-side controller launched inside a supervisor-owned
+        kill-on-close CtsDuplex.OwnedJob; validates VM identity/boot, guest execution policy,
+        Allow/Allow notifications-off firewall, per-image IFEO AppVerifier state, guest CDB
+        signature/hash, disk reserve, and <= 1000 ms clock skew; stages fresh private flavor
+        directories; runs heartbeat-loss cleanup rehearsal, Smoke (row 5), and Baseline/
+        Failure rows across Release, Debug, and ReleaseVerifier on ctsRel-A (192.168.1.1:4444)
+        and ctsRel-B (192.168.1.2); collects SHA-256-verified artifacts and detects guest
+        reboots/bugchecks (System Event IDs 41/1001).
+      - -Internal Guest: disconnected guest worker launched via Win32_Process Create;
+        verifies boot/run marker and read-locked artifact pins, runs AMD64 CDB inside a
+        guest-owned kill-on-close OwnedJob with independent hard deadline and heartbeat
+        lease timers, streams running.json, validates full-memory crash.dmp on crash, and
+        writes result.json.
+
+    Preconditions:
+      - Dot-sourced with -Library (from ctsTraffic_DuplexStress.ps1 -ExecutionTarget TwoVm
+        or offline tests) or invoked internally with -Internal Controller|Guest,
+        -RequestPath, and -RequestSha256.
+      - Live Two-VM runs require Windows PowerShell 5.1 (powershell.exe is explicitly
+        spawned for Controller and Guest processes), Hyper-V Get-VM / PowerShell Direct
+        access, running ctsRel-A and ctsRel-B guests matching pinned -ServerVMId/-ClientVMId,
+        and prior guest preparation via ctsTraffic_DuplexGuestSetup.ps1 (RemoteSigned
+        execution policy and ACL-protected <guest.rootPath>\runs).
+      - Requires valid independent ctsTraffic-build-receipt/v1 BuildManifest matching the
+        working tree, pinned LabDefinitionPath + lab.local.json (ctsRel 2-VM TCP 4444),
+        protected lab helper scripts (src\Lab.ps1, Credential.ps1, Transport.ps1),
+        Microsoft-signed pinned AMD64 cdb.exe on guests, explicit -ExpectedVerifierFlags
+        when ReleaseVerifier is selected, >= MinFreeGiB free on host and guests, and
+        protected non-reparse fixed-drive paths.
+      - Durable admission file <labRoot>\duplex-stress-admission.json must be absent or
+        State='Completed' with Cleanup='CONFIRMED' (blocked runs require manual
+        reconciliation).
+
+    Post-conditions:
+      - -Library: defines functions in caller scope with no side effects.
+      - -List (via Invoke-DuplexTwoVm): prints planned lanes/rows and returns PASS
+        (ExitCode 0) without creating files or touching guests.
+      - Live/Preflight runs: creates private ACL-protected <EvidenceRoot>\duplex-<guid>\
+        on the host containing controller-request.json, controller stdout/stderr,
+        controller-heartbeat.json, controller-result.json, completed-runs.json, per-lane
+        admission/rehearsal/row JSON files, per-worker *-request.json and collected logs/
+        dumps, and supervisor-result.json (with grouped Workloads and FieldDescriptions).
+      - Updates <labRoot>\duplex-stress-admission.json to Completed (when Cleanup=CONFIRMED,
+        Result in PASS/FAIL, and no StoppedAt) or Blocked; leaves staged guest directories
+        <guest.rootPath>\runs\<RunId>\<Flavor>\ on non-Preflight runs without changing
+        guest firewall, verifier/IFEO, or VM power state.
+      - Restores host TEMP/TMP, closes PowerShell Direct sessions, and disposes OwnedJob
+        handles (terminating all assigned descendants). Exit codes: 0 PASS, 1 FAIL or
+        Dump=COLLECTION_FAILED, 2 BLOCKED, 3 UNKNOWN or Cleanup!=CONFIRMED.
+
 .NOTES
     Supervisor owns a kill-on-close job containing the controller. Each disconnected
     guest worker owns another job containing CDB and all descendants. A native timer
@@ -1136,7 +1193,14 @@ function Invoke-VmController {
                     $acl = [Security.AccessControl.DirectorySecurity]::new()
                     $acl.SetOwner($sid); $acl.SetAccessRuleProtection($true, $false)
                     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
-                    $null = [IO.Directory]::CreateDirectory($stage, $acl)
+                    $aclExt = 'System.IO.FileSystemAclExtensions' -as [type]
+                    if ($aclExt -and $aclExt.GetMethod('CreateDirectory', [type[]]@([Security.AccessControl.DirectorySecurity], [string]))) {
+                        $null = $aclExt::CreateDirectory($acl, $stage)
+                    } elseif ($aclExt -and $aclExt.GetMethod('Create', [type[]]@([IO.DirectoryInfo], [Security.AccessControl.DirectorySecurity]))) {
+                        $aclExt::Create([IO.DirectoryInfo]::new($stage), $acl)
+                    } else {
+                        $null = [IO.Directory]::CreateDirectory($stage, $acl)
+                    }
                     [IO.File]::WriteAllText((Join-Path $stage 'run-marker.json'), (@{ RunId = $runId; Boot = $boot } | ConvertTo-Json))
                 }
                 foreach ($path in @($request.Harness, $request.PeerHelper, $request.Helper, $item.exe.path, $item.pdb.path)) {
@@ -1482,7 +1546,14 @@ function Invoke-DuplexTwoVm {
         $acl = [Security.AccessControl.DirectorySecurity]::new()
         $acl.SetOwner($sid); $acl.SetAccessRuleProtection($true, $false)
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
-        $null = [IO.Directory]::CreateDirectory($runRoot, $acl)
+        $aclExt = 'System.IO.FileSystemAclExtensions' -as [type]
+        if ($aclExt -and $aclExt.GetMethod('CreateDirectory', [type[]]@([Security.AccessControl.DirectorySecurity], [string]))) {
+            $null = $aclExt::CreateDirectory($acl, $runRoot)
+        } elseif ($aclExt -and $aclExt.GetMethod('Create', [type[]]@([IO.DirectoryInfo], [Security.AccessControl.DirectorySecurity]))) {
+            $aclExt::Create([IO.DirectoryInfo]::new($runRoot), $acl)
+        } else {
+            $null = [IO.Directory]::CreateDirectory($runRoot, $acl)
+        }
         $env:TEMP = $runRoot; $env:TMP = $runRoot
         Initialize-DuplexJobApi
         $state = [Text.Encoding]::UTF8.GetBytes((@{ RunId = $runId; State = 'Admitted'; Cleanup = 'UNKNOWN' } | ConvertTo-Json))

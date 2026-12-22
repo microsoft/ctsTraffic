@@ -21,8 +21,10 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 #include <cstdint>
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <type_traits>
 
@@ -30,6 +32,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsStatistics.hpp"
 #include "ctsIOPatternInterface.h"
 #include "ctsIOPatternTcp.h"
+#include "ctsIOPatternUdpClient.h"
+#include "ctsIOPatternUdpServer.h"
 #include "ctsIOPattern.h"
 // wil headers always included last
 #include <wil/stl.h>
@@ -642,6 +646,112 @@ public:
         const auto a = ctsIoPatternInterface::MakeIoPattern();
         const auto b = ctsIoPatternInterface::MakeIoPattern();
         Assert::IsTrue(a != b);
+    }
+
+    static void ConfigureMediaStream(
+        uint32_t frameBytes, uint32_t framesPerSecond, uint32_t bufferDepthSeconds, uint32_t streamLengthSeconds, uint32_t datagramMaxSize)
+    {
+        g_mediaStreamSettings = {};
+        g_mediaStreamSettings.BitsPerSecond = static_cast<int64_t>(frameBytes) * 8LL * framesPerSecond;
+        g_mediaStreamSettings.FramesPerSecond = framesPerSecond;
+        g_mediaStreamSettings.BufferDepthSeconds = bufferDepthSeconds;
+        g_mediaStreamSettings.StreamLengthSeconds = streamLengthSeconds;
+        g_mediaStreamSettings.DatagramMaxSize = datagramMaxSize;
+        g_mediaStreamSettings.BufferedFrames = bufferDepthSeconds * framesPerSecond;
+        (void)g_mediaStreamSettings.CalculateTransferSize();
+        ctsConfig::g_configSettings->Protocol = ctsConfig::ProtocolType::UDP;
+        ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::MediaStream;
+    }
+
+    TEST_METHOD(Factory_TemplateMediaStreamServerReturnsUdpServerEngine)
+    {
+        ConfigureMediaStream(120, 10, 2, 5, 1400);
+        UseTemplate(true, ctsConfig::IoPatternType::MediaStream);
+        ctsConfig::g_configSettings->Protocol = ctsConfig::ProtocolType::UDP;
+
+        const auto pattern = ctsIoPatternInterface::MakeIoPattern();
+        Assert::IsTrue(Is<ctsIoPatternUdpServer<>>(pattern), L"Template + MediaStream + listening must return ctsIoPatternUdpServer<>");
+        Assert::IsFalse(Is<ctsIoPattern>(pattern), L"Template + MediaStream server must not be legacy ctsIoPattern");
+
+        // Confirm MediaStreamSettings FrameSizeBytes is wired into server framing.
+        const auto idTask = pattern->InitiateIo();
+        Assert::IsTrue(idTask.m_ioAction == ctsTaskAction::Send);
+        Assert::IsTrue(pattern->CompleteIo(idTask, idTask.m_bufferLength, NO_ERROR) == ctsIoStatus::ContinueIo);
+        const auto frameTask = pattern->InitiateIo();
+        Assert::IsTrue(frameTask.m_ioAction == ctsTaskAction::Send);
+        Assert::AreEqual(120u, frameTask.m_bufferLength);
+    }
+
+    TEST_METHOD(Factory_TemplateMediaStreamClientReturnsUdpClientEngineWithSettingsWired)
+    {
+        // Verify PrePostRecvs, MediaStreamSettings (FrameSizeBytes/DatagramMaxSize), and ShouldVerifyBuffers = true.
+        ConfigureMediaStream(200, 10, 2, 5, 1400);
+        UseTemplate(false, ctsConfig::IoPatternType::MediaStream);
+        ctsConfig::g_configSettings->Protocol = ctsConfig::ProtocolType::UDP;
+        ctsConfig::g_configSettings->PrePostRecvs = 3;
+        ctsConfig::g_configSettings->ShouldVerifyBuffers = true;
+
+        const auto verifyingClient = ctsIoPatternInterface::MakeIoPattern();
+        Assert::IsTrue(Is<ctsIoPatternUdpClient<>>(verifyingClient), L"Template + MediaStream + client must return ctsIoPatternUdpClient<>");
+        Assert::IsFalse(Is<ctsIoPattern>(verifyingClient), L"Template + MediaStream client must not be legacy ctsIoPattern");
+
+        auto firstRecv = verifyingClient->InitiateIo();
+        Assert::IsTrue(firstRecv.m_ioAction == ctsTaskAction::Recv);
+        Assert::AreEqual(200u, firstRecv.m_bufferLength);
+        const auto secondRecv = verifyingClient->InitiateIo();
+        Assert::IsTrue(secondRecv.m_ioAction == ctsTaskAction::Recv);
+        Assert::AreEqual(200u, secondRecv.m_bufferLength);
+        const auto thirdRecv = verifyingClient->InitiateIo();
+        Assert::IsTrue(thirdRecv.m_ioAction == ctsTaskAction::Recv);
+        Assert::AreEqual(200u, thirdRecv.m_bufferLength);
+        Assert::IsTrue(verifyingClient->InitiateIo().m_ioAction == ctsTaskAction::None,
+            L"client must stop posting after PrePostRecvs receives");
+
+        // Feed a valid UDP data header with intentionally corrupted payload bytes.
+        const auto fillCorruptFrame = [](ctsTask& recvTask) noexcept {
+            const std::span<char> buffer(recvTask.RecvBuffer(), recvTask.m_bufferLength);
+            details::pattern::ctsIoPatternUdpFraming::EncodeDataHeader(
+                buffer, details::pattern::ctsIoPatternUdpDataHeader{.m_sequenceNumber = 1, .m_qpc = 100, .m_qpf = 1000});
+            memset(
+                buffer.data() + details::pattern::c_udpFramingDataHeaderBytes,
+                0xFF,
+                buffer.size() - details::pattern::c_udpFramingDataHeaderBytes);
+        };
+        fillCorruptFrame(firstRecv);
+        Assert::IsTrue(verifyingClient->CompleteIo(firstRecv, firstRecv.m_bufferLength, NO_ERROR) == ctsIoStatus::FailedIo,
+            L"ShouldVerifyBuffers=true must fail on corrupted payload");
+        Assert::AreEqual(
+            static_cast<uint32_t>(c_statusErrorDataDidNotMatchBitPattern),
+            verifyingClient->GetLastPatternError());
+
+        // Same corrupted payload with ShouldVerifyBuffers = false must continue cleanly.
+        ctsConfig::g_configSettings->ShouldVerifyBuffers = false;
+        const auto nonVerifyingClient = ctsIoPatternInterface::MakeIoPattern();
+        Assert::IsTrue(Is<ctsIoPatternUdpClient<>>(nonVerifyingClient));
+        auto unverifiedRecv = nonVerifyingClient->InitiateIo();
+        Assert::IsTrue(unverifiedRecv.m_ioAction == ctsTaskAction::Recv);
+        fillCorruptFrame(unverifiedRecv);
+        Assert::IsTrue(nonVerifyingClient->CompleteIo(unverifiedRecv, unverifiedRecv.m_bufferLength, NO_ERROR) == ctsIoStatus::ContinueIo,
+            L"ShouldVerifyBuffers=false must accept payload without bit-pattern verification");
+    }
+
+    TEST_METHOD(Factory_LegacyMediaStreamStillReturnsLegacyServerAndClient)
+    {
+        ConfigureMediaStream(120, 10, 2, 5, 1400);
+        ctsConfig::g_configSettings->PatternEngine = ctsConfig::PatternEngineType::Legacy;
+
+        g_isListening = true;
+        const auto legacyServer = ctsIoPatternInterface::MakeIoPattern();
+        Assert::IsTrue(Is<ctsIoPatternMediaStreamServer>(legacyServer), L"Legacy + MediaStream + listening must return legacy server");
+        Assert::IsTrue(Is<ctsIoPattern>(legacyServer));
+        Assert::IsFalse(Is<ctsIoPatternUdpServer<>>(legacyServer));
+
+        g_isListening = false;
+        ctsConfig::g_configSettings->PrePostRecvs = 2;
+        const auto legacyClient = ctsIoPatternInterface::MakeIoPattern();
+        Assert::IsTrue(Is<ctsIoPatternMediaStreamClient>(legacyClient), L"Legacy + MediaStream + client must return legacy client");
+        Assert::IsTrue(Is<ctsIoPattern>(legacyClient));
+        Assert::IsFalse(Is<ctsIoPatternUdpClient<>>(legacyClient));
     }
 };
 

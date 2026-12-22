@@ -1,16 +1,56 @@
 <#
 .SYNOPSIS
     Supplemental TCP loopback acceptance; does not repeat the baseline cmd suite.
-.DESCRIPTION
-    Use builds from the same source revision. The default order is legacy then template,
-    with the same engine on both peers. Each group runs Release/Debug x64, Release/Debug
-    x86, then Release x64/x86 under the existing Application Verifier configuration.
-    No verifier settings are changed. Every run creates a private directory under
-    LocalApplicationData. The CMD launcher honors the local PowerShell execution policy.
 
-    Both peers retain debugger stdout/stderr, connection settings and totals, sampled
-    status CSV, and error logs. Rate/burst cases check transfer correctness only.
-    Timing is NOT VERIFIED under CDB; use a separate non-CDB run for pacing evidence.
+.DESCRIPTION
+    Purpose:
+      Standalone supplemental TCP loopback (127.0.0.1) acceptance runner under AMD64 CDB
+      (typically invoked via TestScripts\ctsTraffic_acceptance_test.cmd overnight).
+      Runs legacy then template pattern engines (same engine on both peers) across up to
+      six flavors: x64-release, x64-debug, x86-release, x86-debug, x64-verifier, and
+      x86-verifier.
+      Common cases cover Push/Pull/Duplex (rioiocp, readwritefile, 4 connections) and
+      RateLimit/Burst pacing (iocp, rioiocp, readwritefile, plus rioiocp default posts).
+      Template-only cases cover 4-prepost-receive partial-buffer Duplex (1048578 bytes)
+      with -MsgWaitAll on/off/auto and expected exit-13 rejection of ReadWriteFile with
+      -MsgWaitAll:on. Supports -List (dry plan), -Smoke (4 planned cases across 3 smoke
+      case IDs on x64-release by default: 1 legacy, 3 template), -Flavor,
+      -TimeoutSeconds (1..3600, default 120), and -Debugger.
+      Rate/burst cases check transfer correctness only; pacing timing is NOT VERIFIED under
+      CDB (use a separate non-CDB run for pacing evidence).
+
+    Preconditions:
+      - Windows PowerShell 5.1 or PowerShell 7+ (with CIM access to root/StandardCimv2
+        MSFT_NetTCPConnection and Win32_Process); the CMD launcher honors local execution
+        policy.
+      - Sibling helper TestScripts\ctsTraffic_AcceptancePeer.ps1 present (dot-sourced for
+        live runs).
+      - Built ctsTraffic.exe binaries from the same source revision at repo-relative paths
+        for every selected flavor (x64\Release, x64\Debug, Release, Debug) matching
+        expected PE machine (x64 = 0x8664, x86 = 0x014c), plus optional .pdb for verifier
+        staging.
+      - AMD64 (0x8664) cdb.exe at -Debugger (default C:\debuggers\cdb.exe).
+      - For x64-verifier/x86-verifier flavors: existing Application Verifier configuration
+        for ctstraffic_verifier.exe (no verifier settings are changed by this script).
+      - LocalApplicationData (%LOCALAPPDATA%) on a fixed local drive with an existing,
+        non-reparse ancestor chain owned by and writable only by the current user, SYSTEM,
+        Administrators, or TrustedInstaller; ephemeral 127.0.0.1 TCP ports available.
+
+    Post-conditions:
+      - With -List: prints the planned case table and exits 0 without starting binaries or
+        creating directories.
+      - Live run: creates a persistent private directory under %LOCALAPPDATA%
+        (ctsTraffic-overnight-<UTC>-<guid>) with inheritance disabled and FullControl
+        restricted to the current user.
+      - Retains debugger.txt, artifacts.csv (SHA-256 manifest), environment.txt,
+        summary.csv, staged ctstraffic_verifier.exe (+ .pdb if present) for verifier
+        flavors, and per-case <engine>\<flavor>\<caseId> logs (command, CDB stdout/stderr,
+        product errors, connection settings/totals, and sampled status CSV).
+      - Kills/drains/disposes all CDB/debuggee peers in finally; makes no registry,
+        verifier, or system policy changes.
+      - Exit code 0 if all cases pass (PASS or PASS_TRANSFER_ONLY), 1 if any case fails,
+        or 2 on top-level harness/setup error.
+
 .EXAMPLE
     TestScripts\ctsTraffic_acceptance_test.cmd overnight
 .EXAMPLE

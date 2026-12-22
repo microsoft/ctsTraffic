@@ -1,6 +1,57 @@
 <#
 .SYNOPSIS
     Template Duplex RIO stress under AMD64 CDB; local Release or opt-in two-VM three-flavor execution.
+
+.DESCRIPTION
+    Purpose:
+      Dual-purpose standalone stress orchestrator and dot-sourced worker library
+      (-WorkerLibrary; normally launched via TestScripts\ctsTraffic_duplex_stress.cmd).
+      Drives a 6-row Template-engine Duplex RIO stress matrix (-PatternEngine:template
+      -IO:rioiocp -Verify:data -PrePostSends:8) across mismatch, broker (rolling client
+      TimeLimit cohorts), and combined faults, receive depths 1/5, graceful/rude shutdown,
+      and off/ranged pacing under AMD64 CDB.
+      - -ExecutionTarget Local (default): loopback 127.0.0.1 execution of staged x64
+        Release ctstraffic_verifier.exe under existing Application Verifier.
+      - -ExecutionTarget TwoVm: delegates to Invoke-DuplexTwoVm in ctsTraffic_DuplexVm.ps1
+        for two-VM three-flavor (Release, Debug, ReleaseVerifier) execution.
+      - -List prints a dry plan without starting binaries; -Preflight verifies pins, ACLs,
+        signatures, and staging without starting binaries; -Mode Baseline runs controls
+        only; -Mode All requires rows 1-6 and gates all fault rows on all 6 controls
+        passing; -Mode Failure is -List-only.
+
+    Preconditions:
+      - Local live/Preflight requires native 64-bit Windows PowerShell (PSEdition Desktop,
+        64-bit process). -List and -WorkerLibrary also work on PowerShell 7+.
+      - Sibling ctsTraffic_AcceptancePeer.ps1 (and ctsTraffic_DuplexVm.ps1 for TwoVm).
+      - Local live/Preflight: built x64\Release\ctsTraffic.exe + .pdb, Microsoft-signed
+        64-bit cdb.exe in a dedicated protected directory (<= 4096 files), independently
+        supplied -ExpectedDebuggerSha256, -ExpectedExeSha256, and -ExpectedPdbSha256,
+        existing Application Verifier configured for ctstraffic_verifier.exe, protected
+        non-reparse fixed-drive paths, >= -MinFreeGiB (default 10 GiB) free on
+        %LOCALAPPDATA%'s drive, and a dedicated isolated test host.
+      - TwoVm live/Preflight additionally requires -BuildManifest,
+        -ExpectedBuildManifestSha256, -LabDefinitionPath, -ExpectedLabDefinitionSha256,
+        -ExpectedLocalConfigSha256, -LabHelpersRoot, -EvidenceRoot, distinct non-empty
+        -ServerVMId and -ClientVMId, and -ExpectedVerifierFlags (for ReleaseVerifier).
+      - Broker rows require Connections >= ClientInstances, MaxLifetimeSeconds >
+        MinLifetimeSeconds, and DurationSeconds >= MaxLifetimeSeconds + 4.
+
+    Post-conditions:
+      - -WorkerLibrary: defines shared matrix/parser/ACL/debugger functions in caller scope
+        with no disk or process side effects.
+      - -List: outputs planned configuration/commands and exits 0 without creating files.
+      - Local -Preflight: verifies artifacts/ACLs/staging, deletes the temporary run
+        directory, and exits 0 (or exits 2 on preflight failure).
+      - Local live run: creates a persistent private %LOCALAPPDATA%\ctsTraffic-overnight-*
+        directory with configuration.json, debugger.txt, artifacts.csv, summary.csv,
+        staged x64-verifier\ctstraffic_verifier.exe + .pdb, and per-row logs/peers.csv/
+        schedule.json plus full-memory crash.dmp on unexpected stops. Stops/drains/disposes
+        CDB peers in finally, restores PSModulePath, and never modifies registry, verifier,
+        or host settings. Exits 0 if all rows are OK/OK_WORKLOAD_ONLY, 1 on any FAIL/
+        UNVERIFIED/BLOCKED row, or 2 on unhandled harness failure.
+      - TwoVm mode: prints JSON result to stdout and exits with $result.ExitCode (0 PASS,
+        1 FAIL/dump failure, 2 BLOCKED, 3 UNKNOWN/cleanup uncertain).
+
 .EXAMPLE
     TestScripts\ctsTraffic_duplex_stress.cmd -List
 .EXAMPLE
@@ -154,7 +205,9 @@ function Assert-ProtectedPath {
         } else {
             $mask = $mask -bor 0x50000000
         }
-        $acl = $entry.GetAccessControl([Security.AccessControl.AccessControlSections]'Owner, Access')
+        $aclSections = [Security.AccessControl.AccessControlSections]'Owner, Access'
+        $aclExt = 'System.IO.FileSystemAclExtensions' -as [type]
+        $acl = if ($aclExt) { $aclExt::GetAccessControl($entry, $aclSections) } else { $entry.GetAccessControl($aclSections) }
         if ($acl.GetOwner($sidType).Value -notin $trusted -or @($acl.GetAccessRules($true, $true, $sidType) |
             Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $trusted -and
                 -not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and

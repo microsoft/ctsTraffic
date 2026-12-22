@@ -17,6 +17,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <sdkddkver.h>
 #include "CppUnitTest.h"
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -25,11 +27,13 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <memory>
 #include <mutex>
 #include <new>
+#include <thread>
 #include <vector>
 
 #include "ctsSocket.h"
 #include "ctsIOPattern.h"
 #include "ctsConfig.h"
+#include "ctsTCPFunctions.h"
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/network.h>
@@ -47,11 +51,6 @@ inline std::wstring ToString<ctsTraffic::ctsTaskAction>(const ctsTraffic::ctsTas
 
 namespace ctsTraffic
 {
-void ctsSendRecvIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
-void ctsReadWriteIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
-void ctsRioIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
-void ResetRioIocpForTest() noexcept;
-
 using TimerCallback = std::function<void(std::weak_ptr<ctsSocket>, const ctsTask&)>;
 
 // what the fakes return and record; reset per test
@@ -76,6 +75,13 @@ struct ExecutorScript
         DWORD m_flags;
     };
 
+    struct CompleteStateRecord
+    {
+        const ctsSocket* m_socket;
+        DWORD m_error;
+        uint32_t m_ioCount;
+    };
+
     std::mutex m_lock;
     std::condition_variable m_changed;
     std::deque<ctsTask> m_tasks;
@@ -96,8 +102,10 @@ struct ExecutorScript
     uint32_t m_completeStateCount = 0;
     DWORD m_completeStateError = 0;
     uint32_t m_ioCountAtCompleteState = 0;
+    std::vector<CompleteStateRecord> m_completeStateRecords;
     int m_abortiveCloseError = 0;
     uint32_t m_abortiveCloseCount = 0;
+    bool m_returnNullIocp = false;
 };
 
 ExecutorScript* g_script = nullptr;
@@ -267,10 +275,21 @@ const wil::network::socket_address& ctsSocket::GetRemoteSockaddr() const noexcep
     return m_targetSockaddr;
 }
 
-const std::shared_ptr<ctl::ctThreadIocp>& ctsSocket::GetIocpThreadpool()
+std::shared_ptr<ctl::ctThreadIocp> ctsSocket::GetIocpThreadpool()
 {
     const auto lock = m_lock.lock();
-    if (m_socket && !m_tpIocp)
+    if (!m_socket)
+    {
+        return {};
+    }
+    {
+        const auto scriptLock = std::scoped_lock(g_script->m_lock);
+        if (g_script->m_returnNullIocp)
+        {
+            return {};
+        }
+    }
+    if (!m_tpIocp)
     {
         m_tpIocp = std::make_shared<ctl::ctThreadIocp>(m_socket.get(), ctsConfig::g_configSettings->pTpEnvironment);
     }
@@ -284,6 +303,7 @@ void ctsSocket::CompleteState(DWORD errorCode) const noexcept
     ++g_script->m_completeStateCount;
     g_script->m_completeStateError = errorCode;
     g_script->m_ioCountAtCompleteState = m_ioCount;
+    g_script->m_completeStateRecords.push_back({.m_socket = this, .m_error = errorCode, .m_ioCount = m_ioCount});
     g_script->m_changed.notify_all();
 }
 
@@ -648,7 +668,7 @@ public:
         table->RIOCloseCompletionQueue = RecordRioCompletionQueueClose;
         table->RIONotify = FailRioNotify;
         const auto cleanup = wil::scope_exit([&]() {
-            ResetRioIocpForTest();
+            ctsTraffic::ShutdownRioIocp();
             table->RIONotify = notify;
             table->RIOCloseCompletionQueue = g_closeCompletionQueue;
         });
@@ -766,13 +786,437 @@ public:
 
     TEST_METHOD(RioWithNoOutstandingIoCompletesImmediately)
     {
-        const auto stopRio = wil::scope_exit([]() { ResetRioIocpForTest(); });
+        const auto stopRio = wil::scope_exit([]() noexcept { ctsTraffic::ShutdownRioIocp(); });
         Connection connection(WSA_FLAG_REGISTERED_IO);
 
         ctsRioIocp(connection.m_socket);
 
         Assert::AreEqual(1u, InitiateCount());
         AssertCompleteStateOnce();
+    }
+
+    TEST_METHOD(RioShutdown_UninitializedAndRepeatedCallsAreIdempotent)
+    {
+        constexpr uint32_t threadCount = 4;
+        struct ConcurrentSync
+        {
+            std::atomic<uint32_t> m_ready{0};
+            std::atomic<bool> m_go{false};
+            std::atomic<bool> m_abort{false};
+            std::array<std::atomic<uint32_t>, threadCount> m_observedCompleteStates{};
+            std::array<std::atomic<size_t>, threadCount> m_observedCompletions{};
+        };
+
+        const auto runConcurrentShutdowns = [](const std::function<void()>& beforeRelease,
+            uint32_t expectedCompleteStates, size_t expectedCompletions) {
+            const auto sync = std::make_shared<ConcurrentSync>();
+            std::vector<std::thread> threads;
+            threads.reserve(threadCount);
+            const auto joinThreads = wil::scope_exit([&threads, &sync]() noexcept {
+                if (!sync->m_go.load(std::memory_order_acquire))
+                {
+                    sync->m_abort.store(true, std::memory_order_release);
+                    sync->m_go.store(true, std::memory_order_release);
+                }
+                for (auto& thread : threads)
+                {
+                    if (thread.joinable())
+                    {
+                        thread.join();
+                    }
+                }
+            });
+
+            for (uint32_t i = 0; i < threadCount; ++i)
+            {
+                threads.emplace_back([sync, i]() noexcept {
+                    sync->m_ready.fetch_add(1, std::memory_order_acq_rel);
+                    while (!sync->m_go.load(std::memory_order_acquire))
+                    {
+                        std::this_thread::yield();
+                    }
+                    if (sync->m_abort.load(std::memory_order_acquire))
+                    {
+                        return;
+                    }
+                    ctsTraffic::ShutdownRioIocp();
+                    sync->m_observedCompleteStates[i].store(CompleteStateCount(), std::memory_order_release);
+                    sync->m_observedCompletions[i].store(CompletionCount(), std::memory_order_release);
+                });
+            }
+
+            while (sync->m_ready.load(std::memory_order_acquire) < threadCount)
+            {
+                std::this_thread::yield();
+            }
+            if (beforeRelease)
+            {
+                beforeRelease();
+            }
+            sync->m_go.store(true, std::memory_order_release);
+
+            for (auto& thread : threads)
+            {
+                thread.join();
+            }
+
+            for (uint32_t i = 0; i < threadCount; ++i)
+            {
+                Assert::AreEqual(expectedCompleteStates,
+                    sync->m_observedCompleteStates[i].load(std::memory_order_acquire),
+                    L"every concurrent ShutdownRioIocp caller must observe all pended sockets completed before returning");
+                Assert::AreEqual(expectedCompletions,
+                    sync->m_observedCompletions[i].load(std::memory_order_acquire),
+                    L"every concurrent ShutdownRioIocp caller must observe all pended completions drained before returning");
+            }
+        };
+
+        // Uninitialized / already shut down: repeated sequential and concurrent calls must be safe no-ops.
+        ctsTraffic::ShutdownRioIocp();
+        ctsTraffic::ShutdownRioIocp();
+        runConcurrentShutdowns({}, 0u, size_t{0});
+
+        // Initialize RIO into LifecycleState::Running with real pended receives, close the sockets right before
+        // releasing concurrent ShutdownRioIocp() callers so they contend on LifecycleState::ShuttingDown,
+        // then follow with repeated sequential ShutdownRioIocp() calls.
+        Assert::IsTrue(static_cast<bool>(ctsConfig::g_configSettings->rioFunctions), L"RIO extension table available");
+        const auto& rio = ctsConfig::g_configSettings->rioFunctions;
+
+        char buffer1[4]{};
+        char buffer2[4]{};
+        const auto id1 = rio->RIORegisterBuffer(buffer1, sizeof buffer1);
+        Assert::IsTrue(id1 != RIO_INVALID_BUFFERID, L"registered first RIO buffer");
+        const auto deregister1 = wil::scope_exit([&rio, id1]() noexcept { rio->RIODeregisterBuffer(id1); });
+
+        const auto id2 = rio->RIORegisterBuffer(buffer2, sizeof buffer2);
+        Assert::IsTrue(id2 != RIO_INVALID_BUFFERID, L"registered second RIO buffer");
+        const auto deregister2 = wil::scope_exit([&rio, id2]() noexcept { rio->RIODeregisterBuffer(id2); });
+
+        // Declared before Connection instances so any failure unwinds sockets before ShutdownRioIocp().
+        const auto stopRio = wil::scope_exit([]() noexcept { ctsTraffic::ShutdownRioIocp(); });
+        {
+            Connection conn1(WSA_FLAG_REGISTERED_IO);
+            Connection conn2(WSA_FLAG_REGISTERED_IO);
+            g_script->m_failOnCompletionError = true;
+
+            auto task1 = FixedSizeReceive(buffer1);
+            task1.m_rioBufferid = id1;
+            Script({task1}, ctsIoStatus::ContinueIo, false);
+            ctsRioIocp(conn1.m_socket);
+
+            auto task2 = FixedSizeReceive(buffer2);
+            task2.m_rioBufferid = id2;
+            Script({task2}, ctsIoStatus::ContinueIo, false);
+            ctsRioIocp(conn2.m_socket);
+
+            Assert::AreEqual(1u, conn1.m_socket->GetPendedIoCount(), L"first RIO receive must be pended before shutdown");
+            Assert::AreEqual(1u, conn2.m_socket->GetPendedIoCount(), L"second RIO receive must be pended before shutdown");
+            Assert::AreEqual(0u, CompleteStateCount(), L"CompleteState must not fire while RIO receives remain pended");
+
+            // Invoke concurrent shutdowns FIRST while LifecycleState::Running; close sockets right before releasing
+            // the barrier so ShutdownRioIocp()'s closed-socket precondition holds while active drain work contends callers.
+            runConcurrentShutdowns([&conn1, &conn2]() noexcept {
+                conn1.m_socket->CloseSocket();
+                conn2.m_socket->CloseSocket();
+            }, 2u, size_t{2});
+
+            Assert::AreEqual(0u, conn1.m_socket->GetPendedIoCount(), L"concurrent ShutdownRioIocp must drain first socket");
+            Assert::AreEqual(0u, conn2.m_socket->GetPendedIoCount(), L"concurrent ShutdownRioIocp must drain second socket");
+            Assert::AreEqual(1l, conn1.m_socket.use_count(), L"concurrent ShutdownRioIocp must release first RioSocketContext");
+            Assert::AreEqual(1l, conn2.m_socket.use_count(), L"concurrent ShutdownRioIocp must release second RioSocketContext");
+            for (size_t i = 0; i < 2; ++i)
+            {
+                const auto completion = CompletionAt(i);
+                Assert::AreNotEqual(0u, completion.m_status, L"aborted RIO receive must report nonzero status");
+                Assert::AreEqual(0u, completion.m_bytes, L"aborted RIO receive must transfer zero bytes");
+            }
+        }
+
+        // Follow with repeated sequential shutdowns after returning to Uninitialized.
+        ctsTraffic::ShutdownRioIocp();
+        ctsTraffic::ShutdownRioIocp();
+    }
+
+    TEST_METHOD(RioShutdown_DrainsAbortedPendingReceivesAndAllowsCleanReinitialization)
+    {
+        Assert::IsTrue(static_cast<bool>(ctsConfig::g_configSettings->rioFunctions), L"RIO extension table available");
+        const auto& rio = ctsConfig::g_configSettings->rioFunctions;
+
+        char buffer1[4]{};
+        char buffer2[4]{};
+        const auto id1 = rio->RIORegisterBuffer(buffer1, sizeof buffer1);
+        Assert::IsTrue(id1 != RIO_INVALID_BUFFERID, L"registered first RIO buffer");
+        const auto deregister1 = wil::scope_exit([&rio, id1]() noexcept { rio->RIODeregisterBuffer(id1); });
+
+        const auto id2 = rio->RIORegisterBuffer(buffer2, sizeof buffer2);
+        Assert::IsTrue(id2 != RIO_INVALID_BUFFERID, L"registered second RIO buffer");
+        const auto deregister2 = wil::scope_exit([&rio, id2]() noexcept { rio->RIODeregisterBuffer(id2); });
+
+        // Declared before Connection instances so any failure unwinds sockets before ShutdownRioIocp().
+        const auto stopRio = wil::scope_exit([]() noexcept { ctsTraffic::ShutdownRioIocp(); });
+        {
+            Connection conn1(WSA_FLAG_REGISTERED_IO);
+            Connection conn2(WSA_FLAG_REGISTERED_IO);
+
+            g_script->m_failOnCompletionError = true;
+
+            auto task1 = FixedSizeReceive(buffer1);
+            task1.m_rioBufferid = id1;
+            Script({task1}, ctsIoStatus::ContinueIo, false);
+            ctsRioIocp(conn1.m_socket);
+
+            auto task2 = FixedSizeReceive(buffer2);
+            task2.m_rioBufferid = id2;
+            Script({task2}, ctsIoStatus::ContinueIo, false);
+            ctsRioIocp(conn2.m_socket);
+
+            Assert::AreEqual(1u, conn1.m_socket->GetPendedIoCount(), L"first RIO receive must be pended before close");
+            Assert::AreEqual(1u, conn2.m_socket->GetPendedIoCount(), L"second RIO receive must be pended before close");
+            Assert::AreEqual(0u, CompleteStateCount(), L"CompleteState must not fire while RIO receives remain pended");
+
+            // Precondition: close all RIO sockets first, then immediately invoke ShutdownRioIocp() so
+            // ShutdownRioIocp() itself must drain aborted completions, release RioSocketContext references, and join workers.
+            conn1.m_socket->CloseSocket();
+            conn2.m_socket->CloseSocket();
+            ctsTraffic::ShutdownRioIocp();
+
+            Assert::AreEqual(0u, conn1.m_socket->GetPendedIoCount(), L"ShutdownRioIocp must drain first socket's pended RIO I/O");
+            Assert::AreEqual(0u, conn2.m_socket->GetPendedIoCount(), L"ShutdownRioIocp must drain second socket's pended RIO I/O");
+            Assert::AreEqual(1l, conn1.m_socket.use_count(), L"ShutdownRioIocp must release first RioSocketContext's ctsSocket reference");
+            Assert::AreEqual(1l, conn2.m_socket.use_count(), L"ShutdownRioIocp must release second RioSocketContext's ctsSocket reference");
+            Assert::AreEqual(2u, CompleteStateCount(), L"both aborted RIO sockets must fire CompleteState before ShutdownRioIocp returns");
+            Assert::AreEqual(0u, g_script->m_ioCountAtCompleteState, L"pended IO count must be zero at CompleteState");
+            Assert::AreEqual(size_t{2}, CompletionCount(), L"both aborted RIO receives must complete");
+            for (size_t i = 0; i < 2; ++i)
+            {
+                const auto completion = CompletionAt(i);
+                Assert::AreNotEqual(0u, completion.m_status, L"aborted RIO receive must report a nonzero error status");
+                Assert::AreEqual(0u, completion.m_bytes, L"aborted RIO receive must transfer zero bytes");
+            }
+        }
+
+        // Subsequent ctsRioIocp() in the same process must cleanly re-initialize and complete a real RIO transfer.
+        delete g_script;
+        g_script = new ExecutorScript;
+        char retryBuffer[4] = {'A'};
+        WithRioBuffer(retryBuffer, sizeof retryBuffer, [&](const Connection& retry, RIO_BUFFERID retryId) {
+            auto task = FixedSizeReceive(retryBuffer);
+            task.m_rioBufferid = retryId;
+            AssertFixedSizeReceiveWaits(retry, task, ctsRioIocp);
+            Assert::AreEqual(0ul, g_script->m_completeStateError);
+        });
+    }
+
+    TEST_METHOD(RioShutdown_ConcurrentEntrantsRacingShutdownCompleteCleanly)
+    {
+        Assert::IsTrue(static_cast<bool>(ctsConfig::g_configSettings->rioFunctions), L"RIO extension table available");
+        const auto& rio = ctsConfig::g_configSettings->rioFunctions;
+
+        char buffer1[4]{};
+        char buffer2[4]{};
+        const auto id1 = rio->RIORegisterBuffer(buffer1, sizeof buffer1);
+        Assert::IsTrue(id1 != RIO_INVALID_BUFFERID, L"registered first RIO buffer");
+        const auto deregister1 = wil::scope_exit([&rio, id1]() noexcept { rio->RIODeregisterBuffer(id1); });
+
+        const auto id2 = rio->RIORegisterBuffer(buffer2, sizeof buffer2);
+        Assert::IsTrue(id2 != RIO_INVALID_BUFFERID, L"registered second RIO buffer");
+        const auto deregister2 = wil::scope_exit([&rio, id2]() noexcept { rio->RIODeregisterBuffer(id2); });
+
+        struct RaceSync
+        {
+            std::atomic<uint32_t> m_ready{0};
+            std::atomic<bool> m_go{false};
+            std::atomic<bool> m_abort{false};
+        };
+
+        // Declared before per-round connections so any failure unwinds sockets before ShutdownRioIocp().
+        const auto stopRio = wil::scope_exit([]() noexcept { ctsTraffic::ShutdownRioIocp(); });
+
+        constexpr uint32_t roundCount = 10;
+        constexpr uint32_t closedEntrantCount = 2;
+        constexpr uint32_t openEntrantCount = 2;
+        constexpr uint32_t totalThreads = 1 + closedEntrantCount + openEntrantCount;
+
+        for (uint32_t round = 0; round < roundCount; ++round)
+        {
+            delete g_script;
+            g_script = new ExecutorScript;
+
+            {
+                Connection activeConn1(WSA_FLAG_REGISTERED_IO);
+                Connection activeConn2(WSA_FLAG_REGISTERED_IO);
+                g_script->m_failOnCompletionError = true;
+
+                auto task1 = FixedSizeReceive(buffer1);
+                task1.m_rioBufferid = id1;
+                Script({task1}, ctsIoStatus::ContinueIo, false);
+                ctsRioIocp(activeConn1.m_socket);
+
+                auto task2 = FixedSizeReceive(buffer2);
+                task2.m_rioBufferid = id2;
+                Script({task2}, ctsIoStatus::ContinueIo, false);
+                ctsRioIocp(activeConn2.m_socket);
+
+                Assert::AreEqual(1u, activeConn1.m_socket->GetPendedIoCount(), L"first active RIO receive must be pended");
+                Assert::AreEqual(1u, activeConn2.m_socket->GetPendedIoCount(), L"second active RIO receive must be pended");
+                Assert::AreEqual(0u, CompleteStateCount(), L"active RIO receives must remain pended before race");
+
+                // Prepare racing entrants that can never leave an unclosed pended RIO receive hanging:
+                // - openEntrants have an open RIO socket while g_script->m_tasks is empty (0 pended IO if Running/Uninitialized,
+                //   or WSAECONNABORTED if ShuttingDown);
+                // - closedEntrants have INVALID_SOCKET (always WSAECONNABORTED with 0 pended IO in every lifecycle state).
+                Connection openEntrant1(WSA_FLAG_REGISTERED_IO);
+                Connection openEntrant2(WSA_FLAG_REGISTERED_IO);
+                std::array<std::shared_ptr<ctsSocket>, closedEntrantCount> closedEntrants;
+                for (auto& sock : closedEntrants)
+                {
+                    sock = std::make_shared<ctsSocket>(std::weak_ptr<ctsSocketState>{});
+                    sock->SetIoPattern();
+                }
+
+                const auto sync = std::make_shared<RaceSync>();
+                std::vector<std::thread> threads;
+                threads.reserve(totalThreads);
+                const auto joinThreads = wil::scope_exit([&threads, &sync]() noexcept {
+                    if (!sync->m_go.load(std::memory_order_acquire))
+                    {
+                        sync->m_abort.store(true, std::memory_order_release);
+                        sync->m_go.store(true, std::memory_order_release);
+                    }
+                    for (auto& thread : threads)
+                    {
+                        if (thread.joinable())
+                        {
+                            thread.join();
+                        }
+                    }
+                });
+
+                threads.emplace_back([sync]() noexcept {
+                    sync->m_ready.fetch_add(1, std::memory_order_acq_rel);
+                    while (!sync->m_go.load(std::memory_order_acquire))
+                    {
+                        std::this_thread::yield();
+                    }
+                    if (sync->m_abort.load(std::memory_order_acquire))
+                    {
+                        return;
+                    }
+                    ctsTraffic::ShutdownRioIocp();
+                });
+
+                const std::array<std::weak_ptr<ctsSocket>, closedEntrantCount + openEntrantCount> entrantWeaks{
+                    closedEntrants[0],
+                    closedEntrants[1],
+                    openEntrant1.m_socket,
+                    openEntrant2.m_socket
+                };
+
+                for (const auto& weakSocket : entrantWeaks)
+                {
+                    threads.emplace_back([sync, weakSocket]() noexcept {
+                        sync->m_ready.fetch_add(1, std::memory_order_acq_rel);
+                        while (!sync->m_go.load(std::memory_order_acquire))
+                        {
+                            std::this_thread::yield();
+                        }
+                        if (sync->m_abort.load(std::memory_order_acquire))
+                        {
+                            return;
+                        }
+                        ctsRioIocp(weakSocket);
+                    });
+                }
+
+                while (sync->m_ready.load(std::memory_order_acquire) < totalThreads)
+                {
+                    std::this_thread::yield();
+                }
+
+                // Satisfy ShutdownRioIocp()'s closed-socket precondition immediately before releasing the race.
+                activeConn1.m_socket->CloseSocket();
+                activeConn2.m_socket->CloseSocket();
+                sync->m_go.store(true, std::memory_order_release);
+
+                for (auto& thread : threads)
+                {
+                    thread.join();
+                }
+
+                // Clean up in case any racing entrant arrived after the first ShutdownRioIocp() returned to Uninitialized.
+                ctsTraffic::ShutdownRioIocp();
+
+                Assert::AreEqual(0u, activeConn1.m_socket->GetPendedIoCount());
+                Assert::AreEqual(0u, activeConn2.m_socket->GetPendedIoCount());
+                Assert::AreEqual(1l, activeConn1.m_socket.use_count(), L"first active socket leaked RioSocketContext reference");
+                Assert::AreEqual(1l, activeConn2.m_socket.use_count(), L"second active socket leaked RioSocketContext reference");
+                Assert::AreEqual(0u, openEntrant1.m_socket->GetPendedIoCount());
+                Assert::AreEqual(0u, openEntrant2.m_socket->GetPendedIoCount());
+                Assert::AreEqual(1l, openEntrant1.m_socket.use_count(), L"first open entrant leaked RioSocketContext reference");
+                Assert::AreEqual(1l, openEntrant2.m_socket.use_count(), L"second open entrant leaked RioSocketContext reference");
+                for (const auto& sock : closedEntrants)
+                {
+                    Assert::AreEqual(0u, sock->GetPendedIoCount());
+                    Assert::AreEqual(1l, sock.use_count(), L"closed entrant leaked RioSocketContext reference");
+                }
+
+                Assert::AreEqual(size_t{2}, CompletionCount(), L"only the two pended active receives must complete");
+                for (size_t i = 0; i < 2; ++i)
+                {
+                    const auto completion = CompletionAt(i);
+                    Assert::AreNotEqual(0u, completion.m_status, L"aborted active receive must report nonzero status");
+                    Assert::AreEqual(0u, completion.m_bytes, L"aborted active receive must transfer zero bytes");
+                }
+
+                const auto records = CompleteStateRecords();
+                Assert::AreEqual(size_t{2 + closedEntrantCount + openEntrantCount}, records.size(),
+                    L"every active and racing entrant socket must call CompleteState exactly once");
+
+                const auto findUniqueRecord = [&records](const ctsSocket* target) -> ExecutorScript::CompleteStateRecord {
+                    size_t matches = 0;
+                    ExecutorScript::CompleteStateRecord found{};
+                    for (const auto& rec : records)
+                    {
+                        if (rec.m_socket == target)
+                        {
+                            found = rec;
+                            ++matches;
+                        }
+                    }
+                    Assert::AreEqual(size_t{1}, matches, L"socket must complete exactly once");
+                    Assert::AreEqual(0u, found.m_ioCount, L"pended IO count must be zero at CompleteState");
+                    return found;
+                };
+
+                Assert::AreNotEqual(0ul, findUniqueRecord(activeConn1.m_socket.get()).m_error,
+                    L"first aborted active socket must complete with nonzero error");
+                Assert::AreNotEqual(0ul, findUniqueRecord(activeConn2.m_socket.get()).m_error,
+                    L"second aborted active socket must complete with nonzero error");
+                for (const auto& sock : closedEntrants)
+                {
+                    Assert::AreEqual(static_cast<DWORD>(WSAECONNABORTED), findUniqueRecord(sock.get()).m_error,
+                        L"closed racing entrant must complete with WSAECONNABORTED");
+                }
+                for (const auto* openSock : {openEntrant1.m_socket.get(), openEntrant2.m_socket.get()})
+                {
+                    const DWORD err = findUniqueRecord(openSock).m_error;
+                    Assert::IsTrue(
+                        static_cast<DWORD>(NO_ERROR) == err || static_cast<DWORD>(WSAECONNABORTED) == err,
+                        L"open no-IO racing entrant must complete with NO_ERROR (Running/Uninitialized) or WSAECONNABORTED (ShuttingDown)");
+                }
+            }
+        }
+
+        // Verify a real RIO transfer succeeds cleanly after all racing shutdown rounds.
+        delete g_script;
+        g_script = new ExecutorScript;
+        char retryBuffer[4] = {'A'};
+        WithRioBuffer(retryBuffer, sizeof retryBuffer, [&retryBuffer](const Connection& retry, RIO_BUFFERID retryId) {
+            auto task = FixedSizeReceive(retryBuffer);
+            task.m_rioBufferid = retryId;
+            AssertFixedSizeReceiveWaits(retry, task, ctsRioIocp);
+            Assert::AreEqual(0ul, g_script->m_completeStateError);
+        });
     }
 
     TEST_METHOD(ReadWriteReturnsPartialFixedSizeReceiveWithoutWaitAll)
@@ -798,6 +1242,36 @@ public:
         WithRioBuffer(buffer, sizeof buffer, [&](const Connection& connection, RIO_BUFFERID id) {
             AssertRioSplitReceive(connection, id, buffer);
         });
+    }
+
+    TEST_METHOD(ReadWriteNullIocpThreadpoolAbortsAndStopsOnContinueIo)
+    {
+        AssertNullIocpBehavior(ctsReadWriteIocp, ctsIoStatus::ContinueIo, WSAECONNABORTED);
+    }
+
+    TEST_METHOD(ReadWriteNullIocpThreadpoolPreservesCompletedIoStatus)
+    {
+        AssertNullIocpBehavior(ctsReadWriteIocp, ctsIoStatus::CompletedIo, NO_ERROR);
+    }
+
+    TEST_METHOD(ReadWriteNullIocpThreadpoolPreservesFailedIoPatternError)
+    {
+        AssertNullIocpBehavior(ctsReadWriteIocp, ctsIoStatus::FailedIo, WSAENOBUFS);
+    }
+
+    TEST_METHOD(SendRecvNullIocpThreadpoolAbortsAndStopsOnContinueIo)
+    {
+        AssertNullIocpBehavior(ctsSendRecvIocp, ctsIoStatus::ContinueIo, WSAECONNABORTED);
+    }
+
+    TEST_METHOD(SendRecvNullIocpThreadpoolPreservesCompletedIoStatus)
+    {
+        AssertNullIocpBehavior(ctsSendRecvIocp, ctsIoStatus::CompletedIo, NO_ERROR);
+    }
+
+    TEST_METHOD(SendRecvNullIocpThreadpoolPreservesFailedIoPatternError)
+    {
+        AssertNullIocpBehavior(ctsSendRecvIocp, ctsIoStatus::FailedIo, WSAENOBUFS);
     }
 
 private:
@@ -935,7 +1409,7 @@ private:
         g_receive = table->RIOReceive;
         table->RIOReceive = RecordRioReceive;
         const auto restoreReceive = wil::scope_exit([&]() { table->RIOReceive = g_receive; });
-        const auto stopRio = wil::scope_exit([]() { ResetRioIocpForTest(); });
+        const auto stopRio = wil::scope_exit([]() noexcept { ctsTraffic::ShutdownRioIocp(); });
         Connection connection(WSA_FLAG_REGISTERED_IO);
         test(connection, id);
     }
@@ -1103,6 +1577,12 @@ private:
         return g_script->m_completeStateCount;
     }
 
+    static std::vector<ExecutorScript::CompleteStateRecord> CompleteStateRecords()
+    {
+        const auto lock = std::scoped_lock(g_script->m_lock);
+        return g_script->m_completeStateRecords;
+    }
+
     // invokes a recorded timer callback on this thread, as the timer would
     static void FireTimer(size_t index, const std::shared_ptr<ctsSocket>& socket)
     {
@@ -1144,6 +1624,32 @@ private:
         Assert::AreEqual(1u, InitiateCount(), L"no receive after shutdown fails");
         AssertCompleteStateOnce();
         Assert::AreEqual(static_cast<DWORD>(WSAENOBUFS), g_script->m_completeStateError, L"report the error chosen by the pattern");
+    }
+
+    static void AssertNullIocpBehavior(
+        void (*executor)(const std::weak_ptr<ctsSocket>&) noexcept,
+        ctsIoStatus completeResult,
+        DWORD expectedCompleteStateError)
+    {
+        Connection connection;
+        ctsTask first = DelayedSend(connection);
+        first.m_timeOffsetMilliseconds = 0;
+        ctsTask second = first;
+        Script({first, second}, completeResult, false);
+        {
+            const auto lock = std::scoped_lock(g_script->m_lock);
+            g_script->m_returnNullIocp = true;
+        }
+
+        executor(connection.m_socket);
+
+        AssertReturnedOnceWithError(first);
+        Assert::AreEqual(static_cast<uint32_t>(WSAECONNABORTED), CompletionAt(0).m_status);
+        Assert::AreEqual(1u, InitiateCount(), L"null IOCP must stop initiating follow-on tasks");
+        Assert::AreEqual(0u, connection.m_socket->GetPendedIoCount(), L"IO count back to 0");
+        AssertCompleteStateOnce();
+        Assert::AreEqual(expectedCompleteStateError, g_script->m_completeStateError);
+        connection.AssertPeerReceivedNothing();
     }
 
     static void AssertCompleteStateOnce()

@@ -116,41 +116,47 @@ void ctsConnectEx(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
             const wil::network::socket_address& targetAddress = sharedSocket->GetRemoteSockaddr();
 
             // get a new IO request from the socket's TP
-            const std::shared_ptr<ctl::ctThreadIocp>& connectIocp = sharedSocket->GetIocpThreadpool();
-
-            OVERLAPPED* const pOverlapped = connectIocp->new_request(
-                [weakSocket, targetAddress](OVERLAPPED* pCallbackOverlapped) noexcept
-	            {
-		            ctsConnectExIoCompletionCallback(pCallbackOverlapped, weakSocket, targetAddress);
-	            });
-
-            if (!g_configSettings->winsockFunctions->ConnectEx(socket, targetAddress.sockaddr(), targetAddress.size(), nullptr, 0, nullptr, pOverlapped))
+            const auto connectIocp = sharedSocket->GetIocpThreadpool();
+            if (!connectIocp)
             {
-                error = WSAGetLastError();
-                if (ERROR_IO_PENDING == error)
+                error = WSAECONNABORTED;
+            }
+            else
+            {
+                OVERLAPPED* const pOverlapped = connectIocp->new_request(
+                    [weakSocket, targetAddress](OVERLAPPED* pCallbackOverlapped) noexcept
+                    {
+                        ctsConnectExIoCompletionCallback(pCallbackOverlapped, weakSocket, targetAddress);
+                    });
+
+                if (!g_configSettings->winsockFunctions->ConnectEx(socket, targetAddress.sockaddr(), targetAddress.size(), nullptr, 0, nullptr, pOverlapped))
                 {
-                    // pended is not failure
-                    error = NO_ERROR;
+                    error = WSAGetLastError();
+                    if (ERROR_IO_PENDING == error)
+                    {
+                        // pended is not failure
+                        error = NO_ERROR;
+                    }
+                    else
+                    {
+                        // must call cancel() on the IOCP TP if the IO call fails
+                        connectIocp->cancel_request(pOverlapped);
+                    }
                 }
-                else
+                else if (g_configSettings->Options & ctsConfig::OptionType::HandleInlineIocp)
                 {
-                    // must call cancel() on the IOCP TP if the IO call fails
+                    // if inline completions are enabled, the IOCP won't be queued the completion
                     connectIocp->cancel_request(pOverlapped);
+                    // directly invoke the callback to complete the IO
+                    // - with a nullptr OVERLAPPED to indicate it's already completed
+                    ctsConnectExIoCompletionCallback(nullptr, weakSocket, targetAddress);
                 }
-            }
-            else if (g_configSettings->Options & ctsConfig::OptionType::HandleInlineIocp)
-            {
-                // if inline completions are enabled, the IOCP won't be queued the completion
-                connectIocp->cancel_request(pOverlapped);
-                // directly invoke the callback to complete the IO
-                // - with a nullptr OVERLAPPED to indicate it's already completed
-                ctsConnectExIoCompletionCallback(nullptr, weakSocket, targetAddress);
-            }
 
-            ctsConfig::PrintErrorIfFailed("ConnectEx", error);
-            if (NO_ERROR == error)
-            {
-                PRINT_DEBUG_INFO(L"\t\tConnecting to %ws\n", targetAddress.format_complete_address().c_str());
+                ctsConfig::PrintErrorIfFailed("ConnectEx", error);
+                if (NO_ERROR == error)
+                {
+                    PRINT_DEBUG_INFO(L"\t\tConnecting to %ws\n", targetAddress.format_complete_address().c_str());
+                }
             }
         }
         else

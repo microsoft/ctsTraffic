@@ -12,10 +12,11 @@ See the Apache Version 2.0 License for specific language governing permissions a
 */
 
 // cpp headers
-#include <atomic>
 #include <array>
 #include <memory>
+#include <tuple>
 #include <utility>
+#include <vector>
 // os headers
 #include <Windows.h>
 // ctl headers
@@ -24,6 +25,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsConfig.h"
 #include "ctsSocket.h"
 #include "ctsIOTask.hpp"
+#include "ctsTCPFunctions.h"
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/network.h>
@@ -38,9 +40,19 @@ namespace ctsTraffic { namespace Rioiocp
         //
         constexpr uint32_t c_rioResultArrayLength = 20;
         constexpr ULONG_PTR c_exitCompletionKey = 0xffffffff;
+
+        enum class LifecycleState : uint8_t
+        {
+            Uninitialized,
+            Running,
+            ShuttingDown
+        };
+
         //
         // forward-declaring CQ-functions leveraging the below variables
         //
+        static void AcquireActiveContext() noexcept;
+        static void ReleaseActiveContext() noexcept;
         static uint32_t MakeRoomInCq(uint32_t newSlots) noexcept;
         static void ReleaseRoomInCompletionQueue(uint32_t slots) noexcept;
         static uint32_t DequeFromCompletionQueue(_Out_writes_(c_rioResultArrayLength) RIORESULT* rioResults) noexcept;
@@ -49,26 +61,54 @@ namespace ctsTraffic { namespace Rioiocp
         // Forward-declaring the IOCP threadpool function
         //
         static DWORD WINAPI RioIocpThreadProc(LPVOID) noexcept; // NOLINT(bugprone-exception-escape)
-        //
-        // Management of the CQ and its corresponding threadpool implemented in this unnamed namespace
-        // - initialized with InitOneExecuteOnce
-        // 
-        // ReSharper disable once CppZeroConstantCanBeReplacedWithNullptr
-        static INIT_ONCE g_sharedBufferInitializer = INIT_ONCE_STATIC_INIT;
 
-        // After successful initialization, the lock lives for the lifetime of the process.
-        static CRITICAL_SECTION g_queueLock{}; // NOLINT(cppcoreguidelines-interfaces-global-init, clang-diagnostic-exit-time-destructors)
-        static RIO_NOTIFICATION_COMPLETION g_rioNotifySettings;
+        //
+        // Lock hierarchy (strict DAG):
+        //   g_lifecycleLock -> ctsSocket::m_lock -> RioSocketContext::m_lock -> g_queueLock
+        //
+        static SRWLOCK g_lifecycleLock = SRWLOCK_INIT;
+        static CONDITION_VARIABLE g_lifecycleCv = CONDITION_VARIABLE_INIT;
+        static LifecycleState g_lifecycleState = LifecycleState::Uninitialized;
+
+        static SRWLOCK g_queueLock = SRWLOCK_INIT;
+        static CONDITION_VARIABLE g_contextsDrainedCv = CONDITION_VARIABLE_INIT;
+        static size_t g_activeContexts = 0;
+
+        static RIO_NOTIFICATION_COMPLETION g_rioNotifySettings{};
+        static OVERLAPPED g_rioNotifyOverlapped{};
         // ReSharper disable once CppZeroConstantCanBeReplacedWithNullptr
         static RIO_CQ g_rioCompletionQueue = RIO_INVALID_CQ;
         static uint32_t g_rioCompletionQueueSize = 0;
         static uint32_t g_rioCompletionQueueUsed = 0;
-        static HANDLE* g_pRioWorkerThreads = nullptr;
-        static uint32_t g_rioWorkerThreadCount = 0;
+        static std::vector<wil::unique_handle> g_rioWorkerThreads; // NOLINT(clang-diagnostic-exit-time-destructors)
+
+        static void AcquireActiveContext() noexcept
+        {
+            const auto lock = wil::AcquireSRWLockExclusive(&g_queueLock);
+            ++g_activeContexts;
+        }
+
+        static void ReleaseActiveContext() noexcept
+        {
+            bool drained = false;
+            {
+                const auto lock = wil::AcquireSRWLockExclusive(&g_queueLock);
+                CTS_FAIL_FAST_IF_MSG(
+                    0 == g_activeContexts,
+                    "ctsRioIocp::ReleaseActiveContext: underflow");
+                --g_activeContexts;
+                drained = (0 == g_activeContexts);
+            }
+
+            if (drained)
+            {
+                WakeAllConditionVariable(&g_contextsDrainedCv);
+            }
+        }
 
         static uint32_t MakeRoomInCq(uint32_t newSlots) noexcept
         {
-            const auto lock = wil::EnterCriticalSection(&g_queueLock);
+            const auto lock = wil::AcquireSRWLockExclusive(&g_queueLock);
 
             const ULONG newCqUsed = g_rioCompletionQueueUsed + newSlots;
             if (g_rioCompletionQueueSize < newCqUsed)
@@ -112,7 +152,7 @@ namespace ctsTraffic { namespace Rioiocp
         //
         static void ReleaseRoomInCompletionQueue(uint32_t slots) noexcept
         {
-            const auto lock = wil::EnterCriticalSection(&g_queueLock);
+            const auto lock = wil::AcquireSRWLockExclusive(&g_queueLock);
 
             CTS_FAIL_FAST_IF_MSG(
                 g_rioCompletionQueueUsed < slots,
@@ -133,7 +173,7 @@ namespace ctsTraffic { namespace Rioiocp
         //
         static uint32_t DequeFromCompletionQueue(_Out_writes_(c_rioResultArrayLength) RIORESULT* rioResults) noexcept
         {
-            const auto lock = wil::EnterCriticalSection(&g_queueLock);
+            const auto lock = wil::AcquireSRWLockExclusive(&g_queueLock);
 
             const auto dequeResultCount = g_configSettings->rioFunctions->RIODequeueCompletion(g_rioCompletionQueue, rioResults, c_rioResultArrayLength);
 
@@ -164,37 +204,34 @@ namespace ctsTraffic { namespace Rioiocp
         //
         static void DeleteAllCompletionQueues() noexcept
         {
-            // send an exit key to all threads, then wait on all threads to exit
-            for (auto loopWorkers = 0ul; loopWorkers < g_rioWorkerThreadCount; ++loopWorkers)
+            // send an exit key to every started worker thread, then wait on each to exit
+            if (g_rioNotifySettings.Iocp.IocpHandle != nullptr)
             {
-                if (!PostQueuedCompletionStatus(
-                    g_rioNotifySettings.Iocp.IocpHandle,
-                    0,
-                    c_exitCompletionKey,
-                    static_cast<OVERLAPPED*>(g_rioNotifySettings.Iocp.Overlapped)))
+                for (size_t loopWorkers = 0; loopWorkers < g_rioWorkerThreads.size(); ++loopWorkers)
                 {
-                    FAIL_FAST_MSG(
+                    CTS_FAIL_FAST_IF_MSG(
+                        !PostQueuedCompletionStatus(
+                            g_rioNotifySettings.Iocp.IocpHandle,
+                            0,
+                            c_exitCompletionKey,
+                            nullptr),
                         "PostQueuedCompletionStatus(%p) failed [%lu] to tear down the threadpool",
                         g_rioNotifySettings.Iocp.IocpHandle, GetLastError());
                 }
             }
 
             // Wait individually: the worker pool can exceed MAXIMUM_WAIT_OBJECTS.
-            for (auto loopWorkers = 0ul; loopWorkers < g_rioWorkerThreadCount; ++loopWorkers)
+            for (const auto& worker : g_rioWorkerThreads)
             {
-                const auto worker = g_pRioWorkerThreads[loopWorkers];
-                if (WaitForSingleObject(worker, INFINITE) != WAIT_OBJECT_0)
+                if (WaitForSingleObject(worker.get(), INFINITE) != WAIT_OBJECT_0)
                 {
                     FAIL_FAST_MSG(
                         "WaitForSingleObject(%p) failed [%lu] to wait on a RIO worker",
-                        worker, GetLastError());
+                        worker.get(), GetLastError());
                 }
-                CloseHandle(worker);
             }
 
-            free(g_pRioWorkerThreads);  // NOLINT(bugprone-multi-level-implicit-pointer-conversion)
-            g_pRioWorkerThreads = nullptr;
-            g_rioWorkerThreadCount = 0;
+            g_rioWorkerThreads.clear();
 
             // ReSharper disable once CppZeroConstantCanBeReplacedWithNullptr
             if (g_rioCompletionQueue != RIO_INVALID_CQ)
@@ -210,50 +247,35 @@ namespace ctsTraffic { namespace Rioiocp
                 g_rioNotifySettings.Iocp.IocpHandle = nullptr;
             }
 
-            free(g_rioNotifySettings.Iocp.Overlapped);
-            g_rioNotifySettings.Iocp.Overlapped = nullptr;
-
+            g_rioNotifySettings = {};
+            g_rioNotifyOverlapped = {};
             g_rioCompletionQueueSize = 0;
             g_rioCompletionQueueUsed = 0;
-            DeleteCriticalSection(&g_queueLock);
         }
 
-
         //
-        // Singleton initialization routine for the global CQ and its corresponding IOCP thread pool
+        // Initialization routine for the global CQ and its corresponding IOCP thread pool
+        // Caller holds g_lifecycleLock exclusively.
         //
-        static BOOL CALLBACK InitOnceRioIocp(PINIT_ONCE, PVOID, PVOID*) noexcept
+        static DWORD InitializeRioIocp() noexcept
         {
-            FAIL_FAST_IF(!InitializeCriticalSectionEx(&g_queueLock, ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock, 0));
-
             auto cleanupOnError = wil::scope_exit([]() noexcept {
-                const auto error = GetLastError();
                 DeleteAllCompletionQueues();
-                SetLastError(error);
             });
 
-            ::ZeroMemory(&g_rioNotifySettings, sizeof g_rioNotifySettings);
-            // completion key for RioNotify IOCP is the ctsRioIocpImpl*
+            g_rioNotifySettings = {};
+            g_rioNotifyOverlapped = {};
             g_rioNotifySettings.Type = RIO_IOCP_COMPLETION;
             g_rioNotifySettings.Iocp.CompletionKey = nullptr;
-            g_rioNotifySettings.Iocp.Overlapped = nullptr;
-            g_rioNotifySettings.Iocp.IocpHandle = nullptr;
-
-            g_rioNotifySettings.Iocp.Overlapped = calloc(1, sizeof OVERLAPPED);
-            if (!g_rioNotifySettings.Iocp.Overlapped)
-            {
-                ctsConfig::PrintException(WSAENOBUFS, L"calloc (OVERLAPPED)", L"ctsRioIocp");
-                SetLastError(WSAENOBUFS);
-                return FALSE;
-            }
+            g_rioNotifySettings.Iocp.Overlapped = &g_rioNotifyOverlapped;
             g_rioNotifySettings.Iocp.IocpHandle = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0);
             if (!g_rioNotifySettings.Iocp.IocpHandle)
             {
                 const auto gle = GetLastError();
                 ctsConfig::PrintException(gle, L"CreateIoCompletionPort", L"ctsRioIocp");
-                SetLastError(gle);
-                return FALSE;
+                return gle;
             }
+
             constexpr uint32_t rioDefaultCqSize = 1000;
             // with RIO, we don't associate the IOCP handle with the socket like 'typical' sockets
             // - instead we directly pass the IOCP handle through RIOCreateCompletionQueue
@@ -261,10 +283,9 @@ namespace ctsTraffic { namespace Rioiocp
             // ReSharper disable once CppZeroConstantCanBeReplacedWithNullptr
             if (RIO_INVALID_CQ == g_rioCompletionQueue)
             {
-                const auto gle = WSAGetLastError();
+                const auto gle = static_cast<DWORD>(WSAGetLastError());
                 ctsConfig::PrintException(gle, L"ctRIOCreateCompletionQueue", L"ctsRioIocp");
-                SetLastError(gle);
-                return FALSE;
+                return gle;
             }
             // now that the CQ is created, update info
             g_rioCompletionQueueSize = rioDefaultCqSize;
@@ -274,42 +295,43 @@ namespace ctsTraffic { namespace Rioiocp
 #ifdef CTSTRAFFIC_UNIT_TESTS
             constexpr DWORD workerCapacity = 1;
 #else
-            SYSTEM_INFO systemInfo;
+            SYSTEM_INFO systemInfo{};
             GetSystemInfo(&systemInfo);
-            const auto workerCapacity = systemInfo.dwNumberOfProcessors;
+            const DWORD workerCapacity = systemInfo.dwNumberOfProcessors > 0 ? systemInfo.dwNumberOfProcessors : 1;
 #endif
 
-            g_pRioWorkerThreads = static_cast<HANDLE*>(calloc(workerCapacity, sizeof HANDLE));
-            if (!g_pRioWorkerThreads)
+            try
             {
-                ctsConfig::PrintException(ERROR_OUTOFMEMORY, L"calloc", L"ctsRioIocp");
-                SetLastError(WSAENOBUFS);
-                return FALSE;
+                g_rioWorkerThreads.reserve(workerCapacity);
             }
-            while (g_rioWorkerThreadCount < workerCapacity)
+            catch (const std::bad_alloc&)
             {
-                const auto worker = CreateThread(nullptr, 0, RioIocpThreadProc, nullptr, 0, nullptr);
+                ctsConfig::PrintException(ERROR_OUTOFMEMORY, L"reserve", L"ctsRioIocp");
+                return WSAENOBUFS;
+            }
+
+            for (DWORD count = 0; count < workerCapacity; ++count)
+            {
+                wil::unique_handle worker{CreateThread(nullptr, 0, RioIocpThreadProc, nullptr, 0, nullptr)};
                 if (!worker)
                 {
                     const auto gle = GetLastError();
                     ctsConfig::PrintException(gle, L"CreateThread", L"ctsRioIocp");
-                    SetLastError(gle);
-                    return FALSE;
+                    return gle;
                 }
-                g_pRioWorkerThreads[g_rioWorkerThreadCount++] = worker;
+                g_rioWorkerThreads.push_back(std::move(worker));
             }
 
             // if everything succeeds, post a Notify to catch the first set of IO
             const auto notify = g_configSettings->rioFunctions->RIONotify(g_rioCompletionQueue);
             if (notify != NO_ERROR)
             {
-                ctsConfig::PrintException(notify, L"ctRIONotify", L"ctsRioIocp");
-                SetLastError(notify);
-                return FALSE;
+                ctsConfig::PrintException(static_cast<DWORD>(notify), L"ctRIONotify", L"ctsRioIocp");
+                return static_cast<DWORD>(notify);
             }
 
             cleanupOnError.release();
-            return TRUE;
+            return NO_ERROR;
         }
     }
 
@@ -325,8 +347,32 @@ namespace ctsTraffic { namespace Rioiocp
         // 
         class RioSocketContext
         {
+            // First member: constructed first (increments g_activeContexts) and destroyed last,
+            // strictly after ~RioSocketContext deregisters m_rioRemoteAddress and releases CQ slots
+            // and after m_socket releases ctsSocket/ctsIoPattern/RioRegistrations.
+            struct ContextRundownGuard
+            {
+                ContextRundownGuard() noexcept
+                {
+                    Rioiocp::AcquireActiveContext();
+                }
+
+                ~ContextRundownGuard() noexcept
+                {
+                    Rioiocp::ReleaseActiveContext();
+                }
+
+                ContextRundownGuard(const ContextRundownGuard&) = delete;
+                ContextRundownGuard& operator=(const ContextRundownGuard&) = delete;
+                ContextRundownGuard(ContextRundownGuard&&) = delete;
+                ContextRundownGuard& operator=(ContextRundownGuard&&) = delete;
+            };
+
+            ContextRundownGuard m_rundownGuard;
             wil::critical_section m_lock{ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock};
-            std::weak_ptr<ctsSocket> m_weakSocket;
+            // Strong ownership keeps ctsSocket -> ctsIoPattern -> RioRegistrations alive until
+            // all pended RIO completions and timers for this context have drained.
+            std::shared_ptr<ctsSocket> m_socket;
             wil::network::socket_address m_remoteSockaddr;
             RIO_BUF m_rioRemoteAddress{};
             RIO_RQ m_rioRequestQueue = RIO_INVALID_RQ;
@@ -451,23 +497,22 @@ namespace ctsTraffic { namespace Rioiocp
             }
 
         public:
-            explicit RioSocketContext(std::weak_ptr<ctsSocket> weakSocket) :
-                m_weakSocket(std::move(weakSocket))
+            explicit RioSocketContext(std::shared_ptr<ctsSocket> socket) :
+                m_socket(std::move(socket))
             {
                 m_rioRemoteAddress.BufferId = RIO_INVALID_BUFFERID;
                 m_rioRemoteAddress.Length = 0;
                 m_rioRemoteAddress.Offset = 0;
 
-                const auto sharedSocket = m_weakSocket.lock();
-                if (!sharedSocket)
+                if (!m_socket)
                 {
                     THROW_WIN32_MSG(WSAECONNABORTED, "ctsRioIocp: null socket given to RioSocketContext");
                 }
 
                 // lock the socket when doing IO on it
-                const auto lockedSocket(sharedSocket->AcquireSocketLock());
-                const auto socket = lockedSocket.GetSocket();
-                if (INVALID_SOCKET == socket)
+                const auto lockedSocket(m_socket->AcquireSocketLock());
+                const auto socketHandle = lockedSocket.GetSocket();
+                if (INVALID_SOCKET == socketHandle)
                 {
                     THROW_WIN32_MSG(WSAECONNABORTED, "ctsRioIocp: invalid socket given to RioSocketContext");
                 }
@@ -486,13 +531,15 @@ namespace ctsTraffic { namespace Rioiocp
                 {
                     THROW_WIN32_MSG(WSAENOBUFS, "ctsRioIocp: failed to make room in the cq");
                 }
-                auto releaseRoomInCqOnFailure = wil::scope_exit([&]() noexcept { Rioiocp::ReleaseRoomInCompletionQueue(m_rioRqGrowthFactor); });
+                auto releaseRoomInCqOnFailure = wil::scope_exit([growthFactor = m_rioRqGrowthFactor]() noexcept {
+                    Rioiocp::ReleaseRoomInCompletionQueue(growthFactor);
+                });
 
                 constexpr uint32_t rioMaxDataBuffers = 1; // this is the only value accepted as of Win8
                 // create the RQ for this socket
                 // don't need a scope guard to close the RQ on error - the RQ is freed when the RIO socket is closed
                 m_rioRequestQueue = g_configSettings->rioFunctions->RIOCreateRequestQueue(
-                    socket,
+                    socketHandle,
                     m_requestQueueRecvSize, rioMaxDataBuffers,
                     m_requestQueueSendSize, rioMaxDataBuffers,
                     Rioiocp::g_rioCompletionQueue,
@@ -507,7 +554,7 @@ namespace ctsTraffic { namespace Rioiocp
                 // now register the target remote address for UDP for RIOSendTo
                 if (ctsConfig::ProtocolType::UDP == g_configSettings->Protocol)
                 {
-                    m_remoteSockaddr = sharedSocket->GetRemoteSockaddr();
+                    m_remoteSockaddr = m_socket->GetRemoteSockaddr();
                     m_rioRemoteAddress.Length = static_cast<ULONG>(sizeof SOCKADDR_INET);
                     m_rioRemoteAddress.BufferId =
                         g_configSettings->rioFunctions->RIORegisterBuffer(
@@ -525,13 +572,13 @@ namespace ctsTraffic { namespace Rioiocp
 
             ~RioSocketContext() noexcept
             {
-                // release all the space in the CQ for this RQ
-                Rioiocp::ReleaseRoomInCompletionQueue(m_requestQueueSendSize + m_requestQueueRecvSize);
-
                 if (m_rioRemoteAddress.BufferId != RIO_INVALID_BUFFERID)
                 {
                     g_configSettings->rioFunctions->RIODeregisterBuffer(m_rioRemoteAddress.BufferId);
                 }
+
+                // release all the space in the CQ for this RQ; m_socket and m_rundownGuard destroy after this body
+                Rioiocp::ReleaseRoomInCompletionQueue(m_requestQueueSendSize + m_requestQueueRecvSize);
             }
 
             RioSocketContext(const RioSocketContext&) = delete;
@@ -545,18 +592,8 @@ namespace ctsTraffic { namespace Rioiocp
             //
             uint32_t CompleteRequest(ctsTask* const pTask, ULONG transferred, LONG status) noexcept
             {
-                // get a reference on the ctsSocket and IOPattern
-                const auto sharedSocket(m_weakSocket.lock());
-                if (!sharedSocket)
-                {
-                    const auto lock = m_lock.lock();
-                    // release the RQ and the ctsTask back to the RioSocketContext object before returning
-                    ReleaseRoomInRequestQueue(pTask);
-                    return m_outstandingRecvs + m_outstandingSends + m_pendingTimers;
-                }
-
                 // Must lock the socket before doing anything on it
-                const auto lockedSocket(sharedSocket->AcquireSocketLock());
+                const auto lockedSocket(m_socket->AcquireSocketLock());
                 const auto lockedPattern(lockedSocket.GetPattern());
                 if (!lockedPattern)
                 {
@@ -600,13 +637,13 @@ namespace ctsTraffic { namespace Rioiocp
                 ReleaseRoomInRequestQueue(pTask);
 
                 // finally decrement the IO counter for the completed IO that triggered this complete_io function call
-                const auto currentIo = sharedSocket->DecrementIo();
+                const auto currentIo = m_socket->DecrementIo();
                 if (0 == currentIo)
                 {
                     const auto patternError = lockedPattern->GetLastPatternError();
                     const auto error = c_statusIoRunning == patternError && INVALID_SOCKET == lockedSocket.GetSocket() ?
                         WSAECONNABORTED : patternError;
-                    sharedSocket->CompleteState(error);
+                    m_socket->CompleteState(error);
                 }
 
                 FAIL_FAST_IF(currentIo != m_outstandingRecvs + m_outstandingSends + m_pendingTimers);
@@ -618,32 +655,23 @@ namespace ctsTraffic { namespace Rioiocp
             // - releases the IO count and the context reference the task held, on every path
             // - deletes this context if nothing else references it
             //
-            void RunTimerTask(const std::weak_ptr<ctsSocket>& weakSocket, const ctsTask& task) noexcept
+            void RunTimerTask(const std::weak_ptr<ctsSocket>&, const ctsTask& task) noexcept
             {
                 uint32_t remaining{};
-                const auto sharedSocket(weakSocket.lock());
-                if (!sharedSocket)
                 {
-                    // the socket is being destroyed: the task can't be issued, and its IO count went with the socket
-                    const auto lock = m_lock.lock();
-                    --m_pendingTimers;
-                    remaining = m_outstandingRecvs + m_outstandingSends + m_pendingTimers;
-                }
-                else
-                {
-                    const auto lockedSocket(sharedSocket->AcquireSocketLock());
+                    const auto lockedSocket(m_socket->AcquireSocketLock());
                     // issues the task as is (it is never delayed again), then continues requesting IO
                     InitiateRequest(&task);
 
                     const auto lock = m_lock.lock();
                     --m_pendingTimers;
                     // release the IO count taken when the task was scheduled
-                    remaining = sharedSocket->DecrementIo();
+                    remaining = m_socket->DecrementIo();
                     if (0 == remaining)
                     {
                         // CompleteState reports the pattern's error when there is a pattern
                         const bool aborted = INVALID_SOCKET == lockedSocket.GetSocket() || !lockedSocket.GetPattern();
-                        sharedSocket->CompleteState(aborted ? WSAECONNABORTED : NO_ERROR);
+                        m_socket->CompleteState(aborted ? WSAECONNABORTED : NO_ERROR);
                     }
                     FAIL_FAST_IF(remaining != m_outstandingRecvs + m_outstandingSends + m_pendingTimers);
                 }
@@ -658,13 +686,8 @@ namespace ctsTraffic { namespace Rioiocp
             // - pResumedTask: a delayed task whose delay has elapsed; it is issued first, as is (it is never delayed again)
             void InitiateRequest(_In_opt_ const ctsTask* pResumedTask = nullptr) noexcept
             {
-                const auto sharedSocket(m_weakSocket.lock());
-                CTS_FAIL_FAST_IF_MSG(
-                    !sharedSocket,
-                    "RioSocketContext::execute_io (this == %p): the ctsSocket should always be valid - it's now null, get() should always return a valid ptr", this);
-
                 // hold onto the RIO socket lock while posting IO on it
-                const auto lockedSocket(sharedSocket->AcquireSocketLock());
+                const auto lockedSocket(m_socket->AcquireSocketLock());
                 auto rioSocket = lockedSocket.GetSocket();
                 const auto lockedPattern(lockedSocket.GetPattern());
                 if (INVALID_SOCKET == rioSocket || !lockedPattern)
@@ -711,7 +734,7 @@ namespace ctsTraffic { namespace Rioiocp
                     if (ctsTaskAction::HardShutdown == nextTask.m_ioAction)
                     {
                         // pass through -1 to force an RST with the closesocket
-                        const auto error = sharedSocket->CloseSocket(static_cast<uint32_t>(SOCKET_ERROR));
+                        const auto error = m_socket->CloseSocket(static_cast<uint32_t>(SOCKET_ERROR));
                         rioSocket = INVALID_SOCKET;
 
                         continueIo = lockedPattern->CompleteIo(nextTask, 0, error) == ctsIoStatus::ContinueIo;
@@ -720,7 +743,7 @@ namespace ctsTraffic { namespace Rioiocp
 
                     // if we're here, we're attempting IO
                     // pre-increment IO tracking on the socket before issuing the IO
-                    sharedSocket->IncrementIo();
+                    m_socket->IncrementIo();
 
                     if (!resumed && nextTask.m_timeOffsetMilliseconds > 0)
                     {
@@ -728,7 +751,7 @@ namespace ctsTraffic { namespace Rioiocp
                         ++m_pendingTimers;
                         try
                         {
-                            sharedSocket->SetTimer(
+                            m_socket->SetTimer(
                                 nextTask,
                                 [this](const std::weak_ptr<ctsSocket>& weakSocket, const ctsTask& task) noexcept { RunTimerTask(weakSocket, task); });
                             // RunTimerTask continues requesting IO, as ctsSendRecvIocp
@@ -739,7 +762,7 @@ namespace ctsTraffic { namespace Rioiocp
                             // the task was not scheduled: release what it held, and return it to the pattern
                             const auto error = ctsConfig::PrintThrownException();
                             --m_pendingTimers;
-                            sharedSocket->DecrementIo();
+                            m_socket->DecrementIo();
                             continueIo = lockedPattern->CompleteIo(nextTask, 0, error) == ctsIoStatus::ContinueIo;
                             continue;
                         }
@@ -799,20 +822,42 @@ namespace ctsTraffic { namespace Rioiocp
                         ctsConfig::PrintErrorIfFailed(pRioFunction, error);
 
                         continueIo = lockedPattern->CompleteIo(nextTask, 0, error) == ctsIoStatus::ContinueIo;
-                        sharedSocket->DecrementIo();
+                        m_socket->DecrementIo();
                     }
                 } // while (...)
             }
         };
+
+        std::pair<uint32_t, DWORD> IssueInitialIo(const std::shared_ptr<ctsSocket>& sharedSocket) noexcept
+        {
+            uint32_t ioCount = 0;
+            DWORD error = NO_ERROR;
+            RioSocketContext* socketContext = nullptr;
+            try
+            {
+                // Snapshot the count before a completion can drain it and delete the context.
+                const auto lockedSocket = sharedSocket->AcquireSocketLock();
+                // Allocate the socket context to pass through every IO on this socket
+                socketContext = new RioSocketContext(sharedSocket);
+                // kick off IO on this RIO socket
+                socketContext->InitiateRequest();
+                ioCount = sharedSocket->GetPendedIoCount();
+            }
+            catch (...)
+            {
+                error = ctsConfig::PrintThrownException();
+            }
+
+            if (0 == ioCount)
+            {
+                delete socketContext;
+            }
+            return {ioCount, error};
+        }
     }
 
-
     //
-    // Logic for the thread pool function
-    //
-    // - Wait for Notify to wake up the IOCP
-    // - once notified, take a reader lock over the cq (hold off the writers)
-    //   - subsequently taking the CS
+    // Worker thread for dequeuing RIO completions from the IOCP-notified CQ
     //
     static DWORD WINAPI Rioiocp::RioIocpThreadProc(LPVOID) noexcept // NOLINT(bugprone-exception-escape)
     {
@@ -820,9 +865,9 @@ namespace ctsTraffic { namespace Rioiocp
 
         for (;;)
         {
-            DWORD transferred{};
-            ULONG_PTR pKey{};
-            OVERLAPPED* pOverlapped{};
+            DWORD transferred = 0;
+            ULONG_PTR pKey = 0;
+            OVERLAPPED* pOverlapped = nullptr;
             //
             // Wait for the IOCP to be queued from RIO that we have results in our CQ
             //
@@ -834,16 +879,10 @@ namespace ctsTraffic { namespace Rioiocp
                 INFINITE))
             {
                 const auto gle = GetLastError();
-
-                // IO was dequeued from the IOCP, meaning the deque operation failed
-                // - if Deque failed, we don't know what is going on
-                //   This should mean the CQ is in a bad state ???
-                //   Will kill the test into the debugger to investigate
-                //     - this is not recoverable other than closing every socket 
-                //       and making a new CQ
-                CTS_FAIL_FAST_IF_MSG(
-                    nullptr != pOverlapped,
-                    "GetQueuedCompletionStatus(%p) dequeued a failed IO [%lu] - OVERLAPPED [%p]",
+                // With INFINITE timeout and IocpHandle kept open until all workers exit,
+                // any GQCS failure is unrecoverable; fail fast rather than stranding ShutdownRioIocp().
+                CTS_FAIL_FAST_MSG(
+                    "GetQueuedCompletionStatus(%p) failed [%lu] - OVERLAPPED [%p]",
                     Rioiocp::g_rioNotifySettings.Iocp.IocpHandle, gle, pOverlapped);
             }
 
@@ -853,8 +892,7 @@ namespace ctsTraffic { namespace Rioiocp
             }
 
             //
-            // Dequeue from the RIO socket under our locks
-            // - note: Dequeue will invoke a RIONotify
+            // Dequeue from the RIO CQ under g_queueLock (also re-arms RIONotify)
             //
             const ULONG completionCount = DequeFromCompletionQueue(rioResultArray.data());
 
@@ -862,8 +900,6 @@ namespace ctsTraffic { namespace Rioiocp
             // - iterate through each one and take next steps:
             //   - once we have no more IO on that socket (returned from complete_io)
             //   - delete the socket context
-            //   - note: interactions with the ctsSocket* are all contained in the socket_context
-            //           never directly interacting with the ctsSocket* here
             for (ULONG iterResults = 0; iterResults < completionCount; ++iterResults)
             {
                 const auto bytesTransferred = rioResultArray[iterResults].BytesTransferred;
@@ -885,8 +921,6 @@ namespace ctsTraffic { namespace Rioiocp
         return 0;
     } // RioIocpThreadProc
 
-
-    // ReSharper disable once CppUseInternalLinkage
     void ctsRioIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
     {
         // attempt to get a reference to the socket
@@ -896,60 +930,92 @@ namespace ctsTraffic { namespace Rioiocp
             return;
         }
 
-        //
-        // guarantee fully initialized
-        //
-        if (!InitOnceExecuteOnce(&Rioiocp::g_sharedBufferInitializer, Rioiocp::InitOnceRioIocp, nullptr, nullptr))
-        {
-            auto gle = GetLastError();
-            if (0 == gle)
-            {
-                gle = WSAENOBUFS;
-            }
-            ctsConfig::PrintException(gle, L"InitOnceExecuteOnce", L"ctsRioIocp");
-            sharedSocket->CompleteState(gle);
-            return;
-        }
-
-        //
-        // context pointers are declared outside the try block
-        // - in the case something fails
-        // - we must pass these as raw pointers to RIO, so can't use std containers
-        //
         uint32_t ioCount = 0;
         DWORD error = NO_ERROR;
-        RioSocketContext* socketContext = nullptr;
-        try
         {
-            // Snapshot the count before a completion can drain it and delete the context.
-            const auto lockedSocket = sharedSocket->AcquireSocketLock();
-            // Allocate the socket context to pass through every IO on this socket
-            socketContext = new RioSocketContext(weakSocket);
-            // kick off IO on this RIO socket
-            socketContext->InitiateRequest();
-            ioCount = sharedSocket->GetPendedIoCount();
-        }
-        catch (...)
-        {
-            error = ctsConfig::PrintThrownException();
+            auto sharedLock = wil::AcquireSRWLockShared(&Rioiocp::g_lifecycleLock);
+            if (Rioiocp::LifecycleState::Running == Rioiocp::g_lifecycleState)
+            {
+                std::tie(ioCount, error) = IssueInitialIo(sharedSocket);
+            }
+            else if (Rioiocp::LifecycleState::ShuttingDown == Rioiocp::g_lifecycleState)
+            {
+                error = WSAECONNABORTED;
+            }
+            else
+            {
+                sharedLock.reset();
+                const auto exclusiveLock = wil::AcquireSRWLockExclusive(&Rioiocp::g_lifecycleLock);
+                if (Rioiocp::LifecycleState::ShuttingDown == Rioiocp::g_lifecycleState)
+                {
+                    error = WSAECONNABORTED;
+                }
+                else
+                {
+                    if (Rioiocp::LifecycleState::Uninitialized == Rioiocp::g_lifecycleState)
+                    {
+                        error = Rioiocp::InitializeRioIocp();
+                        if (NO_ERROR == error)
+                        {
+                            Rioiocp::g_lifecycleState = Rioiocp::LifecycleState::Running;
+                        }
+                    }
+
+                    if (NO_ERROR == error)
+                    {
+                        // Issue the initial IO under the same lock to eliminate any unlock/relock race.
+                        std::tie(ioCount, error) = IssueInitialIo(sharedSocket);
+                    }
+                }
+            }
         }
 
-        // complete the socket state back to the parent if there is no pended IO
+        // complete the socket state back to the parent strictly outside g_lifecycleLock
         if (0 == ioCount)
         {
             sharedSocket->CompleteState(error);
-            delete socketContext;
         }
     }
 
-#ifdef CTSTRAFFIC_UNIT_TESTS
-    void ResetRioIocpForTest() noexcept
+    void ShutdownRioIocp() noexcept
     {
-        if (Rioiocp::g_rioCompletionQueue != RIO_INVALID_CQ)
         {
-            Rioiocp::DeleteAllCompletionQueues();
-            InitOnceInitialize(&Rioiocp::g_sharedBufferInitializer);
+            const auto lock = wil::AcquireSRWLockExclusive(&Rioiocp::g_lifecycleLock);
+            if (Rioiocp::LifecycleState::Uninitialized == Rioiocp::g_lifecycleState)
+            {
+                return;
+            }
+            if (Rioiocp::LifecycleState::ShuttingDown == Rioiocp::g_lifecycleState)
+            {
+                while (Rioiocp::LifecycleState::ShuttingDown == Rioiocp::g_lifecycleState)
+                {
+                    SleepConditionVariableSRW(&Rioiocp::g_lifecycleCv, &Rioiocp::g_lifecycleLock, INFINITE, 0);
+                }
+                return;
+            }
+            Rioiocp::g_lifecycleState = Rioiocp::LifecycleState::ShuttingDown;
         }
+
+        // Wait outside g_lifecycleLock until every RioSocketContext has finished tearing down
+        // (including m_rioRemoteAddress deregistration, CQ release, and ctsSocket/pattern release).
+        {
+            const auto queueLock = wil::AcquireSRWLockExclusive(&Rioiocp::g_queueLock);
+            while (Rioiocp::g_activeContexts > 0)
+            {
+                SleepConditionVariableSRW(&Rioiocp::g_contextsDrainedCv, &Rioiocp::g_queueLock, INFINITE, 0);
+            }
+            CTS_FAIL_FAST_IF_MSG(
+                Rioiocp::g_rioCompletionQueueUsed != 0,
+                "ctsRioIocp::ShutdownRioIocp: CQ slots still used (%u) after all contexts drained",
+                Rioiocp::g_rioCompletionQueueUsed);
+        }
+
+        Rioiocp::DeleteAllCompletionQueues();
+
+        {
+            const auto lock = wil::AcquireSRWLockExclusive(&Rioiocp::g_lifecycleLock);
+            Rioiocp::g_lifecycleState = Rioiocp::LifecycleState::Uninitialized;
+        }
+        WakeAllConditionVariable(&Rioiocp::g_lifecycleCv);
     }
-#endif
 }

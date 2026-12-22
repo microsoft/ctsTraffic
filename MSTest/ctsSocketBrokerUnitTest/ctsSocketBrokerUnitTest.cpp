@@ -18,6 +18,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <vector>
 #include <memory>
 #include <algorithm>
+#include <atomic>
 #include <thread>
 // os headers
 #include <Windows.h>
@@ -161,17 +162,80 @@ public:
         Logger::WriteMessage(wil::str_printf<std::wstring>(L"\tSocketStatePool null objects : %ld\n", nullObjects).c_str());
     }
 
+    struct ShutdownGate
+    {
+        wil::unique_event m_entered{wil::EventOptions::ManualReset};
+        wil::unique_event m_release{wil::EventOptions::ManualReset};
+    };
+
     void reset() noexcept
     {
         const auto holdLock = m_lock.lock();
         m_stateObjects.clear();
+        m_shutdownPointers.clear();
+        m_shutdownGate.reset();
+        m_shutdownCount.store(0, std::memory_order_release);
+    }
+
+    // waits for in-flight add callbacks without clearing pool state
+    void wait_for_pending_adds() noexcept
+    {
+        WaitForThreadpoolWorkCallbacks(m_work.m_tpWork.get(), FALSE);
     }
 
     // waits for in-flight add callbacks, then forgets every object so the next test starts clean
     void drain() noexcept
     {
-        WaitForThreadpoolWorkCallbacks(m_work.m_tpWork.get(), FALSE);
+        wait_for_pending_adds();
         reset();
+    }
+
+    void set_shutdown_gate(std::shared_ptr<ShutdownGate> gate) noexcept
+    {
+        const auto holdLock = m_lock.lock();
+        m_shutdownGate = std::move(gate);
+    }
+
+    void on_shutdown(const ctsSocketState* state) noexcept
+    {
+        m_shutdownCount.fetch_add(1, std::memory_order_acq_rel);
+        std::shared_ptr<ShutdownGate> gate;
+        {
+            const auto holdLock = m_lock.lock();
+            m_shutdownPointers.push_back(state);
+            gate = m_shutdownGate;
+        }
+        if (gate)
+        {
+            gate->m_entered.SetEvent();
+            (void)gate->m_release.wait(10'000);
+        }
+    }
+
+    [[nodiscard]] uint32_t shutdown_count() const noexcept
+    {
+        return m_shutdownCount.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool was_shutdown(const ctsSocketState* state) noexcept
+    {
+        const auto holdLock = m_lock.lock();
+        return std::ranges::find(m_shutdownPointers, state) != m_shutdownPointers.end();
+    }
+
+    [[nodiscard]] std::vector<std::shared_ptr<ctsSocketState>> snapshot_objects()
+    {
+        const auto holdLock = m_lock.lock();
+        std::vector<std::shared_ptr<ctsSocketState>> snapshot;
+        snapshot.reserve(m_stateObjects.size());
+        for (const auto& weakState : m_stateObjects)
+        {
+            if (auto sharedState = weakState.lock())
+            {
+                snapshot.push_back(std::move(sharedState));
+            }
+        }
+        return snapshot;
     }
 
     /// Interact with states of contained ctsSocketState objects
@@ -271,6 +335,9 @@ public:
 private:
     wil::critical_section m_lock{ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock};
     std::vector<std::weak_ptr<ctsSocketState>> m_stateObjects;
+    std::vector<const ctsSocketState*> m_shutdownPointers;
+    std::shared_ptr<ShutdownGate> m_shutdownGate;
+    std::atomic<uint32_t> m_shutdownCount{0};
 
     struct AsyncAddObject
     {
@@ -394,6 +461,14 @@ ctsSocketState::InternalState ctsSocketState::GetCurrentState() const noexcept
     return m_state;
 }
 
+void ctsSocketState::Shutdown() noexcept
+{
+    if (g_socketPool)
+    {
+        g_socketPool->on_shutdown(this);
+    }
+}
+
 
 namespace ctsUnitTest
 {
@@ -414,7 +489,9 @@ public:
     TEST_CLASS_CLEANUP(Cleanup)
     {
         delete ctsConfig::g_configSettings;
+        ctsConfig::g_configSettings = nullptr;
         delete g_socketPool;
+        g_socketPool = nullptr;
     }
 
     TEST_METHOD_INITIALIZE(MethodSetup)
@@ -1290,6 +1367,152 @@ public:
         Assert::IsTrue(testBroker->Wait(250));
         g_socketPool->remove_deleted_objects();
         g_socketPool->validate_expected_count(0);
+    }
+
+    TEST_METHOD(ShutdownDrainsActiveSocketsIsIdempotentAndSuppressesSubsequentCalls)
+    {
+        g_socketPool->reset();
+
+        ctsConfig::g_configSettings->AcceptFunction = nullptr;
+        ctsConfig::g_configSettings->Iterations = 2;
+        ctsConfig::g_configSettings->ConnectionLimit = 4;
+        ctsConfig::g_configSettings->ConnectionThrottleLimit = 2;
+        ctsConfig::g_configSettings->ServerExitLimit = 0;
+        ctsConfig::g_configSettings->AcceptLimit = 0;
+
+        auto testBroker = std::make_shared<ctsSocketBroker>();
+        testBroker->Start();
+        g_socketPool->wait_for_start(2);
+
+        g_socketPool->complete_state(NO_ERROR);
+        g_socketPool->validate_expected_count(2, ctsSocketState::InternalState::InitiatingIo);
+        g_socketPool->wait_for_start(2);
+
+        Assert::AreEqual(0u, g_socketPool->shutdown_count());
+
+        testBroker->Shutdown();
+
+        Assert::AreEqual(4u, g_socketPool->shutdown_count(), L"Shutdown must shut down every active ctsSocketState in the pool");
+        Assert::IsTrue(testBroker->Wait(0), L"Shutdown must signal the broker done event");
+        g_socketPool->remove_deleted_objects();
+        g_socketPool->validate_expected_count(0);
+
+        // Post-Shutdown calls must be safe no-ops and must not spawn new sockets or submit to the canceled queue.
+        testBroker->Start();
+        testBroker->InitiatingIo();
+        testBroker->Closing(true);
+        testBroker->Closing(false);
+        g_socketPool->wait_for_pending_adds();
+        Assert::AreEqual(size_t{0}, g_socketPool->snapshot_objects().size(), L"Start after Shutdown must not spawn sockets");
+        Assert::AreEqual(4u, g_socketPool->shutdown_count());
+
+        // Second explicit Shutdown and destructor must both be idempotent no-ops.
+        testBroker->Shutdown();
+        Assert::AreEqual(4u, g_socketPool->shutdown_count(), L"repeated Shutdown must not shut down sockets again");
+
+        testBroker.reset();
+        Assert::AreEqual(4u, g_socketPool->shutdown_count(), L"destructor after Shutdown must not shut down sockets again");
+    }
+
+    TEST_METHOD(ConcurrentShutdownBlocksUntilFirstDrainCompletes)
+    {
+        g_socketPool->reset();
+
+        ctsConfig::g_configSettings->AcceptFunction = nullptr;
+        ctsConfig::g_configSettings->Iterations = 1;
+        ctsConfig::g_configSettings->ConnectionLimit = 1;
+        ctsConfig::g_configSettings->ConnectionThrottleLimit = 1;
+        ctsConfig::g_configSettings->ServerExitLimit = 0;
+        ctsConfig::g_configSettings->AcceptLimit = 0;
+
+        const auto testBroker = std::make_shared<ctsSocketBroker>();
+        testBroker->Start();
+        g_socketPool->wait_for_start(1);
+
+        auto gate = std::make_shared<SocketStatePool::ShutdownGate>();
+        auto firstDone = std::make_shared<wil::unique_event>(wil::EventOptions::ManualReset);
+        auto secondDone = std::make_shared<wil::unique_event>(wil::EventOptions::ManualReset);
+        g_socketPool->set_shutdown_gate(gate);
+
+        std::thread firstThread;
+        std::thread secondThread;
+        const auto cleanup = wil::scope_exit([&]() noexcept {
+            gate->m_release.SetEvent();
+            g_socketPool->set_shutdown_gate(nullptr);
+            if (secondThread.joinable())
+            {
+                secondThread.join();
+            }
+            if (firstThread.joinable())
+            {
+                firstThread.join();
+            }
+        });
+
+        firstThread = std::thread([broker = testBroker, firstDone]() noexcept {
+            broker->Shutdown();
+            firstDone->SetEvent();
+        });
+
+        Assert::IsTrue(gate->m_entered.wait(5000), L"first Shutdown did not reach ctsSocketState::Shutdown");
+
+        secondThread = std::thread([broker = testBroker, secondDone]() noexcept {
+            broker->Shutdown();
+            secondDone->SetEvent();
+        });
+
+        Assert::IsFalse(secondDone->wait(150), L"concurrent Shutdown returned before the first thread finished draining");
+        Assert::IsFalse(firstDone->wait(0), L"first Shutdown returned while paused inside ctsSocketState::Shutdown");
+
+        gate->m_release.SetEvent();
+        Assert::IsTrue(firstDone->wait(5000), L"first Shutdown did not finish after gate release");
+        Assert::IsTrue(secondDone->wait(5000), L"second Shutdown did not unblock after first drain completed");
+
+        secondThread.join();
+        firstThread.join();
+        Assert::AreEqual(1u, g_socketPool->shutdown_count(), L"ctsSocketState::Shutdown must run once across concurrent Shutdown calls");
+    }
+
+    TEST_METHOD(RefreshSocketsCallsShutdownOnRemovedClosedSocketEvenWithExternalReference)
+    {
+        g_socketPool->reset();
+
+        ctsConfig::g_configSettings->AcceptFunction = nullptr;
+        ctsConfig::g_configSettings->Iterations = 2;
+        ctsConfig::g_configSettings->ConnectionLimit = 1;
+        ctsConfig::g_configSettings->ConnectionThrottleLimit = 1;
+        ctsConfig::g_configSettings->ServerExitLimit = 0;
+        ctsConfig::g_configSettings->AcceptLimit = 0;
+
+        const auto testBroker = std::make_shared<ctsSocketBroker>();
+        testBroker->Start();
+        g_socketPool->wait_for_start(1);
+
+        std::shared_ptr<ctsSocketState> pinnedSocket;
+        {
+            const auto snapshot = g_socketPool->snapshot_objects();
+            Assert::AreEqual(size_t{1}, snapshot.size());
+            pinnedSocket = snapshot.front();
+        }
+
+        // Transition the pinned socket through InitiatingIo -> Closed so RefreshSockets removes it.
+        pinnedSocket->CompleteState(NO_ERROR);
+        g_socketPool->validate_expected_count(1, ctsSocketState::InternalState::InitiatingIo);
+        pinnedSocket->CompleteState(NO_ERROR);
+
+        // Wait for RefreshSockets to drop the broker's reference in removedObjects.clear();
+        // pinnedSocket keeps the object alive so ~ctsSocketState() has not run.
+        const auto observedRefs = SocketStatePool::poll_until(1, [&] {
+            return static_cast<size_t>(pinnedSocket.use_count());
+        });
+        Assert::AreEqual(size_t{1}, observedRefs, L"broker must drop its reference to the removed Closed socket");
+        Assert::IsTrue(
+            g_socketPool->was_shutdown(pinnedSocket.get()),
+            L"RefreshSockets must call Shutdown() on removed Closed sockets even when an external shared_ptr keeps them alive");
+
+        g_socketPool->wait_for_start(1);
+        testBroker->Shutdown();
+        Assert::AreEqual(2u, g_socketPool->shutdown_count());
     }
 };
 }

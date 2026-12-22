@@ -3,21 +3,41 @@
     Test-only TCP peer for ctsTraffic keep-alive runtime tests. It never enables keep-alive.
 
 .DESCRIPTION
-    Holds one idle TCP connection with keep-alive explicitly turned off
-    (SocketOptionName.KeepAlive = false), so every keep-alive probe seen on the
-    connection comes from the ctsTraffic endpoint under test. After the connection is
-    established the peer never sends or reads; it waits -HoldSeconds, then closes the
-    socket and exits. Received bytes stay in the peer's receive buffer and are ACKed by
-    its TCP stack.
+    Purpose:
+      Standalone helper peer invoked by TestScripts\ctsTraffic_KeepAliveRuntimeTest.ps1
+      (or run manually) to hold one idle TCP connection with SO_KEEPALIVE explicitly
+      disabled (SocketOptionName.KeepAlive = false, verified via GetSocketOption before
+      and after connection establishment), ensuring every keep-alive probe on the wire
+      originates from the ctsTraffic endpoint under test. After connect/accept the peer
+      never sends or reads; it sleeps until -HoldSeconds elapses, then closes the socket
+      and exits. Received bytes remain unread in the receive buffer and are ACKed by the
+      peer's TCP stack.
+      -Listen  : accept one connection on -Port (dual-mode, any address); acts as peer
+                 for a ctsTraffic client (which waits in Recv for a connection ID that
+                 never arrives).
+      -Connect : connect to -Target:-Port with 200 ms retries up to -ConnectRetrySeconds;
+                 acts as peer for a ctsTraffic server (which sends its connection ID,
+                 then waits in Recv for client data that never arrives).
 
-    -Listen  : accept one connection on -Port (dual-mode, any address); the peer for a
-               ctsTraffic client. The client then waits in a Recv for the server's
-               connection ID, which never arrives.
-    -Connect : connect to -Target:-Port; the peer for a ctsTraffic server. The server sends
-               its connection ID, then waits in a Recv for client data that never arrives.
+    Preconditions:
+      - Windows PowerShell 5.1 or PowerShell 7+ (standard .NET System.Net.Sockets APIs;
+        no elevation or external modules required).
+      - Mandatory parameters: -Port <int>, -HoldSeconds <int>, and either -Listen or
+        (-Connect and -Target <literal IPv4/IPv6 address>). Optional: -ConnectRetrySeconds
+        (default 10; used only with -Connect).
+      - For -Listen: -Port must be free to bind; a client must connect within -HoldSeconds.
+      - For -Connect: -Target must parse with [System.Net.IPAddress]::Parse (literal IP,
+        not a hostname) and accept connections within -ConnectRetrySeconds.
 
-    Writes one line per event to stdout ("listening", "connected <local> -> <remote>",
-    "closed"). Exit code 0 on success, 1 if no connection was made within -HoldSeconds.
+    Post-conditions:
+      - Writes timestamped single-line events to stdout ("listening on port <Port>",
+        "connected <local> -> <remote> keepalive=0", "closed", or failure text) and
+        flushes stdout after each line.
+      - Disposes the Socket and stops any TcpListener in finally; writes no files and
+        leaves no persistent system state.
+      - Exit code 0 on normal hold and close; exit code 1 if no connection is accepted
+        within -HoldSeconds or if -Connect retries are exhausted; throws if SO_KEEPALIVE
+        cannot be confirmed as 0 or on invalid parameters/socket errors.
 
 .EXAMPLE
     powershell -NoProfile -File TestScripts\KeepAlivePeer.ps1 -Listen -Port 4445 -HoldSeconds 17

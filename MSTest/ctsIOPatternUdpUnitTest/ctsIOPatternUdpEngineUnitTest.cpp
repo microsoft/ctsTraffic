@@ -15,16 +15,21 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "CppUnitTest.h"
 
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -32,6 +37,11 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsIOPatternUdpClient.h"
 #include "ctsIOPatternUdpLegacyTestShims.h"
 #include "ctsIOPatternUdpServer.h"
+#include "ctsIOPatternUdpServices.h"
+// wil headers always included last
+#include <wil/stl.h>
+#include <wil/resource.h>
+#include <wil/network.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace ctsTraffic;
@@ -54,12 +64,15 @@ struct LegacyUdpCapture
     bool m_listening;
     ctsConfig::MediaStreamSettings m_media;
     uint64_t m_transferSize{0};
+    wil::network::socket_address m_printedLocalAddr{};
+    wil::network::socket_address m_printedRemoteAddr{};
     std::optional<ctsUdpStatistics> m_printedStats;
     uint32_t m_printedError{0};
     std::array<LegacyTimer, 2> m_timers;
     size_t m_timerCount{0};
     int64_t m_receiveQpc{0};
     int m_errorPrints{0};
+    std::vector<std::wstring> m_errorMessages;
     std::vector<std::pair<ctsConfig::JitterFrameEntry, ctsConfig::JitterFrameEntry>> m_jitter;
 };
 
@@ -78,7 +91,16 @@ ctsConfigSettings* g_configSettings = nullptr;
 bool IsListening() noexcept { return g_legacyUdp->m_listening; }
 const MediaStreamSettings& GetMediaStream() noexcept
 {
-    static constexpr MediaStreamSettings framingDefaults{.DatagramMaxSize = c_maxBuffer};
+    static constexpr MediaStreamSettings framingDefaults{
+        .BitsPerSecond = static_cast<int64_t>(c_frameBytes) * 8,
+        .FramesPerSecond = 1,
+        .BufferDepthSeconds = 1,
+        .StreamLengthSeconds = 1,
+        .DatagramMaxSize = c_maxBuffer,
+        .FrameSizeBytes = c_frameBytes,
+        .StreamLengthFrames = 1,
+        .BufferedFrames = 1
+    };
     return g_legacyUdp != nullptr ? g_legacyUdp->m_media : framingDefaults;
 }
 uint64_t GetTransferSize() noexcept { return g_legacyUdp->m_transferSize; }
@@ -92,21 +114,44 @@ uint32_t ConsoleVerbosity() noexcept { return 0; }
 float GetStatusTimeStamp() noexcept { return 0.0f; }
 
 void PrintConnectionResults(
-    const wil::network::socket_address&, const wil::network::socket_address&, uint32_t error, const ctsUdpStatistics& stats) noexcept
+    const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr, uint32_t error, const ctsUdpStatistics& stats) noexcept
 {
-    g_legacyUdp->m_printedStats.emplace(stats);
-    g_legacyUdp->m_printedError = error;
+    if (g_legacyUdp != nullptr)
+    {
+        g_legacyUdp->m_printedLocalAddr = localAddr;
+        g_legacyUdp->m_printedRemoteAddr = remoteAddr;
+        g_legacyUdp->m_printedStats.emplace(stats);
+        g_legacyUdp->m_printedError = error;
+    }
 }
 
 void PrintConnectionResults(
     const wil::network::socket_address&, const wil::network::socket_address&, uint32_t, const ctsTcpStatistics&) noexcept {}
 void PrintTcpDetails(const wil::network::socket_address&, const wil::network::socket_address&, SOCKET, const ctsTcpStatistics&) noexcept {}
 void PrintDebug(_In_ _Printf_format_string_ PCWSTR, ...) noexcept {}
-void PrintErrorInfo(_In_ _Printf_format_string_ PCWSTR, ...) noexcept { ++g_legacyUdp->m_errorPrints; }
+void PrintErrorInfo(_In_ _Printf_format_string_ PCWSTR format, ...) noexcept
+{
+    if (g_legacyUdp == nullptr)
+    {
+        return;
+    }
+    ++g_legacyUdp->m_errorPrints;
+    va_list args;
+    va_start(args, format);
+    std::wstring formatted;
+    if (SUCCEEDED(wil::details::str_vprintf_nothrow<std::wstring>(formatted, format, args)))
+    {
+        g_legacyUdp->m_errorMessages.push_back(std::move(formatted));
+    }
+    va_end(args);
+}
 void PrintException(const std::exception&) noexcept {}
 void PrintJitterUpdate(const JitterFrameEntry& current, const JitterFrameEntry& previous) noexcept
 {
-    g_legacyUdp->m_jitter.emplace_back(current, previous);
+    if (g_legacyUdp != nullptr)
+    {
+        g_legacyUdp->m_jitter.emplace_back(current, previous);
+    }
 }
 }
 
@@ -214,7 +259,7 @@ public:
 
     std::vector<int64_t> m_armed;
     std::optional<int64_t> m_pendingDelay;
-    std::function<void()> m_onFire;
+    std::function<void()> m_timerCallback;
     int* m_cancelCounter{nullptr};
 };
 
@@ -329,19 +374,19 @@ public:
         m_observer.PrintError(text);
     }
 
-    std::unique_ptr<ctsIoPatternUdpTimer> CreateTimer(std::function<void()> onFire) override
+    std::unique_ptr<ctsIoPatternUdpTimer> CreateTimer(std::function<void()> timerCallback) override
     {
         auto timer = std::make_unique<FakeTimer>();
-        timer->m_onFire = std::move(onFire);
+        timer->m_timerCallback = std::move(timerCallback);
         timer->m_cancelCounter = &m_cancelCount;
         m_timers.push_back(timer.get());
         return timer;
     }
 
-    wil::cs_leave_scope_exit AcquireSocketLock(const std::weak_ptr<ctsSocket>&) noexcept override
+    ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>&) noexcept override
     {
         ++m_lockCount;
-        return {};
+        return ctsIoPatternUdpSocketLock{true};
     }
 
     void PrintConnectionResults(
@@ -713,7 +758,7 @@ struct ClientLockstep
         legacy.m_deadline.reset();
         engine.m_pendingDelay.reset();
         legacy.m_callback(nullptr, legacy.m_context, reinterpret_cast<PTP_TIMER>(&legacy));
-        engine.m_onFire();
+        engine.m_timerCallback();
     }
 
     LockstepTasks Callback(size_t index, ctsTaskAction action, const wchar_t* step)
@@ -1311,13 +1356,74 @@ public:
         Assert::IsTrue(IsEmpty(client.InitiateIo()));
 
         std::vector<char> datagram(c_udpFramingConnectionIdDatagramBytes);
-        const std::vector<char> id(c_udpFramingConnectionIdBytes, 'k');
+        std::vector<char> id(c_udpFramingConnectionIdBytes, 'k');
+        id.back() = '\0';
         ctsIoPatternUdpFraming::EncodeConnectionId(datagram, std::span<const char, c_udpFramingConnectionIdBytes>{id});
         Deliver(first, datagram);
 
         Assert::IsTrue(ctsIoStatus::ContinueIo == client.CompleteIo(first, static_cast<uint32_t>(datagram.size()), NO_ERROR));
         Assert::IsTrue(0 == memcmp(client.Statistics().m_connectionIdentifier, id.data(), id.size()));
         Assert::IsFalse(IsEmpty(client.InitiateIo()));
+    }
+
+    TEST_METHOD(ConnectionIdDatagramWithoutNulTerminatorIsForcedNulTerminated)
+    {
+        FakeServices services;
+        SharedBuffers buffers;
+        TestTime time;
+        ctsIoPatternUdpClient<FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+
+        const auto first = client.InitiateIo();
+
+        std::vector<char> datagram(c_udpFramingConnectionIdDatagramBytes, 'A');
+        memcpy(datagram.data(), &c_udpFramingFlagId, c_udpFramingFlagBytes);
+        Deliver(first, datagram);
+
+        Assert::IsTrue(ctsIoStatus::ContinueIo == client.CompleteIo(first, static_cast<uint32_t>(datagram.size()), NO_ERROR));
+
+        std::array<char, c_udpFramingConnectionIdBytes - 1> expectedPrefix{};
+        expectedPrefix.fill('A');
+        const auto& connectionId = client.Statistics().m_connectionIdentifier;
+        Assert::AreEqual(0, memcmp(connectionId, expectedPrefix.data(), expectedPrefix.size()));
+        Assert::AreEqual(static_cast<char>(0), connectionId[c_udpFramingConnectionIdBytes - 1]);
+        Assert::AreEqual(
+            static_cast<size_t>(c_udpFramingConnectionIdBytes - 1),
+            strnlen(connectionId, c_udpFramingConnectionIdBytes));
+    }
+
+    TEST_METHOD(NonPositiveSenderQpfDatagramsProduceZeroFiniteJitter)
+    {
+        constexpr int64_t c_minInt64 = (std::numeric_limits<int64_t>::min)();
+
+        FakeServices services;
+        services.m_observer.ReserveJitter(c_clientTestFrames);
+        SharedBuffers buffers;
+        TestTime time;
+        time.m_qpf = 1000;
+        ctsIoPatternUdpClient<FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+        std::vector<ctsTask> callbackTasks;
+        client.RegisterCallback([&callbackTasks](const ctsTask& task) { callbackTasks.push_back(task); });
+
+        const std::array<int64_t, c_clientTestFrames> senderQpfs{1000, 0, -1, c_minInt64};
+        for (uint32_t index = 0; index < c_clientTestFrames; ++index)
+        {
+            const auto sequence = static_cast<int64_t>(index + 1);
+            time.m_qpc = 5000 + sequence * 1000;
+            const auto task = client.InitiateIo();
+            const auto datagram = MakeFrameDatagram(buffers.m_send, c_frameBytes, sequence, sequence * 500, senderQpfs[index]);
+            Deliver(task, datagram);
+            Assert::IsTrue(ctsIoStatus::ContinueIo == client.CompleteIo(task, c_frameBytes, NO_ERROR));
+        }
+
+        time.m_nowMs = 100000;
+        services.m_timers[0]->m_timerCallback();
+
+        Assert::AreEqual(static_cast<size_t>(c_clientTestFrames), services.m_observer.m_jitter.size());
+        for (const auto& entry : services.m_observer.m_jitter)
+        {
+            Assert::IsTrue(std::isfinite(entry.m_estimatedTimeInFlightMs));
+            Assert::AreEqual(0.0, entry.m_estimatedTimeInFlightMs);
+        }
     }
 
     TEST_METHOD(FullStreamEndsWithAnAbortCompletion)
@@ -1340,7 +1446,7 @@ public:
         Assert::IsTrue(4 == client.Statistics().m_bitsReceived.GetValue() / (c_frameBytes * 8));
 
         time.m_nowMs = 100000;
-        services.m_timers[0]->m_onFire();
+        services.m_timers[0]->m_timerCallback();
         Assert::IsTrue(4 == services.m_observer.m_successful);
         Assert::IsTrue(4 == client.Statistics().m_successfulFrames.GetValue());
         Assert::IsTrue(callbackTasks.size() == 1 && ctsTaskAction::Abort == callbackTasks[0].m_ioAction);
@@ -1363,11 +1469,11 @@ public:
         std::ignore = client.InitiateIo();
 
         const auto before = services.m_lockCount;
-        services.m_timers[1]->m_onFire();
+        services.m_timers[1]->m_timerCallback();
         Assert::IsTrue(before < services.m_lockCount, L"the START timer takes the lock");
         const auto afterStart = services.m_lockCount;
         time.m_nowMs = 100;
-        services.m_timers[0]->m_onFire();
+        services.m_timers[0]->m_timerCallback();
         Assert::IsTrue(afterStart < services.m_lockCount, L"the renderer timer takes the lock");
     }
 
@@ -1381,7 +1487,7 @@ public:
         client.RegisterCallback([&callbackTasks](const ctsTask& task) { callbackTasks.push_back(task); });
 
         std::ignore = client.InitiateIo();
-        services.m_timers[1]->m_onFire();
+        services.m_timers[1]->m_timerCallback();
 
         Assert::IsTrue(1 == callbackTasks.size());
         const auto& start = callbackTasks[0];
@@ -1405,7 +1511,7 @@ public:
 
         std::ignore = client.InitiateIo();
         time.m_nowMs = 300;
-        services.m_timers[0]->m_onFire();
+        services.m_timers[0]->m_timerCallback();
 
         Assert::IsTrue(callbackTasks.size() == 1 && ctsTaskAction::FatalAbort == callbackTasks[0].m_ioAction);
         Assert::IsTrue(4LL == services.m_observer.m_droppedBulk);
@@ -1602,6 +1708,343 @@ public:
         ctsIoPatternUdpServer<FakeTimestampClock> server(services, buffers.Get(), 10, c_frameBytes, 3 * c_frameBytes, FakeTimestampClock{&time});
         Assert::IsTrue(0 == server.GetRioBufferIdCount());
         Assert::IsTrue(services.m_timers.empty());
+    }
+};
+
+TEST_CLASS(ctsIOPatternUdpThreadpoolTimerUnitTest)
+{
+public:
+    TEST_METHOD(ArmPositiveZeroAndNegativeDelaysFirePromptly)
+    {
+        struct FireState
+        {
+            std::atomic<int> m_fires{0};
+            wil::unique_event m_firstFire{wil::EventOptions::ManualReset};
+            wil::unique_event m_extraFire{wil::EventOptions::ManualReset};
+        };
+
+        for (const int64_t delayMs : {int64_t{15}, int64_t{0}, int64_t{-50}})
+        {
+            auto state = std::make_shared<FireState>();
+            ctsIoPatternUdpThreadpoolTimer timer([state]() noexcept {
+                const int count = state->m_fires.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (count == 1)
+                {
+                    state->m_firstFire.SetEvent();
+                }
+                else
+                {
+                    state->m_extraFire.SetEvent();
+                }
+            });
+
+            const auto start = std::chrono::steady_clock::now();
+            timer.Arm(delayMs);
+            Assert::IsTrue(state->m_firstFire.wait(5000),
+                wil::str_printf<std::wstring>(L"Arm(%lld) did not fire within timeout", delayMs).c_str());
+
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            if (delayMs <= 0)
+            {
+                Assert::IsTrue(elapsedMs < 2000,
+                    wil::str_printf<std::wstring>(L"Arm(%lld) took %lld ms instead of firing promptly", delayMs, elapsedMs).c_str());
+            }
+
+            // Confirm one-shot semantics: no spurious second fire.
+            Assert::IsFalse(state->m_extraFire.wait(60), L"one-shot timer fired more than once");
+            timer.CancelAndWait();
+            Assert::AreEqual(1, state->m_fires.load(std::memory_order_acquire));
+        }
+    }
+
+    TEST_METHOD(DisarmPreventsPendingAndSubsequentArmWithoutBlocking)
+    {
+        // Part 1: Disarm cancels a pending timer and makes subsequent Arm a no-op.
+        {
+            struct PendingState
+            {
+                std::atomic<int> m_fires{0};
+                wil::unique_event m_fired{wil::EventOptions::ManualReset};
+            };
+            auto state = std::make_shared<PendingState>();
+            ctsIoPatternUdpThreadpoolTimer timer([state]() noexcept {
+                state->m_fires.fetch_add(1, std::memory_order_acq_rel);
+                state->m_fired.SetEvent();
+            });
+
+            timer.Arm(60'000);
+            timer.Disarm();
+            timer.Arm(1);
+
+            Assert::IsFalse(state->m_fired.wait(80), L"timer fired after Disarm");
+            timer.CancelAndWait();
+            Assert::AreEqual(0, state->m_fires.load(std::memory_order_acquire));
+        }
+
+        // Part 2: Disarm returns immediately without waiting even while a callback is actively running.
+        {
+            struct ActiveState
+            {
+                std::atomic<int> m_fires{0};
+                wil::unique_event m_entered{wil::EventOptions::ManualReset};
+                wil::unique_event m_allowExit{wil::EventOptions::ManualReset};
+            };
+            auto state = std::make_shared<ActiveState>();
+            ctsIoPatternUdpThreadpoolTimer timer([state]() noexcept {
+                state->m_fires.fetch_add(1, std::memory_order_acq_rel);
+                state->m_entered.SetEvent();
+                (void)state->m_allowExit.wait(5000);
+            });
+            auto releaseOnExit = wil::scope_exit([state]() noexcept {
+                state->m_allowExit.SetEvent();
+            });
+
+            timer.Arm(1);
+            Assert::IsTrue(state->m_entered.wait(5000), L"active callback did not start");
+
+            const auto start = std::chrono::steady_clock::now();
+            timer.Disarm();
+            const auto disarmMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            Assert::IsTrue(disarmMs < 500, L"Disarm blocked while callback was active");
+
+            // Attempt re-arm after Disarm while callback still running.
+            timer.Arm(1);
+            state->m_allowExit.SetEvent();
+            timer.CancelAndWait();
+            Assert::AreEqual(1, state->m_fires.load(std::memory_order_acquire));
+        }
+    }
+
+    TEST_METHOD(CancelAndWaitDrainsActiveSelfRearmingCallbackAndBlocksPostCancelArm)
+    {
+        struct DrainState
+        {
+            std::atomic<int> m_fires{0};
+            std::atomic<bool> m_cancelReturned{false};
+            wil::unique_event m_entered{wil::EventOptions::ManualReset};
+            wil::unique_event m_allowExit{wil::EventOptions::ManualReset};
+            wil::unique_event m_cancelFinished{wil::EventOptions::ManualReset};
+            wil::unique_event m_extraFire{wil::EventOptions::ManualReset};
+            std::atomic<ctsIoPatternUdpThreadpoolTimer*> m_timerPtr{nullptr};
+        };
+
+        auto state = std::make_shared<DrainState>();
+        ctsIoPatternUdpThreadpoolTimer timer([state]() noexcept {
+            const int count = state->m_fires.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (count == 1)
+            {
+                state->m_entered.SetEvent();
+                (void)state->m_allowExit.wait(5000);
+                if (auto* self = state->m_timerPtr.load(std::memory_order_acquire))
+                {
+                    // Attempt to re-arm while CancelAndWait is draining.
+                    self->Arm(1);
+                }
+            }
+            else
+            {
+                state->m_extraFire.SetEvent();
+            }
+        });
+        state->m_timerPtr.store(&timer, std::memory_order_release);
+        auto releaseOnExit = wil::scope_exit([state]() noexcept {
+            state->m_allowExit.SetEvent();
+        });
+
+        timer.Arm(1);
+        Assert::IsTrue(state->m_entered.wait(5000), L"callback did not enter");
+
+        std::thread cancelThread([&timer, state]() noexcept {
+            timer.CancelAndWait();
+            state->m_cancelReturned.store(true, std::memory_order_release);
+            state->m_cancelFinished.SetEvent();
+        });
+        auto joinOnExit = wil::scope_exit([&cancelThread, state]() noexcept {
+            state->m_allowExit.SetEvent();
+            if (cancelThread.joinable())
+            {
+                cancelThread.join();
+            }
+        });
+
+        // CancelAndWait must remain blocked while the callback is still executing.
+        Assert::IsFalse(state->m_cancelFinished.wait(50), L"CancelAndWait returned while callback was still active");
+        Assert::IsFalse(state->m_cancelReturned.load(std::memory_order_acquire));
+
+        state->m_allowExit.SetEvent();
+        Assert::IsTrue(state->m_cancelFinished.wait(5000), L"CancelAndWait hung after callback exited");
+        cancelThread.join();
+
+        Assert::AreEqual(1, state->m_fires.load(std::memory_order_acquire),
+            L"self-rearming callback fired again during CancelAndWait");
+
+        // Post-cancel Arm must be a no-op.
+        timer.Arm(1);
+        Assert::IsFalse(state->m_extraFire.wait(80), L"post-cancel Arm fired a callback");
+        Assert::AreEqual(1, state->m_fires.load(std::memory_order_acquire));
+    }
+
+    TEST_METHOD(RepeatedCancelAndWaitAndDestructionAreIdempotent)
+    {
+        struct IdempotentState
+        {
+            std::atomic<int> m_fires{0};
+            wil::unique_event m_fired{wil::EventOptions::ManualReset};
+        };
+
+        // Pending timer canceled repeatedly before destruction.
+        {
+            auto state = std::make_shared<IdempotentState>();
+            ctsIoPatternUdpThreadpoolTimer timer([state]() noexcept {
+                state->m_fires.fetch_add(1, std::memory_order_acq_rel);
+                state->m_fired.SetEvent();
+            });
+            timer.Arm(60'000);
+            timer.CancelAndWait();
+            timer.CancelAndWait();
+            timer.CancelAndWait();
+            Assert::AreEqual(0, state->m_fires.load(std::memory_order_acquire));
+        }
+
+        // Fired timer disarmed and canceled repeatedly before destruction.
+        {
+            auto state = std::make_shared<IdempotentState>();
+            ctsIoPatternUdpThreadpoolTimer timer([state]() noexcept {
+                state->m_fires.fetch_add(1, std::memory_order_acq_rel);
+                state->m_fired.SetEvent();
+            });
+            timer.Arm(1);
+            Assert::IsTrue(state->m_fired.wait(5000), L"timer did not fire");
+            timer.Disarm();
+            timer.CancelAndWait();
+            timer.CancelAndWait();
+            Assert::AreEqual(1, state->m_fires.load(std::memory_order_acquire));
+        }
+    }
+};
+
+TEST_CLASS(ctsIOPatternUdpProductionServicesUnitTest)
+{
+public:
+    TEST_METHOD(StatsUpdatesWriteUdpStatusDetailsAndLeaveTcpStatusDetailsUntouched)
+    {
+        LockstepState state(false, 2);
+        ctsIoPatternUdpProductionServices services;
+        Assert::IsNotNull(&ctsIoPatternUdpDefaultServices());
+
+        services.AddBitsReceived(12'800);
+        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Successful);
+        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Successful);
+        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Dropped);
+        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Duplicate);
+        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Duplicate);
+        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Duplicate);
+        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Error);
+        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Error);
+        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Error);
+        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Error);
+        services.AddDroppedFrames(7);
+
+        const auto& udp = ctsConfig::g_configSettings->UdpStatusDetails;
+        Assert::AreEqual(int64_t{12'800}, udp.m_bitsReceived.GetValue());
+        Assert::AreEqual(int64_t{2}, udp.m_successfulFrames.GetValue());
+        Assert::AreEqual(int64_t{8}, udp.m_droppedFrames.GetValue());
+        Assert::AreEqual(int64_t{3}, udp.m_duplicateFrames.GetValue());
+        Assert::AreEqual(int64_t{4}, udp.m_errorFrames.GetValue());
+
+        const auto& tcp = ctsConfig::g_configSettings->TcpStatusDetails;
+        Assert::AreEqual(int64_t{0}, tcp.m_bytesSent.GetValue());
+        Assert::AreEqual(int64_t{0}, tcp.m_bytesRecv.GetValue());
+        Assert::AreEqual(int64_t{0}, tcp.m_startTime.GetValue());
+        Assert::AreEqual(int64_t{0}, tcp.m_endTime.GetValue());
+    }
+
+    TEST_METHOD(PrintJitterPrintErrorAndPrintConnectionResultsForwardAccuratelyAndSafely)
+    {
+        LockstepState state(false, 2);
+        ctsIoPatternUdpProductionServices services;
+
+        const ctsIoPatternUdpFrameEntry current{
+            .m_bytesReceived = 1400,
+            .m_sequenceNumber = 42,
+            .m_senderQpc = 100'100,
+            .m_senderQpf = 10'000'000,
+            .m_receiverQpc = 200'200,
+            .m_receiverQpf = 20'000'000,
+            .m_estimatedTimeInFlightMs = 3.25
+        };
+        const ctsIoPatternUdpFrameEntry previous{
+            .m_bytesReceived = 1200,
+            .m_sequenceNumber = 41,
+            .m_senderQpc = 90'050,
+            .m_senderQpf = 10'000'000,
+            .m_receiverQpc = 190'150,
+            .m_receiverQpf = 20'000'000,
+            .m_estimatedTimeInFlightMs = 2.75
+        };
+        services.PrintJitter(current, previous);
+
+        Assert::AreEqual(size_t{1}, state.m_legacy.m_jitter.size());
+        const auto& [forwardedCurrent, forwardedPrevious] = state.m_legacy.m_jitter[0];
+        Assert::AreEqual(current.m_bytesReceived, forwardedCurrent.m_bytesReceived);
+        Assert::AreEqual(current.m_sequenceNumber, forwardedCurrent.m_sequenceNumber);
+        Assert::AreEqual(current.m_senderQpc, forwardedCurrent.m_senderQpc);
+        Assert::AreEqual(current.m_senderQpf, forwardedCurrent.m_senderQpf);
+        Assert::AreEqual(current.m_receiverQpc, forwardedCurrent.m_receiverQpc);
+        Assert::AreEqual(current.m_receiverQpf, forwardedCurrent.m_receiverQpf);
+        Assert::AreEqual(current.m_estimatedTimeInFlightMs, forwardedCurrent.m_estimatedTimeInFlightMs);
+
+        Assert::AreEqual(previous.m_bytesReceived, forwardedPrevious.m_bytesReceived);
+        Assert::AreEqual(previous.m_sequenceNumber, forwardedPrevious.m_sequenceNumber);
+        Assert::AreEqual(previous.m_senderQpc, forwardedPrevious.m_senderQpc);
+        Assert::AreEqual(previous.m_senderQpf, forwardedPrevious.m_senderQpf);
+        Assert::AreEqual(previous.m_receiverQpc, forwardedPrevious.m_receiverQpc);
+        Assert::AreEqual(previous.m_receiverQpf, forwardedPrevious.m_receiverQpf);
+        Assert::AreEqual(previous.m_estimatedTimeInFlightMs, forwardedPrevious.m_estimatedTimeInFlightMs);
+
+        // Format-specifier payload must pass through verbatim without being interpreted as printf directives.
+        constexpr const wchar_t* c_formatSpecifierPayload = L"udp error literal %s%n%ws end";
+        services.PrintError(c_formatSpecifierPayload);
+        Assert::AreEqual(1, state.m_legacy.m_errorPrints);
+        Assert::AreEqual(size_t{1}, state.m_legacy.m_errorMessages.size());
+        Assert::AreEqual(std::wstring(c_formatSpecifierPayload), state.m_legacy.m_errorMessages[0]);
+
+        wil::network::socket_address localAddr(AF_INET);
+        localAddr.set_address_loopback();
+        localAddr.set_port(4444);
+        wil::network::socket_address remoteAddr(AF_INET6);
+        remoteAddr.set_address_loopback();
+        remoteAddr.set_port(5555);
+
+        ctsUdpStatistics stats(1234);
+        stats.m_endTime.SetValue(5678);
+        stats.m_bitsReceived.SetValue(64'000);
+        stats.m_successfulFrames.SetValue(10);
+        stats.m_droppedFrames.SetValue(2);
+        stats.m_duplicateFrames.SetValue(1);
+        stats.m_errorFrames.SetValue(3);
+
+        services.PrintConnectionResults(localAddr, remoteAddr, WSAETIMEDOUT, stats);
+
+        Assert::IsTrue(state.m_legacy.m_printedStats.has_value());
+        Assert::IsTrue(localAddr == state.m_legacy.m_printedLocalAddr);
+        Assert::IsTrue(remoteAddr == state.m_legacy.m_printedRemoteAddr);
+        Assert::AreEqual(static_cast<uint32_t>(WSAETIMEDOUT), state.m_legacy.m_printedError);
+        Assert::AreEqual(int64_t{64'000}, state.m_legacy.m_printedStats->m_bitsReceived.GetValue());
+        Assert::AreEqual(int64_t{10}, state.m_legacy.m_printedStats->m_successfulFrames.GetValue());
+        Assert::AreEqual(int64_t{2}, state.m_legacy.m_printedStats->m_droppedFrames.GetValue());
+        Assert::AreEqual(int64_t{1}, state.m_legacy.m_printedStats->m_duplicateFrames.GetValue());
+        Assert::AreEqual(int64_t{3}, state.m_legacy.m_printedStats->m_errorFrames.GetValue());
+    }
+
+    TEST_METHOD(AcquireSocketLockReturnsFalsyGuardOnExpiredWeakPtr)
+    {
+        ctsIoPatternUdpProductionServices services;
+        const std::weak_ptr<ctsSocket> expired;
+        const auto guard = services.AcquireSocketLock(expired);
+        Assert::IsFalse(static_cast<bool>(guard), L"AcquireSocketLock must return a falsy guard for an expired weak_ptr");
     }
 };
 } // namespace ctsUnitTest

@@ -1,3 +1,38 @@
+<#
+.SYNOPSIS
+    Offline regression test for the Two-VM controller state machine in ctsTraffic_DuplexVm.ps1.
+
+.DESCRIPTION
+    Purpose:
+      Standalone offline regression test that dot-sources ctsTraffic_DuplexVm.ps1 -Library
+      and replaces all Hyper-V, PowerShell Direct, lab helper, filesystem JSON write, and
+      worker lifecycle functions with deterministic in-memory stubs to verify two
+      Invoke-VmController behaviors:
+      1. Continuation after row failure and product crash: simulates a Baseline row 1
+         evidence failure and a Baseline row 2 client crash with collected dump, asserting
+         all 13 runs (1 Smoke + 6 Baseline + 6 Failure) execute and journal, Result='FAIL',
+         ExitCode=1, Dump='COLLECTED', and no unexpected Reason fields appear.
+      2. Guest-hold on bugcheck: simulates a PowerShell Direct disconnect, guest boot
+         identity change, failed row stop, and BUGCHECK incident during Baseline row 2,
+         asserting the controller halts at row 2 (3 runs), Result='UNKNOWN', ExitCode=3,
+         GuestIncidents[0].Kind='BUGCHECK' with InterruptedWorkerIds='client', and
+         StopReason matching 'Guest hold'.
+
+    Preconditions:
+      - Windows PowerShell 5.1 or PowerShell 7+; completely offline (no Hyper-V, VMs,
+        credentials, ctsTraffic.exe, CDB, elevation, or network access required).
+      - Sibling script TestScripts\ctsTraffic_DuplexVm.ps1 must exist and parse cleanly.
+
+    Post-conditions:
+      - Completes with exit code 0 if both scenarios pass (emitting Write-Warning lines
+        from Invoke-VmRow for the simulated row failures); throws a terminating exception
+        on any assertion failure (including compact JSON of the controller result on
+        scenario assertion failures, or a plain message if an unexpected Reason field
+        appears).
+      - Writes no files (Write-VmJson is stubbed in memory), spawns no processes, and
+        leaves no persistent state.
+#>
+
 # Offline controller regression test; replace lab access with deterministic receipts.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'

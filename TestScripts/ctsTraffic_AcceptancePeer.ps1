@@ -1,3 +1,53 @@
+<#
+.SYNOPSIS
+    Shared dot-sourced helper library for CDB-hosted peers, ACL protection, and native job supervision.
+
+.DESCRIPTION
+    Purpose:
+      Dot-sourced library (not a standalone runner) shared by ctsTraffic_AcceptanceOvernight.ps1,
+      ctsTraffic_DuplexStress.ps1, ctsTraffic_DuplexVm.ps1, and ctsTraffic_AclCompatibilityTest.ps1.
+      Provides:
+      - Binary & loopback utilities: Assert-PeMachine (PE DOS/NT machine validation),
+        Get-FreePort (127.0.0.1 ephemeral TCP port), Get-ServerListenerOwner (CIM-verified
+        loopback listener ownership under a CDB parent).
+      - Cross-version ACL utilities: Get-FileSystemAccessControl, New-ProtectedDirectory
+        (FileSystemAclExtensions on PowerShell 7+ with .NET Framework fallback on 5.1),
+        and New-PrivateRunDirectory (ancestor-chain validation + private %LOCALAPPDATA%
+        run folder creation).
+      - CDB peer lifecycle helpers: Start-Peer, Close-Peer, Get-BoundedStressListener,
+        and Close-StressListenerHelper (bounded child powershell.exe CIM query so stalled
+        providers cannot hang stress rows).
+      - Native supervision types via Initialize-DuplexJobApi (Add-Type): CtsDuplex.FileActivity
+        (FileSystemWatcher + process-exit wait handles) and CtsDuplex.OwnedJob (Win32
+        kill-on-close Job Object with hard lifetime and renewable heartbeat lease timers
+        plus optional interactive CDB stdin pipe).
+
+    Preconditions:
+      - Must be dot-sourced by a caller script; performs no top-level execution on load.
+      - Compatible with Windows PowerShell 5.1 and PowerShell 7+ for PE, port, ACL, and
+        directory helpers; Get-BoundedStressListener invokes Windows PowerShell
+        (%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe) and expects
+        Update-StressPeer in caller scope.
+      - Callers of Start-Peer must provide script-scoped $Debugger, $debugCommands, and
+        $debuggerBin (plus $clock when using -StressPeer).
+      - Initialize-DuplexJobApi requires Windows kernel32.dll and Add-Type C# compilation.
+      - New-PrivateRunDirectory requires %LOCALAPPDATA% on a fixed local drive with an
+        existing, non-reparse directory chain owned by and writable only by the current
+        user, SYSTEM, Administrators, or TrustedInstaller.
+
+    Post-conditions:
+      - Dot-sourcing only defines functions in the caller's scope (no disk, network, or
+        process side effects).
+      - When invoked by callers: New-PrivateRunDirectory leaves a persistent private run
+        directory on disk; Start-Peer spawns CDB and writes <role>-command.txt,
+        <role>-stdout.log, and <role>-stderr.log (terminated/drained/disposed by
+        Close-Peer); Get-BoundedStressListener terminates and disposes its helper process
+        in finally (recording $Peer.ListenerHelper if termination fails);
+        Initialize-DuplexJobApi loads CtsDuplex.* into the current AppDomain; disposing an
+        OwnedJob closes the kill-on-close job handle and terminates all assigned descendants.
+#>
+
+
 function Assert-PeMachine {
     param([string] $Path, [int] $Machine)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Missing required binary: $Path" }
@@ -50,6 +100,33 @@ function Get-ServerListenerOwner {
     return $owner
 }
 
+function Get-FileSystemAccessControl {
+    param(
+        [Parameter(Mandatory)] [System.IO.FileSystemInfo] $Item,
+        [Parameter(Mandatory)] [System.Security.AccessControl.AccessControlSections] $Sections
+    )
+    $aclExt = 'System.IO.FileSystemAclExtensions' -as [type]
+    if ($aclExt) {
+        return $aclExt::GetAccessControl($Item, $Sections)
+    }
+    return $Item.GetAccessControl($Sections)
+}
+
+function New-ProtectedDirectory {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [System.Security.AccessControl.DirectorySecurity] $DirectorySecurity
+    )
+    $aclExt = 'System.IO.FileSystemAclExtensions' -as [type]
+    if ($aclExt -and $aclExt.GetMethod('CreateDirectory', [type[]]@([System.Security.AccessControl.DirectorySecurity], [string]))) {
+        [void]$aclExt::CreateDirectory($DirectorySecurity, $Path)
+    } elseif ($aclExt -and $aclExt.GetMethod('Create', [type[]]@([System.IO.DirectoryInfo], [System.Security.AccessControl.DirectorySecurity]))) {
+        $aclExt::Create([System.IO.DirectoryInfo]::new($Path), $DirectorySecurity)
+    } else {
+        [void][System.IO.Directory]::CreateDirectory($Path, $DirectorySecurity)
+    }
+}
+
 function New-PrivateRunDirectory {
     $base = [Environment]::GetFolderPath('LocalApplicationData')
     if ($base -notmatch '^[a-zA-Z]:\\' -or
@@ -69,7 +146,7 @@ function New-PrivateRunDirectory {
             throw 'LocalApplicationData must have an existing, non-reparse directory chain.'
         }
         # A private child DACL cannot protect against replacement through an unsafe ancestor.
-        $acl = $dir.GetAccessControl($aclSections)
+        $acl = Get-FileSystemAccessControl -Item $dir -Sections $aclSections
         if ($acl.GetOwner($sidType).Value -notin $trusted -or @($acl.GetAccessRules($true, $true, $sidType) |
                 Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $trusted -and
                     -not ($_.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -and
@@ -84,8 +161,8 @@ function New-PrivateRunDirectory {
     $privateAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
         $user, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
     # Apply the private DACL during creation, before writing commands or staging images.
-    [void][System.IO.Directory]::CreateDirectory($run, $privateAcl)
-    $createdAcl = [System.IO.DirectoryInfo]::new($run).GetAccessControl($aclSections)
+    New-ProtectedDirectory -Path $run -DirectorySecurity $privateAcl
+    $createdAcl = Get-FileSystemAccessControl -Item ([System.IO.DirectoryInfo]::new($run)) -Sections $aclSections
     $rules = @($createdAcl.GetAccessRules($true, $true, $sidType))
     if (-not $createdAcl.AreAccessRulesProtected -or $createdAcl.GetOwner($sidType) -ne $user -or
         $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $user -or $rules[0].FileSystemRights -ne 'FullControl' -or

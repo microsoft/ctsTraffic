@@ -1,6 +1,49 @@
 <#
 .SYNOPSIS
     Protect the Duplex staging paths and enable locally staged guest worker scripts.
+
+.DESCRIPTION
+    Purpose:
+      Standalone Hyper-V host setup script (supporting -WhatIf / -Confirm) that prepares
+      the two guest VMs (ctsRel-A and ctsRel-B) for Two-VM Duplex stress runs over
+      PowerShell Direct:
+      1. Ensures the guest worker account's effective Windows PowerShell execution policy
+         is RemoteSigned (changing CurrentUser from default Restricted only when no scope
+         is explicitly configured, and verifying a fresh powershell.exe child sees
+         RemoteSigned).
+      2. Validates <guest.rootPath> is a non-root, non-reparse directory owned by a
+         trusted SID (guest user, SYSTEM, Administrators, or TrustedInstaller), creates
+         <guest.rootPath>\runs if absent, disables inherited ACLs if needed, removes
+         Authenticated Users (*S-1-5-11) write grants via icacls.exe, confirms no untrusted
+         principal retains write/delete/permission rights, and verifies write access via a
+         DeleteOnClose probe file.
+
+    Preconditions:
+      - Run from Windows PowerShell on the Hyper-V host with privileges for Get-VM and
+        PowerShell Direct sessions (New-CtsGuestSession -Channel Direct).
+      - Mandatory parameters: -LabDefinitionPath (with sibling CtsReliability.psm1),
+        -ServerVMId, and -ClientVMId (two distinct non-empty GUIDs).
+      - Lab definition must describe the two-guest ctsRel lab (namePrefix = 'ctsRel',
+        vm.count = 2); ctsRel-A and ctsRel-B must exist, match the supplied VM IDs, and
+        be Running.
+      - Stored guest credential (definition.guest.credentialTarget) available via
+        Get-CtsStoredCredential; <labRoot>\duplex-stress-admission.json not exclusively
+        locked by another run.
+      - Guest <guest.rootPath> must already exist without reparse points in its ancestry
+        and without writable grants to untrusted principals other than S-1-5-11.
+
+    Post-conditions:
+      - Emits one summary object per configured guest (Guest, Account, PreviousPolicy,
+        EffectivePolicy, ProtectedRuns) to stdout; throws on any validation or setup error.
+      - Persistently updates each guest (unless -WhatIf): CurrentUser execution policy
+        set to RemoteSigned (if previously default Restricted), <guest.rootPath>\runs
+        created if missing, and staging ACLs locked down with Authenticated Users write
+        grants removed. Does not change host policy, guest machine policy, firewall, or
+        verifier settings.
+      - Opens/creates <labRoot>\duplex-stress-admission.json without altering its contents,
+        releases the lock, deletes the DeleteOnClose probe file, and removes all guest
+        PowerShell sessions in finally blocks.
+
 .NOTES
     Run from Windows PowerShell on the Hyper-V host after provisioning the lab.
     Does not change host policy, guest machine policy, or the admission record.
@@ -84,7 +127,8 @@ try {
                     if (-not ($item -is [IO.DirectoryInfo]) -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                         throw "Refusing to modify ACLs on an unsafe staging path: $path"
                     }
-                    $acl = $item.GetAccessControl($principals)
+                    $aclExt = 'System.IO.FileSystemAclExtensions' -as [type]
+                    $acl = if ($aclExt) { $aclExt::GetAccessControl($item, $principals) } else { $item.GetAccessControl($principals) }
                     if ($acl.GetOwner($sidType).Value -notin $trusted) { throw "Untrusted staging owner: $path" }
                     $allowed = @($acl.GetAccessRules($true, $true, $sidType) |
                         Where-Object { $_.AccessControlType -eq 'Allow' -and ($_.FileSystemRights -band $writeMask) -and

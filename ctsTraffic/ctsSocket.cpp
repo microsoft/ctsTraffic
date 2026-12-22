@@ -74,21 +74,32 @@ namespace ctsTraffic
 
     void ctsSocket::SetSocket(SOCKET socket, bool requireAck) noexcept
     {
+        // own the incoming handle before taking m_lock so if Shutdown() already ran,
+        // lock unwinds first and ~ownedSocket() closes the late handle outside m_lock
+        wil::unique_socket ownedSocket{socket};
         const auto lock = m_lock.lock();
+        if (m_shutdown)
+        {
+            return;
+        }
 
         CTS_FAIL_FAST_IF_MSG(
             !!m_socket,
             "ctsSocket::set_socket trying to set a SOCKET (%Iu) when it has already been set in this object (%Iu)",
-            socket, m_socket.get());
+            ownedSocket.get(), m_socket.get());
 
         m_requireAck = requireAck;
-        m_socket.reset(socket);
+        m_socket = std::move(ownedSocket);
     }
 
     int ctsSocket::CloseSocket(uint32_t errorCode) noexcept
     {
         const auto lock = m_lock.lock();
+        return CloseSocketUnderLock(errorCode);
+    }
 
+    _Requires_lock_held_(m_lock) int ctsSocket::CloseSocketUnderLock(uint32_t errorCode) noexcept
+    {
         auto error = 0l;
         if (m_socket)
         {
@@ -111,12 +122,17 @@ namespace ctsTraffic
         return error;
     }
 
-    const shared_ptr<ctThreadIocp>& ctsSocket::GetIocpThreadpool()
+    shared_ptr<ctThreadIocp> ctsSocket::GetIocpThreadpool()
     {
         // use the SOCKET cs to also guard creation of this TP object
         const auto lock = m_lock.lock();
-        // must verify a valid socket first to avoid racing destroying the iocp shared_ptr as we try to create it here
-        if (m_socket && !m_tpIocp)
+        // must verify a valid socket and active state first to avoid returning an IOCP for a closed or shut-down socket
+        if (!m_socket || m_shutdown)
+        {
+            return {};
+        }
+
+        if (!m_tpIocp)
         {
             // can throw
             m_tpIocp = make_shared<ctThreadIocp>(m_socket.get(), g_configSettings->pTpEnvironment);
@@ -196,14 +212,34 @@ namespace ctsTraffic
 
     void ctsSocket::SetIoPattern()
     {
-        m_pattern = ctsIoPatternInterface::MakeIoPattern(m_requireAck);
-        if (!m_pattern)
+        bool requireAck = true;
+        {
+            const auto lock = m_lock.lock();
+            if (m_shutdown)
+            {
+                return;
+            }
+            requireAck = m_requireAck;
+        }
+
+        auto pattern = ctsIoPatternInterface::MakeIoPattern(requireAck);
+        if (!pattern)
         {
             // in test scenarios
             return;
         }
 
-        m_pattern->SetParent(shared_from_this());
+        {
+            const auto lock = m_lock.lock();
+            if (m_shutdown)
+            {
+                // release m_lock before local pattern destructs (its destructor may drain timers)
+                return;
+            }
+
+            pattern->SetParent(shared_from_this());
+            m_pattern = std::move(pattern);
+        }
 
         if (g_configSettings->PrePostSends == 0)
         {
@@ -213,12 +249,27 @@ namespace ctsTraffic
         }
     }
 
+    bool ctsSocket::IsShutdown() const noexcept
+    {
+        const auto lock = m_lock.lock();
+        return m_shutdown;
+    }
+
     void ctsSocket::InitiateIsbNotification() noexcept try
     {
         const auto sharedThis = shared_from_this();
         const auto lockedSocket(sharedThis->AcquireSocketLock());
+        if (lockedSocket.GetSocket() == INVALID_SOCKET)
+        {
+            return;
+        }
 
-        const auto& sharedIocp = GetIocpThreadpool();
+        const auto sharedIocp = GetIocpThreadpool();
+        if (!sharedIocp)
+        {
+            return;
+        }
+
         OVERLAPPED* ov = sharedIocp->new_request(
             [weak_this_ptr = std::weak_ptr(shared_from_this())](OVERLAPPED* pOverlapped) noexcept
             {
@@ -258,8 +309,11 @@ namespace ctsTraffic
                     if (0 == idealsendbacklogquery(lambdaSocket, &isb))
                     {
                         const auto lock = lambdaSharedThis->m_lock.lock();
-                        PRINT_DEBUG_INFO(L"\t\tctsSocket::process_isb_notification : setting ISB to %lu bytes\n", isb);
-                        lambdaSharedThis->m_pattern->SetIdealSendBacklog(isb);
+                        if (lambdaSharedThis->m_pattern)
+                        {
+                            PRINT_DEBUG_INFO(L"\t\tctsSocket::process_isb_notification : setting ISB to %lu bytes\n", isb);
+                            lambdaSharedThis->m_pattern->SetIdealSendBacklog(isb);
+                        }
                     }
                     else
                     {
@@ -328,25 +382,32 @@ namespace ctsTraffic
 
     void ctsSocket::Shutdown() noexcept
     {
-        // close the socket to trigger IO to complete/shutdown
-        CloseSocket();
-        // Must destroy these threadpool objects outside the CS to prevent a deadlock
-        // - from when worker threads attempt to callback this ctsSocket object when IO completes
-        // Must wait for the threadpool from this method when ctsSocketState calls ctsSocket::shutdown
-        // - instead of calling this from the destructor of ctsSocket, as the final reference
-        //   to this ctsSocket might be from a TP thread - in which case this destructor will deadlock
-        //   (it will wait for all TP threads to exit, but it is using/blocking on of those TP threads)
-        m_tpIocp.reset();
-
-        // stop accepting tasks first, so a timer callback still running can't schedule or re-arm
-        // - between the timer being canceled and its callbacks being waited on
+        // Close the socket and stop accepting new handles/pattern/IOCP/timer callbacks under m_lock,
+        // then drain all callbacks strictly outside m_lock to prevent deadlocks with callbacks that acquire m_lock.
+        // Must wait for these threadpool objects from Shutdown() (called by ctsSocketState before
+        // releasing ownership) rather than relying on ~ctsSocket(), which could run on a TP thread.
+        std::shared_ptr<ctsIoPatternInterface> pattern;
+        std::shared_ptr<ctThreadIocp> tpIocp;
         wil::unique_threadpool_timer tpTimer;
         {
             const auto lock = m_lock.lock();
-            m_timerShutdown = true;
+            m_shutdown = true;
+            CloseSocketUnderLock(NO_ERROR);
+            if (m_pattern)
+            {
+                m_pattern->StopUnderLock();
+                pattern = m_pattern;
+            }
+            tpIocp = std::move(m_tpIocp);
             tpTimer = std::move(m_tpTimer);
         }
+
+        if (pattern)
+        {
+            pattern->DrainShutdown();
+        }
         tpTimer.reset();
+        tpIocp.reset();
 
         // a pending task must still be run exactly once, so the caller can return it
         // - the socket is closed: the callback completes its task without starting IO
@@ -361,7 +422,7 @@ namespace ctsTraffic
     void ctsSocket::SetTimer(const ctsTask& task, function<void(weak_ptr<ctsSocket>, const ctsTask&)>&& func)
     {
         const auto lock = m_lock.lock();
-        if (m_timerShutdown)
+        if (m_shutdown)
         {
             THROW_WIN32_MSG(WSAECONNABORTED, "ctsSocket::SetTimer called after Shutdown");
         }
@@ -387,7 +448,7 @@ namespace ctsTraffic
         SetThreadpoolTimer(m_tpTimer.get(), &relativeTimeout, 0, 0);
     }
 
-    void ctsSocket::RunTimerTask() noexcept
+    _Requires_lock_held_(m_lock) void ctsSocket::RunTimerTask() noexcept
     {
         if (!m_timerTask.has_value())
         {
@@ -411,11 +472,15 @@ namespace ctsTraffic
     void NTAPI ctsSocket::ThreadPoolTimerCallback(PTP_CALLBACK_INSTANCE, PVOID pContext, PTP_TIMER) noexcept
     {
         auto* pThis = static_cast<ctsSocket*>(pContext);
+        if (!pThis)
+        {
+            return;
+        }
 
         // invoke the callback while holding the socket lock (which the callback takes anyway)
         // - so it cannot run at the same time as Shutdown
         const auto lock = pThis->m_lock.lock();
-        if (pThis->m_timerShutdown)
+        if (pThis->m_shutdown)
         {
             return;
         }

@@ -1322,8 +1322,8 @@ Error rules:
   - `PrintPatternResults` (`:127-130`);
   - `CompleteState` (`:143-153`);
   - the ISB lambda (`:243-249`).
-- `SetParent` runs unlocked during `SetIoPattern`, before the pattern is
-  published to any IO context (`:193`). It must not rely on the lock.
+- `SetParent` runs with `m_lock` held during `SetIoPattern`, after verifying
+  `!m_shutdown` and before storing `m_pattern` (`ctsSocket.cpp:229-238`).
 - The engine may invoke the registered out-of-band callback while holding
   `m_lock` (`ctsIOPattern.h:331-339`). It must tolerate re-entry from that
   callback, with no state half-updated across the call, and must never invoke the

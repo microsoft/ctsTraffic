@@ -17,8 +17,10 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -27,9 +29,12 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsSocket.h"
 #include "ctsSocketState.h"
 #include "ctsIOPattern.h"
+#include "ctsIOPatternUdpClient.h"
+#include "ctsIOPatternUdpServices.h"
 #include "ctsWinsockLayer.h"
 // wil headers always included last
 #include <wil/stl.h>
+#include <wil/resource.h>
 #include <wil/network.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -82,12 +87,36 @@ private:
     uint32_t m_error;
 };
 
+class TrackingPattern final : public ctsIoPatternInterface
+{
+public:
+    void PrintStatistics(const wil::network::socket_address&, const wil::network::socket_address&) noexcept override {}
+    void PrintTcpInfo(const wil::network::socket_address&, const wil::network::socket_address&, SOCKET) noexcept override {}
+    uint32_t GetLastPatternError() const noexcept override { return NO_ERROR; }
+    void SetParent(const std::shared_ptr<ctsSocket>&) noexcept override
+    {
+        m_setParentCalls.fetch_add(1, std::memory_order_acq_rel);
+    }
+    void SetIdealSendBacklog(uint32_t) noexcept override {}
+    size_t GetRioBufferIdCount() const noexcept override { return 0; }
+    ctsTask InitiateIo() noexcept override { return {}; }
+    ctsIoStatus CompleteIo(const ctsTask&, uint32_t, uint32_t) noexcept override { return ctsIoStatus::CompletedIo; }
+
+    std::atomic<uint32_t> m_setParentCalls{0};
+};
+
 static shared_ptr<ctsIoPatternInterface> g_socketPattern;
+static std::function<void()> g_onMakeIoPattern;
 static DWORD g_socketStateError = NO_ERROR;
 
 shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern(bool)
 {
     Logger::WriteMessage(L"ctsIOPattern::MakeIOPattern\n");
+    if (g_onMakeIoPattern)
+    {
+        auto hook = std::move(g_onMakeIoPattern);
+        hook();
+    }
     return std::move(g_socketPattern);
 }
 
@@ -157,6 +186,20 @@ namespace ctsConfig
     {
         g_printedSocketError = error;
         Logger::WriteMessage(L"ctsConfig::PrintConnectionResults(error)\n");
+    }
+
+    const MediaStreamSettings& GetMediaStream() noexcept
+    {
+        static constexpr MediaStreamSettings defaults{.DatagramMaxSize = 1400};
+        return defaults;
+    }
+
+    void PrintJitterUpdate(const JitterFrameEntry&, const JitterFrameEntry&) noexcept
+    {
+    }
+
+    void PrintErrorInfo(_In_ _Printf_format_string_ PCWSTR, ...) noexcept
+    {
     }
 
     void PrintErrorIfFailed(_In_ PCSTR _text, uint32_t _why) noexcept
@@ -358,6 +401,190 @@ public:
         Assert::AreNotEqual(shared_ptr<ctl::ctThreadIocp>(nullptr), tp2);
     }
 
+    TEST_METHOD(GetIocpThreadpoolReturnsNullAfterCloseSocketAndAfterShutdown)
+    {
+        // Closed socket must return nullptr even after m_tpIocp was previously created.
+        {
+            const auto test = MakeTimerSocket();
+            test->SetSocket(this->create_socket());
+            const auto tpBeforeClose = test->GetIocpThreadpool();
+            Assert::AreNotEqual(shared_ptr<ctl::ctThreadIocp>(nullptr), tpBeforeClose);
+
+            test->CloseSocket();
+            const auto tpAfterClose = test->GetIocpThreadpool();
+            Assert::AreEqual(shared_ptr<ctl::ctThreadIocp>(nullptr), tpAfterClose);
+        }
+
+        // Shut-down socket must return nullptr after Shutdown().
+        {
+            const auto test = MakeTimerSocket();
+            test->SetSocket(this->create_socket());
+            const auto tpBeforeShutdown = test->GetIocpThreadpool();
+            Assert::AreNotEqual(shared_ptr<ctl::ctThreadIocp>(nullptr), tpBeforeShutdown);
+
+            ShutdownSocket(test);
+            Assert::IsTrue(test->IsShutdown());
+            const auto tpAfterShutdown = test->GetIocpThreadpool();
+            Assert::AreEqual(shared_ptr<ctl::ctThreadIocp>(nullptr), tpAfterShutdown);
+        }
+    }
+
+    TEST_METHOD(SetSocketAfterShutdownRejectsAndClosesLateHandle)
+    {
+        const auto test = MakeTimerSocket();
+        ShutdownSocket(test);
+        Assert::IsTrue(test->IsShutdown());
+
+        const SOCKET lateSocket = this->create_socket();
+        int sockType = 0;
+        int optLen = sizeof(sockType);
+        Assert::AreEqual(0, ::getsockopt(lateSocket, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&sockType), &optLen));
+
+        test->SetSocket(lateSocket);
+
+        Assert::AreEqual(INVALID_SOCKET, test->AcquireSocketLock().GetSocket());
+        Assert::AreEqual(shared_ptr<ctl::ctThreadIocp>(nullptr), test->GetIocpThreadpool());
+
+        // Transferred handle must have been closed rather than leaked.
+        optLen = sizeof(sockType);
+        const int afterResult = ::getsockopt(lateSocket, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&sockType), &optLen);
+        const int gle = WSAGetLastError();
+        Assert::AreEqual(SOCKET_ERROR, afterResult);
+        Assert::AreEqual(static_cast<int>(WSAENOTSOCK), gle);
+    }
+
+    TEST_METHOD(ConcurrentSetSocketAndShutdownAlwaysLeavesSocketClosed)
+    {
+        struct RaceSync
+        {
+            std::atomic<bool> m_workerReady{false};
+            std::atomic<bool> m_go{false};
+        };
+
+        constexpr uint32_t rounds = 128;
+        for (uint32_t round = 0; round < rounds; ++round)
+        {
+            const auto socketObj = std::make_shared<ctsSocket>(std::weak_ptr<ctsSocketState>{});
+            const SOCKET rawSocket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            Assert::AreNotEqual(INVALID_SOCKET, rawSocket,
+                wil::str_printf<std::wstring>(L"round %u: failed to create TCP socket (gle %d)", round, WSAGetLastError()).c_str());
+            wil::unique_socket socketGuard{rawSocket};
+
+            int sockType = 0;
+            int optLen = sizeof(sockType);
+            Assert::AreEqual(0, ::getsockopt(rawSocket, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&sockType), &optLen),
+                wil::str_printf<std::wstring>(L"round %u: pre-race getsockopt failed", round).c_str());
+            Assert::AreEqual(SOCK_STREAM, sockType,
+                wil::str_printf<std::wstring>(L"round %u: expected SOCK_STREAM before race", round).c_str());
+
+            const auto sync = std::make_shared<RaceSync>();
+            std::thread worker;
+            const auto joinWorker = wil::scope_exit([&worker, &sync]() noexcept {
+                sync->m_go.store(true, std::memory_order_release);
+                if (worker.joinable())
+                {
+                    worker.join();
+                }
+            });
+
+            if ((round % 2u) == 0u)
+            {
+                worker = std::thread([socketObj, sync]() {
+                    sync->m_workerReady.store(true, std::memory_order_release);
+                    while (!sync->m_go.load(std::memory_order_acquire))
+                    {
+                        std::this_thread::yield();
+                    }
+                    ShutdownSocket(socketObj);
+                });
+                while (!sync->m_workerReady.load(std::memory_order_acquire))
+                {
+                    std::this_thread::yield();
+                }
+                sync->m_go.store(true, std::memory_order_release);
+                socketObj->SetSocket(socketGuard.release());
+            }
+            else
+            {
+                worker = std::thread([socketObj, sync, rawSocket]() noexcept {
+                    sync->m_workerReady.store(true, std::memory_order_release);
+                    while (!sync->m_go.load(std::memory_order_acquire))
+                    {
+                        std::this_thread::yield();
+                    }
+                    socketObj->SetSocket(rawSocket);
+                });
+                (void)socketGuard.release();
+                while (!sync->m_workerReady.load(std::memory_order_acquire))
+                {
+                    std::this_thread::yield();
+                }
+                sync->m_go.store(true, std::memory_order_release);
+                ShutdownSocket(socketObj);
+            }
+
+            worker.join();
+
+            Assert::IsTrue(socketObj->IsShutdown(),
+                wil::str_printf<std::wstring>(L"round %u: ctsSocket must report IsShutdown after race", round).c_str());
+            Assert::AreEqual(INVALID_SOCKET, socketObj->AcquireSocketLock().GetSocket(),
+                wil::str_printf<std::wstring>(L"round %u: stored socket must be INVALID_SOCKET after race", round).c_str());
+            Assert::AreEqual(shared_ptr<ctl::ctThreadIocp>(nullptr), socketObj->GetIocpThreadpool(),
+                wil::str_printf<std::wstring>(L"round %u: GetIocpThreadpool must return nullptr after race", round).c_str());
+
+            optLen = sizeof(sockType);
+            const int afterResult = ::getsockopt(rawSocket, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&sockType), &optLen);
+            const int gle = WSAGetLastError();
+            Assert::AreEqual(SOCKET_ERROR, afterResult,
+                wil::str_printf<std::wstring>(L"round %u: raw TCP handle remained open after race", round).c_str());
+            Assert::AreEqual(static_cast<int>(WSAENOTSOCK), gle,
+                wil::str_printf<std::wstring>(L"round %u: expected WSAENOTSOCK for closed handle", round).c_str());
+        }
+    }
+
+    TEST_METHOD(SetIoPatternAfterOrDuringShutdownDoesNotSetParentOrStorePattern)
+    {
+        const auto savedPrePostSends = ctsConfig::g_configSettings->PrePostSends;
+        const auto restoreGlobals = wil::scope_exit([savedPrePostSends]() noexcept {
+            ctsConfig::g_configSettings->PrePostSends = savedPrePostSends;
+            g_onMakeIoPattern = nullptr;
+            g_socketPattern.reset();
+        });
+        ctsConfig::g_configSettings->PrePostSends = 1;
+
+        // Case 1: Shutdown runs before SetIoPattern().
+        {
+            const auto test = MakeTimerSocket();
+            const auto pattern = make_shared<TrackingPattern>();
+            g_socketPattern = pattern;
+
+            ShutdownSocket(test);
+            test->SetIoPattern();
+
+            Assert::AreEqual(0u, pattern->m_setParentCalls.load(std::memory_order_acquire));
+            Assert::IsTrue(test->AcquireSocketLock().GetPattern() == nullptr);
+            Assert::IsTrue(g_socketPattern == pattern, L"SetIoPattern after Shutdown must exit before MakeIoPattern");
+            g_socketPattern.reset();
+        }
+
+        // Case 2: Shutdown races during MakeIoPattern() before SetIoPattern() re-acquires the lock.
+        {
+            const auto test = MakeTimerSocket();
+            const auto pattern = make_shared<TrackingPattern>();
+            g_socketPattern = pattern;
+            g_onMakeIoPattern = [test]() {
+                ShutdownSocket(test);
+            };
+
+            test->SetIoPattern();
+
+            Assert::IsTrue(test->IsShutdown());
+            Assert::IsTrue(g_socketPattern == nullptr, L"MakeIoPattern must have returned the pattern before Shutdown check");
+            Assert::AreEqual(0u, pattern->m_setParentCalls.load(std::memory_order_acquire));
+            Assert::IsTrue(test->AcquireSocketLock().GetPattern() == nullptr);
+        }
+    }
+
     TEST_METHOD(LocalAddrs)
     {
         shared_ptr<ctsSocketState> default_socket_state_object;
@@ -501,37 +728,54 @@ public:
             socket->SetSocket(this->create_socket());
             const auto recorder = std::make_shared<TimerRecorder>();
 
-            std::atomic<bool> go{false};
-            std::atomic<uint32_t> winners{0};
-            std::atomic<uint32_t> winningTag{0};
+            struct SchedulerSync
+            {
+                std::atomic<bool> m_go{false};
+                std::atomic<uint32_t> m_winners{0};
+                std::atomic<uint32_t> m_winningTag{0};
+            };
+
+            const auto sync = std::make_shared<SchedulerSync>();
             std::vector<std::thread> threads;
+            threads.reserve(threadCount);
+            const auto joinThreads = wil::scope_exit([&threads, &sync]() noexcept {
+                sync->m_go.store(true, std::memory_order_release);
+                for (auto& thread : threads)
+                {
+                    if (thread.joinable())
+                    {
+                        thread.join();
+                    }
+                }
+            });
             for (uint32_t t = 0; t < threadCount; ++t)
             {
-                threads.emplace_back([&, t]() {
-                    while (!go.load())
+                threads.emplace_back([socket, recorder, sync, t]() noexcept {
+                    while (!sync->m_go.load(std::memory_order_acquire))
                     {
                         std::this_thread::yield();
                     }
                     if (TrySchedule(socket, recorder, t, 600'000))
                     {
-                        ++winners;
-                        winningTag = t;
+                        sync->m_winners.fetch_add(1, std::memory_order_acq_rel);
+                        sync->m_winningTag.store(t, std::memory_order_release);
                     }
                 });
             }
-            go = true;
+            sync->m_go.store(true, std::memory_order_release);
             for (auto& thread : threads)
             {
                 thread.join();
             }
 
-            Assert::AreEqual(1u, winners.load(), wil::str_printf<std::wstring>(L"round %u: %u SetTimer calls succeeded", round, winners.load()).c_str());
+            Assert::AreEqual(1u, sync->m_winners.load(std::memory_order_acquire),
+                wil::str_printf<std::wstring>(L"round %u: %u SetTimer calls succeeded", round, sync->m_winners.load(std::memory_order_acquire)).c_str());
             Assert::AreEqual(static_cast<size_t>(0), recorder->Snapshot().size(), wil::str_printf<std::wstring>(L"round %u: a task ran before its delay", round).c_str());
 
             ShutdownSocket(socket);
             const auto fired = recorder->Snapshot();
             Assert::AreEqual(static_cast<size_t>(1), fired.size(), wil::str_printf<std::wstring>(L"round %u: wrong callback count", round).c_str());
-            Assert::AreEqual(winningTag.load(), fired[0].m_tag, wil::str_printf<std::wstring>(L"round %u: a losing task ran", round).c_str());
+            Assert::AreEqual(sync->m_winningTag.load(std::memory_order_acquire), fired[0].m_tag, wil::str_printf<std::wstring>(L"round %u: a losing task ran", round).c_str());
         }
     }
 
@@ -575,6 +819,476 @@ public:
         Sleep(300);
         Assert::AreEqual(static_cast<size_t>(0), recorder->Snapshot().size(), L"a callback scheduled after Shutdown ran");
         Assert::IsTrue(threw, L"SetTimer after Shutdown did not throw");
+    }
+
+    // Stage T race 1: a timer callback racing Shutdown runs exactly once and never after Shutdown returns.
+    TEST_METHOD(SetTimer_CallbackRacingShutdown_RunsExactlyOnceAndNeverAfterShutdown)
+    {
+        constexpr uint32_t rounds = 30;
+        for (uint32_t round = 0; round < rounds; ++round)
+        {
+            auto socket = MakeTimerSocket();
+            socket->SetSocket(this->create_socket());
+
+            struct RaceState
+            {
+                std::atomic<uint32_t> m_runs{0};
+                std::atomic<bool> m_go{false};
+                std::atomic<bool> m_shutdownReturned{false};
+                std::atomic<bool> m_ranAfterShutdown{false};
+                wil::unique_event m_entered{wil::EventOptions::ManualReset};
+                wil::unique_event m_allowExit{wil::EventOptions::ManualReset};
+                wil::unique_event m_shutdownFinished{wil::EventOptions::ManualReset};
+                bool m_holdInsideCallback{false};
+            };
+
+            auto state = std::make_shared<RaceState>();
+            state->m_holdInsideCallback = (round % 2u) == 0u;
+            const auto releaseOnExit = wil::scope_exit([&state]() noexcept {
+                state->m_allowExit.SetEvent();
+            });
+
+            ctsTask task{};
+            task.m_ioAction = ctsTaskAction::Send;
+            task.m_bufferLength = round;
+            task.m_timeOffsetMilliseconds = state->m_holdInsideCallback ? 1 : 0;
+
+            if (state->m_holdInsideCallback)
+            {
+                // Even rounds: force Shutdown to collide with an actively executing callback.
+                socket->SetTimer(task, [state](std::weak_ptr<ctsSocket>, const ctsTask&) noexcept {
+                    if (state->m_shutdownReturned.load(std::memory_order_acquire))
+                    {
+                        state->m_ranAfterShutdown.store(true, std::memory_order_release);
+                    }
+                    state->m_runs.fetch_add(1, std::memory_order_acq_rel);
+                    state->m_entered.SetEvent();
+                    (void)state->m_allowExit.wait(5000);
+                });
+
+                Assert::IsTrue(state->m_entered.wait(5000),
+                    wil::str_printf<std::wstring>(L"round %u: callback did not start", round).c_str());
+
+                std::thread shutdownThread([socket, state]() {
+                    ShutdownSocket(socket);
+                    state->m_shutdownReturned.store(true, std::memory_order_release);
+                    state->m_shutdownFinished.SetEvent();
+                });
+                const auto joinOnExit = wil::scope_exit([&shutdownThread, &state]() noexcept {
+                    state->m_allowExit.SetEvent();
+                    if (shutdownThread.joinable())
+                    {
+                        shutdownThread.join();
+                    }
+                });
+
+                // Shutdown must wait for the in-flight callback before returning.
+                Assert::IsFalse(state->m_shutdownFinished.wait(20),
+                    wil::str_printf<std::wstring>(L"round %u: Shutdown returned while callback was still active", round).c_str());
+
+                state->m_allowExit.SetEvent();
+                Assert::IsTrue(state->m_shutdownFinished.wait(5000),
+                    wil::str_printf<std::wstring>(L"round %u: Shutdown hung waiting for callback", round).c_str());
+                shutdownThread.join();
+            }
+            else
+            {
+                // Odd rounds: race an immediate 0ms timer fire against Shutdown from another thread.
+                std::thread shutdownThread([socket, state]() {
+                    while (!state->m_go.load(std::memory_order_acquire))
+                    {
+                        std::this_thread::yield();
+                    }
+                    ShutdownSocket(socket);
+                    state->m_shutdownReturned.store(true, std::memory_order_release);
+                });
+                const auto joinOnExit = wil::scope_exit([&shutdownThread, &state]() noexcept {
+                    state->m_go.store(true, std::memory_order_release);
+                    if (shutdownThread.joinable())
+                    {
+                        shutdownThread.join();
+                    }
+                });
+
+                socket->SetTimer(task, [state](std::weak_ptr<ctsSocket>, const ctsTask&) noexcept {
+                    if (state->m_shutdownReturned.load(std::memory_order_acquire))
+                    {
+                        state->m_ranAfterShutdown.store(true, std::memory_order_release);
+                    }
+                    state->m_runs.fetch_add(1, std::memory_order_acq_rel);
+                });
+                state->m_go.store(true, std::memory_order_release);
+                shutdownThread.join();
+            }
+
+            Assert::AreEqual(1u, state->m_runs.load(std::memory_order_acquire),
+                wil::str_printf<std::wstring>(L"round %u: callback must run exactly once", round).c_str());
+            Assert::IsFalse(state->m_ranAfterShutdown.load(std::memory_order_acquire),
+                wil::str_printf<std::wstring>(L"round %u: callback ran after Shutdown returned", round).c_str());
+
+            socket.reset();
+            Assert::AreEqual(1u, state->m_runs.load(std::memory_order_acquire),
+                wil::str_printf<std::wstring>(L"round %u: callback ran during or after destruction", round).c_str());
+        }
+    }
+
+    // Stage T race 2: concurrent SetTimer calls racing Shutdown yield only contract error codes,
+    // at most one task is accepted, accepted tasks run once, and rejected tasks never run.
+    TEST_METHOD(SetTimer_ConcurrentScheduleRacingShutdown_AcceptedTasksRunOnceRejectedNeverRun)
+    {
+        constexpr uint32_t schedulerCount = 4;
+        constexpr uint32_t rounds = 30;
+        for (uint32_t round = 0; round < rounds; ++round)
+        {
+            const auto socket = MakeTimerSocket();
+            socket->SetSocket(this->create_socket());
+            const auto recorder = std::make_shared<TimerRecorder>();
+
+            struct RaceSync
+            {
+                std::atomic<uint32_t> m_ready{0};
+                std::atomic<bool> m_go{false};
+                std::vector<DWORD> m_results;
+
+                explicit RaceSync(uint32_t count) : m_results(count, ERROR_INVALID_FUNCTION) {}
+            };
+
+            const auto sync = std::make_shared<RaceSync>(schedulerCount);
+            std::vector<std::thread> threads;
+            threads.reserve(schedulerCount + 1);
+            const auto joinThreads = wil::scope_exit([&threads, &sync]() noexcept {
+                sync->m_go.store(true, std::memory_order_release);
+                for (auto& thread : threads)
+                {
+                    if (thread.joinable())
+                    {
+                        thread.join();
+                    }
+                }
+            });
+
+            for (uint32_t t = 0; t < schedulerCount; ++t)
+            {
+                threads.emplace_back([socket, recorder, sync, t]() {
+                    sync->m_ready.fetch_add(1, std::memory_order_acq_rel);
+                    while (!sync->m_go.load(std::memory_order_acquire))
+                    {
+                        std::this_thread::yield();
+                    }
+                    sync->m_results[t] = TryScheduleWithError(socket, recorder, t, 60'000);
+                });
+            }
+            threads.emplace_back([socket, sync]() {
+                sync->m_ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!sync->m_go.load(std::memory_order_acquire))
+                {
+                    std::this_thread::yield();
+                }
+                ShutdownSocket(socket);
+            });
+
+            while (sync->m_ready.load(std::memory_order_acquire) < schedulerCount + 1)
+            {
+                std::this_thread::yield();
+            }
+            sync->m_go.store(true, std::memory_order_release);
+
+            for (auto& thread : threads)
+            {
+                thread.join();
+            }
+
+            uint32_t acceptedCount = 0;
+            uint32_t winningTag = schedulerCount;
+            for (uint32_t t = 0; t < schedulerCount; ++t)
+            {
+                const DWORD err = sync->m_results[t];
+                Assert::IsTrue(
+                    err == NO_ERROR || err == WSAECONNABORTED || err == WSAEALREADY,
+                    wil::str_printf<std::wstring>(L"round %u thread %u: unexpected SetTimer error %lu", round, t, err).c_str());
+                if (err == NO_ERROR)
+                {
+                    ++acceptedCount;
+                    winningTag = t;
+                }
+            }
+
+            Assert::IsTrue(acceptedCount <= 1u,
+                wil::str_printf<std::wstring>(L"round %u: more than one SetTimer call succeeded (%u)", round, acceptedCount).c_str());
+
+            const auto fired = recorder->Snapshot();
+            Assert::AreEqual(static_cast<size_t>(acceptedCount), fired.size(),
+                wil::str_printf<std::wstring>(L"round %u: fired count (%zu) != accepted count (%u)", round, fired.size(), acceptedCount).c_str());
+            if (acceptedCount == 1u)
+            {
+                Assert::AreEqual(winningTag, fired[0].m_tag,
+                    wil::str_printf<std::wstring>(L"round %u: rejected task tag %u ran instead of accepted tag %u", round, fired[0].m_tag, winningTag).c_str());
+            }
+        }
+    }
+
+    // Stage T race 3: a callback that reentrantly reschedules via SetTimer while another thread runs
+    // Shutdown and drops the last references must never UAF, hang, or run after Shutdown returns.
+    TEST_METHOD(SetTimer_ReentrantRescheduleRacingShutdownAndDestruction_NoUafNoHang)
+    {
+        constexpr uint32_t rounds = 25;
+        constexpr uint32_t maxChainLength = 8;
+        for (uint32_t round = 0; round < rounds; ++round)
+        {
+            struct ChainState
+            {
+                std::atomic<uint32_t> m_runs{0};
+                std::atomic<uint32_t> m_runsAfterShutdown{0};
+                std::atomic<DWORD> m_unexpectedError{NO_ERROR};
+                std::atomic<bool> m_shutdownReturned{false};
+                wil::unique_event m_firstEntered{wil::EventOptions::ManualReset};
+                std::function<void(std::weak_ptr<ctsSocket>, const ctsTask&)> m_callback;
+            };
+
+            auto state = std::make_shared<ChainState>();
+            auto weakState = std::weak_ptr<ChainState>(state);
+            state->m_callback = [weakState](std::weak_ptr<ctsSocket> weakSocket, const ctsTask&) {
+                const auto sharedState = weakState.lock();
+                if (!sharedState)
+                {
+                    return;
+                }
+                if (sharedState->m_shutdownReturned.load(std::memory_order_acquire))
+                {
+                    sharedState->m_runsAfterShutdown.fetch_add(1, std::memory_order_acq_rel);
+                }
+                const uint32_t runIndex = sharedState->m_runs.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (runIndex == 1)
+                {
+                    sharedState->m_firstEntered.SetEvent();
+                }
+                if (runIndex >= maxChainLength)
+                {
+                    return;
+                }
+
+                if (const auto lockedSocket = weakSocket.lock())
+                {
+                    ctsTask nextTask{};
+                    nextTask.m_ioAction = ctsTaskAction::Send;
+                    nextTask.m_bufferLength = runIndex;
+                    nextTask.m_timeOffsetMilliseconds = 1;
+                    try
+                    {
+                        auto cbCopy = sharedState->m_callback;
+                        lockedSocket->SetTimer(nextTask, std::move(cbCopy));
+                    }
+                    catch (const wil::ResultException& e)
+                    {
+                        const DWORD err = ctsConfig::Win32FromHresult(e.GetErrorCode());
+                        if (err != WSAECONNABORTED)
+                        {
+                            sharedState->m_unexpectedError.store(err, std::memory_order_release);
+                        }
+                    }
+                }
+            };
+
+            auto socket = MakeTimerSocket();
+            socket->SetSocket(this->create_socket());
+
+            ctsTask initialTask{};
+            initialTask.m_ioAction = ctsTaskAction::Send;
+            initialTask.m_bufferLength = 0;
+            initialTask.m_timeOffsetMilliseconds = 1;
+            {
+                auto cbCopy = state->m_callback;
+                socket->SetTimer(initialTask, std::move(cbCopy));
+            }
+
+            // Racing thread waits for the first callback to enter, then shuts down and drops its reference.
+            std::thread shutdownThread([sock = socket, state]() mutable {
+                (void)state->m_firstEntered.wait(5000);
+                ShutdownSocket(sock);
+                state->m_shutdownReturned.store(true, std::memory_order_release);
+                sock.reset();
+            });
+            const auto joinOnExit = wil::scope_exit([&shutdownThread, &state]() noexcept {
+                if (shutdownThread.joinable())
+                {
+                    state->m_firstEntered.SetEvent();
+                    shutdownThread.join();
+                }
+            });
+
+            // Drop main thread's reference while shutdown thread owns the socket, then join so destruction completes.
+            socket.reset();
+            shutdownThread.join();
+
+            // Break the self-reference cycle in ChainState after Shutdown has drained all callbacks.
+            state->m_callback = nullptr;
+
+            Assert::IsTrue(state->m_runs.load(std::memory_order_acquire) >= 1u,
+                wil::str_printf<std::wstring>(L"round %u: initial callback never ran", round).c_str());
+            Assert::AreEqual(static_cast<DWORD>(NO_ERROR), state->m_unexpectedError.load(std::memory_order_acquire),
+                wil::str_printf<std::wstring>(L"round %u: reentrant SetTimer returned unexpected error", round).c_str());
+            Assert::AreEqual(0u, state->m_runsAfterShutdown.load(std::memory_order_acquire),
+                wil::str_printf<std::wstring>(L"round %u: callback ran after Shutdown returned", round).c_str());
+        }
+    }
+
+    // Q20/Q25 real-timer teardown: ctsSocket owning ctsIoPatternUdpClient<> with real threadpool timers
+    // actively firing and acquiring ctsSocket::m_lock via AcquireSocketLock while another thread runs
+    // Shutdown() and releases ctsSocket. Proves zero deadlock, zero callbacks after Shutdown, clean destruction.
+    TEST_METHOD(UdpClientRealTimers_ShutdownAndDestructionDuringActiveFiring_NoDeadlockNoCallbackAfterShutdown)
+    {
+        constexpr uint32_t c_frameBytes = 100;
+        constexpr uint32_t c_maxDatagram = 1400;
+        constexpr uint32_t rounds = 15;
+
+        const uint32_t sharedSize = ctsIoPatternSharedBufferSize(c_maxDatagram);
+        std::vector<char> sendBuf(sharedSize, 0x5A);
+        std::vector<char> recvBuf(sharedSize, 0);
+        const ctsIoPatternSharedBuffers sharedBuffers{
+            .m_sendBuffer = sendBuf.data(),
+            .m_receiveBuffer = recvBuf.data(),
+            .m_sharedBufferSize = sharedSize,
+            .m_maxBufferSize = c_maxDatagram
+        };
+
+        const details::pattern::ctsIoPatternUdpClientSettings settings{
+            .m_framesPerSecond = 200,
+            .m_finalFrame = 200,
+            .m_bufferedFrames = 2,
+            .m_frameSizeBytes = c_frameBytes,
+            .m_maxDatagramBytes = c_maxDatagram,
+            .m_receivesToPost = 2
+        };
+
+        struct TeardownState
+        {
+            std::atomic<uint32_t> m_timerLockAcquisitions{0};
+            std::atomic<uint32_t> m_activityAfterShutdown{0};
+            std::atomic<bool> m_shutdownReturned{false};
+            wil::unique_event m_timerActive{wil::EventOptions::ManualReset};
+            wil::unique_event m_lateActivity{wil::EventOptions::ManualReset};
+        };
+
+        // Delegates every call to production ctsIoPatternUdpDefaultServices() (real threadpool timers
+        // and real ctsSocket::AcquireLock) while observing timer entry and post-shutdown quietness.
+        class ObservingProductionServices final : public details::pattern::ctsIoPatternUdpServices
+        {
+        public:
+            explicit ObservingProductionServices(std::shared_ptr<TeardownState> state) noexcept :
+                m_inner(details::pattern::ctsIoPatternUdpDefaultServices()),
+                m_state(std::move(state))
+            {
+            }
+
+            void AddBitsReceived(int64_t bits) noexcept override { m_inner.AddBitsReceived(bits); }
+            void IncrementFrames(details::pattern::ctsIoPatternUdpFrameCounter counter) noexcept override { m_inner.IncrementFrames(counter); }
+            void AddDroppedFrames(int64_t frames) noexcept override { m_inner.AddDroppedFrames(frames); }
+            void PrintJitter(
+                const details::pattern::ctsIoPatternUdpFrameEntry& current,
+                const details::pattern::ctsIoPatternUdpFrameEntry& previous) noexcept override
+            {
+                m_inner.PrintJitter(current, previous);
+            }
+            void PrintError(const wchar_t* text) noexcept override { m_inner.PrintError(text); }
+            std::unique_ptr<details::pattern::ctsIoPatternUdpTimer> CreateTimer(std::function<void()> timerCallback) override
+            {
+                return m_inner.CreateTimer(std::move(timerCallback));
+            }
+            details::pattern::ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept override
+            {
+                if (m_state->m_shutdownReturned.load(std::memory_order_acquire))
+                {
+                    m_state->m_activityAfterShutdown.fetch_add(1, std::memory_order_acq_rel);
+                    m_state->m_lateActivity.SetEvent();
+                }
+                auto guard = m_inner.AcquireSocketLock(parent);
+                if (guard && m_state->m_timerLockAcquisitions.fetch_add(1, std::memory_order_acq_rel) == 0)
+                {
+                    m_state->m_timerActive.SetEvent();
+                }
+                return guard;
+            }
+            void PrintConnectionResults(
+                const wil::network::socket_address& localAddr,
+                const wil::network::socket_address& remoteAddr,
+                uint32_t error,
+                const ctsUdpStatistics& stats) noexcept override
+            {
+                m_inner.PrintConnectionResults(localAddr, remoteAddr, error, stats);
+            }
+
+        private:
+            details::pattern::ctsIoPatternUdpServices& m_inner;
+            std::shared_ptr<TeardownState> m_state;
+        };
+
+        for (uint32_t round = 0; round < rounds; ++round)
+        {
+            auto state = std::make_shared<TeardownState>();
+            ObservingProductionServices services(state);
+
+            auto client = std::make_shared<ctsIoPatternUdpClient<>>(
+                services,
+                sharedBuffers,
+                settings,
+                false);
+            client->RegisterCallback([state](const ctsTask&) noexcept {
+                if (state->m_shutdownReturned.load(std::memory_order_acquire))
+                {
+                    state->m_activityAfterShutdown.fetch_add(1, std::memory_order_acq_rel);
+                    state->m_lateActivity.SetEvent();
+                }
+            });
+
+            g_socketPattern = client;
+            auto sock = MakeTimerSocket();
+            sock->SetSocket(this->create_socket());
+            sock->SetIoPattern();
+            Assert::IsTrue(g_socketPattern == nullptr, L"SetIoPattern must consume g_socketPattern");
+
+            {
+                const auto lock = sock->AcquireSocketLock();
+
+                // Post receives to arm both real threadpool timers (START + renderer).
+                auto firstRecv = client->InitiateIo();
+                Assert::IsTrue(firstRecv.m_ioAction == ctsTaskAction::Recv);
+                const auto secondRecv = client->InitiateIo();
+                Assert::IsTrue(secondRecv.m_ioAction == ctsTaskAction::Recv);
+
+                // Feed frame 1 so the real renderer timer ticks every ~5 ms while acquiring ctsSocket::m_lock.
+                const std::span<char> frameSpan(firstRecv.RecvBuffer(), firstRecv.m_bufferLength);
+                details::pattern::ctsIoPatternUdpFraming::EncodeDataHeader(
+                    frameSpan, details::pattern::ctsIoPatternUdpDataHeader{.m_sequenceNumber = 1, .m_qpc = 100, .m_qpf = 1000});
+                Assert::IsTrue(client->CompleteIo(firstRecv, firstRecv.m_bufferLength, NO_ERROR) == ctsIoStatus::ContinueIo);
+            }
+
+            // Wait until the real threadpool timer has acquired ctsSocket::m_lock and is actively ticking.
+            Assert::IsTrue(state->m_timerActive.wait(5000),
+                wil::str_printf<std::wstring>(L"round %u: real UDP client timer never acquired socket lock", round).c_str());
+
+            // Release local pattern ref so ctsSocket owns the pattern lifetime; another thread shuts down and drops sock.
+            client.reset();
+            std::thread shutdownThread([s = std::move(sock), state]() mutable {
+                ShutdownSocket(s);
+                state->m_shutdownReturned.store(true, std::memory_order_release);
+                s.reset();
+            });
+            const auto joinOnExit = wil::scope_exit([&shutdownThread]() noexcept {
+                if (shutdownThread.joinable())
+                {
+                    shutdownThread.join();
+                }
+            });
+            shutdownThread.join();
+
+            // Verify zero timer callbacks execute after Shutdown returns and socket is destroyed.
+            Assert::IsFalse(state->m_lateActivity.wait(30),
+                wil::str_printf<std::wstring>(L"round %u: UDP client timer fired after Shutdown returned", round).c_str());
+            Assert::AreEqual(0u, state->m_activityAfterShutdown.load(std::memory_order_acquire),
+                wil::str_printf<std::wstring>(L"round %u: timer activity after Shutdown must be zero", round).c_str());
+            Assert::IsTrue(state->m_timerLockAcquisitions.load(std::memory_order_acquire) >= 1u,
+                wil::str_printf<std::wstring>(L"round %u: expected at least one real timer AcquireSocketLock call", round).c_str());
+        }
     }
 
 private:
@@ -690,6 +1404,24 @@ private:
         socket->SetTimer(task, [recorder](std::weak_ptr<ctsSocket>, const ctsTask& firedTask) {
             recorder->Record(firedTask.m_bufferLength);
         });
+    }
+
+    // returns NO_ERROR on success or the Win32 error code from wil::ResultException; does not swallow unknown exceptions
+    static DWORD TryScheduleWithError(
+        const std::shared_ptr<ctsSocket>& socket,
+        const std::shared_ptr<TimerRecorder>& recorder,
+        uint32_t tag,
+        int64_t delayMs)
+    {
+        try
+        {
+            Schedule(socket, recorder, tag, delayMs);
+            return NO_ERROR;
+        }
+        catch (const wil::ResultException& e)
+        {
+            return ctsConfig::Win32FromHresult(e.GetErrorCode());
+        }
     }
 
     // returns false if SetTimer threw

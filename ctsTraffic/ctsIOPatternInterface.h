@@ -134,9 +134,9 @@ constexpr const wchar_t* ctsIoPatternTryBuildProtocolErrorString(uint32_t status
 }
 } // namespace details::pattern
 
-// The common runtime interface of every IO pattern engine (legacy ctsIoPattern and ctsIoPatternTcp)
+// The common runtime interface of every IO pattern engine (legacy ctsIoPattern, ctsIoPatternTcp, and template UDP engines)
 // - held by ctsSocket and the IO executors
-// - every method requires the caller to hold the parent socket's lock
+// - every method requires the caller to hold the parent socket's lock, except DrainShutdown (called strictly outside the lock)
 class ctsIoPatternInterface
 {
 public:
@@ -179,13 +179,22 @@ public:
     virtual void PrintStatistics(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr) noexcept = 0;
     virtual void PrintTcpInfo(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr, SOCKET socket) noexcept = 0;
 
-    // only the legacy engine uses a callback (the UDP MediaStream client); engines that never call it keep this no-op
+    // used by UDP MediaStream client engines (legacy and template) for out-of-band timer tasks; engines that never call it keep this no-op
     virtual void RegisterCallback([[maybe_unused]] std::function<void(const ctsTask&)> callback) noexcept
     {
     }
     [[nodiscard]] virtual uint32_t GetLastPatternError() const noexcept = 0;
-    // only the legacy engine uses the parent (to take the socket lock); engines that never lock keep this no-op
+    // used by engines whose timer callbacks acquire the parent socket lock (legacy and template UDP); engines that never lock keep this no-op
     virtual void SetParent([[maybe_unused]] const std::shared_ptr<ctsSocket>& parentSocket) noexcept
+    {
+    }
+    // Two-phase shutdown called by ctsSocket::Shutdown():
+    // - StopUnderLock runs while holding the parent socket lock and must never block or wait on callbacks.
+    // - DrainShutdown runs strictly outside the parent socket lock and waits for in-flight callbacks to finish.
+    virtual void StopUnderLock() noexcept
+    {
+    }
+    virtual void DrainShutdown() noexcept
     {
     }
     virtual void SetIdealSendBacklog(uint32_t newIsb) noexcept = 0;

@@ -38,6 +38,7 @@
     <ClCompile Include="..\..\ctsTraffic\ctsIOPattern.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsIOPatternFactory.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsIOPatternMediaStream.cpp" />
+    <ClCompile Include="..\..\ctsTraffic\ctsIOPatternUdpServices.cpp" />
     <ClCompile Include="ctsIOPatternFactoryUnitTest.cpp" />
   </ItemGroup>
   <ItemGroup>

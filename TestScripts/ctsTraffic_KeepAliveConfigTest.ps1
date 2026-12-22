@@ -3,20 +3,38 @@
     Executable-level config tests for TCP keep-alive parsing and the settings printout.
 
 .DESCRIPTION
-    Runs a built ctsTraffic.exe once per case with a short -TimeLimit and checks the
-    exit code and the console output. Servers listen on 127.0.0.1; clients target a
-    closed 127.0.0.1 port (only the settings printout is checked).
+    Purpose:
+      Standalone executable-level configuration test runner executing 22 cases (K1-K11,
+      including subcases) against one or more built ctsTraffic.exe binaries using short
+      -TimeLimit runs on 127.0.0.1 to verify CLI parsing and settings output.
+      Servers listen on 127.0.0.1; clients target a closed 127.0.0.1 port (only the
+      settings printout and rejection status are checked).
+      - Accepted cases must print the "Configured Settings" block and a single "Options:"
+        line whose keep-alive token matches the case:
+          Value N : " KeepAlive (N)" (e.g., default 60000 or explicit 30000)
+          Bare    : " KeepAlive" with no "(" value (system default timers)
+          None    : no "KeepAlive" token (off/OFF/Off/0 or UDP default)
+        Servers must also exit 0; clients targeting a closed port must not exit 13.
+      - Rejected cases (conflicts between -Options:keepalive and -KeepAliveValue:off|0,
+        invalid values abc/on/-1/4294967296, and UDP with -KeepAliveValue:off) must exit
+        13 (ERROR_INVALID_DATA), print no settings block, and emit the expected stderr line.
 
-    Accepted cases must print the "Configured Settings" block and an "Options:" line
-    whose keep-alive token matches the case:
-      Value N : " KeepAlive (N)"
-      Bare    : " KeepAlive" with no "(" value (system default timers)
-      None    : no "KeepAlive" token
-    Servers must also exit 0. Clients connect to a closed port, so their exit code
-    only has to differ from 13.
+    Preconditions:
+      - Windows PowerShell 5.1 or PowerShell 7+ (uses Process.Kill($true) on PS 7+ and
+        taskkill.exe /F /T fallback on PS 5.1); no elevation required.
+      - Built ctsTraffic.exe binaries at -ExePath (defaults to both x64\Release\ctsTraffic.exe
+        and x64\Debug\ctsTraffic.exe under the repository root; throws if any is missing).
+      - Free ephemeral TCP and UDP loopback ports on 127.0.0.1.
 
-    Rejected cases must exit 13 (ERROR_INVALID_DATA), print no settings block and
-    print a stderr line that matches the case (exact line, or prefix plus substring).
+    Post-conditions:
+      - Prints a formatted table of case results and pass/total summary to stdout.
+      - Creates -LogDirectory (default <repoRoot>\x64\KeepAliveConfigTest) and persistently
+        writes <BuildLabel>-<CaseId>.stdout.txt and <BuildLabel>-<CaseId>.stderr.txt for
+        every executed case.
+      - Terminates any timed-out ctsTraffic.exe process tree and disposes all child Process
+        objects in finally.
+      - Exit code 0 if all selected cases pass, 1 if any case fails; throws if a requested
+        ctsTraffic.exe path does not exist.
 
 .PARAMETER ExePath
     One or more ctsTraffic.exe paths to test. Defaults to x64\Release and

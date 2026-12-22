@@ -116,17 +116,9 @@ protected:
         m_statistics.m_endTime.SetConditionally(ctl::ctTimer::snap_qpc_as_msec(), 0LL);
     }
 
-    [[nodiscard]] wil::cs_leave_scope_exit AcquireIoPatternLock() const noexcept
+    [[nodiscard]] ctsIoPatternUdpSocketLock AcquireIoPatternLock() const noexcept
     {
         return m_services.AcquireSocketLock(m_parentSocket);
-    }
-
-    void SendTaskToCallback(const ctsTask& task) const noexcept
-    {
-        if (m_callback)
-        {
-            m_callback(task);
-        }
     }
 
     // The shared part of legacy CompleteIo. Returns true when the derived engine's own completion step runs for this
@@ -221,7 +213,7 @@ protected:
             m_forward.PrintJitter(current, previous);
         }
 
-        void PrintError(const wchar_t* text) noexcept override
+        void PrintError(_In_opt_z_ const wchar_t* text) noexcept override
         {
             m_forward.PrintError(text);
         }

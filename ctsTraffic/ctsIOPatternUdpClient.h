@@ -3,9 +3,12 @@
 // cpp headers
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <tuple>
+#include <utility>
 // os headers
 #include <Windows.h>
 // ctl headers
@@ -19,10 +22,11 @@ namespace ctsTraffic
 {
 //
 // The UDP client engine (refactor plan, "UDP engine plan"): the policy-composed replacement for the legacy
-// ctsIoPatternMediaStreamClient. Not reachable from the pattern factory or the configuration.
+// ctsIoPatternMediaStreamClient.
 //
 // It receives the server's frames, accounts for them in the frame queue and renders them on the renderer timer. Its timers
-// reach the socket lock through ctsIoPatternUdpServices::AcquireSocketLock, one lock per timer iteration.
+// reach the socket lock through ctsIoPatternUdpServices::AcquireSocketLock, one lock per timer iteration, and invoke the
+// registered out-of-band callback strictly outside ctsSocket::m_lock.
 //
 template <details::pattern::ctsIoPatternUdpTimestampClock Clock = details::pattern::ctsIoPatternUdpQpcClock>
 class ctsIoPatternUdpClient final : public details::pattern::ctsIoPatternUdpBase
@@ -48,12 +52,24 @@ public:
     {
     }
 
-    // legacy: the timers are cancelled and drained, so no callback can reach this engine afterwards (Q20)
-    ~ctsIoPatternUdpClient() noexcept override
+    void StopUnderLock() noexcept override
+    {
+        m_media.Stop();
+        m_rendererTimer->Disarm();
+        m_startTimer->Disarm();
+    }
+
+    void DrainShutdown() noexcept override
     {
         m_media.Stop();
         m_rendererTimer->CancelAndWait();
         m_startTimer->CancelAndWait();
+    }
+
+    // legacy: the timers are cancelled and drained, so no callback can reach this engine afterwards (Q20)
+    ~ctsIoPatternUdpClient() noexcept override
+    {
+        DrainShutdown();
         EndStatistics();
     }
 
@@ -114,33 +130,40 @@ private:
 
         void SendStart() noexcept override
         {
-            static constexpr char c_start[] = "START";
             ctsTask task;
             task.m_ioAction = ctsTaskAction::Send;
             task.m_bufferType = ctsTask::BufferType::Static;
-            task.SetSendBuffer(c_start);
+            task.SetSendBuffer("START");
             task.m_bufferLength = details::pattern::c_udpFramingStartBytes;
             task.m_trackIo = false;
-            m_engine.SendTaskToCallback(task);
+            m_engine.QueueCallbackTask(task);
         }
 
         void SendAbort() noexcept override
         {
             ctsTask task;
             task.m_ioAction = ctsTaskAction::Abort;
-            m_engine.SendTaskToCallback(task);
+            m_engine.QueueCallbackTask(task);
         }
 
         void SendFatalAbort() noexcept override
         {
             ctsTask task;
             task.m_ioAction = ctsTaskAction::FatalAbort;
-            m_engine.SendTaskToCallback(task);
+            m_engine.QueueCallbackTask(task);
         }
 
     private:
         ctsIoPatternUdpClient& m_engine;
     };
+
+    void QueueCallbackTask(const ctsTask& task) noexcept
+    {
+        CTS_FAIL_FAST_IF_MSG(
+            m_pendingCallbackTask.has_value(),
+            "ctsIoPatternUdpClient: multiple out-of-band callback tasks queued in a single timer step");
+        m_pendingCallbackTask = task;
+    }
 
     // legacy StartCallback
     void StartTimerCallback() noexcept
@@ -149,8 +172,27 @@ private:
         {
             return;
         }
-        [[maybe_unused]] const auto lock = AcquireIoPatternLock();
-        m_media.OnStartTimer();
+
+        std::optional<ctsTask> pendingTask;
+        std::function<void(const ctsTask&)> callback;
+        {
+            const auto lock = AcquireIoPatternLock();
+            if (!lock || m_media.Stopped())
+            {
+                return;
+            }
+            m_media.OnStartTimer();
+            pendingTask = std::exchange(m_pendingCallbackTask, std::nullopt);
+            if (pendingTask)
+            {
+                callback = m_callback;
+            }
+        }
+
+        if (callback && pendingTask)
+        {
+            callback(*pendingTask);
+        }
     }
 
     // legacy TimerCallback: the lock is taken for each iteration, not held across them
@@ -162,8 +204,29 @@ private:
             {
                 return;
             }
-            [[maybe_unused]] const auto lock = AcquireIoPatternLock();
-            if (m_media.RendererStep())
+
+            bool done = false;
+            std::optional<ctsTask> pendingTask;
+            std::function<void(const ctsTask&)> callback;
+            {
+                const auto lock = AcquireIoPatternLock();
+                if (!lock || m_media.Stopped())
+                {
+                    return;
+                }
+                done = m_media.RendererStep();
+                pendingTask = std::exchange(m_pendingCallbackTask, std::nullopt);
+                if (pendingTask)
+                {
+                    callback = m_callback;
+                }
+            }
+
+            if (callback && pendingTask)
+            {
+                callback(*pendingTask);
+            }
+            if (done)
             {
                 return;
             }
@@ -239,6 +302,7 @@ private:
     std::unique_ptr<details::pattern::ctsIoPatternUdpTimer> m_rendererTimer;
     std::unique_ptr<details::pattern::ctsIoPatternUdpTimer> m_startTimer;
     details::pattern::ctsIoPatternUdpClientMedia<Clock> m_media;
+    std::optional<ctsTask> m_pendingCallbackTask;
     const char* m_sendPattern;
     size_t m_sendPatternBytes;
     bool m_verifyPayload;

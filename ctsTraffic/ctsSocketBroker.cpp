@@ -15,7 +15,6 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsSocketBroker.h"
 // cpp headers
 #include <memory>
-#include <iterator>
 // os headers
 #include <Windows.h>
 // ctl headers
@@ -23,7 +22,6 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // wil headers
 #include <wil/stl.h>
 #include <wil/resource.h>
-#include <wil/win32_helpers.h>
 // project headers
 #include "ctsConfig.h"
 #include "ctsSocketState.h"
@@ -66,16 +64,57 @@ ctsSocketBroker::ctsSocketBroker()
 
 ctsSocketBroker::~ctsSocketBroker() noexcept
 {
+    Shutdown();
+}
+
+void ctsSocketBroker::Shutdown() noexcept
+{
     // first signal the done event to stop work
     m_doneEvent.SetEvent();
+
+    auto alreadyShutdown = false;
+    {
+        const auto lock = m_lock.lock();
+        if (m_shutdown)
+        {
+            alreadyShutdown = true;
+        }
+        else
+        {
+            m_shutdown = true;
+        }
+    }
+
+    if (alreadyShutdown)
+    {
+        m_shutdownComplete.wait();
+        return;
+    }
+
+    const auto signalComplete = wil::scope_exit([this]() noexcept { m_shutdownComplete.SetEvent(); });
 
     // next stop the TP if anything is running or queued
     m_tpFlatQueue.cancel();
 
-    // now delete all children, guaranteeing they stop processing
-    // - must do this explicitly before deleting the CS
-    //   in case they were calling back while we called detach
-    m_socketPool.clear();
+    // move the socket pool out under m_lock, then explicitly shut down every child
+    // outside m_lock while socketPool still owns it so no callback thread can drop
+    // the last reference to ctsSocketState or ctsSocket
+    std::vector<std::shared_ptr<ctsSocketState>> socketPool;
+    {
+        const auto lock = m_lock.lock();
+        socketPool = std::move(m_socketPool);
+    }
+
+    for (const auto& socketState : socketPool)
+    {
+        if (socketState)
+        {
+            socketState->Shutdown();
+        }
+    }
+
+    // now delete all children outside m_lock, guaranteeing they stop processing
+    socketPool.clear();
 }
 
 void ctsSocketBroker::Start()
@@ -86,6 +125,10 @@ void ctsSocketBroker::Start()
 
     // must always guard access to the vector
     const auto lock = m_lock.lock();
+    if (m_shutdown)
+    {
+        return;
+    }
 
     // only loop to pending_limit
     while (m_totalConnectionsRemaining > 0 && m_pendingSockets < m_pendingLimit)
@@ -114,6 +157,10 @@ void ctsSocketBroker::Start()
 void ctsSocketBroker::InitiatingIo() noexcept
 {
     const auto lock = m_lock.lock();
+    if (m_shutdown)
+    {
+        return;
+    }
 
     CTS_FAIL_FAST_IF_MSG(
         m_pendingSockets == 0,
@@ -123,7 +170,7 @@ void ctsSocketBroker::InitiatingIo() noexcept
     --m_pendingSockets;
     ++m_activeSockets;
 
-    m_tpFlatQueue.submit([&] { RefreshSockets(); });
+    m_tpFlatQueue.submit([this] { RefreshSockets(); });
 }
 
 //
@@ -133,6 +180,10 @@ void ctsSocketBroker::InitiatingIo() noexcept
 void ctsSocketBroker::Closing(bool wasActive) noexcept
 {
     const auto lock = m_lock.lock();
+    if (m_shutdown)
+    {
+        return;
+    }
 
     if (wasActive)
     {
@@ -151,7 +202,7 @@ void ctsSocketBroker::Closing(bool wasActive) noexcept
         --m_pendingSockets;
     }
 
-    m_tpFlatQueue.submit([&] { RefreshSockets(); });
+    m_tpFlatQueue.submit([this] { RefreshSockets(); });
 }
 
 bool ctsSocketBroker::Wait(DWORD milliseconds) const noexcept
@@ -193,6 +244,10 @@ void ctsSocketBroker::RefreshSockets() noexcept try
     try
     {
         const auto lock = m_lock.lock();
+        if (m_shutdown)
+        {
+            return;
+        }
 
         exiting = 0 == m_totalConnectionsRemaining &&
                   0 == m_pendingSockets &&
@@ -246,6 +301,14 @@ void ctsSocketBroker::RefreshSockets() noexcept try
     catch (...)
     {
         ctsConfig::PrintThrownException();
+    }
+
+    for (const auto& socketState : removedObjects)
+    {
+        if (socketState)
+        {
+            socketState->Shutdown();
+        }
     }
 
     removedObjects.clear();

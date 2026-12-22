@@ -420,6 +420,7 @@
     <ClCompile Include="ctsIOPattern.cpp" />
     <ClCompile Include="ctsIOPatternFactory.cpp" />
     <ClCompile Include="ctsIOPatternMediaStream.cpp" />
+    <ClCompile Include="ctsIOPatternUdpServices.cpp" />
     <ClCompile Include="ctsMediaStreamClient.cpp" />
     <ClCompile Include="ctsMediaStreamServer.cpp" />
     <ClCompile Include="ctsReadWriteIocp.cpp" />
@@ -465,6 +466,17 @@
     <ClInclude Include="ctsIOPatternRateLimitPolicy.hpp" />
     <ClInclude Include="ctsIOPatternState.hpp" />
     <ClInclude Include="ctsIOPatternTcp.h" />
+    <ClInclude Include="ctsIOPatternUdp.h" />
+    <ClInclude Include="ctsIOPatternUdpBase.h" />
+    <ClInclude Include="ctsIOPatternUdpClient.h" />
+    <ClInclude Include="ctsIOPatternUdpClientPolicy.hpp" />
+    <ClInclude Include="ctsIOPatternUdpFrameAccountingPolicy.hpp" />
+    <ClInclude Include="ctsIOPatternUdpFramingPolicy.hpp" />
+    <ClInclude Include="ctsIOPatternUdpServer.h" />
+    <ClInclude Include="ctsIOPatternUdpServerPolicy.hpp" />
+    <ClInclude Include="ctsIOPatternUdpServices.h" />
+    <ClInclude Include="ctsIOPatternUdpStatusPolicy.hpp" />
+    <ClInclude Include="ctsIOPatternUdpTimerPolicy.hpp" />
     <ClInclude Include="ctsIOPatternInterface.h" />
     <ClInclude Include="ctsIOPatternVerificationPolicy.hpp" />
     <ClInclude Include="ctsIOTask.hpp" />

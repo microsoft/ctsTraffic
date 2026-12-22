@@ -16,7 +16,7 @@ namespace ctsTraffic
 {
 //
 // The UDP server engine (refactor plan, "UDP engine plan"): the policy-composed replacement for the legacy
-// ctsIoPatternMediaStreamServer. Not reachable from the pattern factory or the configuration.
+// ctsIoPatternMediaStreamServer. Selected via -Protocol:udp -PatternEngine:template in the pattern factory.
 //
 // It sends the connection ID, then one tracked frame task at a time, each delayed to its place on the frame schedule.
 // The server posts no receives; its one receive slot carries the connection-ID datagram and is never returned (legacy).

@@ -17,6 +17,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <utility>
 // project headers
 #include "ctsIOPatternUdpFramingPolicy.hpp"
 #include "ctsIOPatternUdpFrameAccountingPolicy.hpp"
@@ -33,12 +34,46 @@ class ctsSocket;
 }
 
 //
-// The UDP engine seams (refactor plan, "UDP engine plan"). The UDP engine is not reachable from the pattern factory or
-// the configuration: the hookup phase supplies the production implementations of these seams.
+// The UDP engine seams (refactor plan, "UDP engine plan"). The production implementations live in
+// ctsIOPatternUdpServices.{h,cpp} and are wired through ctsIOPatternFactory.cpp when -PatternEngine:template is selected.
 //
 namespace ctsTraffic::details::pattern
 {
+// Move-only RAII guard keeping ctsSocket alive for the duration of its critical-section lock.
+// m_socket is declared BEFORE m_lock so reverse-order destruction releases m_lock before dropping m_socket.
+class ctsIoPatternUdpSocketLock final
+{
+public:
+    ctsIoPatternUdpSocketLock() noexcept = default;
+    explicit ctsIoPatternUdpSocketLock(bool lockedWithoutSocket) noexcept :
+        m_lockedWithoutSocket(lockedWithoutSocket)
+    {
+    }
+    ctsIoPatternUdpSocketLock(std::shared_ptr<ctsSocket> socket, wil::cs_leave_scope_exit lock) noexcept :
+        m_socket(std::move(socket)),
+        m_lock(std::move(lock))
+    {
+    }
+
+    ctsIoPatternUdpSocketLock(const ctsIoPatternUdpSocketLock&) = delete;
+    ctsIoPatternUdpSocketLock& operator=(const ctsIoPatternUdpSocketLock&) = delete;
+    ctsIoPatternUdpSocketLock(ctsIoPatternUdpSocketLock&&) noexcept = default;
+    ctsIoPatternUdpSocketLock& operator=(ctsIoPatternUdpSocketLock&&) = delete;
+    ~ctsIoPatternUdpSocketLock() noexcept = default;
+
+    [[nodiscard]] explicit operator bool() const noexcept
+    {
+        return m_socket != nullptr || m_lockedWithoutSocket;
+    }
+
+private:
+    std::shared_ptr<ctsSocket> m_socket;
+    wil::cs_leave_scope_exit m_lock;
+    bool m_lockedWithoutSocket{false};
+};
+
 // A one-shot timer owned by a UDP engine (legacy: a threadpool timer created in the client constructor).
+// Disarm prevents future callbacks from firing without waiting and is safe under ctsSocket::m_lock.
 // CancelAndWait must leave no callback running or pending: after it returns, Arm is a no-op. It is the policy that
 // closes legacy's teardown race (P6, Q20). The production implementation wraps a threadpool timer.
 class ctsIoPatternUdpTimer
@@ -53,6 +88,9 @@ public:
 
     // arm to fire once after delayMs (a negative delay fires at once)
     virtual void Arm(int64_t delayMs) noexcept = 0;
+    virtual void Disarm() noexcept
+    {
+    }
     virtual void CancelAndWait() noexcept = 0;
 };
 
@@ -103,7 +141,7 @@ public:
     // every frame of the stream was lost
     virtual void AddDroppedFrames(int64_t frames) noexcept = 0;
     virtual void PrintJitter(const ctsIoPatternUdpFrameEntry& current, const ctsIoPatternUdpFrameEntry& previous) noexcept = 0;
-    virtual void PrintError(const wchar_t* text) noexcept = 0;
+    virtual void PrintError(_In_opt_z_ const wchar_t* text) noexcept = 0;
 };
 
 // Everything the UDP engines take from their process: the frame observer, timers, the parent socket's lock and the
@@ -111,10 +149,10 @@ public:
 class ctsIoPatternUdpServices : public ctsIoPatternUdpFrameObserver
 {
 public:
-    // creates a one-shot timer that calls onFire (on a threadpool thread) each time it fires
-    [[nodiscard]] virtual std::unique_ptr<ctsIoPatternUdpTimer> CreateTimer(std::function<void()> onFire) = 0;
-    // takes the socket lock (the empty guard when the socket has already gone)
-    [[nodiscard]] virtual wil::cs_leave_scope_exit AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept = 0;
+    // creates a one-shot timer that calls timerCallback (on a threadpool thread) each time it fires
+    [[nodiscard]] virtual std::unique_ptr<ctsIoPatternUdpTimer> CreateTimer(std::function<void()> timerCallback) = 0;
+    // takes the socket lock while keeping ctsSocket alive (the empty guard when the socket has already gone)
+    [[nodiscard]] virtual ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept = 0;
     virtual void PrintConnectionResults(
         const wil::network::socket_address& localAddr,
         const wil::network::socket_address& remoteAddr,

@@ -15,9 +15,12 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "CppUnitTest.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
+#include <tuple>
 #include <vector>
 #include "ctsMediaStreamProtocol.hpp"
 #include "ctsIOPatternUdp.h"
@@ -164,6 +167,25 @@ public:
         // one byte short of an ID datagram is invalid
         datagram.pop_back();
         Assert::IsFalse(ctsIoPatternUdpFraming::TryDecodeConnectionId(datagram, decoded));
+    }
+
+    TEST_METHOD(TryDecodeConnectionIdForcesNulTermination)
+    {
+        std::vector<char> datagram(c_udpFramingConnectionIdDatagramBytes, 'A');
+        memcpy(datagram.data(), &c_udpFramingFlagId, c_udpFramingFlagBytes);
+
+        std::array<char, c_udpFramingConnectionIdBytes> decoded{};
+        decoded.fill('Z');
+
+        Assert::IsTrue(ctsIoPatternUdpFraming::TryDecodeConnectionId(datagram, decoded));
+
+        std::array<char, c_udpFramingConnectionIdBytes - 1> expectedPrefix{};
+        expectedPrefix.fill('A');
+        Assert::AreEqual(0, memcmp(decoded.data(), expectedPrefix.data(), expectedPrefix.size()));
+        Assert::AreEqual(static_cast<char>(0), decoded[c_udpFramingConnectionIdBytes - 1]);
+        Assert::AreEqual(
+            static_cast<size_t>(c_udpFramingConnectionIdBytes - 1),
+            strnlen(decoded.data(), decoded.size()));
     }
 
     TEST_METHOD(StartMessageMatchesLegacy)
@@ -385,6 +407,88 @@ public:
         // without a receiver QPF the value stays zero
         result = queue.RenderHead();
         Assert::AreEqual(0.0, result.m_current.m_estimatedTimeInFlightMs);
+    }
+
+    TEST_METHOD(NonPositiveSenderQpfProducesZeroFiniteTimeInFlight)
+    {
+        constexpr int64_t c_minInt64 = (std::numeric_limits<int64_t>::min)();
+
+        // Direct ComputeTimeInFlightMs checks for zero and negative sender QPF on current and first frames
+        const ctsIoPatternUdpFrameEntry validFirst{
+            .m_bytesReceived = 100,
+            .m_sequenceNumber = 1,
+            .m_senderQpc = 1000,
+            .m_senderQpf = 1000,
+            .m_receiverQpc = 5000,
+            .m_receiverQpf = 1000
+        };
+        const ctsIoPatternUdpFrameEntry validSecond{
+            .m_bytesReceived = 100,
+            .m_sequenceNumber = 2,
+            .m_senderQpc = 1500,
+            .m_senderQpf = 1000,
+            .m_receiverQpc = 6000,
+            .m_receiverQpf = 1000
+        };
+
+        for (const int64_t badQpf : {int64_t{0}, int64_t{-1}, c_minInt64})
+        {
+            auto badCurrent = validSecond;
+            badCurrent.m_senderQpf = badQpf;
+            const double fromBadCurrent = ctsIoPatternUdpFrameQueue::ComputeTimeInFlightMs(badCurrent, validFirst);
+            Assert::IsTrue(std::isfinite(fromBadCurrent), L"current frame with non-positive sender QPF must stay finite");
+            Assert::AreEqual(0.0, fromBadCurrent);
+
+            auto badFirst = validFirst;
+            badFirst.m_senderQpf = badQpf;
+            const double fromBadFirst = ctsIoPatternUdpFrameQueue::ComputeTimeInFlightMs(validSecond, badFirst);
+            Assert::IsTrue(std::isfinite(fromBadFirst), L"first frame with non-positive sender QPF must stay finite");
+            Assert::AreEqual(0.0, fromBadFirst);
+        }
+
+        // 0 / 0 NaN case when both sender QPC and sender QPF are zero
+        auto zeroBoth = validSecond;
+        zeroBoth.m_senderQpc = 0;
+        zeroBoth.m_senderQpf = 0;
+        const double fromZeroBoth = ctsIoPatternUdpFrameQueue::ComputeTimeInFlightMs(zeroBoth, validFirst);
+        Assert::IsTrue(std::isfinite(fromZeroBoth), L"zero sender QPC and QPF must not produce NaN");
+        Assert::AreEqual(0.0, fromZeroBoth);
+
+        // End-to-end RenderHead checks with untrusted sender QPF values
+        {
+            auto queue = MakeQueue();
+            queue.RecordDatagram(1, 100, 1000, 1000, 5000, 1000);
+            queue.RecordDatagram(2, 100, 1500, 0, 6000, 1000);
+            queue.RecordDatagram(3, 100, 2000, -1, 7000, 1000);
+            queue.RecordDatagram(4, 100, 2500, c_minInt64, 8000, 1000);
+
+            auto result = queue.RenderHead();
+            Assert::IsTrue(ctsIoPatternUdpRenderOutcome::Successful == result.m_outcome);
+            Assert::AreEqual(0.0, result.m_current.m_estimatedTimeInFlightMs);
+
+            for (int64_t expectedSequence = 2; expectedSequence <= 4; ++expectedSequence)
+            {
+                result = queue.RenderHead();
+                Assert::IsTrue(ctsIoPatternUdpRenderOutcome::Successful == result.m_outcome);
+                Assert::AreEqual(expectedSequence, result.m_current.m_sequenceNumber);
+                Assert::IsTrue(std::isfinite(result.m_current.m_estimatedTimeInFlightMs));
+                Assert::AreEqual(0.0, result.m_current.m_estimatedTimeInFlightMs);
+            }
+        }
+
+        // End-to-end RenderHead when the first frame itself carries a non-positive sender QPF
+        for (const int64_t badFirstQpf : {int64_t{0}, int64_t{-1}, c_minInt64})
+        {
+            auto queue = MakeQueue();
+            queue.RecordDatagram(1, 100, 1000, badFirstQpf, 5000, 1000);
+            queue.RecordDatagram(2, 100, 1500, 1000, 6000, 1000);
+
+            std::ignore = queue.RenderHead();
+            const auto result = queue.RenderHead();
+            Assert::IsTrue(ctsIoPatternUdpRenderOutcome::Successful == result.m_outcome);
+            Assert::IsTrue(std::isfinite(result.m_current.m_estimatedTimeInFlightMs));
+            Assert::AreEqual(0.0, result.m_current.m_estimatedTimeInFlightMs);
+        }
     }
 };
 

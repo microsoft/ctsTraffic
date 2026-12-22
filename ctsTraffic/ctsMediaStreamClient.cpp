@@ -13,6 +13,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 // cpp headers
 #include <memory>
+#include <optional>
 // os headers
 #include <Windows.h>
 // ctl headers
@@ -71,86 +72,102 @@ namespace ctsTraffic
             return;
         }
 
-        // hold a reference on the socket
-        const auto lockedSocket = sharedSocket->AcquireSocketLock();
-        const auto lockedPattern = lockedSocket.GetPattern();
-        if (!lockedPattern || lockedSocket.GetSocket() == INVALID_SOCKET)
+        std::optional<DWORD> completionError;
         {
-            return;
-        }
-
-        // always register our ctsIOPattern callback since it's necessary for this IO Pattern
-        // this callback can be invoked out-of-band directly from the IO Pattern class
-        lockedPattern->RegisterCallback(
-            [weakSocket](const ctsTask& task) noexcept
+            // hold a reference on the socket
+            const auto lockedSocket = sharedSocket->AcquireSocketLock();
+            const auto lockedPattern = lockedSocket.GetPattern();
+            if (!lockedPattern || lockedSocket.GetSocket() == INVALID_SOCKET)
             {
-                // attempt to get a reference to the socket
-                const auto lambdaSharedSocket(weakSocket.lock());
-                if (!lambdaSharedSocket)
-                {
-                    return;
-                }
+                return;
+            }
 
-                // hold a reference on the socket
-                const auto lambdaLockedSocket = lambdaSharedSocket->AcquireSocketLock();
-                const auto lambdaLockedPattern = lambdaLockedSocket.GetPattern();
-                if (!lambdaLockedPattern || lambdaLockedSocket.GetSocket() == INVALID_SOCKET)
+            // always register our ctsIOPattern callback since it's necessary for this IO Pattern
+            // this callback can be invoked out-of-band directly from the IO Pattern class
+            lockedPattern->RegisterCallback(
+                [weakSocket](const ctsTask& task) noexcept
                 {
-                    return;
-                }
-
-                //
-                // the below check with increment_io avoids a possible race-condition: 
-                // - if increment_io() returns 1, it means our IO count in the main loop
-                //   hit an io_count of 0 : which means that main thread will be completing this socket
-                // - if this OOB callback ever returns 1, we cannot use this socket, since this socket
-                //   will either be completed soon, or will have already been completed
-                //
-                // this special scenario exists because the callback doesn't hold a ref-count
-                // - so this callback could be invoked after the mainline completed
-                // this is still 'safe' due to the above socket locks
-                //
-
-                // increment IO count while issuing this Impl, so we hold a ref-count during this out of band callback
-                if (lambdaSharedSocket->IncrementIo() > 1)
-                {
-                    // only running this one task in the OOB callback
-                    const IoImplStatus status = ctsMediaStreamClientIoImpl(
-                        lambdaSharedSocket, lambdaLockedSocket.GetSocket(), lambdaLockedPattern, task);
-                    // decrement the IO count that we added before calling the Impl
-                    // - complete_state if this happened to be the final IO ref-count
-                    if (lambdaSharedSocket->DecrementIo() == 0)
+                    // attempt to get a reference to the socket
+                    const auto lambdaSharedSocket(weakSocket.lock());
+                    if (!lambdaSharedSocket)
                     {
-                        lambdaSharedSocket->CompleteState(status.m_errorCode);
+                        return;
                     }
-                }
-                else
-                {
-                    // in this case, the io_count in the ctsSocket was zero, so no IO was in flight to interrupt
-                    // just decrement the IO count that we added before calling the Impl (no IO attempted)
-                    lambdaSharedSocket->DecrementIo();
-                }
-            });
 
-        // increment IO count while issuing this Impl, so we hold a ref-count during this out of band callback
-        sharedSocket->IncrementIo();
-        IoImplStatus status = ctsMediaStreamClientIoImpl(
-            sharedSocket,
-            lockedSocket.GetSocket(),
-            lockedPattern,
-            lockedPattern->InitiateIo());
-        while (status.m_continueIo)
-        {
-            // invoke the new IO call while holding a ref-count to the prior IO in a tight loop
-            status = ctsMediaStreamClientIoImpl(
+                    std::optional<DWORD> lambdaCompletionError;
+                    {
+                        // hold a reference on the socket
+                        const auto lambdaLockedSocket = lambdaSharedSocket->AcquireSocketLock();
+                        const auto lambdaLockedPattern = lambdaLockedSocket.GetPattern();
+                        if (!lambdaLockedPattern || lambdaLockedSocket.GetSocket() == INVALID_SOCKET)
+                        {
+                            return;
+                        }
+
+                        //
+                        // the below check with increment_io avoids a possible race-condition: 
+                        // - if increment_io() returns 1, it means our IO count in the main loop
+                        //   hit an io_count of 0 : which means that main thread will be completing this socket
+                        // - if this OOB callback ever returns 1, we cannot use this socket, since this socket
+                        //   will either be completed soon, or will have already been completed
+                        //
+                        // this special scenario exists because the callback doesn't hold a ref-count
+                        // - so this callback could be invoked after the mainline completed
+                        // this is still 'safe' due to the above socket locks
+                        //
+
+                        // increment IO count while issuing this Impl, so we hold a ref-count during this out of band callback
+                        if (lambdaSharedSocket->IncrementIo() > 1)
+                        {
+                            // only running this one task in the OOB callback
+                            const IoImplStatus status = ctsMediaStreamClientIoImpl(
+                                lambdaSharedSocket, lambdaLockedSocket.GetSocket(), lambdaLockedPattern, task);
+                            // decrement the IO count that we added before calling the Impl
+                            // - complete_state if this happened to be the final IO ref-count
+                            if (lambdaSharedSocket->DecrementIo() == 0)
+                            {
+                                lambdaCompletionError = static_cast<DWORD>(status.m_errorCode);
+                            }
+                        }
+                        else
+                        {
+                            // in this case, the io_count in the ctsSocket was zero, so no IO was in flight to interrupt
+                            // just decrement the IO count that we added before calling the Impl (no IO attempted)
+                            lambdaSharedSocket->DecrementIo();
+                        }
+                    }
+
+                    if (lambdaCompletionError)
+                    {
+                        lambdaSharedSocket->CompleteState(*lambdaCompletionError);
+                    }
+                });
+
+            // increment IO count while issuing this Impl, so we hold a ref-count during this out of band callback
+            sharedSocket->IncrementIo();
+            IoImplStatus status = ctsMediaStreamClientIoImpl(
                 sharedSocket,
                 lockedSocket.GetSocket(),
                 lockedPattern,
                 lockedPattern->InitiateIo());
+            while (status.m_continueIo)
+            {
+                // invoke the new IO call while holding a ref-count to the prior IO in a tight loop
+                status = ctsMediaStreamClientIoImpl(
+                    sharedSocket,
+                    lockedSocket.GetSocket(),
+                    lockedPattern,
+                    lockedPattern->InitiateIo());
+            }
+            if (0 == sharedSocket->DecrementIo())
+            {
+                completionError = static_cast<DWORD>(status.m_errorCode);
+            }
         }
-        if (0 == sharedSocket->DecrementIo())
+
+        if (completionError)
         {
-            sharedSocket->CompleteState(status.m_errorCode);
+            sharedSocket->CompleteState(*completionError);
         }
     }
 
@@ -165,52 +182,61 @@ namespace ctsTraffic
             return;
         }
 
-        // hold a reference on the socket
-        const auto lockedSocket = sharedSocket->AcquireSocketLock();
-        if (lockedSocket.GetSocket() == INVALID_SOCKET)
+        std::optional<DWORD> completionError;
         {
-            sharedSocket->CompleteState(WSAECONNABORTED);
-            return;
-        }
-
-    const auto socket = lockedSocket.GetSocket();
-    const wil::network::socket_address targetAddress(sharedSocket->GetRemoteSockaddr());
-    const ctsTask startTask = ctsMediaStreamMessage::Construct(MediaStreamAction::START);
-
-        // Not add-ref'ing the IO on the socket since this is a single send() simulating connect()
-        const auto response = ctsWSASendTo(
-            sharedSocket,
-            lockedSocket.GetSocket(),
-            startTask,
-            [weakSocket, targetAddress](OVERLAPPED* ov) noexcept
+            // hold a reference on the socket
+            const auto lockedSocket = sharedSocket->AcquireSocketLock();
+            if (lockedSocket.GetSocket() == INVALID_SOCKET)
             {
-                ctsMediaStreamClientConnectionCompletionCallback(ov, weakSocket, targetAddress);
-            });
-
-        if (NO_ERROR == response.m_errorCode)
-        {
-            // set the local and remote addresses on the socket object
-            wil::network::socket_address localAddr;
-            auto localAddrLen = localAddr.size();
-            if (0 == getsockname(socket, localAddr.sockaddr(), &localAddrLen))
-            {
-                sharedSocket->SetLocalSockaddr(localAddr);
+                completionError = WSAECONNABORTED;
             }
-            sharedSocket->SetRemoteSockaddr(targetAddress);
+            else
+            {
+                const auto socket = lockedSocket.GetSocket();
+                const wil::network::socket_address targetAddress(sharedSocket->GetRemoteSockaddr());
+                const ctsTask startTask = ctsMediaStreamMessage::Construct(MediaStreamAction::START);
 
-        ctsConfig::SetPostConnectOptions(socket, targetAddress);
+                // Not add-ref'ing the IO on the socket since this is a single send() simulating connect()
+                const auto response = ctsWSASendTo(
+                    sharedSocket,
+                    lockedSocket.GetSocket(),
+                    startTask,
+                    [weakSocket, targetAddress](OVERLAPPED* ov) noexcept
+                    {
+                        ctsMediaStreamClientConnectionCompletionCallback(ov, weakSocket, targetAddress);
+                    });
 
-        ctsConfig::PrintNewConnection(localAddr, targetAddress);
+                if (NO_ERROR == response.m_errorCode)
+                {
+                    // set the local and remote addresses on the socket object
+                    wil::network::socket_address localAddr;
+                    auto localAddrLen = localAddr.size();
+                    if (0 == getsockname(socket, localAddr.sockaddr(), &localAddrLen))
+                    {
+                        sharedSocket->SetLocalSockaddr(localAddr);
+                    }
+                    sharedSocket->SetRemoteSockaddr(targetAddress);
 
-            PRINT_DEBUG_INFO(
-                L"\t\tctsMediaStreamClient sent its START message to %ws\n",
-                targetAddress.format_complete_address().c_str());
+                    ctsConfig::SetPostConnectOptions(socket, targetAddress);
+
+                    ctsConfig::PrintNewConnection(localAddr, targetAddress);
+
+                    PRINT_DEBUG_INFO(
+                        L"\t\tctsMediaStreamClient sent its START message to %ws\n",
+                        targetAddress.format_complete_address().c_str());
+                }
+
+                // complete only on failure or successfully completed inline (otherwise will complete in the IOCP callback)
+                if (response.m_errorCode != WSA_IO_PENDING)
+                {
+                    completionError = static_cast<DWORD>(response.m_errorCode);
+                }
+            }
         }
 
-        // complete only on failure or successfully completed inline (otherwise will complete in the IOCP callback)
-        if (response.m_errorCode != WSA_IO_PENDING)
+        if (completionError)
         {
-            sharedSocket->CompleteState(response.m_errorCode);
+            sharedSocket->CompleteState(*completionError);
         }
     }
 
@@ -363,106 +389,115 @@ namespace ctsTraffic
             return;
         }
 
-        // hold a reference on the socket
-        const auto lockedSocket = sharedSocket->AcquireSocketLock();
-        const auto lockedPattern = lockedSocket.GetPattern();
-        if (!lockedPattern)
+        std::optional<DWORD> completionError;
         {
-            sharedSocket->DecrementIo();
-            sharedSocket->CompleteState(WSAECONNABORTED);
-            return;
-        }
-
-        const auto socket = lockedSocket.GetSocket();
-
-        int gle = NO_ERROR;
-        DWORD transferred = 0;
-        // scope to the socket lock
-        {
-            if (socket != INVALID_SOCKET)
+            // hold a reference on the socket
+            const auto lockedSocket = sharedSocket->AcquireSocketLock();
+            const auto lockedPattern = lockedSocket.GetPattern();
+            if (!lockedPattern)
             {
-                DWORD flags;
-                if (!WSAGetOverlappedResult(socket, pOverlapped, &transferred, FALSE, &flags))
-                {
-                    gle = WSAGetLastError();
-                }
+                sharedSocket->DecrementIo();
+                completionError = WSAECONNABORTED;
             }
             else
             {
-                // we're intentionally ignoring the error when we have closed it early
-                // - doing this because that's how we shut down the client after processing all frames
-                gle = NO_ERROR;
-            }
-        }
+                const auto socket = lockedSocket.GetSocket();
 
-        if (gle == WSAEMSGSIZE)
-        {
-            // something truncated the datagram - don't treat it as a hard-error
-            // pass the count to the protocol to track it at their layer
-            ctsConfig::PrintErrorInfo(
-                L"MediaStream Client: %ws failed with WSAEMSGSIZE: received [%u bytes]",
-                task.m_ioAction == ctsTaskAction::Recv ? L"WSARecvFrom" : L"WSASendTo", transferred);
-            gle = NO_ERROR;
-        }
-
-        // see if complete_io requests more IO
-        switch (const ctsIoStatus protocolStatus = lockedPattern->CompleteIo(task, transferred, gle))
-        {
-        case ctsIoStatus::ContinueIo:
-            {
-                // more IO is requested from the protocol
-                IoImplStatus status;
-                do
+                int gle = NO_ERROR;
+                DWORD transferred = 0;
+                // scope to the socket lock
                 {
-                    // invoke the new IO call while holding a ref-count to the prior IO in a tight loop
-                    status = ctsMediaStreamClientIoImpl(
-                        sharedSocket,
-                        lockedSocket.GetSocket(),
-                        lockedPattern,
-                        lockedPattern->InitiateIo());
+                    if (socket != INVALID_SOCKET)
+                    {
+                        DWORD flags;
+                        if (!WSAGetOverlappedResult(socket, pOverlapped, &transferred, FALSE, &flags))
+                        {
+                            gle = WSAGetLastError();
+                        }
+                    }
+                    else
+                    {
+                        // we're intentionally ignoring the error when we have closed it early
+                        // - doing this because that's how we shut down the client after processing all frames
+                        gle = NO_ERROR;
+                    }
                 }
-                while (status.m_continueIo);
 
-                gle = status.m_errorCode;
-                break;
+                if (gle == WSAEMSGSIZE)
+                {
+                    // something truncated the datagram - don't treat it as a hard-error
+                    // pass the count to the protocol to track it at their layer
+                    ctsConfig::PrintErrorInfo(
+                        L"MediaStream Client: %ws failed with WSAEMSGSIZE: received [%u bytes]",
+                        task.m_ioAction == ctsTaskAction::Recv ? L"WSARecvFrom" : L"WSASendTo", transferred);
+                    gle = NO_ERROR;
+                }
+
+                // see if complete_io requests more IO
+                switch (const ctsIoStatus protocolStatus = lockedPattern->CompleteIo(task, transferred, gle))
+                {
+                case ctsIoStatus::ContinueIo:
+                    {
+                        // more IO is requested from the protocol
+                        IoImplStatus status;
+                        do
+                        {
+                            // invoke the new IO call while holding a ref-count to the prior IO in a tight loop
+                            status = ctsMediaStreamClientIoImpl(
+                                sharedSocket,
+                                lockedSocket.GetSocket(),
+                                lockedPattern,
+                                lockedPattern->InitiateIo());
+                        }
+                        while (status.m_continueIo);
+
+                        gle = status.m_errorCode;
+                        break;
+                    }
+
+                case ctsIoStatus::CompletedIo:
+                    sharedSocket->CloseSocket();
+                    gle = NO_ERROR;
+                    break;
+
+                case ctsIoStatus::FailedIo:
+                    if (gle != 0)
+                    {
+                        // the failure may have been a protocol error - in which case gle would just be NO_ERROR
+                        ctsConfig::PrintErrorInfo(
+                            L"MediaStream Client: IO failed (%ws) with error %d",
+                            task.m_ioAction == ctsTaskAction::Recv ? L"WSARecvFrom" : L"WSASendTo", gle);
+                    }
+                    else
+                    {
+                        ctsConfig::PrintErrorInfo(
+                            L"MediaStream Client: IO succeeded (%ws) but the ctsIOProtocol failed the stream (%u)",
+                            task.m_ioAction == ctsTaskAction::Recv ? L"WSARecvFrom" : L"WSASendTo",
+                            lockedPattern->GetLastPatternError());
+                    }
+
+                    sharedSocket->CloseSocket();
+                    gle = static_cast<int>(lockedPattern->GetLastPatternError());
+                    break;
+
+                default:
+                    FAIL_FAST_MSG(
+                        "ctsMediaStreamClientIoCompletionCallback: unknown ctsSocket::IOStatus - %d\n",
+                        protocolStatus);
+                }
+
+                // always decrement *after* attempting new IO - the prior IO is now formally "done"
+                if (sharedSocket->DecrementIo() == 0)
+                {
+                    // if we have no more IO pended, complete the state outside the socket lock
+                    completionError = static_cast<DWORD>(gle);
+                }
             }
-
-        case ctsIoStatus::CompletedIo:
-            sharedSocket->CloseSocket();
-            gle = NO_ERROR;
-            break;
-
-        case ctsIoStatus::FailedIo:
-            if (gle != 0)
-            {
-                // the failure may have been a protocol error - in which case gle would just be NO_ERROR
-                ctsConfig::PrintErrorInfo(
-                    L"MediaStream Client: IO failed (%ws) with error %d",
-                    task.m_ioAction == ctsTaskAction::Recv ? L"WSARecvFrom" : L"WSASendTo", gle);
-            }
-            else
-            {
-                ctsConfig::PrintErrorInfo(
-                    L"MediaStream Client: IO succeeded (%ws) but the ctsIOProtocol failed the stream (%u)",
-                    task.m_ioAction == ctsTaskAction::Recv ? L"WSARecvFrom" : L"WSASendTo",
-                    lockedPattern->GetLastPatternError());
-            }
-
-            sharedSocket->CloseSocket();
-            gle = static_cast<int>(lockedPattern->GetLastPatternError());
-            break;
-
-        default:
-            FAIL_FAST_MSG(
-                "ctsMediaStreamClientIoCompletionCallback: unknown ctsSocket::IOStatus - %d\n",
-                protocolStatus);
         }
 
-        // always decrement *after* attempting new IO - the prior IO is now formally "done"
-        if (sharedSocket->DecrementIo() == 0)
+        if (completionError)
         {
-            // if we have no more IO pended, complete the state
-            sharedSocket->CompleteState(gle);
+            sharedSocket->CompleteState(*completionError);
         }
     }
 
@@ -479,40 +514,42 @@ namespace ctsTraffic
         }
 
         int gle = NO_ERROR;
-        // hold a reference on the socket
-        const auto lockedSocket = sharedSocket->AcquireSocketLock();
-        const auto socket = lockedSocket.GetSocket();
-        if (socket == INVALID_SOCKET)
         {
-            gle = WSAECONNABORTED;
-        }
-        else
-        {
-            // unused
-            DWORD transferred;
-            DWORD flags;
-            if (!WSAGetOverlappedResult(socket, pOverlapped, &transferred, FALSE, &flags))
+            // hold a reference on the socket
+            const auto lockedSocket = sharedSocket->AcquireSocketLock();
+            const auto socket = lockedSocket.GetSocket();
+            if (socket == INVALID_SOCKET)
             {
-                gle = WSAGetLastError();
+                gle = WSAECONNABORTED;
+            }
+            else
+            {
+                // unused
+                DWORD transferred;
+                DWORD flags;
+                if (!WSAGetOverlappedResult(socket, pOverlapped, &transferred, FALSE, &flags))
+                {
+                    gle = WSAGetLastError();
+                }
+            }
+
+            ctsConfig::PrintErrorIfFailed("\tWSASendTo (START request)", gle);
+
+            if (NO_ERROR == gle)
+            {
+                // set the local and remote addresses
+                wil::network::socket_address localAddr;
+                int localAddrLen = localAddr.size();
+                if (0 == getsockname(socket, localAddr.sockaddr(), &localAddrLen))
+                {
+                    sharedSocket->SetLocalSockaddr(localAddr);
+                }
+                sharedSocket->SetRemoteSockaddr(targetAddress);
+                ctsConfig::SetPostConnectOptions(socket, targetAddress);
+                ctsConfig::PrintNewConnection(localAddr, targetAddress);
             }
         }
 
-        ctsConfig::PrintErrorIfFailed("\tWSASendTo (START request)", gle);
-
-        if (NO_ERROR == gle)
-        {
-            // set the local and remote addresses
-            wil::network::socket_address localAddr;
-            int localAddrLen = localAddr.size();
-            if (0 == getsockname(socket, localAddr.sockaddr(), &localAddrLen))
-            {
-                sharedSocket->SetLocalSockaddr(localAddr);
-            }
-            sharedSocket->SetRemoteSockaddr(targetAddress);
-            ctsConfig::SetPostConnectOptions(socket, targetAddress);
-            ctsConfig::PrintNewConnection(localAddr, targetAddress);
-        }
-
-        sharedSocket->CompleteState(gle);
+        sharedSocket->CompleteState(static_cast<DWORD>(gle));
     }
 } // namespace

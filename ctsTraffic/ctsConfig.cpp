@@ -896,7 +896,9 @@ namespace ctsTraffic::ctsConfig
 	//
 	static void ApplyMsgWaitAllDefault()
 	{
-		if (PatternEngineType::Legacy == g_configSettings->PatternEngine || g_msgWaitAllSpecified)
+		if (PatternEngineType::Legacy == g_configSettings->PatternEngine ||
+			ProtocolType::TCP != g_configSettings->Protocol ||
+			g_msgWaitAllSpecified)
 		{
 			return;
 		}
@@ -2921,7 +2923,7 @@ namespace ctsTraffic::ctsConfig
 				L"-PatternEngine:<legacy,template>\n"
 				L"   - the engine which implements the -Pattern\n"
 				L"     <default> == legacy\n"
-				L"   - template : the policy-composed engine (not supported with UDP)\n"
+				L"   - template : the policy-composed engine\n"
 				L"-RateLimit:#####\n"
 				L"   - rate limits the number of bytes/sec being sent and received on each individual connection\n"
 				L"     <default> == 0 (no rate limits)\n"
@@ -3506,15 +3508,9 @@ namespace ctsTraffic::ctsConfig
 		ParseForThreadpool(args);
 		// validate protocol & pattern combinations
 		if (PatternEngineType::Template == g_configSettings->PatternEngine &&
-			ProtocolType::UDP == g_configSettings->Protocol)
+			IoPatternType::NoIoSet == g_configSettings->IoPattern)
 		{
-						throw invalid_argument("-PatternEngine:template does not support UDP; use -PatternEngine:legacy");
-		}
-		if (PatternEngineType::Template == g_configSettings->PatternEngine &&
-			(IoPatternType::MediaStream == g_configSettings->IoPattern ||
-				IoPatternType::NoIoSet == g_configSettings->IoPattern))
-		{
-			throw invalid_argument("-PatternEngine:template supports only the Push, Pull, PushPull and Duplex IO Patterns; use -PatternEngine:legacy");
+			throw invalid_argument("-PatternEngine:template supports the Push, Pull, PushPull, Duplex and MediaStream IO Patterns; use -PatternEngine:legacy");
 		}
 		if (ProtocolType::UDP == g_configSettings->Protocol &&
 			IoPatternType::MediaStream != g_configSettings->IoPattern)
@@ -4211,18 +4207,20 @@ namespace ctsTraffic::ctsConfig
 		{
 			const auto jitter = std::abs(
 				previousFrame.m_estimatedTimeInFlightMs - currentFrame.m_estimatedTimeInFlightMs);
-			// int64_t ~= up to 20 characters long, 10 for each float, plus 10 for commas & CR
-			constexpr size_t formattedTextLength = 20 * 5 + 10 * 2 + 10;
+			constexpr size_t formattedTextLength = 256;
 			wchar_t formattedText[formattedTextLength]{};
 			const auto converted = _snwprintf_s(
 				formattedText,
 				formattedTextLength,
+				_TRUNCATE,
 				L"%lld,%lld,%lld,%lld,%lld,%.3f,%.3f\r\n",
 				currentFrame.m_sequenceNumber, currentFrame.m_senderQpc, currentFrame.m_senderQpf,
 				currentFrame.m_receiverQpc, currentFrame.m_receiverQpf, currentFrame.m_estimatedTimeInFlightMs,
 				jitter);
-			FAIL_FAST_IF(-1 == converted);
-			g_jitterLogger->LogMessage(formattedText);
+			if (converted > 0 || (-1 == converted && formattedText[0] != L'\0'))
+			{
+				g_jitterLogger->LogMessage(formattedText);
+			}
 		}
 	}
 
@@ -4683,7 +4681,7 @@ namespace ctsTraffic::ctsConfig
 			remoteAddr.format_complete_address_nothrow(wsaRemoteAddress);
 
 			// csv format : "TimeSlice,LocalAddress,RemoteAddress,Bits/Sec,Completed,Dropped,Repeated,Errors,Result,ConnectionId"
-			static const auto* udpResultCsvFormat = L"%.3f,%ws,%ws,%llu,%llu,%llu,%llu,%llu,%ws,%hs\r\n";
+			static const auto* udpResultCsvFormat = L"%.3f,%ws,%ws,%llu,%llu,%llu,%llu,%llu,%ws,%.36hs\r\n";
 			csvString = wil::str_printf<std::wstring>(
 				udpResultCsvFormat,
 				currentTime,
@@ -4711,7 +4709,7 @@ namespace ctsTraffic::ctsConfig
 			if (0 == error)
 			{
 				static const auto* udpSuccessfulResultTextFormat =
-					L"[%.3f] UDP connection succeeded : [%ws - %ws] [%hs] : BitsPerSecond [%llu]  Completed [%llu]  Dropped [%llu]  Repeated [%llu]  Errors [%llu]";
+					L"[%.3f] UDP connection succeeded : [%ws - %ws] [%.36hs] : BitsPerSecond [%llu]  Completed [%llu]  Dropped [%llu]  Repeated [%llu]  Errors [%llu]";
 				textString = wil::str_printf<std::wstring>(
 					udpSuccessfulResultTextFormat,
 					currentTime,
@@ -4727,9 +4725,9 @@ namespace ctsTraffic::ctsConfig
 			else
 			{
 				static const auto* udpProtocolFailureResultTextFormat =
-					L"[%.3f] UDP connection failed with the protocol error %ws : [%ws - %ws] [%hs] : BitsPerSecond [%llu]  Completed [%llu]  Dropped [%llu]  Repeated [%llu]  Errors [%llu]";
+					L"[%.3f] UDP connection failed with the protocol error %ws : [%ws - %ws] [%.36hs] : BitsPerSecond [%llu]  Completed [%llu]  Dropped [%llu]  Repeated [%llu]  Errors [%llu]";
 				static const auto* udpNetworkFailureResultTextFormat =
-					L"[%.3f] UDP connection failed with the error %ws : [%ws - %ws] [%hs] : BitsPerSecond [%llu]  Completed [%llu]  Dropped [%llu]  Repeated [%llu]  Errors [%llu]";
+					L"[%.3f] UDP connection failed with the error %ws : [%ws - %ws] [%.36hs] : BitsPerSecond [%llu]  Completed [%llu]  Dropped [%llu]  Repeated [%llu]  Errors [%llu]";
 				textString = wil::str_printf<std::wstring>(
 					ErrorType::ProtocolError == errorType
 					? udpProtocolFailureResultTextFormat

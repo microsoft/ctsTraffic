@@ -12,7 +12,10 @@ See the Apache Version 2.0 License for specific language governing permissions a
 */
 
 #include <sdkddkver.h>
+#include <atomic>
+#include <chrono>
 #include <string>
+#include <thread>
 #include "CppUnitTest.h"
 
 #include <Windows.h>
@@ -26,6 +29,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsWinsockLayer.h"
 // wil headers always included last
 #include <wil/stl.h>
+#include <wil/resource.h>
 #include <wil/network.h>
 
 namespace Microsoft::VisualStudio::CppUnitTestFramework
@@ -330,6 +334,210 @@ public:
         while (ctsSocketState::InternalState::Closed != test->GetCurrentState());
 
         Assert::AreEqual(3L, g_CallbackCount.load());
+    }
+
+    TEST_METHOD(SynchronousCompleteStateIsSingleFlightAndDestroysWithoutDeadlock)
+    {
+        struct RoundState
+        {
+            std::atomic<int> m_activeCallbacks{0};
+            std::atomic<int> m_maxConcurrentCallbacks{0};
+            std::atomic<int> m_closingCalls{0};
+            std::atomic<bool> m_cancelBroker{false};
+            wil::unique_event m_connectEntered{wil::EventOptions::ManualReset};
+            wil::unique_event m_ioEntered{wil::EventOptions::ManualReset};
+            wil::unique_event m_closingEntered{wil::EventOptions::ManualReset};
+            wil::unique_event m_destroyed{wil::EventOptions::ManualReset};
+
+            void EnterCallback() noexcept
+            {
+                const int active = m_activeCallbacks.fetch_add(1, std::memory_order_acq_rel) + 1;
+                int observedMax = m_maxConcurrentCallbacks.load(std::memory_order_acquire);
+                while (active > observedMax &&
+                    !m_maxConcurrentCallbacks.compare_exchange_weak(
+                        observedMax, active, std::memory_order_acq_rel, std::memory_order_acquire))
+                {
+                }
+            }
+
+            void LeaveCallback() noexcept
+            {
+                m_activeCallbacks.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        };
+
+        const auto savedCreate = ctsConfig::g_configSettings->CreateFunction;
+        const auto savedConnect = ctsConfig::g_configSettings->ConnectFunction;
+        const auto savedIo = ctsConfig::g_configSettings->IoFunction;
+        const auto savedClosing = ctsConfig::g_configSettings->ClosingFunction;
+        auto restoreHooks = wil::scope_exit([&]() noexcept {
+            ctsConfig::g_configSettings->CreateFunction = savedCreate;
+            ctsConfig::g_configSettings->ConnectFunction = savedConnect;
+            ctsConfig::g_configSettings->IoFunction = savedIo;
+            ctsConfig::g_configSettings->ClosingFunction = savedClosing;
+        });
+
+        constexpr int c_totalRounds = 45;
+        constexpr int c_probeRounds = 30;
+        constexpr DWORD c_overlapProbeMs = 5;
+        constexpr DWORD c_stageProbeMs = 2;
+        constexpr DWORD c_roundTimeoutMs = 5000;
+
+        for (int roundIndex = 0; roundIndex < c_totalRounds; ++roundIndex)
+        {
+            // Cycle across synchronous completion in Create (0), Connect (1), and Io (2).
+            const int terminalStage = roundIndex % 3;
+            const bool probeOverlap = roundIndex < c_probeRounds;
+            const DWORD ioError = (roundIndex % 2 == 0) ? NO_ERROR : WSAECONNRESET;
+
+            auto round = std::make_shared<RoundState>();
+
+            ctsConfig::g_configSettings->CreateFunction =
+                [round, terminalStage, probeOverlap](std::weak_ptr<ctsSocket> socket) noexcept {
+                    round->EnterCallback();
+                    auto leaveGuard = wil::scope_exit([round]() noexcept { round->LeaveCallback(); });
+
+                    const auto sharedSocket = socket.lock();
+                    if (!sharedSocket)
+                    {
+                        return;
+                    }
+
+                    if (terminalStage == 0)
+                    {
+                        sharedSocket->CompleteState(WSAECONNREFUSED);
+                        if (probeOverlap)
+                        {
+                            (void)round->m_closingEntered.wait(c_overlapProbeMs);
+                        }
+                    }
+                    else
+                    {
+                        sharedSocket->CompleteState(NO_ERROR);
+                        if (probeOverlap)
+                        {
+                            (void)round->m_connectEntered.wait(c_stageProbeMs);
+                        }
+                    }
+                };
+
+            ctsConfig::g_configSettings->ConnectFunction =
+                [round, terminalStage, probeOverlap](std::weak_ptr<ctsSocket> socket) noexcept {
+                    round->EnterCallback();
+                    auto leaveGuard = wil::scope_exit([round]() noexcept { round->LeaveCallback(); });
+                    round->m_connectEntered.SetEvent();
+
+                    const auto sharedSocket = socket.lock();
+                    if (!sharedSocket)
+                    {
+                        return;
+                    }
+
+                    const SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                    if (s != INVALID_SOCKET)
+                    {
+                        sharedSocket->SetSocket(s);
+                    }
+
+                    if (terminalStage == 1)
+                    {
+                        sharedSocket->CompleteState(WSAECONNREFUSED);
+                        if (probeOverlap)
+                        {
+                            (void)round->m_closingEntered.wait(c_overlapProbeMs);
+                        }
+                    }
+                    else
+                    {
+                        sharedSocket->CompleteState(NO_ERROR);
+                        if (probeOverlap)
+                        {
+                            (void)round->m_ioEntered.wait(c_stageProbeMs);
+                        }
+                    }
+                };
+
+            ctsConfig::g_configSettings->IoFunction =
+                [round, probeOverlap, ioError](std::weak_ptr<ctsSocket> socket) noexcept {
+                    round->EnterCallback();
+                    auto leaveGuard = wil::scope_exit([round]() noexcept { round->LeaveCallback(); });
+                    round->m_ioEntered.SetEvent();
+
+                    const auto sharedSocket = socket.lock();
+                    if (!sharedSocket)
+                    {
+                        return;
+                    }
+
+                    sharedSocket->CompleteState(ioError);
+                    if (probeOverlap)
+                    {
+                        (void)round->m_closingEntered.wait(c_overlapProbeMs);
+                    }
+                };
+
+            ctsConfig::g_configSettings->ClosingFunction =
+                [round](std::weak_ptr<ctsSocket>) noexcept {
+                    round->EnterCallback();
+                    auto leaveGuard = wil::scope_exit([round]() noexcept { round->LeaveCallback(); });
+                    round->m_closingCalls.fetch_add(1, std::memory_order_acq_rel);
+                    round->m_closingEntered.SetEvent();
+                };
+
+            std::shared_ptr<ctsSocketState> socketState(
+                new ctsSocketState(std::weak_ptr<ctsSocketBroker>()),
+                [round](ctsSocketState* state) noexcept {
+                    delete state;
+                    round->m_destroyed.SetEvent();
+                });
+
+            // Simulate broker ownership: start the state machine and drop the broker's
+            // reference on a separate thread the instant Closing finishes and state reaches Closed.
+            std::thread brokerThread([round, socketState = std::move(socketState)]() mutable noexcept {
+                socketState->Start();
+                (void)round->m_closingEntered.wait(c_roundTimeoutMs);
+
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(c_roundTimeoutMs);
+                while (socketState->GetCurrentState() != ctsSocketState::InternalState::Closed &&
+                    !round->m_cancelBroker.load(std::memory_order_acquire) &&
+                    std::chrono::steady_clock::now() < deadline)
+                {
+                    ::SwitchToThread();
+                }
+
+                socketState.reset();
+            });
+
+            auto joinBroker = wil::scope_exit([round, &brokerThread]() noexcept {
+                round->m_cancelBroker.store(true, std::memory_order_release);
+                round->m_closingEntered.SetEvent();
+                if (brokerThread.joinable())
+                {
+                    brokerThread.join();
+                }
+            });
+
+            const bool destroyed = round->m_destroyed.wait(c_roundTimeoutMs);
+            round->m_cancelBroker.store(true, std::memory_order_release);
+            round->m_closingEntered.SetEvent();
+            brokerThread.join();
+
+            Assert::IsTrue(
+                destroyed,
+                wil::str_printf<std::wstring>(
+                    L"round %d (stage %d): ~ctsSocketState timed out / self-deadlocked", roundIndex, terminalStage)
+                    .c_str());
+            Assert::AreEqual(
+                1,
+                round->m_maxConcurrentCallbacks.load(std::memory_order_acquire),
+                wil::str_printf<std::wstring>(
+                    L"round %d (stage %d): ThreadPoolWorker ran overlapping state callbacks concurrently",
+                    roundIndex,
+                    terminalStage)
+                    .c_str());
+            Assert::AreEqual(0, round->m_activeCallbacks.load(std::memory_order_acquire));
+            Assert::AreEqual(1, round->m_closingCalls.load(std::memory_order_acquire));
+        }
     }
 };
 }

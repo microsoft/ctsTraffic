@@ -22,17 +22,25 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 #include <fcntl.h>
 #include <io.h>
+#include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "ctsConfig.h"
+#include "ctsSocket.h"
+#include "ctsSocketState.h"
+#include "ctsTCPFunctions.h"
 // wil headers always included last
 #include <wil/stl.h>
+#include <wil/resource.h>
 #include <wil/network.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -103,6 +111,212 @@ int Engine()
 
 constexpr int c_legacy = static_cast<int>(ctsConfig::PatternEngineType::Legacy);
 constexpr int c_template = static_cast<int>(ctsConfig::PatternEngineType::Template);
+
+wil::network::socket_address MakeLoopbackAddress(uint16_t port)
+{
+    wil::network::socket_address addr(AF_INET);
+    addr.set_address_loopback();
+    addr.set_port(port);
+    return addr;
+}
+
+struct BoundLoopbackPort
+{
+    wil::unique_socket m_socket;
+    uint16_t m_port = 0;
+};
+
+BoundLoopbackPort BindLoopbackPort(uint16_t port = 0)
+{
+    wil::unique_socket sock(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT));
+    Assert::IsTrue(!!sock, L"fixture: WSASocketW failed");
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    Assert::AreEqual(0, bind(sock.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof addr),
+        wil::str_printf<std::wstring>(L"fixture: bind on 127.0.0.1:%u failed (gle %d)", port, WSAGetLastError()).c_str());
+
+    int addrLen = sizeof addr;
+    Assert::AreEqual(0, getsockname(sock.get(), reinterpret_cast<sockaddr*>(&addr), &addrLen), L"fixture: getsockname failed");
+    return {std::move(sock), ntohs(addr.sin_port)};
+}
+
+int TryBindLoopbackPort(uint16_t port)
+{
+    wil::unique_socket sock(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT));
+    Assert::IsTrue(!!sock, L"fixture: WSASocketW failed");
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (0 == bind(sock.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof addr))
+    {
+        return 0;
+    }
+    return WSAGetLastError();
+}
+
+void RecvExact(SOCKET sock, char* buffer, int length)
+{
+    int total = 0;
+    while (total < length)
+    {
+        const int received = recv(sock, buffer + total, length - total, 0);
+        Assert::IsTrue(received > 0,
+            wil::str_printf<std::wstring>(L"expected %d bytes, recv returned %d (gle %d)", length, received, WSAGetLastError()).c_str());
+        total += received;
+    }
+}
+
+size_t CountOccurrences(const std::string& haystack, const std::string& needle)
+{
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = haystack.find(needle, pos)) != std::string::npos)
+    {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
+struct ScopedSimpleAcceptEnv
+{
+    bool m_wsaStarted = false;
+    std::vector<ctsConfig::ListenEndpoint> m_savedListenAddresses;
+    ctsConfig::ProtocolType m_savedProtocol{};
+    ctsConfig::OptionType m_savedOptions{};
+    uint32_t m_savedSocketFlags = 0;
+    uint32_t m_savedAcceptLimit = 0;
+    uint32_t m_savedOutgoingIfIndex = 0;
+    uint32_t m_savedRecvBufValue = 0;
+    uint32_t m_savedSendBufValue = 0;
+    uint32_t m_savedKeepAliveValue = 0;
+    ctsSocketFunction m_savedCreateFunction;
+    ctsSocketFunction m_savedConnectFunction;
+    ctsSocketFunction m_savedAcceptFunction;
+    ctsSocketFunction m_savedIoFunction;
+    ctsSocketFunction m_savedClosingFunction;
+
+    ScopedSimpleAcceptEnv()
+    {
+        WSADATA wsa{};
+        Assert::AreEqual(0, WSAStartup(WINSOCK_VERSION, &wsa), L"fixture: WSAStartup failed");
+        m_wsaStarted = true;
+
+        // Ensure process-wide g_configSettings is initialized before saving/modifying fields.
+        (void)ctsConfig::IsTcpRateLimited();
+        auto& cfg = *ctsConfig::g_configSettings;
+        m_savedListenAddresses = cfg.ListenAddresses;
+        m_savedProtocol = cfg.Protocol;
+        m_savedOptions = cfg.Options;
+        m_savedSocketFlags = cfg.SocketFlags;
+        m_savedAcceptLimit = cfg.AcceptLimit;
+        m_savedOutgoingIfIndex = cfg.OutgoingIfIndex;
+        m_savedRecvBufValue = cfg.RecvBufValue;
+        m_savedSendBufValue = cfg.SendBufValue;
+        m_savedKeepAliveValue = cfg.KeepAliveValue;
+        m_savedCreateFunction = cfg.CreateFunction;
+        m_savedConnectFunction = cfg.ConnectFunction;
+        m_savedAcceptFunction = cfg.AcceptFunction;
+        m_savedIoFunction = cfg.IoFunction;
+        m_savedClosingFunction = cfg.ClosingFunction;
+
+        cfg.ListenAddresses.clear();
+        cfg.Protocol = ctsConfig::ProtocolType::TCP;
+        cfg.Options = ctsConfig::NoOptionSet;
+        cfg.SocketFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
+        cfg.AcceptLimit = 1;
+        cfg.OutgoingIfIndex = 0;
+        cfg.RecvBufValue = 0;
+        cfg.SendBufValue = 0;
+        cfg.KeepAliveValue = 0;
+        cfg.CreateFunction = nullptr;
+        cfg.ConnectFunction = nullptr;
+        cfg.AcceptFunction = nullptr;
+        cfg.IoFunction = nullptr;
+        cfg.ClosingFunction = nullptr;
+    }
+
+    ~ScopedSimpleAcceptEnv() noexcept
+    {
+        ctsTraffic::ShutdownSimpleAccept();
+        if (ctsConfig::g_configSettings != nullptr)
+        {
+            auto& cfg = *ctsConfig::g_configSettings;
+            cfg.ListenAddresses = std::move(m_savedListenAddresses);
+            cfg.Protocol = m_savedProtocol;
+            cfg.Options = m_savedOptions;
+            cfg.SocketFlags = m_savedSocketFlags;
+            cfg.AcceptLimit = m_savedAcceptLimit;
+            cfg.OutgoingIfIndex = m_savedOutgoingIfIndex;
+            cfg.RecvBufValue = m_savedRecvBufValue;
+            cfg.SendBufValue = m_savedSendBufValue;
+            cfg.KeepAliveValue = m_savedKeepAliveValue;
+            cfg.CreateFunction = std::move(m_savedCreateFunction);
+            cfg.ConnectFunction = std::move(m_savedConnectFunction);
+            cfg.AcceptFunction = std::move(m_savedAcceptFunction);
+            cfg.IoFunction = std::move(m_savedIoFunction);
+            cfg.ClosingFunction = std::move(m_savedClosingFunction);
+        }
+        if (m_wsaStarted)
+        {
+            WSACleanup();
+        }
+    }
+
+    ScopedSimpleAcceptEnv(const ScopedSimpleAcceptEnv&) = delete;
+    ScopedSimpleAcceptEnv& operator=(const ScopedSimpleAcceptEnv&) = delete;
+    ScopedSimpleAcceptEnv(ScopedSimpleAcceptEnv&&) = delete;
+    ScopedSimpleAcceptEnv& operator=(ScopedSimpleAcceptEnv&&) = delete;
+};
+
+struct SimpleAcceptTracker
+{
+    uint32_t m_expectedSubmits = 0;
+    uint32_t m_expectedCloses = 0;
+    std::atomic<uint32_t> m_submittedCount{0};
+    std::atomic<uint32_t> m_closedCount{0};
+    wil::unique_event m_allSubmitted{wil::EventOptions::ManualReset};
+    wil::unique_event m_allClosed{wil::EventOptions::ManualReset};
+
+    std::mutex m_lock;
+    std::shared_ptr<ctsSocket> m_acceptedSocket;
+    uint32_t m_acceptedCount = 0;
+    wil::unique_event m_accepted{wil::EventOptions::ManualReset};
+};
+
+void ConfigureSimpleAcceptCallbacks(const std::shared_ptr<SimpleAcceptTracker>& tracker)
+{
+    auto& cfg = *ctsConfig::g_configSettings;
+    cfg.CreateFunction = [tracker](std::weak_ptr<ctsSocket> weakSocket) noexcept {
+        ctsTraffic::ctsSimpleAccept(weakSocket);
+        if (tracker->m_submittedCount.fetch_add(1, std::memory_order_acq_rel) + 1 == tracker->m_expectedSubmits)
+        {
+            tracker->m_allSubmitted.SetEvent();
+        }
+    };
+    cfg.ConnectFunction = [tracker](std::weak_ptr<ctsSocket> weakSocket) noexcept {
+        if (auto sock = weakSocket.lock())
+        {
+            {
+                const auto lock = std::scoped_lock(tracker->m_lock);
+                tracker->m_acceptedSocket = std::move(sock);
+                ++tracker->m_acceptedCount;
+            }
+            tracker->m_accepted.SetEvent();
+        }
+    };
+    cfg.ClosingFunction = [tracker](std::weak_ptr<ctsSocket>) noexcept {
+        if (tracker->m_closedCount.fetch_add(1, std::memory_order_acq_rel) + 1 == tracker->m_expectedCloses)
+        {
+            tracker->m_allClosed.SetEvent();
+        }
+    };
+}
 }
 
 TEST_CLASS(ctsConfigPatternEngineUnitTest)
@@ -260,18 +474,27 @@ public:
         Assert::ExpectException<std::invalid_argument>([] { StartupWith({L"-listen:127.0.0.1", L"-patternengine:"}); });
     }
 
-    TEST_METHOD(PatternEngine_TemplateWithUdpIsRejected)
+    TEST_METHOD(PatternEngine_TemplateWithUdpIsAcceptedForServers)
     {
-        ExpectEngineRejection({L"-listen:127.0.0.1", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5", L"-patternengine:template"});
+        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5", L"-patternengine:template"}));
+        Assert::AreEqual(c_template, Engine());
+        Assert::IsTrue(ctsConfig::ProtocolType::UDP == ctsConfig::g_configSettings->Protocol);
+        Assert::IsTrue(ctsConfig::IoPatternType::MediaStream == ctsConfig::g_configSettings->IoPattern);
+        Assert::AreEqual(1u, ctsConfig::GetMediaStream().BufferDepthSeconds, L"-BufferDepth should default to 1");
+        const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
     }
 
-    TEST_METHOD(PatternEngine_TemplateWithUdpIsRejectedForClientsToo)
+    TEST_METHOD(PatternEngine_TemplateWithUdpIsAcceptedForClientsToo)
     {
-        ExpectEngineRejection({L"-target:127.0.0.1", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5", L"-patternengine:template"});
+        Assert::IsTrue(MustStart({L"-target:127.0.0.1", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5", L"-patternengine:template"}));
+        Assert::AreEqual(c_template, Engine());
+        Assert::IsTrue(ctsConfig::ProtocolType::UDP == ctsConfig::g_configSettings->Protocol);
+        Assert::IsTrue(ctsConfig::IoPatternType::MediaStream == ctsConfig::g_configSettings->IoPattern);
+        Assert::AreEqual(1u, ctsConfig::GetMediaStream().BufferDepthSeconds, L"-BufferDepth should default to 1");
+        const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
     }
 
-    // BH2: template cannot run MediaStream or NoIoSet. On the command line TCP only accepts push/pull/pushpull/duplex,
-    // so those two values can only be requested through -pattern, which the parser rejects for either engine
+    // On TCP, MediaStream and NoIoSet are rejected for both engines through -pattern
     TEST_METHOD(PatternEngine_TemplateWithMediaStreamOrNoIoSetOnTcpIsRejectedAndLegacyDoesNotAcceptThemEither)
     {
         for (const auto* pattern : {L"-pattern:mediastream", L"-pattern:noioset"})
@@ -286,19 +509,28 @@ public:
         }
     }
 
-    // BH2: the MediaStream pattern (UDP's default) is what the template engine must refuse; legacy keeps running it
-    TEST_METHOD(PatternEngine_TemplateRejectsMediaStreamDefaultButLegacyStillAcceptsIt)
+    // UDP defaults to legacy when -PatternEngine is omitted, and accepts both legacy and template with MediaStream
+    TEST_METHOD(PatternEngine_UdpDefaultRemainsLegacyAndBothEnginesAcceptMediaStream)
     {
         const std::vector<std::wstring> udp{L"-target:127.0.0.1", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5"};
+
+        Assert::IsTrue(MustStart(udp));
+        Assert::AreEqual(c_legacy, Engine(), L"UDP must still default to legacy when -PatternEngine is omitted");
+        Assert::IsTrue(ctsConfig::IoPatternType::MediaStream == ctsConfig::g_configSettings->IoPattern);
 
         auto legacy = udp;
         legacy.emplace_back(L"-patternengine:legacy");
         Assert::IsTrue(MustStart(legacy));
         Assert::AreEqual(c_legacy, Engine());
+        Assert::IsTrue(ctsConfig::IoPatternType::MediaStream == ctsConfig::g_configSettings->IoPattern);
 
         auto tmpl = udp;
         tmpl.emplace_back(L"-patternengine:template");
-        ExpectEngineRejection(tmpl);
+        Assert::IsTrue(MustStart(tmpl));
+        Assert::AreEqual(c_template, Engine());
+        Assert::IsTrue(ctsConfig::IoPatternType::MediaStream == ctsConfig::g_configSettings->IoPattern);
+
+        const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
     }
 
     // BH3: shared receive buffer + data verification. -verify makes the two mutually exclusive, so test what is reachable
@@ -332,10 +564,10 @@ public:
         Assert::Fail(L"expected std::invalid_argument");
     }
 
-    // template is rejected for UDP at config, so only the legacy engine can reach the frame size rule
+    // Both legacy and template enforce the 40-byte minimum frame size for UDP server and client
     TEST_METHOD(MediaStream_FrameSizeMinimumIs40BytesForBothRoles)
     {
-        const auto* engine = L"-patternengine:legacy";
+        for (const auto* engine : {L"-patternengine:legacy", L"-patternengine:template"})
         {
             for (const auto* role : {L"-target:127.0.0.1", L"-listen:127.0.0.1"})
             {
@@ -351,6 +583,29 @@ public:
         }
         // leave no media stream frame size behind in the process-wide config
         const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
+    }
+
+    TEST_METHOD(PatternEngine_TemplateUdpWithPrePostRecvsDoesNotDefaultMsgWaitAll)
+    {
+        RateStateRestorer cleanStart;
+        for (const auto* role : {L"-target:127.0.0.1", L"-listen:127.0.0.1"})
+        {
+            Assert::IsTrue(MustStart({
+                role, L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5",
+                L"-patternengine:template", L"-prepostrecvs:2"}), role);
+            Assert::AreEqual(2u, ctsConfig::g_configSettings->PrePostRecvs);
+            Assert::IsFalse(MsgWaitAllIsSet(), L"UDP template must not enable MsgWaitAll by default when PrePostRecvs > 1");
+        }
+        const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
+    }
+
+    TEST_METHOD(PatternEngine_TemplateUdpRejectsListenCompat)
+    {
+        Assert::ExpectException<std::invalid_argument>([] {
+            StartupWith({
+                L"-listencompat:127.0.0.1", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5",
+                L"-patternengine:template"});
+        });
     }
 
     TEST_METHOD(PatternEngine_LegacyWithUdpIsNotRejectedByTheEngineCheck)
@@ -733,8 +988,9 @@ public:
     }
 
     // ---- configuration banner: receive memory per connection ----
-    // PrintSettings writes to stdout; the process's stdout is pointed at a pipe for the call
-    static std::string CaptureBanner()
+    // PrintSettings / PrintUsage write to stdout; point stdout at a pipe for the call
+    template <typename Fn>
+    static std::string CaptureStdout(Fn&& fn)
     {
         int pipeFds[2]{};
         Assert::AreEqual(0, _pipe(pipeFds, 1 << 20, _O_TEXT));
@@ -745,7 +1001,7 @@ public:
         std::exception_ptr failure;
         try
         {
-            ctsConfig::PrintSettings();
+            fn();
         }
         catch (...)
         {
@@ -770,6 +1026,11 @@ public:
         }
         _close(pipeFds[0]);
         return text;
+    }
+
+    static std::string CaptureBanner()
+    {
+        return CaptureStdout([] { ctsConfig::PrintSettings(); });
     }
 
     static std::string BannerFor(const std::vector<std::wstring>& arguments)
@@ -877,6 +1138,38 @@ public:
         Assert::IsTrue(BannerFor({L"-listen:127.0.0.1", L"-patternengine:legacy"}).find("PatternEngine: legacy") != std::string::npos);
     }
 
+    TEST_METHOD(Banner_UdpTemplateReportsPatternEngineAndMediaStreamAndOmitsCompletionMode)
+    {
+        for (const auto* role : {L"-listen:127.0.0.1", L"-target:127.0.0.1"})
+        {
+            const auto banner = BannerFor({
+                role, L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5",
+                L"-patternengine:template"});
+            Assert::IsTrue(banner.find("PatternEngine: template") != std::string::npos, L"UDP template banner must contain PatternEngine: template");
+            Assert::IsTrue(banner.find("IoPattern: MediaStream") != std::string::npos, L"UDP template banner must contain IoPattern: MediaStream");
+            Assert::IsTrue(banner.find("CompletionMode:") == std::string::npos, L"UDP template banner must omit TCP-only CompletionMode:");
+        }
+        const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
+    }
+
+    TEST_METHOD(Help_PatternEngineDoesNotClaimUdpUnsupported)
+    {
+        const auto allHelp = CaptureStdout([] {
+            for (const auto option : {
+                     ctsConfig::PrintUsageOption::Default,
+                     ctsConfig::PrintUsageOption::Tcp,
+                     ctsConfig::PrintUsageOption::Udp,
+                     ctsConfig::PrintUsageOption::Logging,
+                     ctsConfig::PrintUsageOption::Advanced})
+            {
+                ctsConfig::PrintUsage(option);
+            }
+        });
+        Assert::IsTrue(allHelp.find("-PatternEngine") != std::string::npos, L"help text must document -PatternEngine");
+        Assert::IsTrue(allHelp.find("(not supported with UDP)") == std::string::npos,
+            L"-Help text for -PatternEngine must no longer claim '(not supported with UDP)'");
+    }
+
     TEST_METHOD(VerifyData_WithMoreThanOneReceive_TemplateAcceptsAndLegacyRejects)
     {
         RateStateRestorer cleanStart;
@@ -900,6 +1193,687 @@ public:
             [] { StartupWith({L"-target:127.0.0.1", L"-ratelimit:[-5,10]", L"-burstcount:2", L"-burstdelay:5"}); });
         Assert::ExpectException<std::invalid_argument>([] { StartupWith({L"-target:127.0.0.1", L"-ratelimit:[0,10]"}); });
         Assert::ExpectException<std::invalid_argument>([] { StartupWith({L"-target:127.0.0.1", L"-ratelimit:0"}); });
+    }
+
+    // ---- ctsSimpleAccept cancellation, teardown, blocking-mode, and partial-init regression tests ----
+
+    TEST_METHOD(SimpleAccept_ShutdownUninitializedAndRepeatedCallsAreIdempotent)
+    {
+        ScopedSimpleAcceptEnv env;
+
+        constexpr uint32_t threadCount = 4;
+        struct ConcurrentSync
+        {
+            std::atomic<uint32_t> m_ready{0};
+            std::atomic<bool> m_go{false};
+            std::atomic<bool> m_abort{false};
+            std::vector<std::shared_ptr<ctsSocketState>> m_states;
+            std::array<std::atomic<bool>, threadCount> m_observedAllCompleted{};
+        };
+
+        const auto runConcurrentShutdowns = [](const std::vector<std::shared_ptr<ctsSocketState>>& statesToCheck) {
+            const auto sync = std::make_shared<ConcurrentSync>();
+            sync->m_states = statesToCheck;
+            std::vector<std::thread> threads;
+            threads.reserve(threadCount);
+            const auto joinThreads = wil::scope_exit([&threads, &sync]() noexcept {
+                if (!sync->m_go.load(std::memory_order_acquire))
+                {
+                    sync->m_abort.store(true, std::memory_order_release);
+                    sync->m_go.store(true, std::memory_order_release);
+                }
+                for (auto& thread : threads)
+                {
+                    if (thread.joinable())
+                    {
+                        thread.join();
+                    }
+                }
+            });
+
+            for (uint32_t i = 0; i < threadCount; ++i)
+            {
+                threads.emplace_back([sync, i]() noexcept {
+                    sync->m_ready.fetch_add(1, std::memory_order_acq_rel);
+                    while (!sync->m_go.load(std::memory_order_acquire))
+                    {
+                        std::this_thread::yield();
+                    }
+                    if (sync->m_abort.load(std::memory_order_acquire))
+                    {
+                        return;
+                    }
+                    ctsTraffic::ShutdownSimpleAccept();
+                    bool allCompleted = true;
+                    for (const auto& state : sync->m_states)
+                    {
+                        const auto currentState = state->GetCurrentState();
+                        if (currentState != ctsSocketState::InternalState::Closing &&
+                            currentState != ctsSocketState::InternalState::Closed)
+                        {
+                            allCompleted = false;
+                            break;
+                        }
+                    }
+                    sync->m_observedAllCompleted[i].store(allCompleted, std::memory_order_release);
+                });
+            }
+
+            while (sync->m_ready.load(std::memory_order_acquire) < threadCount)
+            {
+                std::this_thread::yield();
+            }
+            sync->m_go.store(true, std::memory_order_release);
+
+            for (auto& thread : threads)
+            {
+                thread.join();
+            }
+
+            for (uint32_t i = 0; i < threadCount; ++i)
+            {
+                Assert::IsTrue(sync->m_observedAllCompleted[i].load(std::memory_order_acquire),
+                    L"every concurrent ShutdownSimpleAccept caller must observe all blocked workers completed before returning");
+            }
+        };
+
+        // Uninitialized / already shut down: repeated sequential and concurrent calls must be safe no-ops.
+        ctsTraffic::ShutdownSimpleAccept();
+        ctsTraffic::ShutdownSimpleAccept();
+        runConcurrentShutdowns({});
+
+        // Initialize on 127.0.0.1:0 with blocked accept workers, invoke concurrent shutdowns FIRST while
+        // LifecycleState::Running so callers contend on LifecycleState::ShuttingDown, then follow with
+        // repeated sequential ShutdownSimpleAccept() calls.
+        constexpr uint32_t workerCount = 2;
+        ctsConfig::g_configSettings->ListenAddresses = {{MakeLoopbackAddress(0), true}};
+        const auto tracker = std::make_shared<SimpleAcceptTracker>();
+        tracker->m_expectedSubmits = workerCount;
+        tracker->m_expectedCloses = workerCount;
+        ConfigureSimpleAcceptCallbacks(tracker);
+
+        const auto output = CaptureStdout([&tracker, &runConcurrentShutdowns, workerCount]() {
+            std::vector<std::shared_ptr<ctsSocketState>> states;
+            const auto teardown = wil::scope_exit([&states]() noexcept {
+                ctsTraffic::ShutdownSimpleAccept();
+                states.clear();
+            });
+
+            for (uint32_t i = 0; i < workerCount; ++i)
+            {
+                states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
+                states.back()->Start();
+            }
+            Assert::IsTrue(tracker->m_allSubmitted.wait(5000), L"ctsSimpleAccept did not initialize");
+            Assert::AreEqual(0u, tracker->m_closedCount.load(std::memory_order_acquire),
+                L"blocked accept workers must not complete before ShutdownSimpleAccept");
+
+            runConcurrentShutdowns(states);
+            ctsTraffic::ShutdownSimpleAccept();
+            ctsTraffic::ShutdownSimpleAccept();
+
+            Assert::IsTrue(tracker->m_allClosed.wait(5000), L"cancelled accept workers did not complete");
+            Assert::AreEqual(workerCount, tracker->m_closedCount.load(std::memory_order_acquire));
+            states.clear();
+        });
+
+        Assert::AreEqual(static_cast<size_t>(workerCount),
+            CountOccurrences(output, "TCP connection failed with the error 10053:"),
+            L"all concurrently cancelled accept workers must complete with WSAECONNABORTED (10053)");
+    }
+
+    TEST_METHOD(SimpleAccept_ShutdownCancelsBlockedAcceptsWithConnAbortedReleasesPortAndAllowsReinit)
+    {
+        ScopedSimpleAcceptEnv env;
+
+        // Phase 1: two blocked ctsSimpleAccept workers on 127.0.0.1:0 cancelled via ShutdownSimpleAccept().
+        {
+            ctsConfig::g_configSettings->ListenAddresses = {{MakeLoopbackAddress(0), true}};
+            const auto tracker = std::make_shared<SimpleAcceptTracker>();
+            tracker->m_expectedSubmits = 2;
+            tracker->m_expectedCloses = 2;
+            ConfigureSimpleAcceptCallbacks(tracker);
+
+            const auto output = CaptureStdout([&]() {
+                std::vector<std::shared_ptr<ctsSocketState>> states;
+                const auto teardown = wil::scope_exit([&states]() noexcept {
+                    ctsTraffic::ShutdownSimpleAccept();
+                    states.clear();
+                });
+
+                for (uint32_t i = 0; i < 2; ++i)
+                {
+                    states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
+                    states.back()->Start();
+                }
+
+                Assert::IsTrue(tracker->m_allSubmitted.wait(5000), L"blocked ctsSimpleAccept workers did not submit");
+                Assert::AreEqual(0u, tracker->m_closedCount.load(std::memory_order_acquire),
+                    L"blocked accept workers must not fail before ShutdownSimpleAccept");
+
+                ctsTraffic::ShutdownSimpleAccept();
+
+                Assert::IsTrue(tracker->m_allClosed.wait(5000), L"ShutdownSimpleAccept did not complete blocked workers within 5s");
+                Assert::AreEqual(2u, tracker->m_closedCount.load(std::memory_order_acquire));
+                states.clear();
+            });
+
+            Assert::AreEqual(size_t{2}, CountOccurrences(output, "TCP connection failed with the error 10053:"),
+                L"both cancelled accept workers must complete with WSAECONNABORTED (10053)");
+        }
+
+        // Phase 2: clean re-initialization on a known free loopback port, then immediate port release on shutdown.
+        uint16_t port = 0;
+        {
+            const auto probe = BindLoopbackPort();
+            port = probe.m_port;
+        }
+
+        ctsConfig::g_configSettings->ListenAddresses = {{MakeLoopbackAddress(port), true}};
+        const auto tracker = std::make_shared<SimpleAcceptTracker>();
+        tracker->m_expectedSubmits = 1;
+        tracker->m_expectedCloses = 1;
+        ConfigureSimpleAcceptCallbacks(tracker);
+
+        const auto reinitOutput = CaptureStdout([&]() {
+            std::vector<std::shared_ptr<ctsSocketState>> states;
+            const auto teardown = wil::scope_exit([&states]() noexcept {
+                ctsTraffic::ShutdownSimpleAccept();
+                states.clear();
+            });
+
+            states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
+            states.back()->Start();
+            Assert::IsTrue(tracker->m_allSubmitted.wait(5000), L"re-initialized ctsSimpleAccept did not submit");
+            Assert::AreEqual(static_cast<int>(WSAEADDRINUSE), TryBindLoopbackPort(port),
+                L"re-initialized listener must actively hold the configured loopback port");
+
+            ctsTraffic::ShutdownSimpleAccept();
+
+            Assert::IsTrue(tracker->m_allClosed.wait(5000), L"re-initialized worker did not complete on ShutdownSimpleAccept");
+            Assert::AreEqual(0, TryBindLoopbackPort(port),
+                L"ShutdownSimpleAccept must close the listener and release the port before returning");
+            states.clear();
+        });
+
+        Assert::AreEqual(size_t{1}, CountOccurrences(reinitOutput, "TCP connection failed with the error 10053:"),
+            L"re-initialized cancelled worker must complete with WSAECONNABORTED (10053)");
+    }
+
+    TEST_METHOD(SimpleAccept_AcceptsLoopbackConnectionRestoresBlockingModeAndCancelsIdleWaiter)
+    {
+        ScopedSimpleAcceptEnv env;
+
+        uint16_t port = 0;
+        {
+            const auto probe = BindLoopbackPort();
+            port = probe.m_port;
+        }
+
+        ctsConfig::g_configSettings->ListenAddresses = {{MakeLoopbackAddress(port), true}};
+        ctsConfig::g_configSettings->Options = ctsConfig::NoOptionSet;
+
+        const auto tracker = std::make_shared<SimpleAcceptTracker>();
+        tracker->m_expectedSubmits = 2;
+        tracker->m_expectedCloses = 2;
+        ConfigureSimpleAcceptCallbacks(tracker);
+
+        const auto output = CaptureStdout([&]() {
+            std::vector<std::shared_ptr<ctsSocketState>> states;
+            const auto teardown = wil::scope_exit([&states, &tracker]() noexcept {
+                ctsTraffic::ShutdownSimpleAccept();
+                {
+                    const auto lock = std::scoped_lock(tracker->m_lock);
+                    tracker->m_acceptedSocket.reset();
+                }
+                states.clear();
+            });
+
+            // Start two accept workers: one will accept the loopback connection, the second stays idle for shutdown cancellation.
+            for (uint32_t i = 0; i < 2; ++i)
+            {
+                states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
+                states.back()->Start();
+            }
+            Assert::IsTrue(tracker->m_allSubmitted.wait(5000), L"ctsSimpleAccept workers did not submit");
+
+            wil::unique_socket client(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT));
+            Assert::IsTrue(!!client, L"fixture: client WSASocketW failed");
+            const DWORD clientTimeoutMs = 2000;
+            Assert::AreEqual(0, setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO,
+                reinterpret_cast<const char*>(&clientTimeoutMs), sizeof clientTimeoutMs));
+
+            const auto serverAddr = MakeLoopbackAddress(port);
+            Assert::AreEqual(0, connect(client.get(), serverAddr.sockaddr(), serverAddr.size()),
+                wil::str_printf<std::wstring>(L"loopback connect to 127.0.0.1:%u failed (gle %d)", port, WSAGetLastError()).c_str());
+
+            // ConnectFunction runs only when ctsSimpleAccept calls CompleteState(NO_ERROR).
+            Assert::IsTrue(tracker->m_accepted.wait(5000), L"ctsSimpleAccept did not complete accepted socket with NO_ERROR");
+
+            std::shared_ptr<ctsSocket> acceptedSocket;
+            {
+                const auto lock = std::scoped_lock(tracker->m_lock);
+                Assert::AreEqual(1u, tracker->m_acceptedCount, L"expected exactly one accepted socket");
+                acceptedSocket = tracker->m_acceptedSocket;
+            }
+            Assert::IsNotNull(acceptedSocket.get());
+            Assert::AreEqual(port, acceptedSocket->GetLocalSockaddr().port(), L"accepted socket local port mismatch");
+            Assert::AreEqual(static_cast<int>(AF_INET), static_cast<int>(acceptedSocket->GetRemoteSockaddr().family()),
+                L"accepted socket remote family mismatch");
+
+            {
+                const auto socketRef = acceptedSocket->AcquireSocketLock();
+                const SOCKET rawAccepted = socketRef.GetSocket();
+                Assert::AreNotEqual(INVALID_SOCKET, rawAccepted, L"accepted SOCKET must be valid");
+
+                // Verify real bidirectional blocking TCP data transfer on the accepted socket.
+                const DWORD transferTimeoutMs = 2000;
+                Assert::AreEqual(0, setsockopt(rawAccepted, SOL_SOCKET, SO_RCVTIMEO,
+                    reinterpret_cast<const char*>(&transferTimeoutMs), sizeof transferTimeoutMs));
+
+                constexpr char ping[] = "PING";
+                Assert::AreEqual(4, send(client.get(), ping, 4, 0));
+                char serverRecv[4]{};
+                RecvExact(rawAccepted, serverRecv, 4);
+                Assert::AreEqual(0, memcmp(serverRecv, ping, 4), L"accepted socket received wrong payload");
+
+                constexpr char pong[] = "PONG";
+                Assert::AreEqual(4, send(rawAccepted, pong, 4, 0));
+                char clientRecv[4]{};
+                RecvExact(client.get(), clientRecv, 4);
+                Assert::AreEqual(0, memcmp(clientRecv, pong, 4), L"client received wrong payload");
+
+                // Verify blocking mode was restored (FIONBIO == 0) before touching ioctlsocket:
+                // with no further bytes sent by client, a blocking socket times out (WSAETIMEDOUT),
+                // whereas a socket left non-blocking by WSAEventSelect fails immediately with WSAEWOULDBLOCK.
+                const DWORD probeTimeoutMs = 50;
+                Assert::AreEqual(0, setsockopt(rawAccepted, SOL_SOCKET, SO_RCVTIMEO,
+                    reinterpret_cast<const char*>(&probeTimeoutMs), sizeof probeTimeoutMs));
+                char extraByte = 0;
+                const int probeResult = recv(rawAccepted, &extraByte, 1, 0);
+                const int probeGle = WSAGetLastError();
+                Assert::AreEqual(SOCKET_ERROR, probeResult);
+                Assert::AreEqual(static_cast<int>(WSAETIMEDOUT), probeGle,
+                    L"accepted socket must be in blocking mode (WSAETIMEDOUT, not WSAEWOULDBLOCK)");
+
+                // Verify WSAEventSelect was detached: ioctlsocket(FIONBIO, 0) fails with WSAEINVAL if still attached.
+                u_long blockingMode = 0;
+                Assert::AreEqual(0, ioctlsocket(rawAccepted, FIONBIO, &blockingMode),
+                    L"accepted socket must have WSAEventSelect detached");
+            }
+
+            client.reset();
+            // Close the accepted socket with a distinct error code (ERROR_CANCELLED = 1223) so WSAECONNABORTED (10053)
+            // in captured output unambiguously identifies the cancelled idle accept worker.
+            acceptedSocket->CompleteState(ERROR_CANCELLED);
+            acceptedSocket.reset();
+            {
+                const auto lock = std::scoped_lock(tracker->m_lock);
+                tracker->m_acceptedSocket.reset();
+            }
+
+            // ShutdownSimpleAccept() must cleanly cancel the remaining idle waiting accept worker without hanging.
+            ctsTraffic::ShutdownSimpleAccept();
+
+            Assert::IsTrue(tracker->m_allClosed.wait(5000), L"idle waiting accept worker did not complete on ShutdownSimpleAccept");
+            Assert::AreEqual(2u, tracker->m_closedCount.load(std::memory_order_acquire));
+            states.clear();
+        });
+
+        Assert::AreEqual(size_t{1}, CountOccurrences(output, "TCP connection failed with the error 1223:"),
+            L"accepted socket must close via test-driven ERROR_CANCELLED after ConnectFunction");
+        Assert::AreEqual(size_t{1}, CountOccurrences(output, "TCP connection failed with the error 10053:"),
+            L"idle waiting accept worker must be cancelled with WSAECONNABORTED (10053)");
+    }
+
+    TEST_METHOD(SimpleAccept_PartialInitBindFailureUnwindsPriorListenersWithoutLeak)
+    {
+        ScopedSimpleAcceptEnv env;
+
+        // Allocate two distinct loopback ports; keep port2 bound as a blocker while releasing port1.
+        auto probe1 = BindLoopbackPort();
+        auto blocker2 = BindLoopbackPort();
+        const uint16_t port1 = probe1.m_port;
+        const uint16_t port2 = blocker2.m_port;
+        Assert::AreNotEqual(port1, port2, L"fixture must allocate two distinct loopback ports");
+        Assert::AreEqual(0, listen(blocker2.m_socket.get(), 1), L"fixture: blocker listen failed");
+        probe1.m_socket.reset();
+
+        ctsConfig::g_configSettings->ListenAddresses = {
+            {MakeLoopbackAddress(port1), true},
+            {MakeLoopbackAddress(port2), true},
+        };
+
+        const auto failTracker = std::make_shared<SimpleAcceptTracker>();
+        failTracker->m_expectedSubmits = 1;
+        failTracker->m_expectedCloses = 1;
+        ConfigureSimpleAcceptCallbacks(failTracker);
+
+        const auto failOutput = CaptureStdout([&]() {
+            std::vector<std::shared_ptr<ctsSocketState>> states;
+            const auto teardown = wil::scope_exit([&states]() noexcept {
+                ctsTraffic::ShutdownSimpleAccept();
+                states.clear();
+            });
+
+            states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
+            states.back()->Start();
+
+            Assert::IsTrue(failTracker->m_allClosed.wait(5000),
+                L"partial-init bind failure must complete the socket state");
+            {
+                const auto lock = std::scoped_lock(failTracker->m_lock);
+                Assert::AreEqual(0u, failTracker->m_acceptedCount, L"failed init must not accept any socket");
+            }
+            states.clear();
+
+            // Verify BEFORE calling ShutdownSimpleAccept() that listener 1 was unwound on the 2nd bind throw
+            // and is NOT leaked holding port1.
+            Assert::AreEqual(0, TryBindLoopbackPort(port1),
+                L"listener 1 on port1 must be closed on partial-init failure (no leaked listening socket)");
+        });
+
+        Assert::AreEqual(size_t{1}, CountOccurrences(failOutput, "TCP connection failed with the error 10048:"),
+            L"partial-init bind failure must complete with WSAEADDRINUSE (10048)");
+
+        // Release the blocker and verify ctsSimpleAccept was left cleanly uninitialized so a retry binds both ports.
+        blocker2.m_socket.reset();
+
+        const auto retryTracker = std::make_shared<SimpleAcceptTracker>();
+        retryTracker->m_expectedSubmits = 1;
+        retryTracker->m_expectedCloses = 1;
+        ConfigureSimpleAcceptCallbacks(retryTracker);
+
+        const auto retryOutput = CaptureStdout([&]() {
+            std::vector<std::shared_ptr<ctsSocketState>> states;
+            const auto teardown = wil::scope_exit([&states]() noexcept {
+                ctsTraffic::ShutdownSimpleAccept();
+                states.clear();
+            });
+
+            states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
+            states.back()->Start();
+
+            Assert::IsTrue(retryTracker->m_allSubmitted.wait(5000),
+                L"retry after partial-init failure must initialize cleanly");
+            Assert::AreEqual(static_cast<int>(WSAEADDRINUSE), TryBindLoopbackPort(port1),
+                L"retry must bind port1");
+            Assert::AreEqual(static_cast<int>(WSAEADDRINUSE), TryBindLoopbackPort(port2),
+                L"retry must bind port2");
+
+            ctsTraffic::ShutdownSimpleAccept();
+
+            Assert::IsTrue(retryTracker->m_allClosed.wait(5000),
+                L"retry worker must complete on ShutdownSimpleAccept");
+            Assert::AreEqual(0, TryBindLoopbackPort(port1), L"shutdown must release port1");
+            Assert::AreEqual(0, TryBindLoopbackPort(port2), L"shutdown must release port2");
+            states.clear();
+        });
+
+        Assert::AreEqual(size_t{1}, CountOccurrences(retryOutput, "TCP connection failed with the error 10053:"),
+            L"retry cancelled worker must complete with WSAECONNABORTED (10053)");
+    }
+
+    TEST_METHOD(SimpleAccept_ConcurrentEntrantsRacingShutdownCompleteCleanly)
+    {
+        ScopedSimpleAcceptEnv env;
+
+        struct RaceSync
+        {
+            std::atomic<uint32_t> m_ready{0};
+            std::atomic<bool> m_go{false};
+            std::atomic<bool> m_abort{false};
+        };
+
+        struct RaceTracker
+        {
+            std::shared_ptr<SimpleAcceptTracker> m_base = std::make_shared<SimpleAcceptTracker>();
+            uint32_t m_initialWaiterCount = 0;
+            uint32_t m_entrantCount = 0;
+            std::atomic<uint32_t> m_createdCount{0};
+            std::mutex m_entrantLock;
+            std::vector<std::weak_ptr<ctsSocket>> m_entrantSockets;
+            wil::unique_event m_entrantsReady{wil::EventOptions::ManualReset};
+        };
+
+        constexpr uint32_t roundCount = 10;
+        constexpr uint32_t initialWaiterCount = 2;
+        constexpr uint32_t entrantCount = 3;
+        constexpr uint32_t totalSocketCount = initialWaiterCount + entrantCount;
+        constexpr uint32_t totalThreadCount = 1 + entrantCount;
+
+        for (uint32_t round = 0; round < roundCount; ++round)
+        {
+            ctsConfig::g_configSettings->ListenAddresses = {{MakeLoopbackAddress(0), true}};
+
+            const auto race = std::make_shared<RaceTracker>();
+            race->m_initialWaiterCount = initialWaiterCount;
+            race->m_entrantCount = entrantCount;
+            race->m_base->m_expectedSubmits = initialWaiterCount;
+            race->m_base->m_expectedCloses = totalSocketCount;
+
+            ConfigureSimpleAcceptCallbacks(race->m_base);
+            // Set CreateFunction once per round before starting any ctsSocketState so it is never mutated concurrently.
+            ctsConfig::g_configSettings->CreateFunction = [race](std::weak_ptr<ctsSocket> weakSocket) noexcept {
+                const uint32_t index = race->m_createdCount.fetch_add(1, std::memory_order_acq_rel);
+                if (index < race->m_initialWaiterCount)
+                {
+                    ctsTraffic::ctsSimpleAccept(weakSocket);
+                    if (race->m_base->m_submittedCount.fetch_add(1, std::memory_order_acq_rel) + 1 ==
+                        race->m_base->m_expectedSubmits)
+                    {
+                        race->m_base->m_allSubmitted.SetEvent();
+                    }
+                }
+                else
+                {
+                    bool ready = false;
+                    {
+                        const auto lock = std::scoped_lock(race->m_entrantLock);
+                        race->m_entrantSockets.push_back(std::move(weakSocket));
+                        ready = race->m_entrantSockets.size() == race->m_entrantCount;
+                    }
+                    if (ready)
+                    {
+                        race->m_entrantsReady.SetEvent();
+                    }
+                }
+            };
+
+            const auto roundOutput = CaptureStdout([&race, totalSocketCount]() {
+                std::vector<std::shared_ptr<ctsSocketState>> states;
+                const auto teardown = wil::scope_exit([&states]() noexcept {
+                    ctsTraffic::ShutdownSimpleAccept();
+                    states.clear();
+                });
+
+                // Bring ctsSimpleAccept into LifecycleState::Running with blocked accept waiters on 127.0.0.1:0.
+                for (uint32_t i = 0; i < initialWaiterCount; ++i)
+                {
+                    states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
+                    states.back()->Start();
+                }
+                Assert::IsTrue(race->m_base->m_allSubmitted.wait(5000),
+                    L"initial blocked ctsSimpleAccept waiters did not submit");
+
+                // Prepare racing entrant sockets in InternalState::Created before releasing the simultaneous race.
+                for (uint32_t i = 0; i < entrantCount; ++i)
+                {
+                    states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
+                    states.back()->Start();
+                }
+                Assert::IsTrue(race->m_entrantsReady.wait(5000),
+                    L"racing entrant ctsSockets were not created");
+
+                std::vector<std::weak_ptr<ctsSocket>> entrantSockets;
+                {
+                    const auto lock = std::scoped_lock(race->m_entrantLock);
+                    entrantSockets = race->m_entrantSockets;
+                }
+                Assert::AreEqual(static_cast<size_t>(entrantCount), entrantSockets.size());
+                Assert::AreEqual(0u, race->m_base->m_closedCount.load(std::memory_order_acquire),
+                    L"no socket may complete before the shutdown race starts");
+
+                const auto sync = std::make_shared<RaceSync>();
+                std::vector<std::thread> threads;
+                threads.reserve(totalThreadCount);
+                const auto joinThreads = wil::scope_exit([&threads, &sync]() noexcept {
+                    if (!sync->m_go.load(std::memory_order_acquire))
+                    {
+                        sync->m_abort.store(true, std::memory_order_release);
+                        sync->m_go.store(true, std::memory_order_release);
+                    }
+                    for (auto& thread : threads)
+                    {
+                        if (thread.joinable())
+                        {
+                            thread.join();
+                        }
+                    }
+                });
+
+                threads.emplace_back([sync]() noexcept {
+                    sync->m_ready.fetch_add(1, std::memory_order_acq_rel);
+                    while (!sync->m_go.load(std::memory_order_acquire))
+                    {
+                        std::this_thread::yield();
+                    }
+                    if (sync->m_abort.load(std::memory_order_acquire))
+                    {
+                        return;
+                    }
+                    ctsTraffic::ShutdownSimpleAccept();
+                });
+
+                for (const auto& weakSocket : entrantSockets)
+                {
+                    threads.emplace_back([sync, weakSocket]() noexcept {
+                        sync->m_ready.fetch_add(1, std::memory_order_acq_rel);
+                        while (!sync->m_go.load(std::memory_order_acquire))
+                        {
+                            std::this_thread::yield();
+                        }
+                        if (sync->m_abort.load(std::memory_order_acquire))
+                        {
+                            return;
+                        }
+                        ctsTraffic::ctsSimpleAccept(weakSocket);
+                    });
+                }
+
+                while (sync->m_ready.load(std::memory_order_acquire) < totalThreadCount)
+                {
+                    std::this_thread::yield();
+                }
+                sync->m_go.store(true, std::memory_order_release);
+
+                for (auto& thread : threads)
+                {
+                    thread.join();
+                }
+
+                // Final cleanup shutdown in case any entrant arrived after the first ShutdownSimpleAccept()
+                // finished transitioning back to LifecycleState::Uninitialized.
+                ctsTraffic::ShutdownSimpleAccept();
+
+                for (const auto& state : states)
+                {
+                    const auto currentState = state->GetCurrentState();
+                    Assert::IsTrue(
+                        currentState == ctsSocketState::InternalState::Closing ||
+                            currentState == ctsSocketState::InternalState::Closed,
+                        L"every initial waiter and racing entrant must complete before cleanup ShutdownSimpleAccept returns");
+                }
+
+                Assert::IsTrue(race->m_base->m_allClosed.wait(5000),
+                    L"all racing ctsSimpleAccept sockets did not finish closing within 5s");
+                Assert::AreEqual(totalSocketCount, race->m_base->m_closedCount.load(std::memory_order_acquire));
+                {
+                    const auto lock = std::scoped_lock(race->m_base->m_lock);
+                    Assert::AreEqual(0u, race->m_base->m_acceptedCount, L"no connection should be accepted during shutdown race");
+                }
+                states.clear();
+            });
+
+            Assert::AreEqual(static_cast<size_t>(totalSocketCount),
+                CountOccurrences(roundOutput, "TCP connection failed with the error 10053:"),
+                L"every initial waiter and racing entrant must complete with WSAECONNABORTED (10053)");
+        }
+
+        // Verify clean subsequent ctsSimpleAccept + loopback accept and immediate port release after all race rounds.
+        uint16_t port = 0;
+        {
+            const auto probe = BindLoopbackPort();
+            port = probe.m_port;
+        }
+
+        ctsConfig::g_configSettings->ListenAddresses = {{MakeLoopbackAddress(port), true}};
+        const auto postTracker = std::make_shared<SimpleAcceptTracker>();
+        postTracker->m_expectedSubmits = 1;
+        postTracker->m_expectedCloses = 1;
+        ConfigureSimpleAcceptCallbacks(postTracker);
+
+        const auto postOutput = CaptureStdout([&postTracker, port]() {
+            std::vector<std::shared_ptr<ctsSocketState>> states;
+            const auto teardown = wil::scope_exit([&states, &postTracker]() noexcept {
+                ctsTraffic::ShutdownSimpleAccept();
+                {
+                    const auto lock = std::scoped_lock(postTracker->m_lock);
+                    postTracker->m_acceptedSocket.reset();
+                }
+                states.clear();
+            });
+
+            states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
+            states.back()->Start();
+            Assert::IsTrue(postTracker->m_allSubmitted.wait(5000),
+                L"post-race ctsSimpleAccept did not initialize cleanly");
+            Assert::AreEqual(static_cast<int>(WSAEADDRINUSE), TryBindLoopbackPort(port),
+                L"post-race listener must actively hold the configured loopback port");
+
+            wil::unique_socket client(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT));
+            Assert::IsTrue(!!client, L"fixture: post-race client WSASocketW failed");
+            const auto serverAddr = MakeLoopbackAddress(port);
+            Assert::AreEqual(0, connect(client.get(), serverAddr.sockaddr(), serverAddr.size()),
+                wil::str_printf<std::wstring>(L"post-race loopback connect to 127.0.0.1:%u failed (gle %d)",
+                    port, WSAGetLastError()).c_str());
+
+            Assert::IsTrue(postTracker->m_accepted.wait(5000),
+                L"post-race ctsSimpleAccept did not accept loopback connection");
+
+            std::shared_ptr<ctsSocket> acceptedSocket;
+            {
+                const auto lock = std::scoped_lock(postTracker->m_lock);
+                Assert::AreEqual(1u, postTracker->m_acceptedCount);
+                acceptedSocket = postTracker->m_acceptedSocket;
+            }
+            Assert::IsNotNull(acceptedSocket.get());
+            Assert::AreEqual(port, acceptedSocket->GetLocalSockaddr().port());
+            {
+                const auto socketRef = acceptedSocket->AcquireSocketLock();
+                Assert::AreNotEqual(INVALID_SOCKET, socketRef.GetSocket());
+            }
+
+            client.reset();
+            acceptedSocket->CompleteState(ERROR_CANCELLED);
+            acceptedSocket.reset();
+            {
+                const auto lock = std::scoped_lock(postTracker->m_lock);
+                postTracker->m_acceptedSocket.reset();
+            }
+
+            ctsTraffic::ShutdownSimpleAccept();
+
+            Assert::IsTrue(postTracker->m_allClosed.wait(5000),
+                L"post-race accepted socket did not close cleanly");
+            Assert::AreEqual(0, TryBindLoopbackPort(port),
+                L"post-race ShutdownSimpleAccept must release listening port with zero leak");
+            states.clear();
+        });
+
+        Assert::AreEqual(size_t{1}, CountOccurrences(postOutput, "TCP connection failed with the error 1223:"),
+            L"post-race accepted socket must close with test-driven ERROR_CANCELLED");
     }
 };
 }

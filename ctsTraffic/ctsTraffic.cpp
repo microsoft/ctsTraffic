@@ -24,6 +24,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsConfig.h"
 #include "ctsSocketBroker.h"
 #include "ctsMediaStreamServer.h"
+#include "ctsTCPFunctions.h"
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/network.h>
@@ -102,6 +103,12 @@ int __cdecl wmain(int argc, _In_reads_z_(argc) const wchar_t** argv)
 		g_configSettings->StartTimeMilliseconds = ctl::ctTimer::snap_qpc_as_msec();
 		const auto broker(std::make_shared<ctsSocketBroker>());
 		g_socketBroker = broker.get();
+		const auto shutdownBroker = wil::scope_exit([&broker]() noexcept {
+			broker->Shutdown();
+			ShutdownSimpleAccept();
+			ShutdownRioIocp();
+			g_socketBroker = nullptr;
+		});
 		broker->Start();
 
 		wil::unique_threadpool_timer statusTimer;

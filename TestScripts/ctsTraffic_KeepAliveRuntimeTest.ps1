@@ -3,32 +3,56 @@
     Runtime TCP keep-alive tests for ctsTraffic (stage K, R and S1 cases).
 
 .DESCRIPTION
-    Each R case runs one ctsTraffic endpoint (the tested endpoint) against
-    TestScripts\KeepAlivePeer.ps1, a peer that explicitly disables keep-alive and never
-    sends or reads after connect, so any keep-alive probe on the connection comes from
-    the tested endpoint. S1 runs a ctsTraffic client against a ctsTraffic server (smoke).
-    All traffic is on 127.0.0.1 (or localhost for ConnectByName).
+    Purpose:
+      Standalone ETW-backed live runtime test runner executing 18 loopback cases
+      (R1-R14 and S1) on 127.0.0.1 (or localhost for ConnectByName cases R3/R12).
+      Each R case runs one ctsTraffic.exe endpoint (Client or Server across ConnectEx,
+      connect, ConnectByName, RioIocp, ReadWriteFile, AcceptEx, and accept) against
+      TestScripts\KeepAlivePeer.ps1, which disables SO_KEEPALIVE and never sends or reads
+      after connect so any keep-alive probe on the connection comes from the tested
+      endpoint. S1 runs a ctsTraffic client against a ctsTraffic server (smoke).
+      Captures Microsoft-Windows-TCPIP ETW events via logman.exe -ets and parses the ETL
+      in two passes using EventLogReader:
+        1017 accept completed (TCB, local/remote)     1033 connect completed (TCB, local/remote)
+        1332 TCP send event (TCB, local/remote)       1601 segment received (TCB, Seq, Ack, Flags)
+        1188 "send keep-alive at SndUna = N"          1064 KeepAliveTimer scheduled (ms)
+        1051 transition from EstablishedState
+      A probe from endpoint T (event 1188) is wire-corroborated when the partner TCB
+      receives (1601) a segment with Seq = (SndUna - 1) mod 2^32 within 200 ms.
+      Per-case verdicts:
+        Probes   : >= MinProbes probes from tested endpoint, all corroborated, 0 from
+                   peer, first probe within IdleMs +/- ToleranceMs (1000 ms for < 60 s,
+                   2000 ms for >= 60 s) after the last preceding segment.
+        NoProbes : 0 probes from either endpoint in the window.
+        NoProbesIfSystemLonger : as NoProbes, or N/A when HKLM KeepAliveTime <= window.
+        Smoke    : >= 1 keep-alive probe from either endpoint and both processes exit 0.
+      A ctsTraffic exit code of 13 fails the case as "configuration rejected (exit 13)".
+      Every process is bounded: ctsTraffic receives -TimeLimit:(window + 5000); each
+      process is waited up to window + 30 s (110 s for S1) before Stop-Process by PID.
 
-    Capture: an ETW session on the Microsoft-Windows-TCPIP provider (logman -ets). Members
-    of Administrators or Performance Log Users can start it. The analysis uses:
-      1017 accept completed (TCB, local/remote)     1033 connect completed (TCB, local/remote)
-      1332 TCP send event (TCB, local/remote)       1601 segment received (TCB, Seq, Ack, Flags)
-      1188 "send keep-alive at SndUna = N"          1064 KeepAliveTimer scheduled (ms)
-    A probe from endpoint T is a 1188 event on T's TCB; it is corroborated on the wire when
-    the other endpoint's TCB receives (1601) a segment with Seq = N - 1 (SND.NXT - 1, i.e. the
-    keep-alive sequence number) within 200 ms.
+    Preconditions:
+      - Windows PowerShell 5.1 or PowerShell 7+ (spawns KeepAlivePeer.ps1 using the
+        current host executable).
+      - Caller must be authorized to start/stop real-time ETW trace sessions with
+        logman.exe on Microsoft-Windows-TCPIP (Administrators or Performance Log Users).
+      - Built ctsTraffic.exe at -ExePath (default <repoRoot>\x64\Release\ctsTraffic.exe)
+        and sibling TestScripts\KeepAlivePeer.ps1.
+      - Loopback ports BasePort..(BasePort + 17) (default 44460-44477) available on
+        127.0.0.1, and localhost resolvable for R3/R12.
+      - Read access to HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\KeepAliveTime
+        (defaults to 7200000 ms if the value is absent).
 
-    Per-case verdicts:
-      Probes   : >= MinProbes probes from the tested endpoint, all corroborated, 0 from the
-                 peer, first probe IdleMs +/- ToleranceMs after the last segment before it.
-      NoProbes : 0 probes from either endpoint in the window.
-      NoProbesIfSystemLonger : as NoProbes, but N/A when the system KeepAliveTime registry
-                 value is not greater than the window (R10, limited evidence).
-      Smoke    : keep-alive probe observed from either endpoint and both processes exit 0.
-    A ctsTraffic exit code of 13 (invalid configuration) fails the case as "configuration rejected".
-
-    Every process is bounded: ctsTraffic gets -TimeLimit:(window + 5000); each process is
-    waited for window + 30 s and then killed by PID.
+    Post-conditions:
+      - Prints binary SHA-256, system KeepAliveTime, per-case progress, formatted results
+        table, and failure summary to stdout.
+      - Creates -OutputDirectory (default <repoRoot>\x64\KeepAliveRuntimeTest) and
+        persistently writes results.json plus per-case <CaseId>\ folders containing
+        tcpip.etl, logman_{start,query,stop}.txt, commands.txt, peer/ctsTraffic stdout
+        and stderr logs, and result.json.
+      - Stops the ctsKeepAlive_<CaseId>_<PID> ETW session and force-terminates any still
+        running child processes in finally blocks; makes no persistent system changes.
+      - Exit code 0 if 0 cases have Result='FAIL' (PASS and N/A are non-failing), 1 if
+        one or more cases fail; throws if -ExePath is missing or logman start fails.
 
 .PARAMETER ExePath
     ctsTraffic.exe to test. Defaults to x64\Release under the repository root.

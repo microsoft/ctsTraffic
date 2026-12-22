@@ -51,7 +51,12 @@ namespace ctsTraffic
 		wsIOResult returnResult{ ERROR_SUCCESS };
 		try
 		{
-			const auto& ioThreadPool = sharedSocket->GetIocpThreadpool();
+			const auto ioThreadPool = sharedSocket->GetIocpThreadpool();
+			if (!ioThreadPool)
+			{
+				return wsIOResult(WSAECONNABORTED);
+			}
+
 			OVERLAPPED* pOverlapped = ioThreadPool->new_request(std::move(callback));
 
 			WSABUF wsaBuffer{
@@ -114,7 +119,12 @@ namespace ctsTraffic
 		try
 		{
 			const auto& targetAddress = sharedSocket->GetRemoteSockaddr();
-			const auto& ioThreadPool = sharedSocket->GetIocpThreadpool();
+			const auto ioThreadPool = sharedSocket->GetIocpThreadpool();
+			if (!ioThreadPool)
+			{
+				return wsIOResult(WSAECONNABORTED);
+			}
+
 			OVERLAPPED* pOverlapped = ioThreadPool->new_request(std::move(callback));
 
 			WSABUF wsaBuffer{

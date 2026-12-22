@@ -27,23 +27,15 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctsTraffic
 {
-// forward declare ctsSocket
-// - can't include ctsSocket.h in this header to avoid circular declarations
-class ctsSocket;
-
 class ctsSocketBroker : public std::enable_shared_from_this<ctsSocketBroker>
 {
 public:
-    // timer to wake up and clean up the socket pool
-    // - delete any closed sockets
-    // - create new sockets
-    static uint32_t m_timerCallbackTimeoutMs;
-
     // only the constructor can throw
     ctsSocketBroker();
     ~ctsSocketBroker() noexcept;
 
     void Start();
+    void Shutdown() noexcept;
 
     // methods that the child ctsSocketState objects will invoke when they change state
     void InitiatingIo() noexcept;
@@ -65,6 +57,8 @@ private:
     wil::critical_section m_lock{ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock};
     // notification event when we're done
     wil::unique_event_nothrow m_doneEvent;
+    // notification event signaled when Shutdown() has finished draining
+    wil::unique_event m_shutdownComplete{wil::EventOptions::ManualReset};
     // vector of currently active sockets
     // must be shared_ptr since ctsSocketState derives from enable_shared_from_this
     // - and thus there must be at least one ref-count on that object to call shared_from_this()
@@ -75,6 +69,7 @@ private:
     uint32_t m_pendingLimit = 0UL;
     uint32_t m_pendingSockets = 0UL;
     uint32_t m_activeSockets = 0UL;
+    _Guarded_by_(m_lock) bool m_shutdown = false;
 
     ctl::ctThreadpoolQueue<ctl::ctThreadpoolGrowthPolicy::Flat> m_tpFlatQueue;
 };

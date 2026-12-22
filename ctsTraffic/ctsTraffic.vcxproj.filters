@@ -45,6 +45,9 @@
     <ClCompile Include="ctsIOPatternFactory.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="ctsIOPatternUdpServices.cpp">
+      <Filter>FutureIOPattern</Filter>
+    </ClCompile>
     <ClCompile Include="ctsSocket.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -167,6 +170,39 @@
       <Filter>Resource Files</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternTcp.h">
+      <Filter>FutureIOPattern</Filter>
+    </ClInclude>
+    <ClInclude Include="ctsIOPatternUdp.h">
+      <Filter>FutureIOPattern</Filter>
+    </ClInclude>
+    <ClInclude Include="ctsIOPatternUdpBase.h">
+      <Filter>FutureIOPattern</Filter>
+    </ClInclude>
+    <ClInclude Include="ctsIOPatternUdpClient.h">
+      <Filter>FutureIOPattern</Filter>
+    </ClInclude>
+    <ClInclude Include="ctsIOPatternUdpClientPolicy.hpp">
+      <Filter>FutureIOPattern</Filter>
+    </ClInclude>
+    <ClInclude Include="ctsIOPatternUdpFrameAccountingPolicy.hpp">
+      <Filter>FutureIOPattern</Filter>
+    </ClInclude>
+    <ClInclude Include="ctsIOPatternUdpFramingPolicy.hpp">
+      <Filter>FutureIOPattern</Filter>
+    </ClInclude>
+    <ClInclude Include="ctsIOPatternUdpServer.h">
+      <Filter>FutureIOPattern</Filter>
+    </ClInclude>
+    <ClInclude Include="ctsIOPatternUdpServerPolicy.hpp">
+      <Filter>FutureIOPattern</Filter>
+    </ClInclude>
+    <ClInclude Include="ctsIOPatternUdpServices.h">
+      <Filter>FutureIOPattern</Filter>
+    </ClInclude>
+    <ClInclude Include="ctsIOPatternUdpStatusPolicy.hpp">
+      <Filter>FutureIOPattern</Filter>
+    </ClInclude>
+    <ClInclude Include="ctsIOPatternUdpTimerPolicy.hpp">
       <Filter>FutureIOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternInterface.h">

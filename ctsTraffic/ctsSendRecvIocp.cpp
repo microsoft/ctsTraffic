@@ -187,7 +187,13 @@ namespace ctsTraffic
             try
             {
                 // attempt to allocate an IO thread-pool object
-                const std::shared_ptr<ctl::ctThreadIocp>& ioThreadPool(sharedSocket->GetIocpThreadpool());
+                const auto ioThreadPool = sharedSocket->GetIocpThreadpool();
+                if (!ioThreadPool)
+                {
+                    const auto status = ctsSendRecvCompleteTask(*sharedPattern, nextIo, 0, WSAECONNABORTED);
+                    return status.m_ioDone ? status : ctsSendRecvStatus{.m_ioErrorCode = WSAECONNABORTED, .m_ioDone = true};
+                }
+
                 OVERLAPPED* const pOverlapped = ioThreadPool->new_request(
                     [weak_reference = std::weak_ptr(sharedSocket), nextIo](OVERLAPPED* pCallbackOverlapped) noexcept {
                         ctsSendRecvCompletionCallback(pCallbackOverlapped, weak_reference, nextIo);

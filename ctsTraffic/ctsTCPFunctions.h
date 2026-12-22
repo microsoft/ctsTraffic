@@ -27,6 +27,7 @@ void ctsConnectByName(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 
 void ctsSimpleConnect(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ctsSimpleAccept(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
+void ShutdownSimpleAccept() noexcept;
 
 void ctsAcceptEx(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ctsConnectEx(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
@@ -34,4 +35,5 @@ void ctsConnectEx(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ctsReadWriteIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ctsSendRecvIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ctsRioIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
+void ShutdownRioIocp() noexcept;
 }

@@ -21,6 +21,9 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsConfig.h"
 #include "ctsIOPattern.h"
 #include "ctsIOPatternTcp.h"
+#include "ctsIOPatternUdpClient.h"
+#include "ctsIOPatternUdpServer.h"
+#include "ctsIOPatternUdpServices.h"
 #include "ctsStatistics.hpp"
 // wil headers always included last
 #include <wil/stl.h>
@@ -138,9 +141,45 @@ InterfacePtr SelectPattern(const Selection& s)
     }
 }
 
+InterfacePtr MakeTemplateMediaStreamPattern(bool listening)
+{
+    const auto& media = ctsConfig::GetMediaStream();
+    auto& services = details::pattern::ctsIoPatternUdpDefaultServices();
+    const auto shared = ctsIoPatternAccessSharedBuffers();
+
+    if (listening)
+    {
+        return std::make_shared<ctsIoPatternUdpServer<>>(
+            services,
+            shared,
+            media.FramesPerSecond,
+            media.FrameSizeBytes,
+            ctsConfig::GetTransferSize());
+    }
+
+    details::pattern::ctsIoPatternUdpClientSettings settings{};
+    settings.m_framesPerSecond = media.FramesPerSecond;
+    settings.m_finalFrame = static_cast<int64_t>(media.StreamLengthFrames);
+    settings.m_bufferedFrames = static_cast<int64_t>(media.BufferedFrames);
+    settings.m_frameSizeBytes = media.FrameSizeBytes;
+    settings.m_maxDatagramBytes = media.DatagramMaxSize;
+    settings.m_receivesToPost = ctsConfig::g_configSettings->PrePostRecvs;
+
+    return std::make_shared<ctsIoPatternUdpClient<>>(
+        services,
+        shared,
+        settings,
+        ctsConfig::g_configSettings->ShouldVerifyBuffers);
+}
+
 InterfacePtr MakeTemplatePattern(bool requireAck)
 {
     const bool listening = ctsConfig::IsListening();
+    if (ctsConfig::IoPatternType::MediaStream == ctsConfig::g_configSettings->IoPattern)
+    {
+        return MakeTemplateMediaStreamPattern(listening);
+    }
+
     Selection selection{};
     selection.m_requireAck = !listening || requireAck;
     selection.m_rio = WI_IsFlagSet(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO);

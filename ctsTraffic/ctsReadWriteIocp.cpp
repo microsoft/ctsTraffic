@@ -226,14 +226,25 @@ static uint32_t ctsReadWriteIocpInitiateIo(
             {
                 // these are the only calls which can throw in this function
                 ioThreadPool = sharedSocket->GetIocpThreadpool();
-                pOverlapped = ioThreadPool->new_request(
-                    [weakSocket = std::weak_ptr(sharedSocket), nextIo](OVERLAPPED* pCallbackOverlapped) noexcept {
-                        ctsReadWriteIocpIoCompletionCallback(pCallbackOverlapped, weakSocket, nextIo);
-                    });
+                if (ioThreadPool)
+                {
+                    pOverlapped = ioThreadPool->new_request(
+                        [weakSocket = std::weak_ptr(sharedSocket), nextIo](OVERLAPPED* pCallbackOverlapped) noexcept {
+                            ctsReadWriteIocpIoCompletionCallback(pCallbackOverlapped, weakSocket, nextIo);
+                        });
+                }
             }
             catch (...)
             {
                 ioError = ctsConfig::PrintThrownException();
+            }
+
+            if (ioError == NO_ERROR && !ioThreadPool)
+            {
+                ioError = WSAECONNABORTED;
+                sharedSocket->DecrementIo();
+                completeInline(nextIo);
+                return ioDone ? ioError : WSAECONNABORTED;
             }
 
             // if an exception prevented this IO from initiating,

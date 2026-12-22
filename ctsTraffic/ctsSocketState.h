@@ -85,17 +85,23 @@ public:
     ctsSocketState& operator=(ctsSocketState&&) = delete;
 
 private:
+    friend class ctsSocketBroker;
+    void Shutdown() noexcept;
+
     //
     // private members of ctsSocketState
     // - CS's are mutable to allow taking a CS in a const function
     //
-    wil::unique_threadpool_work m_threadPoolWorker{};
     mutable wil::critical_section m_stateGuard{ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock};
+    _Guarded_by_(m_stateGuard) wil::unique_threadpool_work m_threadPoolWorker{};
     std::weak_ptr<ctsSocketBroker> m_broker{};
-    std::shared_ptr<ctsSocket> m_socket{};
-    InternalState m_state = InternalState::Creating;
-    uint32_t m_lastError = 0UL;
-    bool m_initiatedIo = false;
+    _Guarded_by_(m_stateGuard) std::shared_ptr<ctsSocket> m_socket{};
+    _Guarded_by_(m_stateGuard) InternalState m_state = InternalState::Creating;
+    _Guarded_by_(m_stateGuard) uint32_t m_lastError = 0UL;
+    _Guarded_by_(m_stateGuard) bool m_initiatedIo = false;
+    _Guarded_by_(m_stateGuard) bool m_shutdown = false;
+    _Guarded_by_(m_stateGuard) bool m_workerActive = false;
+    _Guarded_by_(m_stateGuard) bool m_workPending = false;
 
     //
     // static threadpool callback function

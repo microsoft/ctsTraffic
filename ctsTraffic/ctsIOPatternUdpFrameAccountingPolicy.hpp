@@ -15,6 +15,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 // cpp headers
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -197,13 +198,20 @@ public:
         const ctsIoPatternUdpFrameEntry& frame,
         const ctsIoPatternUdpFrameEntry& firstFrame) noexcept
     {
+        if (frame.m_senderQpf <= 0 || firstFrame.m_senderQpf <= 0 ||
+            frame.m_receiverQpf <= 0 || firstFrame.m_receiverQpf <= 0)
+        {
+            return 0.0;
+        }
+
         const double msSinceFirstReceive =
             static_cast<double>(frame.m_receiverQpc) * 1000.0f / static_cast<double>(frame.m_receiverQpf) -
             static_cast<double>(firstFrame.m_receiverQpc) * 1000.0f / static_cast<double>(firstFrame.m_receiverQpf);
         const double msSinceFirstSend =
             static_cast<double>(frame.m_senderQpc) * 1000.0f / static_cast<double>(frame.m_senderQpf) -
             static_cast<double>(firstFrame.m_senderQpc) * 1000.0f / static_cast<double>(firstFrame.m_senderQpf);
-        return msSinceFirstReceive - msSinceFirstSend;
+        const double result = msSinceFirstReceive - msSinceFirstSend;
+        return std::isfinite(result) ? result : 0.0;
     }
 
     // Renders the head frame and advances the head (legacy RenderFrame). The caller increments the global and
