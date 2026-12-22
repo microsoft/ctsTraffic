@@ -1,11 +1,18 @@
 # Reliability Automation Status
 
-Last reviewed: **2026-12-21** at `5e5f924` (which committed Stage 1 `h271`
-offline harness fixes and Stage 4 offline G1B snapshot, quiescence, leak
-characterization, and series orchestrator) plus uncommitted offline
-test-suite reliability fixes (72/72 offline suite passed in both editions
-prior to final test-cleanup/comment-banner edits, followed by a 281/281
-dual-edition pass across the 3 updated test files).
+Last reviewed: **2026-12-22**, base `dadf44f` on
+`docs/windows-networking-reliability-plan`, plus uncommitted Roadmap Step 2
+offline primitives, internal wiring, and nested Pester/custody harness
+fixes. **Step 2 offline verification is green in both PowerShell editions**
+(`Invoke-CtsReliabilityTests.ps1 -ExcludeLive`, unelevated, Pester 6.2.0):
+PowerShell 7.7.1 **2,300 passed, 0 failed** (`16` skipped, `25` NotRun) and
+Windows PowerShell 5.1.29728.1003 **2,301 passed, 0 failed** (`15` skipped,
+`25` NotRun), including all five Step 2 suites (**256 passed, 7 skipped, 0
+failed** per edition), followed by a deterministic `RefusalPending` race
+fix in `Tests/PilotOfflineIntegrated.Tests.ps1` verified **43/43** in both
+editions (`0` CLR crashes, `0` custody blocks, `0` scratch leftovers). Live
+refusals and `CtsReliability.psm1` exports remain
+unchanged; no Hyper-V/VM contact or commit/push occurred.
 Current handoff only; dated
 evidence belongs in [tooling results](history/tooling-results.md). The
 [readiness plan](end-to-end-readiness-plan.md) owns phases and gates; the
@@ -135,8 +142,23 @@ see [full offline suite results](history/tooling-results.md#2026-12-21---full-72
 [Stage 1 results](history/tooling-results.md#2026-12-21---stage-1-h271-offline-harness-correctness-fixes),
 and the earlier
 [repair checklist](history/tooling-results.md#2026-12-18---finite-ipv4-offline-harness-handoff).
-Production custody, the durable host-wide launch block, and run-bound
-guardian stop and evidence paths remain unimplemented.
+The Step 2 internal primitives now provide protected-root/image custody,
+an enrolled durable admission journal and witness, create-time exclusive
+guest reservation claims, retained-original-process handles, and an independent
+monotonic stop/evidence boundary. These are offline contracts, not installed
+host/guest authorities; the throwing live providers and module exports remain
+unchanged. See [internal boundary contracts](../../TestScripts/Reliability/INTERNALS.md#step-2-offline-primitives-and-internal-wiring).
+
+**Step 2 trust and authority boundaries:** callers supply an existing protected
+`TrustedRoot`; its owner/DACL and all descendants are validated, while ancestors
+above it are pinned but their ACLs are trusted unless `StrictVolumeRootAcl` is
+selected. Unelevated tests use protected test-owned roots. Caller inputs are
+`CallerSuppliedOfflineContract`; local witnesses cover
+`LocalCrashAndJournalTruncationOnly`. Optional external sequence/hash checkpoints
+verify the exact historical sequence, even after journal advancement.
+Privileged enrollment, authenticated transport, an external anti-rollback anchor,
+and protected native `CREATE_SUSPENDED`/image-section validation before resume
+remain Step 3 work. Offline intent is neither process creation nor launch authority.
 
 **Clock policy changed by operator approval on 2026-12-14.** The current
 [read-only baseline](deliverables/clock-alignment.md#validation-only-workflow)
@@ -178,7 +200,10 @@ unreferenced by production code; no WPR capture started.
 **Path selection needs a usability follow-up.** Scripts currently select the
 root through `-LabDefinitionPath`; a consistent `-LabRoot` convenience option
 was proposed, not implemented. Omitting the definition still selects the
-checked-in C: default. No host `C:\ctsReliability` directory was created.
+checked-in C: default. The current offline suite uses `C:\ctsReliability\cts-pilot-scratch`; Step 2,
+custody and integrated fixtures use separate owned scratch outside that root and
+TEMP, with cleanup in `finally`. Historical lab paths do not authorize their use
+by offline checks on this host.
 Process-local temporary paths were redirected to D: for image/provisioning
 work. However, the golden-image script does not explicitly plumb DISM
 scratch/log parameters: its Windows-managed DISM log was written to
@@ -191,20 +216,23 @@ multi-day testing.
 
 ## Next steps
 
-1. Review and commit the uncommitted offline test-suite reliability fixes
-   on top of `5e5f924` (the full 72-file offline suite passed with `0`
-   failures and `0` crashes in both PowerShell 7 and Windows PowerShell 5.1
-   prior to the final 3-file test-cleanup/banner edits, and the 3 updated
-   test files subsequently passed `281/281` in both editions; see
-   [tooling results](history/tooling-results.md#2026-12-21---full-72-file-offline-test-suite-reliability-fixes-dual-edition-green)).
+1. Review and commit the uncommitted Step 2 batch on top of `dadf44f`
+   (5 new internal `src/` libraries, 5 new Step 2 test files, loaded-Pester
+   manifest forwarding, custody-safe closed-stdin refusal assertion ordering
+   and `RefusalPending` peer-deferral across `Tests/`, plus doc updates; full
+   77-file `-ExcludeLive` verification passed with `0` failures in both
+   PowerShell 7 and Windows PowerShell 5.1 prior to the final
+   `Tests/PilotOfflineIntegrated.Tests.ps1` `RefusalPending` race fix, which
+   then passed `43/43` in both editions; see
+   [Step 2 results](history/tooling-results.md#2026-12-21---roadmap-step-2-offline-primitives-and-internal-wiring)).
    Keep `-Apply` disabled; no lab contact is authorized.
-2. Choose the host-privilege, trusted-root ACL, and external anti-rollback /
-   reconciliation authority boundary for Roadmap Step 2 (production host
-   admission store, durable guest reservation, verified executable custody,
-   and identity-bound stop/exit boundary) before implementing Step 2 code.
-   Connected benign qualification, replacement-binary qualification, setup
-   rehearsal, and the live pilot remain separate gates. Do not reuse saved
-   clock results or retry an uncertain start.
+2. Implement Step 3's privileged installation and authenticated host/guest
+   integration, external anchor, native suspended-image verification and
+   conservative transport/suspend lease bound before activation. Connected benign
+   qualification, replacement-binary qualification, setup rehearsal and the live
+   pilot each require separate approval. Do not reuse saved clock results, retry
+   uncertain starts, or reconcile without positive exit for every potentially
+   created child, including consumed but initially unbound starts.
 3. Implement and validate consistent host-root selection and explicit
    scratch/log routing if approved; preserve the distinction between host
    and guest roots.

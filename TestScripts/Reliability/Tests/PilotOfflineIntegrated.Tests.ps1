@@ -632,13 +632,53 @@ if ($env:CTS_INTEGRATED_BH03_MODE) {
                 }
                 return
             }
+            if ($trace.Mode -ceq 'RefusalPending' -and -not $trace.ClaimAttempted) {
+                if ($role -in 'Receiver', 'Requester') {
+                    # Defer Receiver/Requester so OBSERVED|...|1 cannot send HELLO before Writer CLAIM runs.
+                    $readVar.Value = $null
+                    return
+                }
+                $reads = Get-Variable -Scope 1 -Name reads -ValueOnly
+                $writerProc = $actors['Writer']
+                $writerRead = $reads['Writer']
+                if ($null -ne $writerProc -and $writerProc.HasExited) {
+                    $trace.WriterExitedBeforeClaim = $true
+                    $trace.WriterExitCode = $writerProc.ExitCode
+                }
+                elseif (-not $trace.ContainsKey('WriterExitedBeforeClaim')) {
+                    $trace.WriterExitedBeforeClaim = $false
+                }
+                if ($null -ne $writerRead -and $writerRead.IsCompleted) {
+                    $wLine = $writerRead.Result
+                    $trace.WriterPendingLine = if ($null -ne $wLine) { $wLine } else { '<EOF>' }
+                }
+                elseif ($null -ne $writerProc -and $writerProc.HasExited -and $null -eq $writerRead -and -not $trace.ContainsKey('WriterPendingLine')) {
+                    $trace.WriterPendingLine = '<null-read>'
+                }
+                $startupFail = Get-Variable -Scope 1 -Name startupForwardFailure -ErrorAction Ignore
+                if ($null -ne $startupFail -and $null -ne $startupFail.Value -and -not $trace.ContainsKey('StartupForwardFailureBeforeClaim')) {
+                    $trace.StartupForwardFailureBeforeClaim = $startupFail.Value.Exception.Message
+                }
+            }
             if ($role -cne 'Supervisor') { return }
             if ($trace.Mode -ceq 'RefusalPending' -and -not $trace.ClaimAttempted) {
-                $null = $actors.Supervisor.WaitForExit(10000)
-                if ($null -ne $readVar.Value) { $null = $readVar.Value.Wait(5000) }
-                $trace.SupervisorExitedBeforeClaim = $actors.Supervisor.HasExited
-                $trace.SupervisorExitCode = if ($actors.Supervisor.HasExited) { $actors.Supervisor.ExitCode } else { -1 }
-                $trace.PendingSupervisorLine = if ($null -ne $readVar.Value -and $readVar.Value.IsCompleted) { $readVar.Value.Result } else { '' }
+                if (-not $trace.ContainsKey('SupervisorExitedBeforeClaim')) {
+                    $null = $actors.Supervisor.WaitForExit(10000)
+                    if ($null -ne $readVar.Value) { $null = $readVar.Value.Wait(5000) }
+                    $trace.SupervisorExitedBeforeClaim = $actors.Supervisor.HasExited
+                    $trace.SupervisorExitCode = if ($actors.Supervisor.HasExited) { $actors.Supervisor.ExitCode } else { -1 }
+                    $trace.PendingSupervisorLine = if ($null -ne $readVar.Value -and $readVar.Value.IsCompleted) { $readVar.Value.Result } else { '' }
+                }
+                $writerDeadNonClaim = ($null -ne $writerProc -and $writerProc.HasExited) -and (
+                    $null -eq $writerRead -or (
+                        $writerRead.IsCompleted -and (
+                            $null -eq $writerRead.Result -or
+                            -not $writerRead.Result.StartsWith('CLAIM|', [StringComparison]::Ordinal)
+                        )
+                    )
+                )
+                $startupForwardFailureLatched = ($null -ne $startupFail -and $null -ne $startupFail.Value)
+                if ($writerDeadNonClaim -or $startupForwardFailureLatched) { return }
                 # Defer consuming STARTUPREJECT so Writer's CLAIM send runs against the closed supervisor stdin first.
                 $readVar.Value = $null
             }
@@ -677,6 +717,10 @@ if ($env:CTS_INTEGRATED_BH03_MODE) {
                     $null = $proc.WaitForExit(2000)
                 }
                 return
+            }
+            if ($trace.Mode -ceq 'RefusalPending' -and $line.StartsWith('HELLO|', [StringComparison]::Ordinal)) {
+                $trace.HelloAttempted = $true
+                $trace.HelloLine = $line
             }
             if (-not $line.StartsWith('CLAIM|', [StringComparison]::Ordinal)) { return }
             $trace.ClaimAttempted = $true
@@ -899,6 +943,13 @@ catch {
     if ($env:CTS_INTEGRATED_READY_CLOSE) {
         $cause = $_.Exception.GetBaseException()
         $global:ctsReady.Fault = @{
+            Type = $cause.GetType().FullName; Code = $cause.HResult -band 65535
+            Message = $cause.Message; Stack = $_.ScriptStackTrace
+        }
+    }
+    if ($env:CTS_INTEGRATED_BH03_MODE) {
+        $cause = $_.Exception.GetBaseException()
+        $global:ctsBh03.FixtureError = @{
             Type = $cause.GetType().FullName; Code = $cause.HResult -band 65535
             Message = $cause.Message; Stack = $_.ScriptStackTrace
         }
@@ -1684,18 +1735,41 @@ finally {
                 throw 'Unconfirmed BH-03 refusal fixture exit or drain.'
             }
             $trace = Get-Content -LiteralPath (Join-Path $case.Work 'bh03-trace.json') -Raw | ConvertFrom-Json
+            $exitCode = $process.ExitCode
+            $outText = $stdout.Result
+            $errText = $stderr.Result
+            $r = $null
+            $reportParseError = $null
+            $actorErrors = [Collections.Generic.List[string]]::new()
+            if (-not [string]::IsNullOrWhiteSpace($outText)) {
+                try {
+                    $parsed = ConvertFrom-Json -InputObject $outText -ErrorAction Stop
+                    $r = $parsed.Report
+                }
+                catch {
+                    $reportParseError = $_.Exception.Message
+                }
+            }
+            if ($null -ne $r -and $null -ne $r.OriginalPins) {
+                foreach ($role in 'Supervisor','Writer','Receiver','Requester','ServerChild','ClientChild') {
+                    try { Assert-ActorExited $r.OriginalPins.$role }
+                    catch { $actorErrors.Add("${role}: $($_.Exception.Message)") }
+                }
+                if ($actorErrors.Count -eq 0) {
+                    $case.Settled = $true
+                }
+            }
+            $actorErrors.Count | Should -Be 0 -Because "all 6 original actors must have exited before closeout: $($actorErrors -join '; ')"
+            $reportParseError | Should -BeNullOrEmpty -Because "stdout must be valid JSON when present; raw stdout: $outText"
             $trace.ProbeError | Should -BeNullOrEmpty
-            $trace.ClaimAttempted | Should -BeTrue -Because 'Writer CLAIM send must execute against closed supervisor stdin'
+            $exitCode | Should -Be 0 -Because "relay must retain pending STARTUPREJECT after CLAIM send failure; stderr: $errText; trace: $(ConvertTo-Json $trace -Compress)"
+            $errText | Should -BeNullOrEmpty
+            $r | Should -Not -BeNullOrEmpty -Because 'fixture exit 0 must return a closeout Report'
+            $r.OriginalPins | Should -Not -BeNullOrEmpty -Because 'closeout Report must include OriginalPins'
+            $trace.ClaimAttempted | Should -BeTrue -Because "Writer CLAIM send must execute against closed supervisor stdin; trace: $(ConvertTo-Json $trace -Compress)"
             $trace.SupervisorExitedBeforeClaim | Should -BeTrue
             $trace.SupervisorExitCode | Should -Be 0
             $trace.PendingSupervisorLine | Should -BeExactly 'STARTUPREJECT|Writer'
-            $process.ExitCode | Should -Be 0 -Because "relay must retain pending STARTUPREJECT after CLAIM send failure; stderr: $($stderr.Result)"
-            $stderr.Result | Should -BeNullOrEmpty
-            $r = (ConvertFrom-Json -InputObject $stdout.Result -ErrorAction Stop).Report
-            foreach ($role in 'Supervisor','Writer','Receiver','Requester','ServerChild','ClientChild') {
-                Assert-ActorExited $r.OriginalPins.$role
-            }
-            $case.Settled = $true
             $trace.ClaimForwardFailureCaught | Should -BeTrue
             $r.Decision | Should -BeExactly 'StartupRejected'
             $r.Abort | Should -BeExactly 'Writer'
@@ -1757,19 +1831,42 @@ finally {
                 throw 'Unconfirmed BH-R1-01 HELLO refusal fixture exit or drain.'
             }
             $trace = Get-Content -LiteralPath (Join-Path $case.Work 'bh03-trace.json') -Raw | ConvertFrom-Json
+            $exitCode = $process.ExitCode
+            $outText = $stdout.Result
+            $errText = $stderr.Result
+            $r = $null
+            $reportParseError = $null
+            $actorErrors = [Collections.Generic.List[string]]::new()
+            if (-not [string]::IsNullOrWhiteSpace($outText)) {
+                try {
+                    $parsed = ConvertFrom-Json -InputObject $outText -ErrorAction Stop
+                    $r = $parsed.Report
+                }
+                catch {
+                    $reportParseError = $_.Exception.Message
+                }
+            }
+            if ($null -ne $r -and $null -ne $r.OriginalPins) {
+                foreach ($role in 'Supervisor','Writer','Receiver','Requester','ServerChild','ClientChild') {
+                    try { Assert-ActorExited $r.OriginalPins.$role }
+                    catch { $actorErrors.Add("${role}: $($_.Exception.Message)") }
+                }
+                if ($actorErrors.Count -eq 0) {
+                    $case.Settled = $true
+                }
+            }
+            $actorErrors.Count | Should -Be 0 -Because "all 6 original actors must have exited before closeout: $($actorErrors -join '; ')"
+            $reportParseError | Should -BeNullOrEmpty -Because "stdout must be valid JSON when present; raw stdout: $outText"
             $trace.ProbeError | Should -BeNullOrEmpty
+            $exitCode | Should -Be 0 -Because "relay must retain pending STARTUPREJECT after HELLO send failure; stderr: $errText; trace: $(ConvertTo-Json $trace -Compress)"
+            $errText | Should -BeNullOrEmpty
+            $r | Should -Not -BeNullOrEmpty -Because 'fixture exit 0 must return a closeout Report'
+            $r.OriginalPins | Should -Not -BeNullOrEmpty -Because 'closeout Report must include OriginalPins'
             $trace.HelloAttempted | Should -BeTrue -Because 'HELLO send must execute against closed supervisor stdin'
             $trace.ClaimAttempted | Should -BeFalse -Because 'Writer CLAIM must be deferred so HELLO triggers the closed-stdin failure'
             $trace.SupervisorExitedBeforeHello | Should -BeTrue
             $trace.SupervisorExitCode | Should -Be 0
             $trace.PendingSupervisorLine | Should -BeExactly 'STARTUPREJECT|Writer'
-            $process.ExitCode | Should -Be 0 -Because "relay must retain pending STARTUPREJECT after HELLO send failure; stderr: $($stderr.Result)"
-            $stderr.Result | Should -BeNullOrEmpty
-            $r = (ConvertFrom-Json -InputObject $stdout.Result -ErrorAction Stop).Report
-            foreach ($role in 'Supervisor','Writer','Receiver','Requester','ServerChild','ClientChild') {
-                Assert-ActorExited $r.OriginalPins.$role
-            }
-            $case.Settled = $true
             $trace.StartupForwardFailureCaught | Should -BeTrue
             $trace.ClaimForwardFailureCaught | Should -BeFalse
             $r.Decision | Should -BeExactly 'StartupRejected'
@@ -1831,21 +1928,44 @@ finally {
                 throw 'Unconfirmed BH-R2-01 HELLO blocked race fixture exit or drain.'
             }
             $trace = Get-Content -LiteralPath (Join-Path $case.Work 'bh03-trace.json') -Raw | ConvertFrom-Json
+            $exitCode = $process.ExitCode
+            $outText = $stdout.Result
+            $errText = $stderr.Result
+            $r = $null
+            $reportParseError = $null
+            $actorErrors = [Collections.Generic.List[string]]::new()
+            if (-not [string]::IsNullOrWhiteSpace($outText)) {
+                try {
+                    $parsed = ConvertFrom-Json -InputObject $outText -ErrorAction Stop
+                    $r = $parsed.Report
+                }
+                catch {
+                    $reportParseError = $_.Exception.Message
+                }
+            }
+            if ($null -ne $r -and $null -ne $r.OriginalPins) {
+                foreach ($role in 'Supervisor','Writer','Receiver','Requester','ServerChild','ClientChild') {
+                    try { Assert-ActorExited $r.OriginalPins.$role }
+                    catch { $actorErrors.Add("${role}: $($_.Exception.Message)") }
+                }
+                if ($actorErrors.Count -eq 0) {
+                    $case.Settled = $true
+                }
+            }
+            $actorErrors.Count | Should -Be 0 -Because "all 6 original actors must have exited before closeout: $($actorErrors -join '; ')"
+            $reportParseError | Should -BeNullOrEmpty -Because "stdout must be valid JSON when present; raw stdout: $outText"
             $trace.ProbeError | Should -BeNullOrEmpty
-            $trace.RejectForwarded | Should -BeTrue -Because "dirty store must forward REJECT to supervisor before HELLO; stderr: $($stderr.Result)"
+            $exitCode | Should -Be 0 -Because "relay must retain frozen Blocked RESULT after HELLO send failure; stderr: $errText; trace: $(ConvertTo-Json $trace -Compress)"
+            $errText | Should -BeNullOrEmpty
+            $r | Should -Not -BeNullOrEmpty -Because 'fixture exit 0 must return a closeout Report'
+            $r.OriginalPins | Should -Not -BeNullOrEmpty -Because 'closeout Report must include OriginalPins'
+            $trace.RejectForwarded | Should -BeTrue -Because "dirty store must forward REJECT to supervisor before HELLO; stderr: $errText"
             $trace.RejectLine | Should -Match '\AREJECT\|[A-Za-z]+\z'
             $trace.HelloAttempted | Should -BeTrue -Because 'HELLO send must execute against closed supervisor stdin'
             $trace.ClaimAttempted | Should -BeFalse -Because 'dirty store must emit REJECT rather than CLAIM'
             $trace.SupervisorExitedBeforeHello | Should -BeTrue
             $trace.SupervisorExitCode | Should -Be 0
             $trace.PendingSupervisorLine | Should -Match '\ARESULT\|\{'
-            $process.ExitCode | Should -Be 0 -Because "relay must retain frozen Blocked RESULT after HELLO send failure; stderr: $($stderr.Result)"
-            $stderr.Result | Should -BeNullOrEmpty
-            $r = (ConvertFrom-Json -InputObject $stdout.Result -ErrorAction Stop).Report
-            foreach ($role in 'Supervisor','Writer','Receiver','Requester','ServerChild','ClientChild') {
-                Assert-ActorExited $r.OriginalPins.$role
-            }
-            $case.Settled = $true
             $trace.StartupForwardFailureCaught | Should -BeTrue
             $trace.ClaimForwardFailureCaught | Should -BeFalse
             $r.Decision | Should -BeExactly 'Blocked'

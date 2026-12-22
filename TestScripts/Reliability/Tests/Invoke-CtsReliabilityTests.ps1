@@ -3,10 +3,26 @@
 Runs the CtsReliability Pester tests under PowerShell 7 and Windows PowerShell 5.1 and records the results.
 
 .DESCRIPTION
-Each edition runs in a clean child process (-NoProfile) so module state and mocks cannot leak between runs.
-Writes, per edition, an NUnit XML file and a JSON summary, plus summary.md for the whole run, into
--OutputDirectory\<utc>. Returns exit code 1 when any test fails or an edition cannot run.
-Returns exit code 4 and stops before any later edition if integrated fixture custody is unconfirmed.
+Purpose:
+    Standalone test runner that executes CtsReliability Pester suites across
+    selected PowerShell editions (`pwsh` and/or `powershell`) and writes
+    per-edition NUnit XML, JSON summaries, and a combined `summary.md`.
+
+Preconditions:
+    - Windows PowerShell 5.1 and/or PowerShell 7+ (`pwsh`) available on `PATH`.
+    - Pester >= 5.0 available (if an eligible Pester module >= 5.0 is already
+      loaded in the caller session, each edition child imports that exact
+      manifest and version; otherwise falls back to `Import-Module Pester
+      -MinimumVersion 5.0`).
+    - `CTS_PILOT_INTEGRATED_CUSTODY_BLOCK` is unset; target test files exist.
+
+Post-conditions:
+    - Each edition runs in a fresh `-NoProfile -NonInteractive` child process.
+    - Writes `<edition>.nunit.xml`, `<edition>.summary.json`, and `summary.md`
+      under `-OutputDirectory\<utc>`.
+    - Exits `0` if all selected editions pass; `1` if any test fails; `4` (and
+      stops before any later edition) if integrated fixture custody is blocked
+      or a child exits non-zero / produces an invalid or missing summary.
 
 Tags:
   Live      reads the real local machine (CIM, Credential Manager, Hyper-V module); included by default.
@@ -88,6 +104,19 @@ function Assert-CtsReliabilitySummarySchema($Summary, [string]$ExpectedEdition) 
     }
 }
 
+$loadedPester = Get-Module -Name Pester |
+    Where-Object { $_.Version -ge [version]'5.0' } |
+    Sort-Object Version -Descending |
+    Select-Object -First 1
+$pesterImport = if ($null -ne $loadedPester) {
+    $pesterManifest = Join-Path $loadedPester.ModuleBase 'Pester.psd1'
+    $pesterModulePath = if (Test-Path -LiteralPath $pesterManifest -PathType Leaf) { $pesterManifest } else { $loadedPester.Path }
+    "Import-Module '$($pesterModulePath -replace "'", "''")' -RequiredVersion '$($loadedPester.Version.ToString() -replace "'", "''")' -ErrorAction Stop"
+}
+else {
+    'Import-Module Pester -MinimumVersion 5.0'
+}
+
 $summaries = foreach ($exe in $Edition) {
     $xml = Join-Path $runDirectory "$exe.nunit.xml"
     $json = Join-Path $runDirectory "$exe.summary.json"
@@ -96,7 +125,7 @@ $summaries = foreach ($exe in $Edition) {
     $child = @"
 `$ErrorActionPreference = 'Stop'
 `$env:CTS_PILOT_HARNESS_CUSTODY_MARKER = '$($marker -replace "'", "''")'
-Import-Module Pester -MinimumVersion 5.0
+$pesterImport
 `$c = New-PesterConfiguration
 `$c.Run.Path = $(ConvertTo-PsLiteral $Path)
 `$c.Run.PassThru = `$true

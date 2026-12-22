@@ -1,5 +1,28 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 
+<#
+Purpose:
+    Pester offline harness contract suite (`-Tag OfflineHarnessContracts`)
+    verifying scratch opt-in, path guards, custody latches, summary schema
+    failure containment (`VLT-02`/`BH-04`), registry isolation (`BH-06`),
+    and SUBST/DefineDosDeviceW rejection (`SEC-R1-01`).
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester >= 5.0.
+    - Sibling `PilotHarnessFixture.ps1`, `Invoke-CtsReliabilityTests.ps1`,
+      `PilotGuardianStop.Tests.ps1`, `PilotSupervisorRehearsal.Tests.ps1`,
+      `PilotTrackedProcessFixture.ps1`, and `..\CtsReliability.psm1` exist.
+    - Scratch-dependent cases require `CTS_PILOT_HARNESS_SCRATCH` (or
+      `D:\cts-pilot-scratch`) pointing to a valid owned fixed-drive root;
+      otherwise those cases skip cleanly.
+
+Post-conditions:
+    - Child PowerShell and Pester invocations inherit the caller's loaded
+      Pester manifest/version (or fall back to `-MinimumVersion 5.0`).
+    - Cleans owned temporary test directories, SUBST/DOS device mounts, and
+      child processes in `finally` blocks.
+#>
+
 BeforeDiscovery {
     . (Join-Path $PSScriptRoot 'PilotHarnessFixture.ps1')
     $script:PilotHarnessScratchOptIn = Test-PilotHarnessScratchOptIn
@@ -13,6 +36,18 @@ Describe 'Independent offline harness contracts' -Tag 'OfflineHarnessContracts' 
         $runner = Join-Path $PSScriptRoot 'Invoke-CtsReliabilityTests.ps1'
         $case = New-PilotHarnessCaseDirectory
         $image = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' })
+        $loadedPester = Get-Module -Name Pester |
+            Where-Object { $_.Version -ge [version]'5.0' } |
+            Sort-Object Version -Descending |
+            Select-Object -First 1
+        $script:PesterImportStatement = if ($null -ne $loadedPester) {
+            $pesterManifest = Join-Path $loadedPester.ModuleBase 'Pester.psd1'
+            $pesterModulePath = if (Test-Path -LiteralPath $pesterManifest -PathType Leaf) { $pesterManifest } else { $loadedPester.Path }
+            "Import-Module '$($pesterModulePath -replace "'", "''")' -RequiredVersion '$($loadedPester.Version.ToString() -replace "'", "''")' -ErrorAction Stop"
+        }
+        else {
+            'Import-Module Pester -MinimumVersion 5.0'
+        }
     }
 
     It 'copies exact source bytes to a writable per-case file and can remove the owned tree' {
@@ -116,7 +151,7 @@ Describe 'Later selector guard' {
         $editions = if ($PSVersionTable.PSEdition -eq 'Desktop') { "'powershell','pwsh'" } else { "'pwsh','powershell'" }
         $first = if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell' } else { 'pwsh' }
         $escaped = @(@($runner, $probe, $later, $out) | ForEach-Object { "'" + $_.Replace("'", "''") + "'" })
-        $command = "& $($escaped[0]) -Edition @($editions) -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
+        $command = "$script:PesterImportStatement; & $($escaped[0]) -Edition @($editions) -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
         $start = [Diagnostics.ProcessStartInfo]::new($image, "-NoProfile -NonInteractive -EncodedCommand $encoded")
         $start.UseShellExecute = $false
@@ -261,7 +296,7 @@ Describe 'Later edition sentinel' {
 }
 '@)
         $escaped = @(@($runner, $probe, $later, $out) | ForEach-Object { "'" + $_.Replace("'", "''") + "'" })
-        $command = "& $($escaped[0]) -Edition @('$first','$second') -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
+        $command = "$script:PesterImportStatement; & $($escaped[0]) -Edition @('$first','$second') -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
         $start = [Diagnostics.ProcessStartInfo]::new($image, "-NoProfile -NonInteractive -EncodedCommand $encoded")
         $start.UseShellExecute = $false
@@ -329,7 +364,7 @@ Describe 'Later selector control' {
 }
 '@)
         $escaped = @(@($runner, $probe, $later, $out) | ForEach-Object { "'" + $_.Replace("'", "''") + "'" })
-        $command = "& $($escaped[0]) -Edition @('$first','$second') -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
+        $command = "$script:PesterImportStatement; & $($escaped[0]) -Edition @('$first','$second') -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
         $start = [Diagnostics.ProcessStartInfo]::new($image, "-NoProfile -NonInteractive -EncodedCommand $encoded")
         $start.UseShellExecute = $false
@@ -388,7 +423,7 @@ Describe 'Later selector control' {
 
         $inner = @"
 `$ErrorActionPreference = 'Stop'
-Import-Module Pester -MinimumVersion 5.0
+$script:PesterImportStatement
 `$sentinel = [pscustomobject]@{ Note = 'caller-owned-inert'; PinnedHandle = `$null; Process = `$null }
 `$callerRegistry = @{ 'caller-token' = `$sentinel }
 `$global:CtsReliabilityPilotProcesses = `$callerRegistry
@@ -515,6 +550,18 @@ Describe 'Offline harness scratch opt-in and path guard (VLT-03)' -Tag 'OfflineH
         else {
             [IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'Temp')).TrimEnd('\')
         }
+        $loadedPester = Get-Module -Name Pester |
+            Where-Object { $_.Version -ge [version]'5.0' } |
+            Sort-Object Version -Descending |
+            Select-Object -First 1
+        $script:PesterImportStatement = if ($null -ne $loadedPester) {
+            $pesterManifest = Join-Path $loadedPester.ModuleBase 'Pester.psd1'
+            $pesterModulePath = if (Test-Path -LiteralPath $pesterManifest -PathType Leaf) { $pesterManifest } else { $loadedPester.Path }
+            "Import-Module '$($pesterModulePath -replace "'", "''")' -RequiredVersion '$($loadedPester.Version.ToString() -replace "'", "''")' -ErrorAction Stop"
+        }
+        else {
+            'Import-Module Pester -MinimumVersion 5.0'
+        }
     }
 
     It 'rejects default TEMP and invalid explicit CTS_PILOT_HARNESS_SCRATCH opt-in without weakening the path guard (VLT-03)' {
@@ -567,7 +614,7 @@ Describe 'Offline harness scratch opt-in and path guard (VLT-03)' -Tag 'OfflineH
 
         $inner = @"
 `$ErrorActionPreference = 'Stop'
-Import-Module Pester -MinimumVersion 5.0
+$script:PesterImportStatement
 `$results = @{}
 foreach (`$pair in @(
     @{ Name = 'GuardianStop'; Path = '$($guardianStopTests.Replace("'", "''"))' }

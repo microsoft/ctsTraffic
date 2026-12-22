@@ -4,6 +4,125 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2026-12-21 - Roadmap Step 2 offline primitives and internal wiring
+
+Base `dadf44f5e3eb0239eda2f6bc0f2474130f8f4e0a` on
+`docs/windows-networking-reliability-plan`; all Step 2 changes remain uncommitted
+for human review. No commit, push, Hyper-V, VM, PowerShell Direct or live traffic
+operation was performed, and the D: drive was not accessed.
+
+Five new internal source libraries and five independently authored test files
+cover protected native custody, original process handles, durable host admission,
+exclusive create-time guest reservation claims and supervised stop/evidence
+composition. [Internal contracts and Step 3 debt](../../../TestScripts/Reliability/INTERNALS.md#step-2-offline-primitives-and-internal-wiring)
+describe the trusted-root, local anti-rollback and caller-supplied authority
+boundaries. The module export list and all three live refusals are unchanged.
+
+**Focused verification of the first reviewed snapshot:** the five test files run together in one fresh process
+per edition. Both PowerShell 7.7.1 and Windows PowerShell 5.1.29728.1003 ran
+unelevated (`IsAdmin=False`), using Pester 6.2.0:
+
+| File | Passed per edition | Skipped per edition |
+|---|---:|---:|
+| PilotCustodyNative | 56 | 6 |
+| PilotGuestReservation | 53 | 1 |
+| PilotHostAdmissionStore | 52 | 0 |
+| PilotOriginalProcessHandle | 44 | 0 |
+| PilotProductionStopBoundary | 49 | 0 |
+| Total | 254 | 7 |
+
+All counts have zero failures. Skips cover three elevated-owner cases, two
+symbolic-link privilege cases, one normalized-ACE setup limitation, and one
+non-deterministic exact-clock listener equality case. Exact equality and native
+error/disposal fault coverage limits are not runtime passes. The new APIs are
+absent at the base, so no behavioral fail-before run is claimed.
+
+The installed Pester 5.7.1 was incomplete (missing its `Pester.ps1` companion);
+its initial container failures occurred before product execution. No download
+or installed-module repair was made. Both editions instead pin the already
+installed manifest:
+`C:\Users\khorton\OneDrive - Microsoft\Documents\PowerShell\Modules\Pester\6.2.0\Pester.psd1`.
+Use that same version for reproducibility; do not silently select the broken
+5.7.1 installation.
+
+Focused verification is stored per-edition alongside the full-suite NUnit XML
+and JSON summaries. Every final run recorded zero remaining owned scratch
+directories and zero owned child processes. Step 2 scratch was outside
+`ctsReliability` and TEMP, with environment restoration and cleanup in `finally`.
+
+**Full 77-file normal-runner verification**, `-ExcludeLive`, Pester 6.2.0,
+both editions unelevated, on snapshot
+`8C1D9840BC09F3CB1012CEF0108ADF541142FCC03BCD402841CC990787AF9DB1`:
+
+| Edition | Passed | Failed | Skipped | NotRun | Seconds |
+|---|---:|---:|---:|---:|---:|
+| PowerShell 7.7.1 | 2293 | 5 | 16 | 25 | 1258.1 |
+| Windows PowerShell 5.1.29728.1003 | 2214 | 86 | 14 | 25 | 1440.8 |
+
+Both discovered all 77 files. Excluded Live/Share cases account for NotRun.
+The five new test files still contributed 254 passed / 7 skipped in each full
+run; that does not make the complete suite green. No CLR crash was observed.
+Core's native child exit zero was not a passing Pester result; Desktop returned
+custody refusal exit 4. Core's five failures came from nested harness processes
+selecting incomplete Pester 5.7.1 despite the outer 6.2.0 pin.
+
+Desktop first failed the integrated closed-supervisor-input CLAIM probe:
+`ClaimAttempted=False` while the exact `STARTUPREJECT|Writer` was pending.
+The semantic assertion preceded final report/original-actor reconciliation,
+so no complete case report or actor-pin/positive-exit inventory was retained.
+The resulting custody latch explains downstream failures; these are not 86
+independently established product defects. The missing CLAIM observation is
+not yet diagnosed, and accepting an ordinary refusal would erase the intended
+fault-injection coverage.
+
+**Cleanup and nested harness resolution (`2026-12-22`):**
+After confirming zero surviving actor/fixture child processes and operator
+authorization to clear the preserved scratch, the nested Pester dependency
+forwarding and integrated refusal-probe diagnostic/custody-ordering fixes were
+implemented in the test harness (`Tests/Invoke-CtsReliabilityTests.ps1`,
+`Tests/PilotHarnessContracts.Tests.ps1`, `Tests/TestRunner.Tests.ps1`,
+`Tests/PilotOfflineIntegrated.Tests.ps1`, and `Tests/PilotOfflineHost.Tests.ps1`):
+- Loaded Pester `>= 5.0` manifest/version is captured from the caller and
+  forwarded explicitly into child edition and nested test invocations,
+  eliminating broken installed `Pester 5.7.1` resolution while keeping the
+  minimum-`5.0` fallback when no caller Pester module is loaded.
+- `PilotOfflineIntegrated.Tests.ps1` (closed-stdin `RefusalPending`,
+  `HelloRefusalPending`, and `HelloBlockedRace` cases) validates all 6
+  original actor pins (`Assert-ActorExited`) before running semantic
+  assertions and captures `Writer`/fixture diagnostics.
+
+**Full 77-file offline verification (`Invoke-CtsReliabilityTests.ps1 -ExcludeLive`,
+unelevated `IsAdmin=False`, Pester 6.2.0, identical pre-race-fix snapshot):**
+- **Windows PowerShell `5.1.29728.1003` (`20261222T090607Z`):** **2,301 passed,
+  0 failed**, 15 skipped, 25 NotRun (`Live`/`Share`), `1,498.6 s`, exit `0`,
+  `0` CLR crashes, `0` custody blocks.
+- **PowerShell `7.7.1` (`20261222T095506Z`):** **2,300 passed, 0 failed**,
+  16 skipped, 25 NotRun (`Live`/`Share`), `1,302.2 s`, exit `0`, `0` custody
+  blocks *(an earlier `20261222T090607Z` `pwsh` pass hit 1 transient
+  `Directory.Move` `Access denied` in `G1bSeriesOrchestrator.Tests.ps1:459`;
+  the unchanged snapshot passed 2,300/2,300 on rerun)*.
+- **Step 2 5-file breakdown (identical in both editions, 256 passed, 7 skipped, 0 failed):**
+  `PilotCustodyNative.Tests.ps1` (`56P/0F/6S`), `PilotGuestReservation.Tests.ps1`
+  (`53P/0F/1S`), `PilotHostAdmissionStore.Tests.ps1` (`52P/0F/0S`),
+  `PilotOriginalProcessHandle.Tests.ps1` (`44P/0F/0S`), and
+  `PilotProductionStopBoundary.Tests.ps1` (`51P/0F/0S`, including the two
+  exited-server client-rejection regressions and two supervisor-expiry tests).
+- **Harness & integrated suites (identical in both editions):**
+  `PilotHarnessContracts.Tests.ps1` (`23P/0F`), `TestRunner.Tests.ps1` (`1P/0F`),
+  `PilotOfflineIntegrated.Tests.ps1` (`43P/0F`), `PilotOfflineHost.Tests.ps1` (`19P/0F`).
+
+**Subsequent `RefusalPending` race fix (`PilotOfflineIntegrated.Tests.ps1`):**
+Deferring `Receiver`/`Requester` `OBSERVED` frames until `Writer` issues its
+`CLAIM` attempt (and stopping `STARTUPREJECT` deferral if a startup-forward
+failure latches) prevents wire `HELLO` from racing ahead of `CLAIM` under CPU
+load. Re-running `Tests/PilotOfflineIntegrated.Tests.ps1` unelevated on the
+current working tree passed **43 passed, 0 failed, 0 skipped** in both
+PowerShell `7.7.1` (`443.6 s`) and Windows PowerShell `5.1.29728.1003` (`429.4 s`).
+- **Scratch cleanliness:** `0` items remaining under `C:\ctsReliability\cts-pilot-scratch`,
+  `0` surviving child processes, owned test scratch removed cleanly after exit
+  verification. The module export list and all three live refusal paths remain
+  unchanged; Step 3 live-host/guest qualification remains separate.
+
 ## 2026-12-21 - Full 72-file offline test-suite reliability fixes (dual-edition green)
 
 **Uncommitted offline fixes on top of `5e5f924774980be6e93a944b0a7f639af4eda5cc`

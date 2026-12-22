@@ -196,6 +196,52 @@ the [unattended failure policy](../../documents/reliability/remote-control-and-f
 requires an integrated independent host supervisor and durable launch
 interlock before execution can be enabled.
 
+### Step 2 offline primitives and internal wiring
+
+The five internal `src` libraries below load alphabetically around the existing
+`PilotFiniteFence.ps1`. They are not exported by `CtsReliability.psm1`, do not
+create a native workload, and do not replace the throwing live providers.
+
+| Library | Offline contract |
+|---|---|
+| `PilotCustodyNative.ps1` | Pins every ancestor without delete sharing; validates owners/DACLs from the protected `TrustedRoot` downward (optionally from the volume root). Separate mutable-file identity receipts permit journal evolution. `Open-CtsPilotVerifiedExecutable` requires `VolumeGuid`, `DirectoryFileId`, `FileId`, `ByteLength`, and `Sha256`, uses read sharing only, and rechecks the exact native final path. |
+| `PilotGuestReservation.ps1` | A `PilotGuestReservationGuard` acquires exclusive original-file custody and durably writes CLAIMED during construction. Local monotonic expiry, including equality, durably records sticky LOST; host/guest fences enforce exact original-server freshness. A consumed original enrollment ticket cannot be recovered or retried. |
+| `PilotHostAdmissionStore.ps1` | Explicit offline provisioning is separate from existing-only admission. Original enrollment pins an append-only journal and Pending/Settled witness across run IDs and restarts. Every existing-state reader/mutator can validate an exact external sequence/hash checkpoint, including a historical checkpoint behind the tail. Dirty, replaced, pending or missing state is never repaired. |
+| `PilotOriginalProcessHandle.ps1` | Duplicates a caller-retained original process handle, never reopens by PID. Exact identity, one-shot stop reservation, delivery/unknown and signaled-handle exit with the actual DWORD code are distinct. |
+| `PilotProductionStopBoundary.ps1` | Composes inert host dispatch/guest create intents, custody, expected roles and retained handles. An independent managed monotonic supervisor publishes sticky loss independently of owner work and bounded evidence draining. One atomic decision gate arbitrates loss, stop reservations and every expected role's positive exit; detected loss invalidates clean completion. |
+
+Caller enrollment, observations and authorizations explicitly use
+`AuthorityModel = 'CallerSuppliedOfflineContract'`. The local admission witness
+and reservation lock record
+`AntiRollbackBoundary = 'LocalCrashAndJournalTruncationOnly'`; coherent privileged
+rollback needs Step 3's external host-service/registry/TPM anchor. A matching
+checkpoint is a caller contract, not authenticated external authority.
+
+Production callers must supply an elevated/pre-provisioned protected
+`TrustedRoot`. Ancestors above that explicit boundary remain trusted, although
+their handles are pinned; `StrictVolumeRootAcl` also validates their ACLs and can
+reject an ordinary C: volume root. Protected test-owned roots support unelevated
+offline checks. Allowed owners/allow ACEs are SYSTEM, Administrators and
+TrustedInstaller, plus the current user only without `RequireAdminOwner`;
+inherit-only CREATOR OWNER is allowed on directories. Unsupported/callback ACEs
+fail closed rather than bypassing this allowlist.
+
+Executable rechecking narrows but cannot eliminate user-mode pre-CreateProcess
+TOCTOU. Protected DACLs remain essential; Step 3 must retain custody through
+`CREATE_SUSPENDED`, verify the actual image section and approved specification,
+and refuse `ResumeThread` on uncertainty. No offline intent proves that check.
+Likewise, transport authentication, independent guest installation/scheduling,
+a conservative transport/processing/suspend lease bound and connected
+qualification remain unimplemented live-validation debt.
+
+Clean completion requires every expected role bound and positively exited,
+with no latched loss, stop reservation or pending required evidence. It does not
+release host admission. Reconciliation needs a separate exact authorization and
+positive matching exit for every potentially created child, including consumed
+but initially unbound launches; absent proof remains blocked. Never-consumed
+roles do not require fictional exit evidence. Incomplete writes can permanently
+block the local store: there is intentionally no repair/reset path.
+
 ### Finite pilot: requirements before activation
 
 `src\PilotFiniteFence.ps1` models the private single-owner transitions:

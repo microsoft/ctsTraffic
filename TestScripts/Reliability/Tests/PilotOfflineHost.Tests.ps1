@@ -1,3 +1,35 @@
+<#
+Purpose:
+    Pester 5 opt-in offline regression suite (`-Tag OfflineHost`) for the
+    standalone offline pilot host (`..\offline\Invoke-PilotOfflineHost.ps1`),
+    covering server handoff and client listener lease boundaries, post-pin
+    initialization failure (`exit 6`), decision cutoff `Steps` bracketing,
+    reservation persistence before release, writer/coordinator holds, crash
+    barriers and refused original-pin restarts, journal target rejections, and
+    redirected-output drain failure custody latching (`BH-05`).
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester >= 5.0
+      (the nested `BH-05` child inherits the caller's loaded Pester >= 5.0
+      manifest/version when present, or falls back to `-MinimumVersion 5.0`).
+    - Opt-in directories `CTS_PILOT_OFFLINE_EVIDENCE` and
+      `CTS_PILOT_OFFLINE_SCRATCH` exist, are owned without reparse points in
+      their ancestry, and `CTS_PILOT_OFFLINE_SCRATCH` fits the offline journal
+      path grammar (`<= 190` chars, direct fixed-drive path);
+      `CTS_PILOT_INTEGRATED_CUSTODY_BLOCK` is unset.
+    - Sibling `PilotHarnessFixture.ps1`, `..\offline\Invoke-PilotOfflineHost.ps1`,
+      `..\offline\PilotOfflineJournal.ps1`, `..\offline\PilotOfflineSupervisor.ps1`,
+      and `..\src\PilotSupervisorRehearsal.ps1` exist.
+
+Post-conditions:
+    - Skips the `Describe` block cleanly when `CTS_PILOT_OFFLINE_EVIDENCE` or
+      `CTS_PILOT_OFFLINE_SCRATCH` is unset.
+    - Writes per-case evidence artifacts under `$env:CTS_PILOT_OFFLINE_EVIDENCE\host-*`.
+    - Terminates spawned child/grandchild processes via `Complete-PilotHarnessProcess`
+      and removes each per-test scratch folder in `AfterEach`, except when
+      redirected output fails to drain or `CTS_PILOT_INTEGRATED_CUSTODY_BLOCK`
+      is set (in which case custody is latched and scratch is preserved).
+#>
 # Opt in with the existing, dedicated CTS_PILOT_OFFLINE_EVIDENCE and
 # CTS_PILOT_OFFLINE_SCRATCH directories. Scratch must have a direct fixed-drive
 # path accepted by the host; evidence need not satisfy the journal path grammar.
@@ -696,10 +728,22 @@ exit 0
         $selfPath = $PSCommandPath
         $fixtureHelper = Join-Path $PSScriptRoot 'PilotHarnessFixture.ps1'
         $image = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' })
+        $loadedPester = Get-Module -Name Pester |
+            Where-Object { $_.Version -ge [version]'5.0' } |
+            Sort-Object Version -Descending |
+            Select-Object -First 1
+        $pesterImport = if ($null -ne $loadedPester) {
+            $pesterManifest = Join-Path $loadedPester.ModuleBase 'Pester.psd1'
+            $pesterModulePath = if (Test-Path -LiteralPath $pesterManifest -PathType Leaf) { $pesterManifest } else { $loadedPester.Path }
+            "Import-Module '$($pesterModulePath -replace "'", "''")' -RequiredVersion '$($loadedPester.Version.ToString() -replace "'", "''")' -ErrorAction Stop"
+        }
+        else {
+            'Import-Module Pester -MinimumVersion 5.0'
+        }
 
         $inner = @"
 `$ErrorActionPreference = 'Stop'
-Import-Module Pester -MinimumVersion 5.0
+$pesterImport
 . '$($fixtureHelper.Replace("'", "''"))'
 `$grandchildTerminated = `$false
 `$grandchildPid = 0
