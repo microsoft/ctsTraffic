@@ -1,3 +1,23 @@
+<#
+Purpose:
+    Pester 5 opt-in offline regression suite (`-Tag OfflineIntegrated`) for the
+    integrated supervision fixture (`..\offline\Invoke-PilotOfflineIntegratedFixture.ps1`),
+    covering actor pin custody, journal admission, stop-slot delivery, readiness
+    and startup-refusal closeout, white-box fault probes, and `Send-CtsIntegratedActor`
+    stall/broken-pipe teardown behavior.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester 5+.
+    - Unelevated runner; `CTS_PILOT_INTEGRATED_SCRATCH` set to an existing,
+      owned fixed-drive directory without reparse points in its ancestry.
+    - Sibling offline fixture and C# interop sources exist under `..\offline`.
+
+Post-conditions:
+    - Skips cleanly when `CTS_PILOT_INTEGRATED_SCRATCH` is unset.
+    - Removes each per-test scratch folder after confirmed actor exit; sets
+      `CTS_PILOT_INTEGRATED_CUSTODY_BLOCK` and preserves scratch if any actor
+      custody teardown is unconfirmed.
+#>
 # Opt in with an owned, existing fixed-drive scratch directory.
 Describe 'Integrated offline supervision' -Tag 'OfflineIntegrated' -Skip:(-not $env:CTS_PILOT_INTEGRATED_SCRATCH) {
     BeforeAll {
@@ -266,10 +286,13 @@ public static class IntegratedTesterNative {
                 $bound | Should -BeTrue
                 $stdout = $process.StandardOutput.ReadToEndAsync()
                 $stderr = $process.StandardError.ReadToEndAsync()
-                $pipe = $process.StandardInput.BaseStream
-                $bytes = [Text.Encoding]::ASCII.GetBytes("BOUND|$($id.ToString('N'))`n")
-                if (-not $pipe.WriteAsync($bytes, 0, $bytes.Length).Wait(2000) -or
-                    -not $pipe.FlushAsync().Wait(2000)) { throw 'Outer-job handshake stalled.' }
+                $stream = $process.StandardInput.BaseStream
+                $pipe = if ($stream.PSObject.Properties['SafePipeHandle']) { $stream.SafePipeHandle } else { $stream.SafeFileHandle }
+                $handshakeWrite = [CtsReliability.PilotOfflineIntegratedProbe]::BeginEvidenceWrite(
+                    $pipe, "BOUND|$($id.ToString('N'))", $null, 0, $null)
+                if (-not $handshakeWrite.Wait(2000) -or $handshakeWrite.GetAwaiter().GetResult() -ne 0) {
+                    throw 'Outer-job handshake stalled.'
+                }
                 while ($witness.Read('ActorsReady') -ne 1 -and $clock.ElapsedMilliseconds -lt 10000 -and
                     -not $process.HasExited) { [Threading.Thread]::Sleep(10) }
                 if ($witness.Read('ActorsReady') -ne 1 -and $process.HasExited) {
@@ -436,7 +459,8 @@ function Find-FixtureProbeLine([string]$Pattern) {
     $hits[0]
 }
 if ($env:CTS_INTEGRATED_READY_CLOSE -or $env:CTS_INTEGRATED_READY_LIVE_FAULT -or
-    $env:CTS_INTEGRATED_BH01_MODE -or $env:CTS_INTEGRATED_BH03_MODE) {
+    $env:CTS_INTEGRATED_BH01_MODE -or $env:CTS_INTEGRATED_BH03_MODE -or
+    $env:CTS_INTEGRATED_ACTOR_WRITE_MODE) {
     $target = $env:CTS_INTEGRATED_FIXTURE
     $source = [IO.File]::ReadAllLines($target)
     $stopWrite = Find-FixtureProbeLine '^\s*(?:else \{\s*)?\$stopTasks\[\$endpointRole\] = \$slot\.BeginStop'
@@ -445,7 +469,7 @@ if ($env:CTS_INTEGRATED_READY_CLOSE -or $env:CTS_INTEGRATED_READY_LIVE_FAULT -or
 if ($env:CTS_INTEGRATED_BH01_MODE) {
     $global:ctsBh01 = @{ Mode = $env:CTS_INTEGRATED_BH01_MODE; ForwardsAfterFault = @(); ClientStops = @(); FaultInjected = $false }
     $afterReadLine = 1 + (Find-FixtureProbeLine '^\s*\$line = \$read\.GetAwaiter\(\)\.GetResult\(\)')
-    $ordinaryWrite = Find-FixtureProbeLine '^\s*\$bytes = \[CtsReliability.PilotOfflineCustody\]::Frame\(\$Line\)'
+    $ordinaryWrite = Find-FixtureProbeLine '^\s*\$write = \[CtsReliability\.PilotOfflineIntegratedProbe\]::BeginEvidenceWrite\(\$pipe, \$Line, \$null, 0, \$null\)'
     $closeout = Find-FixtureProbeLine '^\s*\$report \| Add-Member -NotePropertyMembers @\{ Run = \$run; Attempt = \$attempt;'
     $afterRolesLoop = Find-FixtureProbeLine '^\s*if \(\$null -ne \$report\) \{ break \}'
     $null = Set-PSBreakpoint -Script $target -Line $nativeWrite -Action {
@@ -558,25 +582,9 @@ if ($env:CTS_INTEGRATED_BH01_MODE) {
     }
 }
 if ($env:CTS_INTEGRATED_BH03_MODE) {
-    Add-Type -TypeDefinition @"
-using System.IO;
-using System.Threading.Tasks;
-
-public sealed class CtsClaimCloseProbe {
-    private readonly Stream input;
-    public CtsClaimCloseProbe(Stream input) { this.input = input; }
-    public Task WriteAsync(byte[] bytes, int offset, int count) {
-        return input.WriteAsync(bytes, offset, count);
-    }
-    public async Task FlushAsync() {
-        await input.FlushAsync().ConfigureAwait(false);
-        throw new IOException("BH03 controlled closed claim flush");
-    }
-}
-"@
     $global:ctsBh03 = @{ Mode = $env:CTS_INTEGRATED_BH03_MODE; ClaimAttempted = $false; HelloAttempted = $false; RejectForwarded = $false }
     $readCheck = Find-FixtureProbeLine '^\s*if \(\$null -eq \$read -or -not \$read\.IsCompleted\) \{ continue \}'
-    $legacyWrite = Find-FixtureProbeLine '^\s*if \(-not \$stream\.WriteAsync\(\$bytes, 0, \$bytes\.Length\)\.Wait'
+    $legacyWrite = Find-FixtureProbeLine '^\s*\$write = \[CtsReliability\.PilotOfflineIntegratedProbe\]::BeginEvidenceWrite\(\$pipe, \$Line, \$null, 0, \$null\)'
     $closeout = Find-FixtureProbeLine '^\s*\$report \| Add-Member -NotePropertyMembers @\{ Run = \$run; Attempt = \$attempt;'
     $null = Set-PSBreakpoint -Script $target -Line $readCheck -Action {
         try {
@@ -657,11 +665,6 @@ public sealed class CtsClaimCloseProbe {
                 if (-not $line.StartsWith('HELLO|', [StringComparison]::Ordinal)) { return }
                 $trace.HelloAttempted = $true
                 $trace.HelloLine = $line
-                $streamVar = Get-Variable -Scope 1 -Name stream
-                if ($PSVersionTable.PSEdition -eq 'Desktop') {
-                    # Desktop managed pipe stream can acknowledge a small write to a closed anonymous pipe.
-                    $streamVar.Value = [CtsClaimCloseProbe]::new($streamVar.Value)
-                }
                 return
             }
             if ($trace.Mode -in 'HelloRefusalPending', 'HelloEofWithoutRefusal') {
@@ -669,21 +672,9 @@ public sealed class CtsClaimCloseProbe {
                 $trace.HelloAttempted = $true
                 $trace.HelloLine = $line
                 $proc = Get-Variable -Scope 1 -Name Process -ValueOnly
-                $streamVar = Get-Variable -Scope 1 -Name stream
-                if ($trace.Mode -ceq 'HelloRefusalPending') {
-                    if ($PSVersionTable.PSEdition -eq 'Desktop') {
-                        # Desktop managed pipe stream can acknowledge a small write to a closed anonymous pipe.
-                        $streamVar.Value = [CtsClaimCloseProbe]::new($streamVar.Value)
-                    }
-                }
-                elseif ($trace.Mode -ceq 'HelloEofWithoutRefusal') {
-                    if (-not $proc.HasExited) {
-                        $proc.Kill()
-                        $null = $proc.WaitForExit(2000)
-                    }
-                    if ($PSVersionTable.PSEdition -eq 'Desktop') {
-                        $streamVar.Value = [CtsClaimCloseProbe]::new($streamVar.Value)
-                    }
+                if ($trace.Mode -ceq 'HelloEofWithoutRefusal' -and -not $proc.HasExited) {
+                    $proc.Kill()
+                    $null = $proc.WaitForExit(2000)
                 }
                 return
             }
@@ -691,24 +682,13 @@ public sealed class CtsClaimCloseProbe {
             $trace.ClaimAttempted = $true
             $trace.ClaimLine = $line
             $proc = Get-Variable -Scope 1 -Name Process -ValueOnly
-            $streamVar = Get-Variable -Scope 1 -Name stream
-            if ($trace.Mode -ceq 'RefusalPending') {
-                if ($PSVersionTable.PSEdition -eq 'Desktop') {
-                    # Desktop managed pipe stream can acknowledge a small write to a closed anonymous pipe.
-                    $streamVar.Value = [CtsClaimCloseProbe]::new($streamVar.Value)
-                }
-            }
-            elseif ($trace.Mode -ceq 'EofWithoutRefusal') {
-                if (-not $proc.HasExited) {
-                    $proc.Kill()
-                    $null = $proc.WaitForExit(2000)
-                }
-                if ($PSVersionTable.PSEdition -eq 'Desktop') {
-                    $streamVar.Value = [CtsClaimCloseProbe]::new($streamVar.Value)
-                }
+            if ($trace.Mode -ceq 'EofWithoutRefusal' -and -not $proc.HasExited) {
+                $proc.Kill()
+                $null = $proc.WaitForExit(2000)
             }
             elseif ($trace.Mode -in 'BudgetExpired', 'UnexpectedOutput') {
-                $streamVar.Value = [CtsClaimCloseProbe]::new($streamVar.Value)
+                # Force a non-zero Win32 write failure without closing or delivering CLAIM to the live supervisor.
+                (Get-Variable -Scope 1 -Name pipe).Value = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]::new(-1), $false)
                 if ($trace.Mode -ceq 'BudgetExpired') {
                     $watch = Get-Variable -Scope 2 -Name watch -ValueOnly
                     (Get-Variable -Scope 2 -Name relayBudget).Value = $watch.ElapsedMilliseconds + 150L
@@ -725,7 +705,7 @@ public sealed class CtsClaimCloseProbe {
 }
 if ($env:CTS_INTEGRATED_READY_LIVE_FAULT) {
     $global:ctsLiveReady = @{ Forwards = @(); Stops = @() }
-    $ordinaryWrite = Find-FixtureProbeLine '^\s*\$bytes = \[CtsReliability.PilotOfflineCustody\]::Frame\(\$Line\)'
+    $ordinaryWrite = Find-FixtureProbeLine '^\s*\$write = \[CtsReliability\.PilotOfflineIntegratedProbe\]::BeginEvidenceWrite\(\$pipe, \$Line, \$null, 0, \$null\)'
     $closeout = Find-FixtureProbeLine '^\s*\$report \| Add-Member -NotePropertyMembers @\{ Run = \$run; Attempt = \$attempt;'
     $null = Set-PSBreakpoint -Script $target -Line $nativeWrite -Action {
         $trace = $global:ctsLiveReady
@@ -765,10 +745,8 @@ if ($env:CTS_INTEGRATED_READY_LIVE_FAULT) {
 if ($env:CTS_INTEGRATED_READY_CLOSE) {
     Add-Type -TypeDefinition @"
 using System;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading.Tasks;
 
 public sealed class CtsReadyCloseProbe {
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -782,23 +760,11 @@ public sealed class CtsReadyCloseProbe {
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         return Encoding.ASCII.GetString(buffer, 0, read);
     }
-
-    private readonly Stream input;
-    public bool Controlled { get; private set; }
-    public CtsReadyCloseProbe(Stream input) { this.input = input; }
-    public Task WriteAsync(byte[] bytes, int offset, int count) {
-        return input.WriteAsync(bytes, offset, count);
-    }
-    public async Task FlushAsync() {
-        await input.FlushAsync().ConfigureAwait(false);
-        Controlled = true;
-        throw new IOException("BH04 controlled closed readiness flush");
-    }
 }
 "@
     $global:ctsReady = @{ Attempts = 0; Forwards = @() }
     $readyLine = 1 + (Find-FixtureProbeLine '^\s*if \(\$probe\.Status -eq ''RanToCompletion'' -and \$probe\.Result\) \{')
-    $legacyWrite = Find-FixtureProbeLine '^\s*if \(-not \$stream\.WriteAsync\(\$bytes, 0, \$bytes\.Length\)\.Wait'
+    $legacyWrite = Find-FixtureProbeLine '^\s*\$write = \[CtsReliability\.PilotOfflineIntegratedProbe\]::BeginEvidenceWrite\(\$pipe, \$Line, \$null, 0, \$null\)'
     $null = Set-PSBreakpoint -Script $target -Line $readyLine -Action {
         if ($global:ctsReady.ContainsKey('Result')) { return }
         try {
@@ -843,14 +809,77 @@ public sealed class CtsReadyCloseProbe {
             $global:ctsReady.Forwards += $line
             if ($line -cne $global:ctsReady.Line) { return }
             $global:ctsReady.Attempts++
-            $stream = Get-Variable -Scope 1 -Name stream -ErrorAction Ignore
-            if ($stream -and $PSVersionTable.PSEdition -eq 'Desktop') {
-                # Preserve the real write and flush. Desktop may acknowledge a closed pipe;
-                # surface that as a controlled flush fault at the real await boundary instead.
-                $global:ctsReady.Adapter = [CtsReadyCloseProbe]::new($stream.Value)
-                $stream.Value = $global:ctsReady.Adapter
-            }
         } catch { $global:ctsReady.ProbeError = $_.ToString() }
+    }
+}
+if ($env:CTS_INTEGRATED_ACTOR_WRITE_MODE) {
+    $global:ctsActorWrite = @{ Mode = $env:CTS_INTEGRATED_ACTOR_WRITE_MODE; Triggered = $false }
+    $actorEntry = Find-FixtureProbeLine '^\s*\$stream = \$Process\.StandardInput\.BaseStream'
+    $teardownCheck = Find-FixtureProbeLine '^\s*if \(\$cleanupUnconfirmed\) \{ throw ''Owned actor exit unconfirmed\.'
+    $null = Set-PSBreakpoint -Script $target -Line $actorEntry -Action {
+        try {
+            $trace = $global:ctsActorWrite
+            if ($trace.Triggered) { return }
+            $trace.Triggered = $true
+            $trace.Pins = @{}
+            $pinsVar = Get-Variable -Name pins -ErrorAction Ignore
+            if ($pinsVar) { foreach ($k in $pinsVar.Value.Keys) { $trace.Pins[$k] = [string]$pinsVar.Value[$k] } }
+            $procVar = Get-Variable -Scope 1 -Name Process
+            $budgetVar = Get-Variable -Scope 1 -Name BudgetMilliseconds
+            if ($trace.Mode -ceq 'BrokenPipe') {
+                $procVar.Value.Kill()
+                $null = $procVar.Value.WaitForExit(2000)
+                $trace.Watch = [Diagnostics.Stopwatch]::StartNew()
+                return
+            }
+            if ($trace.Mode -ceq 'Stalled') {
+                $probeExe = Get-Variable -Name image -ValueOnly
+                $job = Get-Variable -Name job -ValueOnly
+                $sid = Get-Variable -Name sid -ValueOnly
+                $actors = Get-Variable -Name actors -ValueOnly
+                $attempted = Get-Variable -Name attempted -ValueOnly
+                $owned = Get-Variable -Name owned -ValueOnly
+                $stallStart = [Diagnostics.ProcessStartInfo]::new($probeExe,
+                    '-NoLogo -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 30"')
+                $stallStart.UseShellExecute = $false
+                $stallStart.CreateNoWindow = $true
+                $stallStart.RedirectStandardInput = $true
+                $stallStart.WorkingDirectory = $PWD.ProviderPath
+                $stallProc = [Diagnostics.Process]::Start($stallStart)
+                $actors['StallProbe'] = $stallProc
+                $attempted['StallProbe'] = $true
+                $owned['StallProbe'] = $true
+                $null = $stallProc.Handle
+                [CtsReliability.PilotOfflineCustody]::BindWriter($job, $stallProc.SafeHandle)
+                $trace.Pins['StallProbe'] = [CtsReliability.PilotOfflinePipe]::Pin($stallProc.Handle, [uint32]$stallProc.Id, $sid)
+                $stallStream = $stallProc.StandardInput.BaseStream
+                $stallPipe = if ($stallStream.PSObject.Properties['SafePipeHandle']) { $stallStream.SafePipeHandle } else { $stallStream.SafeFileHandle }
+                # Fill the 4096-byte kernel anonymous pipe buffer (16 * 256 bytes) so the next WriteFile blocks.
+                $chunk = 'X' * 255
+                for ($n = 0; $n -lt 16; $n++) {
+                    $fill = [CtsReliability.PilotOfflineIntegratedProbe]::BeginEvidenceWrite($stallPipe, $chunk, $null, 0, $null)
+                    if (-not $fill.Wait(1000) -or $fill.GetAwaiter().GetResult() -ne 0) {
+                        throw "Failed to fill stall probe pipe at chunk $n."
+                    }
+                }
+                $procVar.Value = $stallProc
+                $budgetVar.Value = 150
+                $trace.Watch = [Diagnostics.Stopwatch]::StartNew()
+            }
+        } catch { $global:ctsActorWrite.ProbeError = $_.ToString() }
+    }
+    $null = Set-PSBreakpoint -Script $target -Line $teardownCheck -Action {
+        try {
+            $trace = $global:ctsActorWrite
+            if ($trace.ContainsKey('Watch')) {
+                $trace.ElapsedMilliseconds = $trace.Watch.ElapsedMilliseconds
+                $trace.Remove('Watch')
+            }
+            $pending = Get-Variable -Scope 1 -Name pendingActorWrites -ValueOnly
+            $trace.PendingCount = $pending.Count
+            $trace.PendingAllCompleted = (@($pending | Where-Object { -not $_.IsCompleted }).Count -eq 0)
+            $trace.CleanupUnconfirmed = [bool](Get-Variable -Scope 1 -Name cleanupUnconfirmed -ValueOnly)
+        } catch { $global:ctsActorWrite.ProbeError = $_.ToString() }
     }
 }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -892,6 +921,11 @@ finally {
     if ($env:CTS_INTEGRATED_BH03_MODE) {
         [IO.File]::WriteAllText((Join-Path $PWD.ProviderPath 'bh03-trace.json'),
             (ConvertTo-Json -Compress -Depth 7 -InputObject $global:ctsBh03))
+    }
+    if ($env:CTS_INTEGRATED_ACTOR_WRITE_MODE) {
+        if ($global:ctsActorWrite.ContainsKey('Watch')) { $global:ctsActorWrite.Remove('Watch') }
+        [IO.File]::WriteAllText((Join-Path $PWD.ProviderPath 'actor-write-trace.json'),
+            (ConvertTo-Json -Compress -Depth 7 -InputObject $global:ctsActorWrite))
     }
     $identity.Dispose()
     $process.Dispose()
@@ -1004,12 +1038,7 @@ finally {
             if ($process.ExitCode -ne 0) {
                 $stdout.Result | Should -BeNullOrEmpty
                 $w.Fault.Stack | Should -Match 'at Send-CtsIntegratedActor,'
-                $w.Fault.Type | Should -BeExactly 'System.IO.IOException'
-                if ($w.Adapter.Controlled) {
-                    $w.Fault.Message | Should -BeExactly 'BH04 controlled closed readiness flush'
-                } else {
-                    @(109, 232, 233) | Should -Contain $w.Fault.Code
-                }
+                $w.Fault.Message | Should -Match 'Actor input write failed \(Win32 (109|232|233)\)\.'
             }
             $process.ExitCode | Should -Be 0 -Because "the exact READY send must not discard the original RESULT; stderr: $($stderr.Result)"
             $stderr.Result | Should -BeNullOrEmpty
@@ -1828,6 +1857,76 @@ finally {
             $r.ClientStart | Should -BeFalse
             Assert-StopRoles $r @()
             Assert-FileBytes $case.Leaf $dirtyBytes
+        }
+        finally {
+            $process.Dispose()
+            if (-not $case.Settled) { $safety.Uncertain = $true }
+        }
+    }
+
+    It 'tracks a stalled Send-CtsIntegratedActor write in pendingActorWrites and drains it cleanly in teardown' {
+        $start = New-IntegratedStart BothRoles
+        $start.EnvironmentVariables['CTS_INTEGRATED_ACTOR_WRITE_MODE'] = 'Stalled'
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = $start
+        $case.Settled = $false
+        try {
+            if (-not $process.Start()) { throw 'Stalled actor write fixture did not start.' }
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(60000) -or -not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) {
+                throw 'Unconfirmed stalled actor write fixture exit or drain.'
+            }
+            $trace = Get-Content -LiteralPath (Join-Path $case.Work 'actor-write-trace.json') -Raw | ConvertFrom-Json
+            $trace.ProbeError | Should -BeNullOrEmpty
+            $trace.Triggered | Should -BeTrue
+            $trace.PendingCount | Should -Be 1
+            $trace.PendingAllCompleted | Should -BeTrue
+            $trace.CleanupUnconfirmed | Should -BeFalse
+            foreach ($role in @($trace.Pins.PSObject.Properties.Name)) {
+                Assert-ActorExited $trace.Pins.$role
+            }
+            $case.Settled = $true
+            $process.ExitCode | Should -Not -Be 0
+            $stdout.Result | Should -BeNullOrEmpty
+            $stderr.Result | Should -Match 'Actor input stalled\.'
+            $stderr.Result | Should -Not -Match 'Owned actor exit unconfirmed'
+            Assert-FileBytes $case.Leaf $case.Genesis
+        }
+        finally {
+            $process.Dispose()
+            if (-not $case.Settled) { $safety.Uncertain = $true }
+        }
+    }
+
+    It 'surfaces a non-zero Win32 error without hanging when Send-CtsIntegratedActor hits a broken pipe' {
+        $start = New-IntegratedStart BothRoles
+        $start.EnvironmentVariables['CTS_INTEGRATED_ACTOR_WRITE_MODE'] = 'BrokenPipe'
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = $start
+        $case.Settled = $false
+        try {
+            if (-not $process.Start()) { throw 'Broken-pipe actor write fixture did not start.' }
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(60000) -or -not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) {
+                throw 'Unconfirmed broken-pipe actor write fixture exit or drain.'
+            }
+            $trace = Get-Content -LiteralPath (Join-Path $case.Work 'actor-write-trace.json') -Raw | ConvertFrom-Json
+            $trace.ProbeError | Should -BeNullOrEmpty
+            $trace.Triggered | Should -BeTrue
+            $trace.PendingCount | Should -Be 0
+            $trace.CleanupUnconfirmed | Should -BeFalse
+            $trace.ElapsedMilliseconds | Should -BeLessThan 1500
+            foreach ($role in @($trace.Pins.PSObject.Properties.Name)) {
+                Assert-ActorExited $trace.Pins.$role
+            }
+            $case.Settled = $true
+            $process.ExitCode | Should -Not -Be 0
+            $stdout.Result | Should -BeNullOrEmpty
+            $stderr.Result | Should -Match 'Actor input write failed \(Win32 (?:109|232|233)\)\.'
+            $stderr.Result | Should -Not -Match 'Actor input stalled'
+            Assert-FileBytes $case.Leaf $case.Genesis
         }
         finally {
             $process.Dispose()

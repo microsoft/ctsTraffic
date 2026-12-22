@@ -1,8 +1,11 @@
 # Reliability Automation Status
 
-Last reviewed: **2026-12-21** at `bd4fafc` plus uncommitted overnight
-Stage 1 (`h271` offline harness fixes) and Stage 4 (offline G1B snapshot,
-quiescence, leak characterization, and series orchestrator) changes.
+Last reviewed: **2026-12-21** at `5e5f924` (which committed Stage 1 `h271`
+offline harness fixes and Stage 4 offline G1B snapshot, quiescence, leak
+characterization, and series orchestrator) plus uncommitted offline
+test-suite reliability fixes (72/72 offline suite passed in both editions
+prior to final test-cleanup/comment-banner edits, followed by a 281/281
+dual-edition pass across the 3 updated test files).
 Current handoff only; dated
 evidence belongs in [tooling results](history/tooling-results.md). The
 [readiness plan](end-to-end-readiness-plan.md) owns phases and gates; the
@@ -71,23 +74,19 @@ This was a point-in-time check, not a workload approval. See
 **Offline AMD64 G1B planner, stop model, and offline series engine:** The
 v2 IPv4 planner supports host `D:\ctsReliability` and guest
 `C:\ctsReliability`. The 100-minute watchdog and bounded stop ladder
-produce data-only intents (`G1bWatchdog.ps1` now also supports `AbortStop`
-with a 9-value allowlist). An uncommitted Stage 4 offline G1B engine
-(`G1bSnapshotQuiescence.ps1`, `G1bSeriesOrchestrator.ps1`, and 5 new
-`CtsReliability.psm1` exports) now implements snapshot bundles with
+produce data-only intents (`G1bWatchdog.ps1` also supports `AbortStop`
+with a 9-value allowlist). Committed at `5e5f924`, the Stage 4 offline G1B
+engine (`G1bSnapshotQuiescence.ps1`, `G1bSeriesOrchestrator.ps1`, and 5
+`CtsReliability.psm1` exports) implements snapshot bundles with
 signed-integer `PagedDiff`/`NonPagedDiff` fields,
 fixed-anchor 3×60 s idle noise schedules, continuous quiescence gating,
 characterization/approved-threshold leak analysis, and handle-relative
 Win32 artifact persistence (`G1bSecureArtifactStore`), with
 `validForCalibration = $false` on synthetic offline runs. Both live
 planner versions still report `ExecutionUnsupported`: there is no live
-adapter, durable intent consumption, or capture-bound calibration. The
-[Stage 4 offline validation and re-review](history/tooling-results.md#2026-12-21---stage-4-offline-g1b-snapshot-quiescence-leak-characterization-and-series-orchestrator)
-achieved unanimous 4/4 reviewer PASS (`Vault`, `bug-hunter`,
-`security-sdl`, `security-review`) through R4 and passed all 140 G1B tests
-in both PowerShell editions (uncommitted). Agency Review was not run
-because the plugin was unavailable. The earlier planner batch is published
-at `254c2e7`.
+adapter, durable intent consumption, or capture-bound calibration. See
+[Stage 4 offline validation](history/tooling-results.md#2026-12-21---stage-4-offline-g1b-snapshot-quiescence-leak-characterization-and-series-orchestrator).
+The earlier planner batch is published at `254c2e7`.
 
 **Finite IPv4 pilot: selected as the next checkpoint; live run not
 authorized.** The operator packet is
@@ -117,19 +116,25 @@ The December 16 local IPC and journal-custody tranches and December 18
 are now present. They use inert actors and are not wired into the finite
 runner. The pinned `h271` offline harness passed its selected tests in
 unelevated PowerShell 7 and Windows PowerShell 5.1, with documented skips.
-**All six confirmed `h271` offline harness correctness defects** (`VLT-02`
-/ `BH-04`, `VLT-03`, `BH-01`, `BH-03`, `BH-05`, and `BH-06`) are now fixed
-in the uncommitted Stage 1 working tree and passed unanimous 4/4
-independent re-review (`Vault`, `bug-hunter`, `security-sdl`,
-`security-review`), dual-edition default-`TEMP` checks, and full owned-scratch
-qualification in PowerShell 7 (Windows PowerShell 5.1 owned-scratch Pass 2
-still hit the pre-existing `Actor input flush stalled.` custody latch in
-`PilotOfflineIntegrated.Tests.ps1`, while 14/14 targeted integrated
-regression cases passed); see
-[Stage 1 results](history/tooling-results.md#2026-12-21---stage-1-h271-offline-harness-correctness-fixes)
+**All six confirmed `h271` offline harness correctness defects** are
+committed at `5e5f924`, and the subsequent uncommitted offline test-suite
+reliability batch resolves the remaining Windows PowerShell 5.1 pipe-flush
+stall in `Invoke-PilotOfflineIntegratedFixture.ps1`, the multi-file
+Windows PowerShell 5.1 CLR unwind crash (`0xE0434352`) in
+`PilotReservationCustody.ps1`, the opt-in scratch skip guard in
+`PilotOfflineExecutableCustody.Tests.ps1`, and the shared-process
+`Hyper-V` autoload isolation check in `PilotCoordinator.Tests.ps1`.
+The full 72-file offline suite (`Invoke-CtsReliabilityTests.ps1 -ExcludeLive`,
+unelevated) passed with **0 failures and 0 crashes** in both PowerShell 7
+(`1,894` passed) and Windows PowerShell 5.1 (`1,895` passed) prior to
+final deterministic test-cleanup and comment-banner edits on three test
+files (`Tests/Clock.Tests.ps1`, `Tests/PilotCoordinator.Tests.ps1`, and
+`Tests/PilotOfflineIntegrated.Tests.ps1`), after which all three updated
+test files passed **281/281** in both editions;
+see [full offline suite results](history/tooling-results.md#2026-12-21---full-72-file-offline-test-suite-reliability-fixes-dual-edition-green),
+[Stage 1 results](history/tooling-results.md#2026-12-21---stage-1-h271-offline-harness-correctness-fixes),
 and the earlier
 [repair checklist](history/tooling-results.md#2026-12-18---finite-ipv4-offline-harness-handoff).
-`VLT-01` and `BH-02` were closed earlier.
 Production custody, the durable host-wide launch block, and run-bound
 guardian stop and evidence paths remain unimplemented.
 
@@ -159,16 +164,16 @@ observation rejected inconsistent timing without retaining its raw predicate;
 neither genuine drift nor a specific cause was established. No new clock write,
 resync or host remediation is authorized.
 
-**Offline clock intermittency remains unexplained.** Earlier complete
-non-live suites had 1,463 passed, 1 failed, 1 skipped and 25 not run in each
-edition. Later Clock-only runs with D: scratch passed 171/171 in each
-edition, but these isolated passes do not explain earlier real
-`File.Replace` failures. Those earlier runs preceded the current policy change. Diagnostic
-artifacts are under `D:\ctsReliability\validation\clock-fix`; an external
-source-probe helper has an unresolved diagnostic error-handler finding and
-must not be treated as trusted evidence collection. No WPR capture started.
-The diagnostic security scan reported no vulnerability candidates; broader
-diagnostic SDL/Vault review remained incomplete or blocked, not PASS.
+**Offline clock evidence replacement resilience:** `Write-CtsClockEvidence`
+now retries transient sharing/lock/access-denied contention (`0x80070020`,
+`0x80070021`, `0x80070005`) up to 5 attempts with bounded backoff
+(`25`, `50`, `75`, `100` ms), revalidates both the `.writing` temporary
+path and target path before every attempt, and preserves the `.writing`
+file untouched on exhaustion so `Get-CtsClockClaims` continues to fail
+closed on interrupted replacements. The 2-vs-5 guest burst test in
+`Tests/Clock.Tests.ps1` now uses deterministic sample spacing. Historical
+diagnostic artifacts under `D:\ctsReliability\validation\clock-fix` remain
+unreferenced by production code; no WPR capture started.
 
 **Path selection needs a usability follow-up.** Scripts currently select the
 root through `-LabDefinitionPath`; a consistent `-LabRoot` convenience option
@@ -186,18 +191,20 @@ multi-day testing.
 
 ## Next steps
 
-1. Review and commit the uncommitted Stage 1 (`h271` 6-defect fix) and
-   Stage 4 (offline G1B snapshot/quiescence/leak/orchestrator) working-tree
-   changes (all three R3 advisory items were closed and re-reviewed in R4;
-   see [tooling results](history/tooling-results.md#2026-12-21---stage-4-offline-g1b-snapshot-quiescence-leak-characterization-and-series-orchestrator)).
-   Keep `-Apply` disabled; no lab contact is authorized. Production
-   custody, durable host-wide launch block, connected benign qualification,
-   replacement-binary qualification, setup rehearsal, and the live pilot
-   remain separate gates. Do not reuse the saved clock result or retry an
-   uncertain start.
-2. Resolve or explicitly disposition the intermittent atomic-evidence
-   failure before relying on unattended clock operations. Any system-wide
-   trace needs separate bounded privacy/storage authorization.
+1. Review and commit the uncommitted offline test-suite reliability fixes
+   on top of `5e5f924` (the full 72-file offline suite passed with `0`
+   failures and `0` crashes in both PowerShell 7 and Windows PowerShell 5.1
+   prior to the final 3-file test-cleanup/banner edits, and the 3 updated
+   test files subsequently passed `281/281` in both editions; see
+   [tooling results](history/tooling-results.md#2026-12-21---full-72-file-offline-test-suite-reliability-fixes-dual-edition-green)).
+   Keep `-Apply` disabled; no lab contact is authorized.
+2. Choose the host-privilege, trusted-root ACL, and external anti-rollback /
+   reconciliation authority boundary for Roadmap Step 2 (production host
+   admission store, durable guest reservation, verified executable custody,
+   and identity-bound stop/exit boundary) before implementing Step 2 code.
+   Connected benign qualification, replacement-binary qualification, setup
+   rehearsal, and the live pilot remain separate gates. Do not reuse saved
+   clock results or retry an uncertain start.
 3. Implement and validate consistent host-root selection and explicit
    scratch/log routing if approved; preserve the distinction between host
    and guest roots.

@@ -1,4 +1,26 @@
-Describe 'Offline executable custody with inert files' {
+<#
+Purpose:
+    Pester 5 regression test suite for offline executable custody with inert
+    files (`CtsReliability.PilotOfflineExecutableCustody`). Opt-in via
+    `CTS_PILOT_CUSTODY_TEST_SCRATCH_BASE` and fail-closed when
+    `CTS_PILOT_INTEGRATED_CUSTODY_BLOCK` is present.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester 5+.
+    - Unelevated runner; fresh PowerShell process without custody interop types
+      already loaded.
+    - When opted in: `CTS_PILOT_CUSTODY_TEST_SCRATCH_BASE` points to an
+      existing, short, dedicated local fixed-drive directory with ordinary
+      ancestor directories and no overlap with `TEMP`/`TMP` or `ctsReliability`.
+
+Post-conditions:
+    - Skips cleanly when neither `CTS_PILOT_CUSTODY_TEST_SCRATCH_BASE` nor
+      `CTS_PILOT_INTEGRATED_CUSTODY_BLOCK` is set; fails closed when an invalid
+      scratch base or prior custody block is present.
+    - Removes its per-run scratch subdirectory on confirmed teardown; preserves
+      scratch and fails closed if custody teardown is unconfirmed.
+#>
+Describe 'Offline executable custody with inert files' -Skip:(-not $env:CTS_PILOT_CUSTODY_TEST_SCRATCH_BASE -and -not $env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) {
     BeforeAll {
         $suite = $null
         if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) {

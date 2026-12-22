@@ -1,3 +1,20 @@
+<#
+Purpose:
+    Pester 5 offline regression suite for `CtsPilotReservationCustody`
+    (`..\offline\PilotReservationCustody.ps1`), verifying reservation state
+    transitions, ordinal binding correlation, fail-closed sticky `Unknown`
+    behavior on throwing/malformed issuers, and the source AST command-call
+    invariant.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester 5+.
+    - Sibling script `..\offline\PilotReservationCustody.ps1` is present; no
+      elevation, Hyper-V, or external modules required.
+
+Post-conditions:
+    - Runs strictly in-memory with zero file, network, or process side effects
+      and restores `$ErrorActionPreference` after each preference test case.
+#>
 Describe 'Offline pilot reservation custody' {
     BeforeAll {
         $source = Join-Path $PSScriptRoot '..\offline\PilotReservationCustody.ps1'
@@ -314,6 +331,41 @@ Describe 'Offline pilot reservation custody' {
         $restartCheck.GuestSession | Should -Be ([guid]::Empty)
         Assert-StickyUnknown $fresh $b $f "$trace,HostCheck"
         ($f.Attempts -join ',') | Should -Be $attempts
+    }
+
+    It 'goes sticky Unknown without escaping when the issuer throws at <stage> under ErrorActionPreference=<preference>' -TestCases @(
+        foreach ($preference in @('Stop', 'Continue')) {
+            foreach ($stage in @('HostCheck', 'HostPersist', 'GuestCheck', 'GuestPersist')) {
+                @{ stage = $stage; preference = $preference }
+            }
+        }
+    ) {
+        param($stage, $preference)
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = $preference
+        try {
+            $b = New-Binding
+            $f = New-CustodyFixture $b
+            $f.At = $stage
+            $f.Fault = 'throw'
+            $m = [CtsPilotReservationCustody]::new($f.Issuer)
+            if ($stage -like 'Guest*') {
+                $m.ReserveHost($b) | Should -Be 'HostRecorded'
+                $m.ReserveGuest($b) | Should -Be 'Unknown'
+            } else {
+                $m.ReserveHost($b) | Should -Be 'Unknown'
+            }
+            $trace = switch ($stage) {
+                'HostCheck'    { 'HostCheck' }
+                'HostPersist'  { 'HostCheck,HostPersist' }
+                'GuestCheck'   { 'HostCheck,HostPersist,GuestCheck' }
+                'GuestPersist' { 'HostCheck,HostPersist,GuestCheck,GuestPersist' }
+            }
+            Assert-StickyUnknown $m $b $f $trace
+        }
+        finally {
+            $ErrorActionPreference = $previousPreference
+        }
     }
 
     It 'has only the injected fixture command call and no module import directive in the source AST' {

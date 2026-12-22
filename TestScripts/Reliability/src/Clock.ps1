@@ -1,3 +1,24 @@
+<#
+Purpose:
+    Dot-sourced helper library loaded by `CtsReliability.psm1` providing guest
+    UTC clock-alignment planning, plan-bound apply, pre-traffic readiness
+    verification, claim/lock custody, and atomic evidence persistence.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows, dot-sourced alongside
+      the sibling `src\*.ps1` helpers in `CtsReliability.psm1`.
+    - Live Hyper-V / PowerShell Direct operations require an elevated host with
+      declared VMs and credentials; offline evidence/planning helpers require
+      FullLanguage mode for local path validation.
+
+Post-conditions:
+    - Defines clock alignment functions and `$script:` policy constants in the
+      module scope without executing live actions on import.
+    - `Write-CtsClockEvidence` writes UTF-8 JSON to a flushed `.writing` temp
+      file, boundedly retries transient sharing/lock/access-denied replacement
+      contention, and intentionally leaves any `.writing` file on failure so
+      `Get-CtsClockClaims` fails closed on interrupted replacements.
+#>
 # UTC alignment for every VM declared by the lab definition. Apply is bound to
 # a content-hashed plan and leaves a durable claim before the first clock write.
 
@@ -1393,14 +1414,33 @@ function Write-CtsClockEvidence {
     } finally {
         $stream.Dispose()
     }
-    if ($ValidationDefinition) {
-        $null = Assert-CtsClockValidationEvidencePath -Path $fullPath -Definition $ValidationDefinition
-    }
-    if ([IO.File]::Exists($fullPath)) {
-        # PowerShell converts $null to an empty string for a [string] argument; NullString passes a real null (no backup).
-        [IO.File]::Replace($temporary, $fullPath, [NullString]::Value)
-    } else {
-        [IO.File]::Move($temporary, $fullPath)
+    $retryDelaysMs = @(25, 50, 75, 100)
+    for ($attempt = 0; $attempt -le $retryDelaysMs.Count; $attempt++) {
+        if ($ValidationDefinition) {
+            $null = Assert-CtsClockValidationEvidencePath -Path $temporary -Definition $ValidationDefinition
+            $null = Assert-CtsClockValidationEvidencePath -Path $fullPath -Definition $ValidationDefinition
+        }
+        try {
+            if ([IO.File]::Exists($fullPath)) {
+                # PowerShell converts $null to an empty string for a [string] argument; NullString passes a real null (no backup).
+                [IO.File]::Replace($temporary, $fullPath, [NullString]::Value)
+            } else {
+                [IO.File]::Move($temporary, $fullPath)
+            }
+            return
+        }
+        catch {
+            $transient = $false
+            for ($candidate = $_.Exception; $null -ne $candidate; $candidate = $candidate.InnerException) {
+                if (($candidate -is [IO.IOException] -or $candidate -is [UnauthorizedAccessException]) -and
+                    (([int64]$candidate.HResult -band 0xFFFFFFFFL) -in @(0x80070020L, 0x80070021L, 0x80070005L))) {
+                    $transient = $true
+                    break
+                }
+            }
+            if (-not $transient -or $attempt -ge $retryDelaysMs.Count) { throw }
+            [Threading.Thread]::Sleep($retryDelaysMs[$attempt])
+        }
     }
 }
 

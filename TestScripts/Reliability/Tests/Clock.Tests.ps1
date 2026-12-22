@@ -1,6 +1,24 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 # Focused, offline tests for clock math, all-target plan construction, and fail-closed apply behavior.
 
+<#
+Purpose:
+    Pester 5 offline regression suite for `CtsReliability` clock-alignment math,
+    observation candidate selection, plan/apply safeguards, atomic evidence
+    persistence (`Write-CtsClockEvidence`), and pre-traffic sample-burst
+    freshness decisions.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester 5+.
+    - Sibling module `..\CtsReliability.psm1` and `..\lab.v1.json` exist; no
+      live Hyper-V VMs, network, or elevation required.
+
+Post-conditions:
+    - Exercises clock helpers strictly offline with mocked host/Hyper-V/guest
+      boundaries and local `$TestDrive` files; leaves no persistent state
+      outside `$TestDrive` and disposes all temporary file locks in `finally`.
+#>
+
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
     $script:Definition = Get-CtsLabDefinition -Path (Join-Path $PSScriptRoot '..\lab.v1.json') `
@@ -1345,6 +1363,121 @@ Describe 'UTC clock plan and apply safeguards' {
             }
 
             ($violations -join '; ') | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'retries transient <Kind> replacement contention in Write-CtsClockEvidence and succeeds when it clears' -ForEach @(
+        @{ Kind = 'SharingViolation' }
+        @{ Kind = 'AccessDenied' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive; Kind = $Kind } {
+            param($D, $Root, $Kind)
+            $dir = Join-Path $Root "evidence-retry-$Kind"
+            $null = New-Item -ItemType Directory -Path $dir -Force
+            $path = Join-Path $dir 'evidence.json'
+            Write-CtsClockEvidence -Path $path -Evidence ([ordered]@{ status = 'Checking' }) -Create
+
+            $script:RetryKind = $Kind
+            $script:RetryTargetPath = $path
+            $script:RetryLockStream = $null
+            $script:ValidationCalls = 0
+            try {
+                if ($Kind -eq 'SharingViolation') {
+                    # Hold a read handle without FileShare.Delete so File.Replace hits ERROR_SHARING_VIOLATION (0x80070020).
+                    $script:RetryLockStream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+                } else {
+                    # ReadOnly target causes File.Replace to hit UnauthorizedAccessException (0x80070005).
+                    [IO.File]::SetAttributes($path, [IO.FileAttributes]::ReadOnly)
+                }
+
+                # Deterministic validation hook: attempt 0 runs calls 3-4 under fault, then call 5 clears the fault for attempt 1.
+                Mock Assert-CtsClockValidationEvidencePath {
+                    param($Path, $Definition)
+                    $script:ValidationCalls++
+                    if ($script:ValidationCalls -eq 5) {
+                        if ($script:RetryKind -eq 'SharingViolation') {
+                            if ($script:RetryLockStream) {
+                                $script:RetryLockStream.Dispose()
+                                $script:RetryLockStream = $null
+                            }
+                        } else {
+                            [IO.File]::SetAttributes($script:RetryTargetPath, [IO.FileAttributes]::Normal)
+                        }
+                    }
+                    return $Path
+                }
+
+                Write-CtsClockEvidence -Path $path -Evidence ([ordered]@{ status = 'Ready' }) -ValidationDefinition $D
+                $script:ValidationCalls | Should -Be 6
+                (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).status | Should -BeExactly 'Ready'
+                @(Get-ChildItem -LiteralPath $dir -Filter '*.writing' -File).Count | Should -Be 0
+            } finally {
+                if ($script:RetryLockStream) {
+                    try { $script:RetryLockStream.Dispose() } catch {}
+                    $script:RetryLockStream = $null
+                }
+                if (Test-Path -LiteralPath $path) {
+                    try { [IO.File]::SetAttributes($path, [IO.FileAttributes]::Normal) } catch {}
+                }
+            }
+        }
+    }
+
+    It 'fails closed and preserves the .writing file for Get-CtsClockClaims when Write-CtsClockEvidence retries are exhausted' {
+        InModuleScope CtsReliability -Parameters @{ Root = $TestDrive } {
+            param($Root)
+            $labRoot = Join-Path $Root 'evidence-retry-exhausted'
+            $claim = New-CtsClockApplyClaim -LabRoot $labRoot -PlanHash ('a' * 64)
+            $claimsDir = Join-Path $labRoot 'clock-alignment\claims'
+            $lockStream = [IO.File]::Open($claim.Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                { Update-CtsClockApplyClaim -Claim $claim -Status 'Ready' } | Should -Throw
+                $watch.Stop()
+            } finally {
+                $lockStream.Dispose()
+            }
+
+            $watch.ElapsedMilliseconds | Should -BeGreaterOrEqual 200
+            @(Get-ChildItem -LiteralPath $claimsDir -Filter '*.writing' -File).Count | Should -Be 1
+            (Get-Content -LiteralPath $claim.Path -Raw | ConvertFrom-Json).status | Should -BeExactly 'Applying'
+            { Get-CtsClockClaims -LabRoot $labRoot } | Should -Throw '*Interrupted clock claim replacement*leaves the apply outcome unknown*'
+        }
+    }
+
+    It 'does not retry <Case> errors in Write-CtsClockEvidence' -ForEach @(
+        @{ Case = 'non-transient IOException' }
+        @{ Case = 'validation reparse-point' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ D = $script:Definition; Root = $TestDrive; Case = $Case } {
+            param($D, $Root, $Case)
+            $dir = Join-Path $Root ("evidence-no-retry-" + ($Case -replace '[^a-zA-Z0-9]+', '-'))
+            $null = New-Item -ItemType Directory -Path $dir -Force
+            $path = Join-Path $dir 'evidence.json'
+            $script:ValidationCalls = 0
+            $script:NoRetryCase = $Case
+            Mock Assert-CtsClockValidationEvidencePath {
+                param($Path, $Definition)
+                $script:ValidationCalls++
+                if ($script:ValidationCalls -eq 3) {
+                    if ($script:NoRetryCase -eq 'validation reparse-point') {
+                        throw 'Evidence path contains a reparse point.'
+                    }
+                    # Delete the temp file after write and before File.Move so Move throws FileNotFoundException (0x80070002, non-transient).
+                    [IO.File]::Delete($Path)
+                }
+                return $Path
+            }
+
+            if ($Case -eq 'validation reparse-point') {
+                { Write-CtsClockEvidence -Path $path -Evidence ([ordered]@{ status = 'Ready' }) -ValidationDefinition $D } |
+                    Should -Throw '*reparse point*'
+                $script:ValidationCalls | Should -Be 3
+            } else {
+                { Write-CtsClockEvidence -Path $path -Evidence ([ordered]@{ status = 'Ready' }) -ValidationDefinition $D } |
+                    Should -Throw '*Could not find file*'
+                $script:ValidationCalls | Should -Be 4
+            }
         }
     }
 
@@ -2959,7 +3092,9 @@ Describe 'Pre-traffic readiness over a sample burst' {
             param($D, $Root, $VmCount, $ExpectedStatus)
             $letters = @('A', 'B', 'C', 'D', 'E')[0..($VmCount - 1)]
             $cost = @{}
-            foreach ($letter in $letters) { $cost["ctsRel-$letter"] = @(60, 60, 60) }
+            # Candidate 3 (0 ms) is selected deterministically on every guest so 2 guests stay ~160 ms
+            # (well inside 510 ms) while 5 guests span ~640 ms (deterministically exceeding 510 ms).
+            foreach ($letter in $letters) { $cost["ctsRel-$letter"] = @(80, 80, 0) }
             . $script:ClockBurstFixture -Definition $D -Root $Root -Name "guests-$VmCount" -VmCount $VmCount -BurstDelay $cost
             $invoke = $script:ClockBurst.Invoke
 

@@ -1,3 +1,23 @@
+<#
+Purpose:
+    Dot-sourced, definition-only offline reservation custody state machine
+    (`CtsPilotReservationCustody`) and its supporting enums/binding/evidence
+    types. Provides no in-process security boundary or launch authority.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ (no external modules or
+      `using module` directives; AST contains only the injected `$fixtureIssuer`
+      command call).
+    - Callers supply a non-null `[scriptblock]` trusted fixture issuer to
+      `[CtsPilotReservationCustody]::new($fixtureIssuer)`.
+
+Post-conditions:
+    - Defines the custody enums and classes in the caller's scope with no file,
+      network, or process side effects.
+    - `ReserveHost` and `ReserveGuest` fail closed: settled refusals transition
+      to `Denied`, while uncorrelated, missing, throwing, or uncertain evidence
+      transitions stickily to `Unknown`.
+#>
 # Definition-only, single-owner fixture model. No in-process security boundary or launch authority.
 enum CtsPilotCustodyOperation { HostCheck; HostPersist; GuestCheck; GuestPersist }
 enum CtsPilotCustodyFinding { Unknown; SettledDenied; CurrentUnused; DurablyRecorded }
@@ -95,15 +115,21 @@ class CtsPilotReservationCustody {
         return [CtsPilotCustodyDecision]::Denied
     }
 
+    hidden [CtsPilotCustodyDecision] MarkUnknown() {
+        $this.state = [CtsPilotCustodyState]::Unknown
+        return [CtsPilotCustodyDecision]::Unknown
+    }
+
     hidden [CtsPilotCustodyDecision] Reserve([CtsPilotCustodyOperation]$operation) {
         $hostSite = $operation -eq [CtsPilotCustodyOperation]::HostCheck
         $empty = [guid]::Empty
         try {
             $check = $this.ReadEvidence($operation, [guid]::NewGuid(), $this.hostRecord, $empty)
+            if ($null -eq $check) { return $this.MarkUnknown() }
             if ($check.Finding -eq [CtsPilotCustodyFinding]::SettledDenied -and
                 $check.CheckedVersion -eq $empty) { return $this.Deny() }
             if ($check.Finding -ne [CtsPilotCustodyFinding]::CurrentUnused -or $check.CheckedVersion -eq $empty -or
-                $check.HostSession -eq $empty -or $check.GuestSession -eq $empty) { throw 'Custody is not established.' }
+                $check.HostSession -eq $empty -or $check.GuestSession -eq $empty) { return $this.MarkUnknown() }
             $version = $check.CheckedVersion
             $challenge = [guid]::NewGuid()
             if ($hostSite) {
@@ -115,7 +141,7 @@ class CtsPilotReservationCustody {
                 $this.state = [CtsPilotCustodyState]::PersistingGuest
                 $receipt = $this.ReadEvidence([CtsPilotCustodyOperation]::GuestPersist, $challenge, $this.hostRecord, $version)
             }
-            if ($receipt.Finding -ne [CtsPilotCustodyFinding]::DurablyRecorded) { throw 'Persistence is uncertain.' }
+            if ($null -eq $receipt -or $receipt.Finding -ne [CtsPilotCustodyFinding]::DurablyRecorded) { return $this.MarkUnknown() }
             if ($hostSite) {
                 $this.hostRecord = $challenge
                 $this.state = [CtsPilotCustodyState]::HostRecorded
@@ -124,22 +150,25 @@ class CtsPilotReservationCustody {
             $this.state = [CtsPilotCustodyState]::GuestRecorded
             return [CtsPilotCustodyDecision]::GuestRecorded
         } catch {
-            $this.state = [CtsPilotCustodyState]::Unknown
-            return [CtsPilotCustodyDecision]::Unknown
+            return $this.MarkUnknown()
         }
     }
 
     hidden [CtsPilotCustodyEvidence] ReadEvidence([CtsPilotCustodyOperation]$operation, [guid]$challenge,
         [guid]$hostRecord, [guid]$checkedVersion) {
         $fixtureIssuer = $this.issuer
-        $reply = & $fixtureIssuer $operation $this.bindingKey $challenge $this.hostSession $this.guestSession $hostRecord $checkedVersion 2>&1
+        try {
+            $reply = & $fixtureIssuer $operation $this.bindingKey $challenge $this.hostSession $this.guestSession $hostRecord $checkedVersion 2>&1
+        } catch {
+            return $null
+        }
         if ($reply -isnot [CtsPilotCustodyEvidence] -or $reply.Operation -ne $operation -or
             -not [string]::Equals($reply.BindingKey, $this.bindingKey, [StringComparison]::Ordinal) -or $reply.Challenge -ne $challenge -or
             $reply.HostRecord -ne $hostRecord -or
             ($operation -ne [CtsPilotCustodyOperation]::HostCheck -and
                 ($reply.HostSession -ne $this.hostSession -or $reply.GuestSession -ne $this.guestSession)) -or
             ($checkedVersion -ne [guid]::Empty -and $reply.CheckedVersion -ne $checkedVersion)) {
-            throw 'Uncorrelated fixture evidence.'
+            return $null
         }
         return $reply
     }

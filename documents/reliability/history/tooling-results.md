@@ -4,6 +4,79 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2026-12-21 - Full 72-file offline test-suite reliability fixes (dual-edition green)
+
+**Uncommitted offline fixes on top of `5e5f924774980be6e93a944b0a7f639af4eda5cc`
+(`docs/windows-networking-reliability-plan`).** Paths below are relative to
+`TestScripts/Reliability`. Zero Hyper-V/VM/PowerShell Direct contact;
+`ExecutionUnsupported` on `-Apply` and all finite-pilot refusal stubs
+remain untouched; `D:` was not touched on this host.
+
+**Files modified (8 files):**
+- `offline/Invoke-PilotOfflineIntegratedFixture.ps1`: replaced
+  `FileStream.WriteAsync`/`FlushAsync` in `Send-CtsIntegratedActor` (which
+  invoked blocking `FlushFileBuffers` on unread anonymous child stdin pipes
+  under .NET Framework 4.8 / Windows PowerShell 5.1) with non-blocking
+  `[CtsReliability.PilotOfflineIntegratedProbe]::BeginEvidenceWrite(...)`,
+  tracked timed-out writes in `$pendingActorWrites`, and drained them
+  boundedly during 3-phase `finally` teardown after actor termination and
+  before `Process.Dispose()`.
+- `offline/PilotReservationCustody.ps1`: eliminated internal `throw`
+  control flow in Windows PowerShell 5.1 class methods (`ReadEvidence` /
+  `Reserve`) that triggered a `0xE0434352` CLR unwind crash during
+  multi-file Pester runs, added `MarkUnknown()` and `$null` guards before
+  dereference, isolated `$fixtureIssuer` exceptions locally, and preserved
+  the sticky `Unknown` and single-`CommandAst` invariants.
+- `src/Clock.ps1`: added bounded 5-attempt retry (`25`, `50`, `75`, `100`
+  ms) in `Write-CtsClockEvidence` for transient `[IO.IOException]` /
+  `[UnauthorizedAccessException]` (walking `.InnerException`) with HResults
+  `0x80070020`, `0x80070021`, `0x80070005`; revalidates both `$temporary`
+  and `$fullPath` via `Assert-CtsClockValidationEvidencePath` before each
+  attempt; preserves the `.writing` file untouched on failure so
+  `Get-CtsClockClaims` continues to fail closed on interrupted claims.
+- `Tests/PilotOfflineIntegrated.Tests.ps1`: updated white-box probe
+  anchors for `BeginEvidenceWrite`, added `Send-CtsIntegratedActor`
+  stalled-write and broken-pipe regression tests, reused `$image`, and
+  registered the stall probe immediately after process start.
+- `Tests/Clock.Tests.ps1`: made the 2-vs-5 guest pre-traffic burst test
+  deterministic (`@(80, 80, 0)`) and added 3 `Write-CtsClockEvidence`
+  retry (using deterministic `Mock Assert-CtsClockValidationEvidencePath`
+  synchronization), `.writing` preservation, and non-retryable-error
+  regression tests.
+- `Tests/PilotOfflineExecutableCustody.Tests.ps1`: added opt-in `-Skip`
+  on `Describe` when neither `CTS_PILOT_CUSTODY_TEST_SCRATCH_BASE` nor
+  `CTS_PILOT_INTEGRATED_CUSTODY_BLOCK` is set.
+- `Tests/PilotCoordinator.Tests.ps1`: isolated the unloaded-`Hyper-V`
+  split-layout check into a clean same-edition child process when earlier
+  tests in the shared Pester process have already autoloaded `Hyper-V`,
+  with `$started`-guarded `finally` process cleanup.
+- `Tests/PilotReservationCustody.Tests.ps1`: added 4-stage issuer-throw
+  regression coverage under both `Stop` and `Continue`.
+
+**Offline verification (`Invoke-CtsReliabilityTests.ps1 -ExcludeLive`,
+unelevated `IsAdmin=False`, Pester 6.2.0):**
+- **Full 72-file suite (captured prior to the final deterministic
+  test-cleanup and `PS1` comment-banner edits on the three test files
+  re-verified below):**
+  - `pwsh` 7.7.1: **1,894 passed, 0 failed**, 159 skipped, 25 NotRun
+    (`Live`/`Share` only), exit code `0` (`371.4 s`).
+  - `powershell` 5.1.29728.1003: **1,895 passed, 0 failed**, 158 skipped,
+    25 NotRun (`Live`/`Share` only), exit code `0` (`520.1 s`), **0 CLR
+    crashes**.
+  - Targeted opt-in `PilotOfflineIntegrated.Tests.ps1` (owned scratch,
+    captured on the same pre-cleanup snapshot): **43/43 passed** in both
+    `pwsh` 7.7.1 and `powershell` 5.1 (`0` flush stalls).
+- **Post-edit targeted rerun of all 3 updated test files
+  (`Clock.Tests.ps1`, `PilotCoordinator.Tests.ps1`,
+  `PilotOfflineIntegrated.Tests.ps1` with owned scratch, current
+  working-tree contents):**
+  - `pwsh` 7.7.1: **281 passed, 0 failed, 0 skipped**, exit code `0`
+    (`541.41 s`).
+  - `powershell` 5.1.29728.1003: **281 passed, 0 failed, 0 skipped**,
+    exit code `0` (`623.81 s`).
+- Scratch cleanliness after verification: `0` leftover items under
+  `C:\ctsReliability\cts-pilot-scratch`.
+
 ## 2026-12-21 - Stage 4 offline G1B snapshot, quiescence, leak characterization, and series orchestrator
 
 **Uncommitted offline implementation; unanimous 4/4 R4 reviewer PASS.**

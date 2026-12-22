@@ -1,6 +1,26 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 
+<#
+Purpose:
+    Pester 5 offline regression suite for `CtsReliability` pilot worker
+    coordination, split-layout reservation, capture baselines, and bound
+    closeout with mocked guest operations.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester 5+.
+    - Sibling module `..\CtsReliability.psm1` is present; no live Hyper-V VMs,
+      network, or elevation required.
+
+Post-conditions:
+    - Executes strictly offline with mocked guest boundaries and leaves no
+      persistent files outside Pester `$TestDrive`.
+    - Verifies the split-layout flow does not load `Hyper-V` or call `Get-VM`
+      (spawning a clean child PowerShell process when an earlier suite already
+      loaded `Hyper-V` in the shared Pester process).
+#>
+
 BeforeAll {
+    $script:CoordinatorTestPath = $PSCommandPath
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
 
     function New-TestWorker([string]$VMName, [string]$Directory, [string]$Token, [string]$Role) {
@@ -914,7 +934,63 @@ Describe 'coordinated pilot workers' {
     }
 
     It 'passes a split layout through coordination and bound closeout with mocked guest operations' {
-        if (Get-Module Hyper-V) { throw 'Offline coordinator case requires Hyper-V to remain unloaded.' }
+        if (Get-Module Hyper-V) {
+            if ($env:CTS_COORDINATOR_ISOLATED_HYPERV_CHECK -eq '1') {
+                throw 'Isolated offline coordinator case started with Hyper-V already loaded.'
+            }
+            $exe = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' })
+            $pesterInfo = Get-Module Pester | Sort-Object Version -Descending | Select-Object -First 1
+            $pesterManifest = if ($pesterInfo) { Join-Path $pesterInfo.ModuleBase 'Pester.psd1' } else { $null }
+            if (-not $pesterManifest -or -not (Test-Path -LiteralPath $pesterManifest)) {
+                throw 'Cannot locate loaded Pester manifest path for isolated Hyper-V check.'
+            }
+            $childScript = @"
+`$ErrorActionPreference = 'Stop'
+Import-Module -Name '$($pesterManifest.Replace("'", "''"))' -Force
+`$cfg = New-PesterConfiguration
+`$cfg.Run.Path = '$($script:CoordinatorTestPath.Replace("'", "''"))'
+`$cfg.Run.PassThru = `$true
+`$cfg.Filter.FullName = '*passes a split layout through coordination and bound closeout with mocked guest operations*'
+`$cfg.Output.Verbosity = 'None'
+`$r = Invoke-Pester -Configuration `$cfg
+@{ Result = `$r.Result; Passed = `$r.PassedCount; Failed = `$r.FailedCount; Skipped = `$r.SkippedCount } | ConvertTo-Json -Compress
+if (`$r.Result -ne 'Passed' -or `$r.PassedCount -ne 1 -or `$r.FailedCount -ne 0 -or `$r.SkippedCount -ne 0) { exit 1 }
+"@
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childScript))
+            $psi = [Diagnostics.ProcessStartInfo]::new($exe, "-NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded")
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.EnvironmentVariables['CTS_COORDINATOR_ISOLATED_HYPERV_CHECK'] = '1'
+            $child = [Diagnostics.Process]::new()
+            $child.StartInfo = $psi
+            $started = $false
+            try {
+                $started = $child.Start()
+                $started | Should -BeTrue
+                $stdoutTask = $child.StandardOutput.ReadToEndAsync()
+                $stderrTask = $child.StandardError.ReadToEndAsync()
+                $child.WaitForExit(60000) | Should -BeTrue -Because 'isolated Hyper-V check must complete within 60 seconds'
+                $stdoutTask.Wait(5000) | Should -BeTrue
+                $stderrTask.Wait(5000) | Should -BeTrue
+                $stdout = $stdoutTask.Result.Trim()
+                $stderr = $stderrTask.Result.Trim()
+                $child.ExitCode | Should -Be 0 -Because "isolated child failed; stdout='$stdout'; stderr='$stderr'"
+                $summary = $stdout | ConvertFrom-Json
+                $summary.Result | Should -BeExactly 'Passed'
+                $summary.Passed | Should -Be 1
+                $summary.Failed | Should -Be 0
+                $summary.Skipped | Should -Be 0
+            }
+            finally {
+                if ($started) {
+                    try { if (-not $child.HasExited) { $child.Kill() } } catch {}
+                }
+                $child.Dispose()
+            }
+            return
+        }
         $fixtureModule = Get-Module CtsReliability
         & $fixtureModule {
             if (Test-Path Function:script:Get-VM) { throw 'Existing module-local Get-VM fixture.' }

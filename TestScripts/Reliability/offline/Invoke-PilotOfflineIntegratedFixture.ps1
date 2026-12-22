@@ -1,3 +1,30 @@
+<#
+Purpose:
+    Standalone offline integrated supervision fixture runner (`Launch` parameter
+    set) and self-invoked actor dispatcher (`Actor` parameter set) exercising
+    provisioner, supervisor, writer, authenticated pipe relay, and inert role
+    child contracts without Hyper-V, VM, or PowerShell Direct contact.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows using a console
+      executable (`powershell.exe` or `pwsh.exe`).
+    - Sibling interop sources (`PilotOfflinePipe.cs`, `PilotOfflineSession.cs`,
+      `PilotOfflineCustody.cs`, `PilotOfflineIntegrated.cs`) and
+      `PilotOfflineStore.ps1` exist in `$PSScriptRoot`.
+    - For `Launch`: existing fixed-drive `-ScratchDirectory` with no reparse
+      points in its ancestry, existing enrolled store `-EnrolledRoot` directly
+      under scratch, matching 64-hex `-EnrollmentDigest`, and `-ProbeId` set
+      exclusively for `ProvisionerDeath` / `WedgedReport`.
+
+Post-conditions:
+    - Emits the frozen closeout/outcome object on stdout (or exits with an
+      actor status code in `Actor` mode); throws on protocol, custody, write,
+      or teardown failure.
+    - Terminates owned actor child processes, boundedly drains any timed-out
+      actor input writes, disposes process/slot/witness/job handles, and
+      restores `TEMP`/`TMP` in `finally`; throws if actor exit or write drain
+      is unconfirmed, preserving enrolled scratch evidence.
+#>
 [CmdletBinding(DefaultParameterSetName = 'Launch')]
 param(
     [Parameter(ParameterSetName = 'Launch')][string]$ScratchDirectory,
@@ -530,12 +557,15 @@ if ($ProbeId -ne [guid]::Empty) {
 }
 
 function Send-CtsIntegratedActor([Diagnostics.Process]$Process, [string]$Line, [int]$BudgetMilliseconds = 2000) {
-    $bytes = [CtsReliability.PilotOfflineCustody]::Frame($Line)
     $stream = $Process.StandardInput.BaseStream
-    $budget = [Diagnostics.Stopwatch]::StartNew()
-    if (-not $stream.WriteAsync($bytes, 0, $bytes.Length).Wait($BudgetMilliseconds)) { throw 'Actor input stalled.' }
-    $left = $BudgetMilliseconds - $budget.ElapsedMilliseconds
-    if ($left -le 0 -or -not $stream.FlushAsync().Wait([int]$left)) { throw 'Actor input flush stalled.' }
+    $pipe = if ($stream.PSObject.Properties['SafePipeHandle']) { $stream.SafePipeHandle } else { $stream.SafeFileHandle }
+    $write = [CtsReliability.PilotOfflineIntegratedProbe]::BeginEvidenceWrite($pipe, $Line, $null, 0, $null)
+    if (-not $write.Wait($BudgetMilliseconds)) {
+        $pendingActorWrites.Add($write)
+        throw 'Actor input stalled.'
+    }
+    $nativeError = $write.GetAwaiter().GetResult()
+    if ($nativeError -ne 0) { throw "Actor input write failed (Win32 $nativeError)." }
 }
 
 function Start-CtsIntegratedEvidence([Diagnostics.Process]$Supervisor, [string]$Line,
@@ -601,6 +631,7 @@ function Confirm-CtsIntegratedRelay([string]$Role) {
 
 $oldTemp, $oldTmp = $env:TEMP, $env:TMP
 $actors = @{}; $pins = @{}; $attempted = @{}; $owned = @{}; $slots = @{}
+$pendingActorWrites = [Collections.Generic.List[Threading.Tasks.Task[int]]]::new()
 $job = $null
 $witness = $null
 $stopDispatch = $null
@@ -994,7 +1025,22 @@ finally {
             }
         }
         catch { $cleanupUnconfirmed = $true }
-        finally { $p.Dispose() }
+    }
+    if ($pendingActorWrites.Count -gt 0) {
+        $drainWatch = [Diagnostics.Stopwatch]::StartNew()
+        foreach ($pendingWrite in $pendingActorWrites) {
+            $remaining = [int][Math]::Max(0L, 1000L - $drainWatch.ElapsedMilliseconds)
+            try {
+                if (-not $pendingWrite.Wait($remaining)) { $cleanupUnconfirmed = $true }
+            }
+            catch {
+                # A write fault after actor termination has settled; do not mask teardown.
+            }
+        }
+    }
+    foreach ($key in $actors.Keys) {
+        try { $actors[$key].Dispose() }
+        catch { $cleanupUnconfirmed = $true }
     }
     foreach ($slot in $slots.Values) { $slot.Dispose() }
     if ($stopDispatch) { $stopDispatch.Dispose() }
