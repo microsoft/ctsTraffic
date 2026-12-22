@@ -4,6 +4,71 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2026-12-22 - Roadmap Step 3A offline authority, suspended-launch, and transport primitives
+
+**Uncommitted offline implementation on top of `2a578e475ba92440b7e4a28cc2a064333fda3a3b`
+(`docs/windows-networking-reliability-plan`).** Zero Hyper-V, VM, PowerShell
+Direct, or live traffic contact; `D:` was not accessed; `CtsReliability.psm1`
+exports and all throwing live refusals remain unchanged.
+
+**Files added (`TestScripts/Reliability/`):**
+- `src/PilotHostAdmissionWrapper.ps1` & `Tests/PilotHostAdmissionWrapper.Tests.ps1`
+  (`39` tests): out-of-band Registry/DPAPI anti-rollback anchor (`HKLM` with
+  `Global\` mutex and `LocalMachine` DPAPI for `RequireMachineScope`;
+  `HKCU:\Software\ctsReliability-Test\Anchor\*` with `Local\` mutex and
+  `CurrentUser` DPAPI for unelevated testing), atomic `RegCreateKeyExW`
+  protected-ACL key creation, full registry ancestor ACL checks, pre-mutation
+  `Pending` intent serialization across `PilotHostAdmissionStore` operations,
+  `EnrollmentReceipt` pinning, `AbandonedMutexException` fail-closed release,
+  ECDSA-P256 signed reconciliation verification (`Boolean`-or-throw), and
+  pre-write `Pending` rollback plus committed-`Reconcile` crash settlement.
+- `src/PilotSuspendedLaunch.ps1` & `Tests/PilotSuspendedLaunch.Tests.ps1`
+  (`41` tests): immutable `LaunchSpec` and `BindingSnapshot`, single-owner
+  `SuspendedSession` calling `CreateProcessW(..., CREATE_SUSPENDED)`,
+  parent/child bitness gating (`64->64`, `64->32` WOW64; `32->64` rejected),
+  `NtQueryVirtualMemory(MemoryMappedFilenameInformation)` +
+  `QueryFullProcessImageNameW` + `PEB` `ProcessParameters` checks, pre-resume
+  `PilotOriginalProcessHandle` duplication, exclusive `ResumeThread == 1` gating,
+  and fail-closed abort retaining `RetainedOriginalHandle` on
+  `TerminationUnconfirmed`.
+- `src/PilotTransportAuth.ps1` & `Tests/PilotTransportAuth.Tests.ps1`
+  (`32` tests): per-guardian 32-byte CSPRNG secrets, mutual challenge-response
+  authentication with constant-time MAC checks and directional monotonic
+  sequence framing, guest-issued single-use renewal challenges with locally
+  anchored deadlines, overflow-checked conservative `Get-CtsPilotLeaseBound`,
+  and Step 3 enrollment manifest validation (`LiveActivationAuthorized = $false`).
+
+**Full 80-file dual-edition offline verification (`Invoke-CtsReliabilityTests.ps1 -ExcludeLive`,
+unelevated `IsAdmin=False`, Pester `6.2.0`, `CTS_ADMISSION_SCRATCH` unset,
+captured prior to the `PilotHostAdmissionWrapper` `Reconcile` recovery fix
+and 8 added regression cases):**
+- **`pwsh` `7.7.1` (`20261222T204341Z`):** **2,404 passed, 0 failed**, `16`
+  skipped, `25` NotRun (`Live`/`Share`), `1,350.2 s`, exit `0`, `0` custody blocks.
+- **`powershell` `5.1.29728.1003` (`20261222T204341Z`):** **2,405 passed, 0 failed**,
+  `15` skipped, `25` NotRun (`Live`/`Share`), `1,505.8 s`, exit `0`, `0` CLR
+  crashes, `0` custody blocks.
+- **Step 3A 3-file pre-fix subtotal (identical in both editions):** **104 passed,
+  0 failed, 0 skipped** (`PilotHostAdmissionWrapper` `31P/0F`,
+  `PilotSuspendedLaunch` `41P/0F`, `PilotTransportAuth` `32P/0F`).
+- **Step 2 5-file subtotal (identical in both editions):** **256 passed, 0 failed,
+  7 skipped** (`PilotCustodyNative` `56P/6S`, `PilotGuestReservation` `53P/1S`,
+  `PilotHostAdmissionStore` `52P`, `PilotOriginalProcessHandle` `44P`,
+  `PilotProductionStopBoundary` `51P`).
+
+**Post-recovery-fix verification (`Tests/PilotHostAdmissionWrapper.Tests.ps1`,
+current working-tree contents, unelevated `IsAdmin=False`, Pester `6.2.0`):**
+- **`pwsh` `7.7.1`:** **39 passed, 0 failed, 0 skipped** (`8.87 s`).
+- **`powershell` `5.1.29728.1003`:** **39 passed, 0 failed, 0 skipped** (`9.42 s`).
+- **Step 3A 3-file current subtotal (112 total):** `PilotHostAdmissionWrapper`
+  (`39P/0F`), `PilotSuspendedLaunch` (`41P/0F`), `PilotTransportAuth` (`32P/0F`).
+- **Coverage limits & live debt:** elevated `-RequireMachineScope` (`HKLM` /
+  `Global\`), injected Win32 `TerminationUnconfirmed` / `ExecutionUnknown`
+  faults, `[pscustomobject]` vs `ProvisionReceipt`/`Hashtable` manifest receipt
+  note, and connected Step 3B lab execution remain outside this offline run.
+  `0` items remain under `C:\ctsReliability\cts-pilot-scratch`, `0` test
+  registry keys under `HKCU:\Software\ctsReliability-Test`, and `0` surviving
+  child processes.
+
 ## 2026-12-21 - Roadmap Step 2 offline primitives and internal wiring
 
 Base `dadf44f5e3eb0239eda2f6bc0f2474130f8f4e0a` on

@@ -1,18 +1,22 @@
 # Reliability Automation Status
 
-Last reviewed: **2026-12-22**, base `dadf44f` on
-`docs/windows-networking-reliability-plan`, plus uncommitted Roadmap Step 2
-offline primitives, internal wiring, and nested Pester/custody harness
-fixes. **Step 2 offline verification is green in both PowerShell editions**
+Last reviewed: **2026-12-22**, base `2a578e4` on
+`docs/windows-networking-reliability-plan` (which committed Roadmap Step 2
+and the nested Pester/custody harness fixes), plus uncommitted **Step 3A**
+offline authority, suspended-launch, and peer-transport primitives (`3` new
+internal `src/` libraries and `3` new independent test suites). **Full
+80-file offline verification is green in both PowerShell editions**
 (`Invoke-CtsReliabilityTests.ps1 -ExcludeLive`, unelevated, Pester 6.2.0):
-PowerShell 7.7.1 **2,300 passed, 0 failed** (`16` skipped, `25` NotRun) and
-Windows PowerShell 5.1.29728.1003 **2,301 passed, 0 failed** (`15` skipped,
-`25` NotRun), including all five Step 2 suites (**256 passed, 7 skipped, 0
-failed** per edition), followed by a deterministic `RefusalPending` race
-fix in `Tests/PilotOfflineIntegrated.Tests.ps1` verified **43/43** in both
-editions (`0` CLR crashes, `0` custody blocks, `0` scratch leftovers). Live
-refusals and `CtsReliability.psm1` exports remain
-unchanged; no Hyper-V/VM contact or commit/push occurred.
+PowerShell 7.7.1 **2,404 passed, 0 failed** (`16` skipped, `25` NotRun) and
+Windows PowerShell 5.1.29728.1003 **2,405 passed, 0 failed** (`15` skipped,
+`25` NotRun) prior to the `PilotHostAdmissionWrapper` `Reconcile` recovery fix
+and 8 added regression tests, after which `Tests/PilotHostAdmissionWrapper.Tests.ps1`
+passed **39 passed, 0 failed, 0 skipped** in both editions (**112 passed, 0
+failed, 0 skipped** across the current Step 3A suites and **256 passed, 7
+skipped, 0 failed** across the Step 2 suites per edition), with `0` CLR
+crashes, `0` custody blocks, `0` registry leftovers, and `0` scratch leftovers.
+Live refusals and `CtsReliability.psm1` exports remain unchanged; no
+Hyper-V/VM contact or commit/push occurred.
 Current handoff only; dated
 evidence belongs in [tooling results](history/tooling-results.md). The
 [readiness plan](end-to-end-readiness-plan.md) owns phases and gates; the
@@ -142,23 +146,28 @@ see [full offline suite results](history/tooling-results.md#2026-12-21---full-72
 [Stage 1 results](history/tooling-results.md#2026-12-21---stage-1-h271-offline-harness-correctness-fixes),
 and the earlier
 [repair checklist](history/tooling-results.md#2026-12-18---finite-ipv4-offline-harness-handoff).
-The Step 2 internal primitives now provide protected-root/image custody,
-an enrolled durable admission journal and witness, create-time exclusive
-guest reservation claims, retained-original-process handles, and an independent
-monotonic stop/evidence boundary. These are offline contracts, not installed
-host/guest authorities; the throwing live providers and module exports remain
-unchanged. See [internal boundary contracts](../../TestScripts/Reliability/INTERNALS.md#step-2-offline-primitives-and-internal-wiring).
+The Step 2 internal primitives (committed at `2a578e4`) and uncommitted Step 3A
+libraries now provide protected-root/image custody, an enrolled durable
+admission journal and witness, out-of-band Registry/DPAPI anti-rollback and
+ECDSA-P256 signed reconciliation (`PilotHostAdmissionWrapper.ps1`),
+create-time exclusive guest reservation claims, `CREATE_SUSPENDED` section/PEB
+launch verification (`PilotSuspendedLaunch.ps1`), per-guardian mutual peer auth
+and conservative lease bounds (`PilotTransportAuth.ps1`),
+retained-original-process handles, and an independent monotonic stop/evidence
+boundary. These are offline-validated contracts, not installed host/guest
+authorities; the throwing live providers and module exports remain unchanged.
+See [Step 2 contracts](../../TestScripts/Reliability/INTERNALS.md#step-2-offline-primitives-and-internal-wiring)
+and [Step 3A contracts](../../TestScripts/Reliability/INTERNALS.md#step-3a-offline-authority-suspended-launch-and-transport-primitives).
 
-**Step 2 trust and authority boundaries:** callers supply an existing protected
-`TrustedRoot`; its owner/DACL and all descendants are validated, while ancestors
-above it are pinned but their ACLs are trusted unless `StrictVolumeRootAcl` is
-selected. Unelevated tests use protected test-owned roots. Caller inputs are
-`CallerSuppliedOfflineContract`; local witnesses cover
-`LocalCrashAndJournalTruncationOnly`. Optional external sequence/hash checkpoints
-verify the exact historical sequence, even after journal advancement.
-Privileged enrollment, authenticated transport, an external anti-rollback anchor,
-and protected native `CREATE_SUSPENDED`/image-section validation before resume
-remain Step 3 work. Offline intent is neither process creation nor launch authority.
+**Step 2 & 3A trust and authority boundaries:** callers supply an existing
+protected `TrustedRoot`; its owner/DACL and all descendants are validated,
+while ancestors above it are pinned but their ACLs are trusted unless
+`StrictVolumeRootAcl` is selected. Unelevated tests use protected test-owned
+roots (`HKCU:\Software\ctsReliability-Test\Anchor\*` with `CurrentUser` DPAPI
+and `Local\` mutex). Elevated machine-scope `HKLM` enforcement, HSM/service
+key custody, connected guest installation/scheduling, real PowerShell Direct
+suspend-margin calibration, and Step 3B live lab qualification remain separate
+gates. Offline intent is neither process creation nor launch authority.
 
 **Clock policy changed by operator approval on 2026-12-14.** The current
 [read-only baseline](deliverables/clock-alignment.md#validation-only-workflow)
@@ -216,21 +225,19 @@ multi-day testing.
 
 ## Next steps
 
-1. Review and commit the uncommitted Step 2 batch on top of `dadf44f`
-   (5 new internal `src/` libraries, 5 new Step 2 test files, loaded-Pester
-   manifest forwarding, custody-safe closed-stdin refusal assertion ordering
-   and `RefusalPending` peer-deferral across `Tests/`, plus doc updates; full
-   77-file `-ExcludeLive` verification passed with `0` failures in both
-   PowerShell 7 and Windows PowerShell 5.1 prior to the final
-   `Tests/PilotOfflineIntegrated.Tests.ps1` `RefusalPending` race fix, which
-   then passed `43/43` in both editions; see
-   [Step 2 results](history/tooling-results.md#2026-12-21---roadmap-step-2-offline-primitives-and-internal-wiring)).
+1. Review and commit the uncommitted Step 3A batch on top of `2a578e4`
+   (`PilotHostAdmissionWrapper.ps1`, `PilotSuspendedLaunch.ps1`,
+   `PilotTransportAuth.ps1`, their three independent Pester suites, and
+   doc updates; the full 80-file `-ExcludeLive` suite passed `2,404`/`2,405`
+   with `0` failures in both editions prior to the `PilotHostAdmissionWrapper`
+   `Reconcile` recovery fix, after which `Tests/PilotHostAdmissionWrapper.Tests.ps1`
+   passed `39/39` in both editions with `0` registry and `0` scratch leftovers;
+   see [Step 3A results](history/tooling-results.md#2026-12-22---roadmap-step-3a-offline-authority-suspended-launch-and-transport-primitives)).
    Keep `-Apply` disabled; no lab contact is authorized.
-2. Implement Step 3's privileged installation and authenticated host/guest
-   integration, external anchor, native suspended-image verification and
-   conservative transport/suspend lease bound before activation. Connected benign
-   qualification, replacement-binary qualification, setup rehearsal and the live
-   pilot each require separate approval. Do not reuse saved clock results, retry
+2. Execute Step 3B (privileged machine-scope `HKLM` / service installation,
+   connected benign-worker qualification, replacement-binary qualification,
+   setup rehearsal, and the first authorized finite IPv4 pilot — each with
+   its own separate approval packet). Do not reuse saved clock results, retry
    uncertain starts, or reconcile without positive exit for every potentially
    created child, including consumed but initially unbound starts.
 3. Implement and validate consistent host-root selection and explicit

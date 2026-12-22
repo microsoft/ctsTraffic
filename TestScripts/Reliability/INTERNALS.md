@@ -242,6 +242,24 @@ but initially unbound launches; absent proof remains blocked. Never-consumed
 roles do not require fictional exit evidence. Incomplete writes can permanently
 block the local store: there is intentionally no repair/reset path.
 
+### Step 3A offline authority, suspended-launch, and transport primitives
+
+Three additional internal `src` libraries load alongside the Step 2 primitives
+(`CtsReliability.psm1` exports and all throwing live refusals remain unchanged):
+
+| Library | Step 3A offline contract |
+|---|---|
+| `PilotHostAdmissionWrapper.ps1` | Out-of-band Registry + DPAPI checkpoint anchor (`HKLM:\SOFTWARE\ctsReliability\Anchor\<id>` with `Global\` mutex and `LocalMachine` DPAPI for `RequireMachineScope`; explicit `HKCU:\Software\ctsReliability-Test\Anchor\<id>` with `Local\` mutex and `CurrentUser` DPAPI for unelevated tests), atomic `RegCreateKeyExW` protected-ACL creation, full registry ancestor ACL checks, pre-mutation `Pending` intent serialization across `PilotHostAdmissionStore` mutations (never auto-syncing ahead-of-anchor journals), `EnrollmentReceipt` pinning, `AbandonedMutexException` fail-closed release, and mandatory ECDSA-P256 signed reconciliation verification (`Test-CtsPilotSignedReconciliation` Boolean-or-throw). |
+| `PilotSuspendedLaunch.ps1` | Immutable `LaunchSpec` + `BindingSnapshot` (`ExecutableHash` and `SpecHash` enforced against `FileCustody`), single-owner `SuspendedSession` state machine calling `CreateProcessW` with `CREATE_SUSPENDED`, pre-resume parent/child bitness checks (64→64 and 64→32 WOW64 supported; 32→64 rejected), `NtQueryVirtualMemory(MemoryMappedFilenameInformation)` + `QueryFullProcessImageNameW` + `PEB` `ProcessParameters` (`CommandLine`, `CurrentDirectory`) verification, pre-resume `PilotOriginalProcessHandle` duplication, exclusive `ResumeThread == 1` gating (`0` reported as `ExecutionUnknown`), and fail-closed termination retaining `RetainedOriginalHandle` on `TerminationUnconfirmed`. |
+| `PilotTransportAuth.ps1` | Per-guardian 32-byte CSPRNG secrets (`(VmId, GuardianPin)`), domain-separated mutual challenge-response peer authentication with constant-time MAC verification and directional monotonic sequence framing, guest-issued single-use lease renewal challenges with locally anchored deadlines, overflow-checked conservative `Get-CtsPilotLeaseBound`, and Step 3 enrollment manifest validation (`LiveActivationAuthorized = $false`). |
+
+Remaining live-validation debt before Step 3B connected qualification: elevated
+machine-scope `HKLM` / `Global\` mutex enforcement and out-of-band privilege
+separation against an administrator controlling both filesystem and Registry
+(`PrivilegeSeparatedAdminRollback`), persistent HSM/service signing key custody,
+connected guest guardian installation/scheduling, real PowerShell Direct / Hyper-V
+suspend-margin calibration, and replacement `ctsTraffic.exe` qualification.
+
 ### Finite pilot: requirements before activation
 
 `src\PilotFiniteFence.ps1` models the private single-owner transitions:

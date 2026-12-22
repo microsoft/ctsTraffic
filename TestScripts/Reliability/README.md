@@ -137,9 +137,13 @@ described in [INTERNALS](INTERNALS.md). The finite-pilot runner is plan-only:
 writes. Do not retry. The independent host supervisor and durable launch
 interlock required by the [unattended failure policy](../../documents/reliability/remote-control-and-firewall.md#loss-of-monitoring-or-control)
 are not installed or enabled. The [Step 2 internal primitives](INTERNALS.md#step-2-offline-primitives-and-internal-wiring)
-provide offline-testable custody, durable admission/reservations and original-handle
-stop/exit composition; they do not supply privileged enrollment, authenticated
-host/guest transport or native launch, and are not exported.
+and [Step 3A offline authority, suspended-launch, and transport primitives](INTERNALS.md#step-3a-offline-authority-suspended-launch-and-transport-primitives)
+provide offline-testable custody, durable admission/reservations, out-of-band
+Registry/DPAPI anti-rollback and ECDSA-P256 reconciliation verification,
+`CREATE_SUSPENDED` section/PEB verification, mutual peer auth, conservative
+lease bounds, and original-handle stop/exit composition; they do not supply
+privileged machine installation, connected guest transport or live
+qualification, and are not exported.
 
 Pool-tag CSV usage values and comparison deltas are **bytes**; allocation,
 free, and outstanding-allocation values are counts. New CSV headings include
