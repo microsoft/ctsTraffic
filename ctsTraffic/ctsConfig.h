@@ -20,6 +20,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 #include <vector>
 // os headers
 #include <Windows.h>
@@ -29,6 +31,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <ctTimer.hpp>
 // wil headers always included last
 #include <wil/stl.h>
+#include <wil/resource.h>
 #include <wil/network.h>
 //
 // ** NOTE ** cannot include local project cts headers to avoid circular references
@@ -47,7 +50,138 @@ namespace ctsTraffic
     // - function pointers, functors, lambdas, etc.
     //
     class ctsSocket;
-    using ctsSocketFunction = std::function<void (std::weak_ptr<ctsSocket>)>;
+
+    struct ctsSocketFunctor
+    {
+        using InvokeFn = std::move_only_function<void(std::weak_ptr<ctsSocket>) const noexcept>;
+        using InitFn = std::move_only_function<DWORD() const noexcept>;
+        using ShutdownFn = std::move_only_function<void() const noexcept>;
+
+        struct Lifecycle
+        {
+            InitFn Initialize;
+            ShutdownFn Shutdown;
+            bool Started = false;
+        };
+
+        ctsSocketFunctor() noexcept = default;
+        ctsSocketFunctor(std::nullptr_t) noexcept {}
+        ctsSocketFunctor(const ctsSocketFunctor&) noexcept = default;
+        ctsSocketFunctor& operator=(const ctsSocketFunctor&) noexcept = default;
+        ctsSocketFunctor(ctsSocketFunctor&&) noexcept = default;
+        ctsSocketFunctor& operator=(ctsSocketFunctor&&) noexcept = default;
+        ~ctsSocketFunctor() noexcept = default;
+
+        ctsSocketFunctor& operator=(std::nullptr_t) noexcept
+        {
+            m_invoke.reset();
+            m_lifecycle.reset();
+            return *this;
+        }
+
+        template <typename F,
+            typename = std::enable_if_t<
+                !std::is_same_v<std::decay_t<F>, ctsSocketFunctor> &&
+                !std::is_same_v<std::decay_t<F>, std::nullptr_t> &&
+                std::is_constructible_v<InvokeFn, F>>>
+        ctsSocketFunctor(F&& fn)
+        {
+            InvokeFn invoke(std::forward<F>(fn));
+            if (invoke)
+            {
+                m_invoke = std::make_shared<const InvokeFn>(std::move(invoke));
+            }
+        }
+
+        ctsSocketFunctor(InvokeFn invoke, InitFn initialize, ShutdownFn shutdown)
+        {
+            if (invoke)
+            {
+                m_invoke = std::make_shared<const InvokeFn>(std::move(invoke));
+            }
+            if (initialize || shutdown)
+            {
+                m_lifecycle = std::make_shared<Lifecycle>(Lifecycle{std::move(initialize), std::move(shutdown), false});
+            }
+        }
+
+        [[nodiscard]] DWORD Start() noexcept
+        {
+            if (!m_lifecycle || m_lifecycle->Started)
+            {
+                return NO_ERROR;
+            }
+            if (m_lifecycle->Initialize)
+            {
+                const DWORD error = m_lifecycle->Initialize();
+                if (error != NO_ERROR)
+                {
+                    return error;
+                }
+            }
+            m_lifecycle->Started = true;
+            return NO_ERROR;
+        }
+
+        void Stop() noexcept
+        {
+            if (!m_lifecycle || !m_lifecycle->Started)
+            {
+                return;
+            }
+            m_lifecycle->Started = false;
+            if (m_lifecycle->Shutdown)
+            {
+                m_lifecycle->Shutdown();
+            }
+        }
+
+        void operator()(std::weak_ptr<ctsSocket> socket) const noexcept
+        {
+            CTS_FAIL_FAST_IF_MSG(!m_invoke, "ctsSocketFunctor invoked while empty");
+            (*m_invoke)(std::move(socket));
+        }
+
+        explicit operator bool() const noexcept
+        {
+            return static_cast<bool>(m_invoke);
+        }
+
+        friend bool operator==(const ctsSocketFunctor& lhs, std::nullptr_t) noexcept
+        {
+            return !lhs.m_invoke;
+        }
+
+        friend bool operator==(std::nullptr_t, const ctsSocketFunctor& rhs) noexcept
+        {
+            return !rhs.m_invoke;
+        }
+
+        friend bool operator!=(const ctsSocketFunctor& lhs, std::nullptr_t) noexcept
+        {
+            return static_cast<bool>(lhs.m_invoke);
+        }
+
+        friend bool operator!=(std::nullptr_t, const ctsSocketFunctor& rhs) noexcept
+        {
+            return static_cast<bool>(rhs.m_invoke);
+        }
+
+    private:
+        std::shared_ptr<const InvokeFn> m_invoke;
+        std::shared_ptr<Lifecycle> m_lifecycle;
+    };
+
+    static_assert(std::is_copy_constructible_v<ctsSocketFunctor>);
+    static_assert(std::is_copy_assignable_v<ctsSocketFunctor>);
+    static_assert(std::is_nothrow_invocable_r_v<void, const ctsSocketFunctor&, std::weak_ptr<ctsSocket>>);
+    static_assert(!std::is_constructible_v<ctsSocketFunctor, void(*)(std::weak_ptr<ctsSocket>)>);
+    static_assert(!std::is_constructible_v<ctsSocketFunctor::InvokeFn, void(*)(std::weak_ptr<ctsSocket>)>);
+    static_assert(!std::is_constructible_v<ctsSocketFunctor::InitFn, DWORD(*)()>);
+    static_assert(!std::is_constructible_v<ctsSocketFunctor::InitFn, void(*)() noexcept>);
+    static_assert(!std::is_constructible_v<ctsSocketFunctor::ShutdownFn, void(*)()>);
+
+    using ctsSocketFunction = ctsSocketFunctor;
 
     namespace ctsConfig
     {
@@ -179,11 +313,66 @@ namespace ctsTraffic
             return static_cast<OptionType>(~static_cast<uint32_t>(lhs));
         }
 
+        // cannot be an enum class and have the below operator overloads work correctly
+        enum WorkaroundType : std::uint32_t
+        {
+            NoWorkaroundSet = 0x00000000,
+            AfdRioCloseHang = 0x00000001
+            // next enum    = 0x00000002
+        };
+
+        //
+        // custom operators for the WorkaroundType enum (since it's to be used as a bitmask)
+        //
+
+        // OR
+        inline WorkaroundType operator|(const WorkaroundType& lhs, const WorkaroundType& rhs) noexcept
+        {
+            return static_cast<WorkaroundType>(static_cast<uint32_t>(lhs) | static_cast<uint32_t>(rhs));
+        }
+
+        inline WorkaroundType& operator|=(WorkaroundType& lhs, const WorkaroundType& rhs) noexcept
+        {
+            lhs = lhs | rhs;
+            return lhs;
+        }
+
+        // AND
+        inline WorkaroundType operator&(const WorkaroundType& lhs, const WorkaroundType& rhs) noexcept
+        {
+            return static_cast<WorkaroundType>(static_cast<uint32_t>(lhs) & static_cast<uint32_t>(rhs));
+        }
+
+        inline WorkaroundType& operator&=(WorkaroundType& lhs, const WorkaroundType& rhs) noexcept
+        {
+            lhs = lhs & rhs;
+            return lhs;
+        }
+
+        // XOR
+        inline WorkaroundType operator^(const WorkaroundType& lhs, const WorkaroundType& rhs) noexcept
+        {
+            return static_cast<WorkaroundType>(static_cast<uint32_t>(lhs) ^ static_cast<uint32_t>(rhs));
+        }
+
+        inline WorkaroundType& operator^=(WorkaroundType& lhs, const WorkaroundType& rhs) noexcept
+        {
+            lhs = lhs ^ rhs;
+            return lhs;
+        }
+
+        // NOT
+        inline WorkaroundType operator~(const WorkaroundType& lhs) noexcept
+        {
+            return static_cast<WorkaroundType>(~static_cast<uint32_t>(lhs));
+        }
+
         //
         // Members within the ctsConfig namespace that can be accessed anywhere within ctsTraffic
         //
         bool Startup(int argc, _In_reads_(argc) const wchar_t** argv);
         void Shutdown(ExitProcessType type) noexcept;
+        void CleanupTimerResolution() noexcept;
 
         enum class PrintUsageOption : std::uint8_t
         {
@@ -383,6 +572,55 @@ namespace ctsTraffic
 
         const MediaStreamSettings& GetMediaStream() noexcept;
 
+        // Owns a dedicated Win32 threadpool and its TP_CALLBACK_ENVIRON configured with
+        // ctsConfig's threadpool policies. Non-copyable and non-movable so the pointer
+        // returned by Get() remains stable for the lifetime of the object.
+        struct ctsThreadpoolEnvironment
+        {
+            using unique_tp_pool = wil::unique_any<PTP_POOL, decltype(&CloseThreadpool), CloseThreadpool>;
+
+            ctsThreadpoolEnvironment(uint32_t maxThreads, bool runsLong)
+            {
+                m_pool.reset(CreateThreadpool(nullptr));
+                if (!m_pool)
+                {
+                    THROW_WIN32_MSG(GetLastError(), "CreateThreadpool");
+                }
+                SetThreadpoolThreadMaximum(m_pool.get(), maxThreads > 0 ? maxThreads : 1u);
+
+                InitializeThreadpoolEnvironment(&m_environment);
+                if (runsLong)
+                {
+                    SetThreadpoolCallbackRunsLong(&m_environment);
+                }
+                SetThreadpoolCallbackPool(&m_environment, m_pool.get());
+            }
+
+            ~ctsThreadpoolEnvironment() noexcept
+            {
+                DestroyThreadpoolEnvironment(&m_environment);
+            }
+
+            ctsThreadpoolEnvironment(const ctsThreadpoolEnvironment&) = delete;
+            ctsThreadpoolEnvironment& operator=(const ctsThreadpoolEnvironment&) = delete;
+            ctsThreadpoolEnvironment(ctsThreadpoolEnvironment&&) = delete;
+            ctsThreadpoolEnvironment& operator=(ctsThreadpoolEnvironment&&) = delete;
+
+            [[nodiscard]] PTP_CALLBACK_ENVIRON Get() noexcept
+            {
+                return &m_environment;
+            }
+
+        private:
+            // Declared before m_environment so DestroyThreadpoolEnvironment runs before CloseThreadpool.
+            unique_tp_pool m_pool;
+            TP_CALLBACK_ENVIRON m_environment{};
+        };
+
+        // Creates a new, disjoint threadpool and callback environment with all ctsConfig
+        // threadpool policies applied (thread-count cap, -threadpool:runslong, etc.).
+        [[nodiscard]] std::unique_ptr<ctsThreadpoolEnvironment> CreateThreadpoolEnvironment();
+
         struct ctsConfigSettings
         {
             // dynamically initialize status details with current qpc
@@ -400,6 +638,7 @@ namespace ctsTraffic
 
             HANDLE CtrlCHandle = nullptr;
             PTP_CALLBACK_ENVIRON pTpEnvironment = nullptr;
+            PTP_CALLBACK_ENVIRON pSocketStateTpEnvironment = nullptr;
 
             wil::network::winsock_extension_function_table winsockFunctions;
             wil::network::rio_extension_function_table rioFunctions;
@@ -409,11 +648,50 @@ namespace ctsTraffic
             ctsSocketFunction IoFunction;
             ctsSocketFunction ClosingFunction; // optional
 
+            [[nodiscard]] DWORD InitializeFunctors() noexcept
+            {
+                auto rollback = wil::scope_exit([this]() noexcept {
+                    ShutdownFunctors();
+                });
+                if (const DWORD error = CreateFunction.Start(); error != NO_ERROR)
+                {
+                    return error;
+                }
+                if (const DWORD error = ConnectFunction.Start(); error != NO_ERROR)
+                {
+                    return error;
+                }
+                if (const DWORD error = AcceptFunction.Start(); error != NO_ERROR)
+                {
+                    return error;
+                }
+                if (const DWORD error = IoFunction.Start(); error != NO_ERROR)
+                {
+                    return error;
+                }
+                if (const DWORD error = ClosingFunction.Start(); error != NO_ERROR)
+                {
+                    return error;
+                }
+                rollback.release();
+                return NO_ERROR;
+            }
+
+            void ShutdownFunctors() noexcept
+            {
+                ClosingFunction.Stop();
+                IoFunction.Stop();
+                AcceptFunction.Stop();
+                ConnectFunction.Stop();
+                CreateFunction.Stop();
+            }
+
             ProtocolType Protocol = ProtocolType::NoProtocolSet;
             TcpShutdownType TcpShutdown = TcpShutdownType::NoShutdownOptionSet;
             IoPatternType IoPattern = IoPatternType::NoIoSet;
             PatternEngineType PatternEngine = PatternEngineType::Legacy;
             OptionType Options = NoOptionSet;
+            WorkaroundType Workarounds = NoWorkaroundSet;
 
             uint32_t SocketFlags = 0;
 
@@ -439,6 +717,11 @@ namespace ctsTraffic
             int64_t StartTimeMilliseconds = 0;
 
             uint32_t TimeLimit = 0;
+            uint32_t TimeLimitLow = 0;
+            uint32_t TimeLimitHigh = 0;
+            uint32_t RudeExit = 0;
+            uint32_t RudeExitLow = 0;
+            uint32_t RudeExitHigh = 0;
             uint32_t PauseAtEnd = 0;
             uint32_t PrePostRecvs = 0;
             uint32_t PrePostSends = 0;

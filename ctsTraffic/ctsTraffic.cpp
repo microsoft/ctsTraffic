@@ -24,7 +24,6 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsConfig.h"
 #include "ctsSocketBroker.h"
 #include "ctsMediaStreamServer.h"
-#include "ctsTCPFunctions.h"
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/network.h>
@@ -53,6 +52,10 @@ int __cdecl wmain(int argc, _In_reads_z_(argc) const wchar_t** argv)
 		wprintf(L"ctsTraffic failed at WSAStartup [%d]\n", err);
 		return err;
 	}
+
+	const auto cleanupTimerResolution = wil::scope_exit([]() noexcept {
+		ctsConfig::CleanupTimerResolution();
+	});
 
 	try
 	{
@@ -98,6 +101,7 @@ int __cdecl wmain(int argc, _In_reads_z_(argc) const wchar_t** argv)
 
 		ctsConfig::PrintSettings();
 		ctsConfig::PrintLegend();
+		fflush(stdout);
 
 		// set the start timer as close as possible to the start of the engine
 		g_configSettings->StartTimeMilliseconds = ctl::ctTimer::snap_qpc_as_msec();
@@ -105,11 +109,28 @@ int __cdecl wmain(int argc, _In_reads_z_(argc) const wchar_t** argv)
 		g_socketBroker = broker.get();
 		const auto shutdownBroker = wil::scope_exit([&broker]() noexcept {
 			broker->Shutdown();
-			ShutdownSimpleAccept();
-			ShutdownRioIocp();
+			g_configSettings->ShutdownFunctors();
 			g_socketBroker = nullptr;
 		});
+		if (const auto initError = g_configSettings->InitializeFunctors(); initError != NO_ERROR)
+		{
+			THROW_WIN32_MSG(initError, "InitializeFunctors");
+		}
 		broker->Start();
+
+		wil::unique_threadpool_timer rudeExitTimer;
+		if (g_configSettings->RudeExit > 0)
+		{
+			rudeExitTimer.reset(CreateThreadpoolTimer(
+				[](PTP_CALLBACK_INSTANCE, PVOID, PTP_TIMER) noexcept {
+					TerminateProcess(GetCurrentProcess(), ERROR_PROCESS_ABORTED);
+				},
+				nullptr,
+				nullptr));
+			THROW_LAST_ERROR_IF(!rudeExitTimer);
+			auto dueTime = wil::filetime::from_int64(-static_cast<LONGLONG>(g_configSettings->RudeExit) * 10000LL);
+			SetThreadpoolTimer(rudeExitTimer.get(), &dueTime, 0, 0);
+		}
 
 		wil::unique_threadpool_timer statusTimer;
 		if (g_configSettings->StatusUpdateFrequencyMilliseconds > 0)
@@ -120,7 +141,9 @@ int __cdecl wmain(int argc, _In_reads_z_(argc) const wchar_t** argv)
 			SetThreadpoolTimer(statusTimer.get(), &zeroFiletime, g_configSettings->StatusUpdateFrequencyMilliseconds, 0);
 		}
 
-		if (!broker->Wait(g_configSettings->TimeLimit > 0 ? g_configSettings->TimeLimit : INFINITE))
+		const auto brokerWaitCompleted = broker->Wait(g_configSettings->TimeLimit > 0 ? g_configSettings->TimeLimit : INFINITE);
+		rudeExitTimer.reset();
+		if (!brokerWaitCompleted)
 		{
 			ctsConfig::PrintSummary(L"\n  **** Time-limit of %lu reached ****\n", g_configSettings->TimeLimit);
 		}

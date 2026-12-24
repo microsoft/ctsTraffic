@@ -13,12 +13,14 @@ wmain(argc, argv)
  ├─ ctsConfig::Startup(argc, argv)          // parse args → wire function pointers
  │     └─ (on failure) print help, return ERROR_INVALID_DATA
  ├─ SetConsoleCtrlHandler(CtrlBreakHandlerRoutine)   // Ctrl-Break → Shutdown(Rude)
- ├─ ctsConfig::PrintSettings(); PrintLegend()
+ ├─ ctsConfig::PrintSettings(); PrintLegend(); fflush(stdout)
  ├─ g_configSettings->StartTimeMilliseconds = snap_qpc_as_msec()
  ├─ broker = make_shared<ctsSocketBroker>()  // computes total/pending limits
  ├─ broker->Start()                          // seed the connection pool
+ ├─ (optional) arm RudeExit TP timer → TerminateProcess(ERROR_PROCESS_ABORTED)
  ├─ create status TP timer → ctsConfig::PrintStatusUpdate() every N ms
  ├─ broker->Wait(TimeLimit ? TimeLimit : INFINITE)   // block until done/ctrl-c
+ ├─ disarm RudeExit TP timer
  ├─ (optional) PauseAtEnd
  ├─ ctsConfig::PrintStatusUpdate()           // final status line
  ├─ ctsConfig::Shutdown(Normal)
@@ -267,7 +269,9 @@ loss/dupes/jitter. UDP counters live in `g_configSettings->UdpStatusDetails`.
 - `~ctsSocketState` calls `ctsSocket::Shutdown()` (closes the socket and drains
   its TP callbacks) before canceling its own TP work — the ordering that
   prevents socket-extension races and self-deadlock described in the source
-  comments.
+  comments. When `-Workaround:AfdRioCloseHang` is enabled, `ctsSocket::Shutdown()`
+  closes open RIO TCP sockets with `WSAECONNABORTED` (`SO_LINGER {1,0}`) instead
+  of `NO_ERROR` to avoid the `afd.sys` RIO graceful-close deadlock.
 
 ## 9. End-to-end summary (TCP client, happy path)
 

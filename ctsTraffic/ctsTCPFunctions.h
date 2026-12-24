@@ -15,6 +15,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 // cpp headers
 #include <memory>
+// os headers
+#include <Windows.h>
 // project headers
 #include "ctsSocket.h"
 
@@ -26,14 +28,18 @@ void ctsWSASocket(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ctsConnectByName(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 
 void ctsSimpleConnect(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
+[[nodiscard]] DWORD InitializeSimpleAccept() noexcept;
 void ctsSimpleAccept(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ShutdownSimpleAccept() noexcept;
 
+[[nodiscard]] DWORD InitializeAcceptEx() noexcept;
 void ctsAcceptEx(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
+void ShutdownAcceptEx() noexcept;
 void ctsConnectEx(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 
 void ctsReadWriteIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ctsSendRecvIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
+[[nodiscard]] DWORD InitializeRioIocp() noexcept;
 void ctsRioIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ShutdownRioIocp() noexcept;
 }

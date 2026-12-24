@@ -597,7 +597,7 @@ public:
 
         // Initialize config for this test
         // not a client (connecting), a server (accepting)
-        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) {
+        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) noexcept {
         };
         ctsConfig::g_configSettings->ServerExitLimit = 1;
         ctsConfig::g_configSettings->Iterations = 1;
@@ -631,7 +631,7 @@ public:
 
         // Initialize config for this test
         // not a client (connecting), a server (accepting)
-        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) {
+        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) noexcept {
         };
         ctsConfig::g_configSettings->ServerExitLimit = 100;
         ctsConfig::g_configSettings->Iterations = 100;
@@ -665,7 +665,7 @@ public:
 
         // Initialize config for this test
         // not a client (connecting), a server (accepting)
-        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) {
+        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) noexcept {
         };
         ctsConfig::g_configSettings->ServerExitLimit = MAXULONGLONG;
         ctsConfig::g_configSettings->Iterations = 1;
@@ -702,7 +702,7 @@ public:
 
         // Initialize config for this test
         // not a client (connecting), a server (accepting)
-        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) {
+        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) noexcept {
         };
         ctsConfig::g_configSettings->ServerExitLimit = MAXULONGLONG;
         ctsConfig::g_configSettings->Iterations = 100;
@@ -816,7 +816,7 @@ public:
 
         // Initialize config for this test
         // not a client (connecting), a server (accepting)
-        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) {
+        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) noexcept {
         };
         ctsConfig::g_configSettings->ServerExitLimit = 1;
         ctsConfig::g_configSettings->Iterations = 1;
@@ -846,7 +846,7 @@ public:
 
         // Initialize config for this test
         // not a client (connecting), a server (accepting)
-        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) {
+        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) noexcept {
         };
         ctsConfig::g_configSettings->ServerExitLimit = 100;
         ctsConfig::g_configSettings->Iterations = 100;
@@ -939,7 +939,7 @@ public:
 
         // Initialize config for this test
         // not a client (connecting), a server (accepting)
-        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) {
+        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) noexcept {
         };
         ctsConfig::g_configSettings->ServerExitLimit = 1;
         ctsConfig::g_configSettings->Iterations = 1;
@@ -972,7 +972,7 @@ public:
 
         // Initialize config for this test
         // not a client (connecting), a server (accepting)
-        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) {
+        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) noexcept {
         };
         ctsConfig::g_configSettings->ServerExitLimit = 100;
         ctsConfig::g_configSettings->Iterations = 100;
@@ -1137,7 +1137,7 @@ public:
 
         // Initialize config for this test
         // not a client (connecting), a server (accepting)
-        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) {
+        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) noexcept {
         };
         ctsConfig::g_configSettings->ServerExitLimit = 15;
         ctsConfig::g_configSettings->Iterations = 15;
@@ -1186,7 +1186,7 @@ public:
 
         // Initialize config for this test
         // not a client (connecting), a server (accepting)
-        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) {
+        ctsConfig::g_configSettings->AcceptFunction = [](std::weak_ptr<ctsSocket>) noexcept {
         };
         ctsConfig::g_configSettings->ServerExitLimit = 1;
         ctsConfig::g_configSettings->Iterations = 15;

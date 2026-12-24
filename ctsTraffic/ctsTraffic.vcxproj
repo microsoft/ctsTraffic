@@ -447,7 +447,9 @@
     <ClInclude Include="..\ctl\ctFailfast.hpp" />
     <ClInclude Include="..\ctl\ctMath.hpp" />
     <ClInclude Include="..\ctl\ctNetAdapterAddresses.hpp" />
+    <ClInclude Include="..\ctl\ctPendingCounter.hpp" />
     <ClInclude Include="..\ctl\ctPerformanceCounter.hpp" />
+    <ClInclude Include="..\ctl\ctRundownCounter.hpp" />
     <ClInclude Include="..\ctl\ctThreadIocp_base.hpp" />
     <ClInclude Include="..\ctl\ctThreadIocp_shard.hpp" />
     <ClInclude Include="..\ctl\ctThreadpoolQueue.hpp" />

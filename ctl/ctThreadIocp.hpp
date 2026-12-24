@@ -15,6 +15,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #pragma once
 
 // cpp headers
+#include <memory>
 #include <utility>
 #include <functional>
 // os headers
@@ -22,9 +23,12 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <Windows.h>
 // wil headers always included last
 #include <wil/stl.h>
+#include <wil/resource.h>
 #include <wil/network.h>
 
+#include "ctFailfast.hpp"
 #include "ctThreadIocp_base.hpp"
+#include "ctPendingCounter.hpp"
 
 namespace ctl
 {
@@ -100,28 +104,67 @@ public:
     // - wil::ResultException (from the ThreadPool APIs)
     //
     explicit ctThreadIocp(HANDLE _handle, _In_opt_ PTP_CALLBACK_ENVIRON _ptp_env = nullptr) :
-        m_tpIo(CreateThreadpoolIo(_handle, IoCompletionCallback, nullptr, _ptp_env))
+        m_pending(std::make_unique<ctPendingCounter>()),
+        m_tpIo(CreateThreadpoolIo(_handle, IoCompletionCallback, m_pending.get(), _ptp_env))
     {
         THROW_LAST_ERROR_IF_NULL(m_tpIo);
     }
 
     explicit ctThreadIocp(SOCKET _socket, _In_opt_ PTP_CALLBACK_ENVIRON _ptp_env = nullptr) :
-        m_tpIo(CreateThreadpoolIo(reinterpret_cast<HANDLE>(_socket), IoCompletionCallback, nullptr, _ptp_env)) // NOLINT(performance-no-int-to-ptr)
+        ctThreadIocp(reinterpret_cast<HANDLE>(_socket), _ptp_env) // NOLINT(performance-no-int-to-ptr)
     {
-        THROW_LAST_ERROR_IF_NULL(m_tpIo);
     }
 
-    ~ctThreadIocp() noexcept override = default;
+    // Synchronously calls drain() before closing the TP_IO handle; callers must satisfy
+    // the drain() threadpool-disjointness invariant when destroying a ctThreadIocp.
+    ~ctThreadIocp() noexcept override
+    {
+        drain();
+        m_tpIo.reset();
+    }
 
     ctThreadIocp(ctThreadIocp&& rhs) noexcept :
+        m_pending(std::move(rhs.m_pending)),
         m_tpIo(std::move(rhs.m_tpIo))
     {
     }
 
     ctThreadIocp& operator=(ctThreadIocp&& rhs) noexcept
     {
-        m_tpIo = std::move(rhs.m_tpIo);
+        if (this != &rhs)
+        {
+            drain();
+            m_tpIo.reset();
+            m_pending = std::move(rhs.m_pending);
+            m_tpIo = std::move(rhs.m_tpIo);
+        }
         return *this;
+    }
+
+    //
+    // Wait until all outstanding requests initiated through new_request() have either been
+    // cancelled via cancel_request() or completed through IoCompletionCallback, and all
+    // threadpool I/O callbacks have returned. Callers must close or cancel the underlying
+    // HANDLE/SOCKET before calling drain() and must not call drain() from inside a callback.
+    //
+    // Deadlock invariant: anything that synchronously drains (calling drain() or destroying
+    // ctThreadIocp) must never share a bounded threadpool (PTP_CALLBACK_ENVIRON) with the
+    // callbacks it drains (IOCP completions or timers). Concurrent draining workers would
+    // saturate the pool's maximum thread count and starve the very completions they wait on.
+    // Fast, non-blocking callbacks (such as timers that only initiate I/O and never call
+    // drain() or teardown) may safely share that pool, whereas synchronous drainers must run
+    // on a disjoint threadpool.
+    //
+    void drain() noexcept
+    {
+        if (m_pending)
+        {
+            m_pending->WaitUntilZero();
+        }
+        if (m_tpIo)
+        {
+            WaitForThreadpoolIoCallbacks(m_tpIo.get(), FALSE);
+        }
     }
 
     //
@@ -149,8 +192,9 @@ public:
         // this can fail by throwing std::bad_alloc
         auto* new_callback = new ctThreadIocpCallbackInfo(std::move(_callback));
 
-        // once creating a new request succeeds, start the IO
+        // once creating a new request succeeds, track pending and start the IO
         // - all below calls are no-fail calls
+        m_pending->Increment();
         StartThreadpoolIo(m_tpIo.get());
         ZeroMemory(&new_callback->ov, sizeof OVERLAPPED);
         return &new_callback->ov;
@@ -169,6 +213,7 @@ public:
         CancelThreadpoolIo(m_tpIo.get());
         const auto* const old_request = reinterpret_cast<const ctThreadIocpCallbackInfo*>(pOverlapped);
         delete old_request;
+        m_pending->Decrement();
     }
 
     ctThreadIocp() = delete;
@@ -176,20 +221,16 @@ public:
     ctThreadIocp& operator=(const ctThreadIocp&) = delete;
 
 private:
-    wil::unique_threadpool_io m_tpIo{};
+    // Declared before m_tpIo so m_tpIo is always closed and drained before m_pending is freed.
+    std::unique_ptr<ctPendingCounter> m_pending;
+    wil::unique_threadpool_io_nocancel m_tpIo{};
 
-    static void CALLBACK IoCompletionCallback(
-        PTP_CALLBACK_INSTANCE /*_instance*/,
-        PVOID /*_context*/,
-        PVOID _overlapped,
-        ULONG /*_ioResult*/,
-        ULONG_PTR /*_numberOfBytesTransferred*/,
-        PTP_IO /*_io*/) noexcept
+    static void InvokeCallbackSeh(PVOID _overlapped) noexcept
     {
-        // this code may look really odd 
+        // this code may look really odd
         // the Win32 TP APIs eat stack overflow exceptions and reuses the thread for the next TP request
         // it is *not* expected that callers can/will harden their callback functions to be resilient to running out of stack at any moment
-        // since we *do* hit this in stress, and we face ugly lock-related breaks since an SEH was swallowed while a callback held a lock, 
+        // since we *do* hit this in stress, and we face ugly lock-related breaks since an SEH was swallowed while a callback held a lock,
         // we're working really hard to break and never let TP swallowing SEH exceptions
         const EXCEPTION_POINTERS* exr = nullptr;
         __try
@@ -214,6 +255,21 @@ private:
                 __debugbreak();
             }
         }
+    }
+
+    static void CALLBACK IoCompletionCallback(
+        PTP_CALLBACK_INSTANCE /*_instance*/,
+        PVOID _context,
+        PVOID _overlapped,
+        ULONG /*_ioResult*/,
+        ULONG_PTR /*_numberOfBytesTransferred*/,
+        PTP_IO /*_io*/) noexcept
+    {
+        InvokeCallbackSeh(_overlapped);
+        CTS_FAIL_FAST_IF_MSG(
+            nullptr == _context,
+            "ctThreadIocp::IoCompletionCallback: null pending-counter context");
+        static_cast<ctPendingCounter*>(_context)->Decrement();
     }
 };
 } // namespace

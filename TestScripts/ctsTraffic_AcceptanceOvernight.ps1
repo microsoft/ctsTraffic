@@ -42,7 +42,8 @@
       - Live run: creates a persistent private directory under %LOCALAPPDATA%
         (ctsTraffic-overnight-<UTC>-<guid>) with inheritance disabled and FullControl
         restricted to the current user.
-      - Retains debugger.txt, artifacts.csv (SHA-256 manifest), environment.txt,
+      - Retains debugger.txt (x64) and debugger-x86.txt (WOW64 x86 one-shot initial wob
+        resume), artifacts.csv (SHA-256 manifest), environment.txt,
         summary.csv, staged ctstraffic_verifier.exe (+ .pdb if present) for verifier
         flavors, and per-case <engine>\<flavor>\<caseId> logs (command, CDB stdout/stderr,
         product errors, connection settings/totals, and sampled status CSV).
@@ -78,6 +79,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $resumeMarker = 'CTS_ACCEPTANCE_INITIAL_BREAK_RESUME'
+$wow64ResumeMarker = "CTSTRAFFIC_WOW64_RESUME_$([guid]::NewGuid().ToString('N'))"
 
 $flavors = [ordered]@{
     'x64-release'  = @{ Path = 'x64\Release\ctsTraffic.exe'; Machine = 0x8664; Verifier = $false }
@@ -159,7 +161,7 @@ if ($List) {
 . (Join-Path $PSScriptRoot 'ctsTraffic_AcceptancePeer.ps1')
 
 function Test-Peer {
-    param($Peer, $Case, [string] $Engine, [bool] $Verifier, [int] $DebuggerExit)
+    param($Peer, $Case, [string] $Engine, [bool] $Verifier, [int] $DebuggerExit, [bool] $IsWow64 = $false)
     $prefix = Join-Path $Peer.Directory $Peer.Role
     $stdout = [string](Get-Content -Raw -LiteralPath "$prefix-stdout.log")
     $stderr = [string](Get-Content -Raw -LiteralPath "$prefix-stderr.log")
@@ -168,8 +170,24 @@ function Test-Peer {
     if ($markers.Count -ne 1 -or $initial.Count -eq 0 -or $initial[0].Index -ge $markers[0].Index) {
         return 'Debugger: normal initial breakpoint and resume marker not confirmed'
     }
-    # Exempt only the first documented initial-break record, before the command file resumes execution.
-    $debugLog = $stdout.Remove($initial[0].Index, $initial[0].Length) + "`n$stderr"
+    $exemptedStdout = $stdout
+    $lastResumeIndex = $markers[0].Index
+    if ($IsWow64) {
+        $wow64Markers = [regex]::Matches($stdout, "(?m)^[ \t]*${wow64ResumeMarker}[ \t]*\r?$")
+        $wow64Initial = [regex]::Matches($stdout, '(?im)^[ \t]*\(([0-9a-f]+)\.[0-9a-f]+\): WOW64 breakpoint - code (?:0x)?4000001f \(first chance\)[ \t]*\r?$')
+        if ($wow64Markers.Count -ne 1 -or $wow64Initial.Count -lt 1 -or
+            $wow64Initial[0].Groups[1].Value -ne $initial[0].Groups[1].Value -or
+            $wow64Initial[0].Index -le $markers[0].Index -or
+            $wow64Initial[0].Index -ge $wow64Markers[0].Index) {
+            return 'Debugger: WOW64 initial breakpoint and resume marker not confirmed'
+        }
+        # Remove the higher-index WOW64 initial-break record first so $initial[0].Index stays valid.
+        $exemptedStdout = $exemptedStdout.Remove($wow64Initial[0].Index, $wow64Initial[0].Length)
+        $lastResumeIndex = $wow64Markers[0].Index
+    }
+    # Exempt only the first documented initial-break record (plus the single initial WOW64 break on x86),
+    # before the command file resumes execution.
+    $debugLog = $exemptedStdout.Remove($initial[0].Index, $initial[0].Length) + "`n$stderr"
     if ($debugLog -match 'VERIFIER STOP|Assertion (?:failed|failure)|code\s+(?:0x)?(?:80000003|4000001f|c0000409|c0000420)\b|\(second chance\)|Break instruction exception|Breakpoint\s+\d+\s+hit') {
         return 'Diagnostics: unexpected break, assertion, verifier stop or exception'
     }
@@ -177,7 +195,7 @@ function Test-Peer {
         return 'Setup: verifier.dll module load not confirmed'
     }
     $exitEvents = [regex]::Matches($stdout, '(?im)^[ \t]*Last event:[ \t]*([0-9a-f]+)\.[0-9a-f]+:[ \t]*(?:Exit process|Process exited)\b[^\r\n]*?\bcode\s+(?:0x)?([0-9a-f]+)\b')
-    if ($exitEvents.Count -ne 1 -or $exitEvents[0].Index -le $markers[0].Index -or
+    if ($exitEvents.Count -ne 1 -or $exitEvents[0].Index -le $lastResumeIndex -or
         $exitEvents[0].Groups[1].Value -ne $initial[0].Groups[1].Value -or
         ($Peer.DebuggeeId -and [Convert]::ToUInt32($exitEvents[0].Groups[1].Value, 16) -ne $Peer.DebuggeeId)) {
         return 'Debugger: unconfirmed debuggee process-exit event'
@@ -257,6 +275,8 @@ function Invoke-Case {
     $failures = [System.Collections.Generic.List[string]]::new()
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
     $exe = $artifacts[$Entry.Flavor]
+    $isWow64 = ($flavors[$Entry.Flavor].Machine -eq 0x014c)
+    $peerDebugCommands = if ($isWow64) { $debugCommandsX86 } else { $debugCommands }
     try {
         $port = Get-FreePort
         foreach ($role in 'server', 'client') {
@@ -268,7 +288,7 @@ function Invoke-Case {
                 "-Port:$port", "-PatternEngine:$($Entry.Engine)", "-ErrorFilename:$role-errors.log",
                 "-ConnectionFilename:$role-connections.log", "-StatusFilename:$role-status.csv", '-StatusUpdate:100'
             ) + $case.Args
-            $peer = Start-Peer $role $Directory $exe $arguments
+            $peer = Start-Peer $role $Directory $exe $arguments -DebugCommandFile $peerDebugCommands
             $peers += $peer
             if ($role -eq 'server') {
                 # Do not consume a ServerExitLimit slot by opening a probe connection.
@@ -303,7 +323,7 @@ function Invoke-Case {
     foreach ($peer in $peers) {
         if ($exits.ContainsKey($peer.Role)) {
             try {
-                $failure = Test-Peer $peer $case $Entry.Engine $flavors[$Entry.Flavor].Verifier $exits[$peer.Role]
+                $failure = Test-Peer $peer $case $Entry.Engine $flavors[$Entry.Flavor].Verifier $exits[$peer.Role] $isWow64
                 if ($failure) { $failures.Add("$($peer.Role) $failure") }
             }
             catch { $failures.Add("$($peer.Role) Harness: $($_.Exception.Message)") }
@@ -325,6 +345,12 @@ try {
     # Resume only the initial breakpoint. Obtain the target's exit separately from CDB's exit.
     Set-Content -Encoding Ascii -LiteralPath $debugCommands -Value (
         'sxe -c ".lastevent; q" epr; sxe -c ".lastevent; k; q" bpe; .echo {0}; g' -f $resumeMarker)
+    $debugCommandsX86 = Join-Path $run 'debugger-x86.txt'
+    # Under AMD64 CDB, WOW64 (x86) processes hit one initial WOW64 loader breakpoint (4000001f)
+    # after the 64-bit initial breakpoint. Re-arm wob as fatal before resuming it so any later
+    # 4000001f still terminates and fails the case.
+    Set-Content -Encoding Ascii -LiteralPath $debugCommandsX86 -Value (
+        'sxe -c ".lastevent; q" epr; sxe -c ".lastevent; k; q" bpe; sxe -c "sxe -c \".lastevent; k; q\" wob; .echo {0}; g" wob; .echo {1}; g' -f $wow64ResumeMarker, $resumeMarker)
 
     $artifacts = @{}
     $manifest = foreach ($name in $selectedFlavors) {

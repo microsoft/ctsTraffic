@@ -46,17 +46,25 @@ ctsMediaStreamServerListeningSocket::ctsMediaStreamServerListeningSocket(wil::un
 
 ctsMediaStreamServerListeningSocket::~ctsMediaStreamServerListeningSocket() noexcept
 {
-    // close the socket, then end the TP
+    Shutdown();
+}
+
+void ctsMediaStreamServerListeningSocket::Shutdown() noexcept
+{
+    // Close the listening socket first under lock so pending WSARecvFrom IRPs cancel,
+    // then drain and destroy the IOCP outside the lock so all RecvCompletion callbacks quiesce.
+    std::shared_ptr<ctl::ctThreadIocp_base> localIocp;
     {
-        const auto lock = m_listeningSocketLock.lock();
+        const auto lock = wil::AcquireSRWLockExclusive(&m_listeningSocketLock);
         m_listeningSocket.reset();
+        localIocp = std::move(m_threadIocp);
     }
-    m_threadIocp.reset();
+    localIocp.reset();
 }
 
 SOCKET ctsMediaStreamServerListeningSocket::GetSocket() const noexcept
 {
-    const auto lock = m_listeningSocketLock.lock();
+    const auto lock = wil::AcquireSRWLockShared(&m_listeningSocketLock);
     return m_listeningSocket.get();
 }
 
@@ -74,8 +82,8 @@ void ctsMediaStreamServerListeningSocket::InitiateRecv() noexcept
     {
         try
         {
-            const auto lock = m_listeningSocketLock.lock();
-            if (m_listeningSocket)
+            const auto lock = wil::AcquireSRWLockExclusive(&m_listeningSocketLock);
+            if (m_listeningSocket && m_threadIocp)
             {
                 WSABUF wsaBuffer{};
                 wsaBuffer.buf = m_recvBuffer.data();
@@ -160,17 +168,18 @@ void ctsMediaStreamServerListeningSocket::InitiateRecv() noexcept
 
 void ctsMediaStreamServerListeningSocket::RecvCompletion(OVERLAPPED* pOverlapped) noexcept
 {
-    // Cannot be holding the object_guard when calling into any pimpl-> methods
-    // - will risk deadlocking the server
-    // Will store the pimpl call to be made in this std function to be executed outside the lock
-    std::function<void()> pimplOperation(nullptr);
+    // Cannot be holding m_listeningSocketLock when calling into ctsMediaStreamServerImpl::Start.
+    // Snapshot the socket handle and remote address under lock before releasing.
+    bool shouldStart = false;
+    SOCKET localSocket = INVALID_SOCKET;
+    wil::network::socket_address localRemoteAddr;
 
     try
     {
         // scope to the object lock
         {
             // must take the object lock before touching socket
-            const auto lock = m_listeningSocketLock.lock();
+            const auto lock = wil::AcquireSRWLockExclusive(&m_listeningSocketLock);
             if (!m_listeningSocket)
             {
                 // the listening socket was closed - just exit
@@ -211,10 +220,9 @@ void ctsMediaStreamServerListeningSocket::RecvCompletion(OVERLAPPED* pOverlapped
                             m_remoteAddr.format_complete_address().c_str());
                         IncrementConnectionCount();
 #ifndef TESTING_IGNORE_START
-                    // Cannot be holding the object_guard when calling into any pimpl-> methods
-                        pimplOperation = [this] {
-                            ctsMediaStreamServerImpl::Start(m_listeningSocket.get(), m_listeningAddr, m_remoteAddr);
-                        };
+                        localSocket = m_listeningSocket.get();
+                        localRemoteAddr = m_remoteAddr;
+                        shouldStart = (INVALID_SOCKET != localSocket);
 #endif
                         break;
 
@@ -224,10 +232,10 @@ void ctsMediaStreamServerListeningSocket::RecvCompletion(OVERLAPPED* pOverlapped
             }
         }
 
-        // now execute the stored call outside the lock but inside the try/catch
-        if (pimplOperation)
+        // now execute the Start call outside m_listeningSocketLock but inside the try/catch
+        if (shouldStart)
         {
-            pimplOperation();
+            ctsMediaStreamServerImpl::Start(localSocket, m_listeningAddr, localRemoteAddr);
         }
     }
     catch (...)

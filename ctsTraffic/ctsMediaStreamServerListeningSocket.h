@@ -35,8 +35,8 @@ private:
 
     std::shared_ptr<ctl::ctThreadIocp_base> m_threadIocp;
 
-    mutable wil::critical_section m_listeningSocketLock{ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock};
-    _Requires_lock_held_(m_listeningSocketLock) wil::unique_socket m_listeningSocket;
+    mutable SRWLOCK m_listeningSocketLock = SRWLOCK_INIT;
+    _Guarded_by_(m_listeningSocketLock) wil::unique_socket m_listeningSocket;
 
     // number of established connections accepted on this listening socket
     std::atomic<uint32_t> m_connectionCount{ 0 };
@@ -65,6 +65,8 @@ public:
         std::shared_ptr<ctl::ctThreadIocp_base> threadIocp) noexcept;
 
     ~ctsMediaStreamServerListeningSocket() noexcept;
+
+    void Shutdown() noexcept;
 
     SOCKET GetSocket() const noexcept;
 

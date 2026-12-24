@@ -105,6 +105,25 @@ public:
     std::atomic<uint32_t> m_setParentCalls{0};
 };
 
+class IsbTrackingPattern final : public ctsIoPatternInterface
+{
+public:
+    void PrintStatistics(const wil::network::socket_address&, const wil::network::socket_address&) noexcept override {}
+    void PrintTcpInfo(const wil::network::socket_address&, const wil::network::socket_address&, SOCKET) noexcept override {}
+    uint32_t GetLastPatternError() const noexcept override { return NO_ERROR; }
+    void SetIdealSendBacklog(uint32_t isb) noexcept override
+    {
+        m_isbCalls.fetch_add(1, std::memory_order_acq_rel);
+        m_lastIsb.store(isb, std::memory_order_release);
+    }
+    size_t GetRioBufferIdCount() const noexcept override { return 0; }
+    ctsTask InitiateIo() noexcept override { return {}; }
+    ctsIoStatus CompleteIo(const ctsTask&, uint32_t, uint32_t) noexcept override { return ctsIoStatus::CompletedIo; }
+
+    std::atomic<uint32_t> m_isbCalls{0};
+    std::atomic<uint32_t> m_lastIsb{0};
+};
+
 static shared_ptr<ctsIoPatternInterface> g_socketPattern;
 static std::function<void()> g_onMakeIoPattern;
 static DWORD g_socketStateError = NO_ERROR;
@@ -147,8 +166,13 @@ void ctsSocketState::Start() noexcept
     g_shutdownTarget->Shutdown();
 }
 
-wsIOResult ctsSetLingerToResetSocket(SOCKET) noexcept
+static std::atomic<uint32_t> g_lingerResetCount{0};
+static std::atomic<SOCKET> g_lastLingerResetSocket{INVALID_SOCKET};
+
+wsIOResult ctsSetLingerToResetSocket(SOCKET socket) noexcept
 {
+    g_lingerResetCount.fetch_add(1, std::memory_order_acq_rel);
+    g_lastLingerResetSocket.store(socket, std::memory_order_release);
     return wsIOResult();
 }
 
@@ -1291,7 +1315,339 @@ public:
         }
     }
 
+    TEST_METHOD(Shutdown_AfdRioCloseHangResetsOnlyRioTcpSockets)
+    {
+        auto& cfg = *ctsConfig::g_configSettings;
+        const auto savedProtocol = cfg.Protocol;
+        const auto savedSocketFlags = cfg.SocketFlags;
+        const auto savedWorkarounds = cfg.Workarounds;
+        const auto restoreConfig = wil::scope_exit([&cfg, &savedProtocol, &savedSocketFlags, &savedWorkarounds]() noexcept {
+            cfg.Protocol = savedProtocol;
+            cfg.SocketFlags = savedSocketFlags;
+            cfg.Workarounds = savedWorkarounds;
+        });
+
+        const auto createTestSocket = [](int type, int protocol, DWORD flags) -> SOCKET {
+            const SOCKET s = WSASocketW(AF_INET, type, protocol, nullptr, 0, flags);
+            Assert::AreNotEqual(INVALID_SOCKET, s,
+                wil::str_printf<std::wstring>(L"fixture: WSASocketW failed (gle %d)", WSAGetLastError()).c_str());
+            return s;
+        };
+
+        const struct
+        {
+            const wchar_t* label;
+            ctsConfig::ProtocolType protocol;
+            uint32_t socketFlags;
+            ctsConfig::WorkaroundType workarounds;
+            int winsockType;
+            int winsockProto;
+            DWORD winsockFlags;
+            uint32_t expectedLingerResetCalls;
+        } cases[] = {
+            {
+                L"TCP + RIO + AfdRioCloseHang triggers SO_LINGER reset on Shutdown",
+                ctsConfig::ProtocolType::TCP,
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
+                ctsConfig::WorkaroundType::AfdRioCloseHang,
+                SOCK_STREAM,
+                IPPROTO_TCP,
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
+                1u
+            },
+            {
+                L"TCP + RIO + NoWorkaroundSet preserves default graceful Shutdown (no reset)",
+                ctsConfig::ProtocolType::TCP,
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
+                ctsConfig::WorkaroundType::NoWorkaroundSet,
+                SOCK_STREAM,
+                IPPROTO_TCP,
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
+                0u
+            },
+            {
+                L"TCP + non-RIO + AfdRioCloseHang does not reset non-RIO sockets",
+                ctsConfig::ProtocolType::TCP,
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+                ctsConfig::WorkaroundType::AfdRioCloseHang,
+                SOCK_STREAM,
+                IPPROTO_TCP,
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+                0u
+            },
+            {
+                L"UDP + RIO flag + AfdRioCloseHang does not reset UDP sockets",
+                ctsConfig::ProtocolType::UDP,
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
+                ctsConfig::WorkaroundType::AfdRioCloseHang,
+                SOCK_DGRAM,
+                IPPROTO_UDP,
+                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+                0u
+            },
+        };
+
+        for (const auto& testCase : cases)
+        {
+            cfg.Protocol = testCase.protocol;
+            cfg.SocketFlags = testCase.socketFlags;
+            cfg.Workarounds = testCase.workarounds;
+
+            g_lingerResetCount.store(0u, std::memory_order_release);
+            g_lastLingerResetSocket.store(INVALID_SOCKET, std::memory_order_release);
+
+            const auto sock = MakeTimerSocket();
+            const SOCKET rawHandle = createTestSocket(testCase.winsockType, testCase.winsockProto, testCase.winsockFlags);
+            sock->SetSocket(rawHandle);
+
+            ShutdownSocket(sock);
+
+            Assert::AreEqual(testCase.expectedLingerResetCalls, g_lingerResetCount.load(std::memory_order_acquire), testCase.label);
+            if (testCase.expectedLingerResetCalls > 0u)
+            {
+                Assert::AreEqual(rawHandle, g_lastLingerResetSocket.load(std::memory_order_acquire), testCase.label);
+            }
+            const auto guard = sock->AcquireSocketLock();
+            Assert::AreEqual(INVALID_SOCKET, guard.GetSocket(), testCase.label);
+        }
+
+        // Unaffected baseline: explicit CloseSocket(error != 0) still resets even when Workarounds == NoWorkaroundSet
+        cfg.Protocol = ctsConfig::ProtocolType::TCP;
+        cfg.SocketFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
+        cfg.Workarounds = ctsConfig::WorkaroundType::NoWorkaroundSet;
+
+        g_lingerResetCount.store(0u, std::memory_order_release);
+        g_lastLingerResetSocket.store(INVALID_SOCKET, std::memory_order_release);
+        {
+            const auto sock = MakeTimerSocket();
+            const SOCKET rawHandle = createTestSocket(SOCK_STREAM, IPPROTO_TCP, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+            sock->SetSocket(rawHandle);
+            sock->CloseSocket(WSAECONNABORTED);
+            Assert::AreEqual(1u, g_lingerResetCount.load(std::memory_order_acquire),
+                L"CloseSocket(WSAECONNABORTED) must still invoke ctsSetLingerToResetSocket");
+            Assert::AreEqual(rawHandle, g_lastLingerResetSocket.load(std::memory_order_acquire));
+        }
+
+        g_lingerResetCount.store(0u, std::memory_order_release);
+        {
+            const auto sock = MakeTimerSocket();
+            const SOCKET rawHandle = createTestSocket(SOCK_STREAM, IPPROTO_TCP, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+            sock->SetSocket(rawHandle);
+            sock->CloseSocket(NO_ERROR);
+            Assert::AreEqual(0u, g_lingerResetCount.load(std::memory_order_acquire),
+                L"CloseSocket(NO_ERROR) must not invoke ctsSetLingerToResetSocket");
+        }
+    }
+
+    TEST_METHOD(InitiateIsbNotification_InlineIocpOnAndOff_DrainsCleanlyOnShutdown)
+    {
+        const auto savedPrePostSends = ctsConfig::g_configSettings->PrePostSends;
+        const auto savedOptions = ctsConfig::g_configSettings->Options;
+        const auto restoreGlobals = wil::scope_exit([&savedPrePostSends, &savedOptions]() noexcept {
+            ctsConfig::g_configSettings->PrePostSends = savedPrePostSends;
+            ctsConfig::g_configSettings->Options = savedOptions;
+            g_socketPattern.reset();
+        });
+
+        ctsConfig::g_configSettings->PrePostSends = 0;
+
+        constexpr uint32_t roundsPerMode = 16;
+        constexpr uint32_t burstBytes = 65536;
+        std::vector<char> sendPayload(burstBytes, 'I');
+
+        for (const bool enableInlineIocp : {true, false})
+        {
+            if (enableInlineIocp)
+            {
+                ctsConfig::g_configSettings->Options = savedOptions | ctsConfig::OptionType::HandleInlineIocp;
+            }
+            else
+            {
+                ctsConfig::g_configSettings->Options = savedOptions & ~ctsConfig::OptionType::HandleInlineIocp;
+            }
+
+            for (uint32_t round = 0; round < roundsPerMode; ++round)
+            {
+                auto [client, peer] = CreateConnectedLoopbackPair(enableInlineIocp);
+                const bool transferTraffic = (round % 2u) == 1u;
+
+                const DWORD peerTimeoutMs = 5000;
+                Assert::AreEqual(0,
+                    ::setsockopt(peer.get(), SOL_SOCKET, SO_RCVTIMEO,
+                        reinterpret_cast<const char*>(&peerTimeoutMs), sizeof(peerTimeoutMs)),
+                    L"fixture: peer SO_RCVTIMEO");
+
+                std::thread peerThread;
+                const auto peerReceived = std::make_shared<std::atomic<uint32_t>>(0u);
+                const auto cleanupPeer = wil::scope_exit([&peer, &peerThread]() noexcept {
+                    peer.reset();
+                    if (peerThread.joinable())
+                    {
+                        peerThread.join();
+                    }
+                });
+
+                const auto sendBurst = [&sendPayload](SOCKET s, uint32_t length) {
+                    uint32_t sentTotal = 0;
+                    while (sentTotal < length)
+                    {
+                        const int sent = ::send(
+                            s,
+                            sendPayload.data() + sentTotal,
+                            static_cast<int>(length - sentTotal),
+                            0);
+                        Assert::IsTrue(sent > 0,
+                            wil::str_printf<std::wstring>(L"loopback send failed (gle %d)", WSAGetLastError()).c_str());
+                        sentTotal += static_cast<uint32_t>(sent);
+                    }
+                };
+
+                if (transferTraffic)
+                {
+                    const uint32_t expectedTotal = burstBytes * 2u;
+                    const SOCKET peerSocket = peer.get();
+                    peerThread = std::thread([peerSocket, expectedTotal, peerReceived]() noexcept {
+                        std::vector<char> recvBuf(16384);
+                        uint32_t total = 0;
+                        while (total < expectedTotal)
+                        {
+                            const int n = ::recv(peerSocket, recvBuf.data(), static_cast<int>(recvBuf.size()), 0);
+                            if (n <= 0)
+                            {
+                                break;
+                            }
+                            total += static_cast<uint32_t>(n);
+                        }
+                        peerReceived->store(total, std::memory_order_release);
+                    });
+
+                    // Exercise TCP send window / ISB progression before SetIoPattern() arms ISB notification.
+                    sendBurst(client.get(), burstBytes);
+                }
+
+                const auto sock = MakeTimerSocket();
+                sock->SetSocket(client.release());
+
+                const auto pattern = make_shared<IsbTrackingPattern>();
+                g_socketPattern = pattern;
+                sock->SetIoPattern();
+
+                Assert::AreNotEqual(shared_ptr<ctl::ctThreadIocp>(nullptr), sock->GetIocpThreadpool(),
+                    L"PrePostSends == 0 must create and arm the socket IOCP threadpool for ISB notifications");
+
+                if (transferTraffic)
+                {
+                    {
+                        const auto guard = sock->AcquireSocketLock();
+                        Assert::AreNotEqual(INVALID_SOCKET, guard.GetSocket());
+                        sendBurst(guard.GetSocket(), burstBytes);
+                    }
+                    peerThread.join();
+                    Assert::AreEqual(burstBytes * 2u, peerReceived->load(std::memory_order_acquire),
+                        L"peer must drain both loopback bursts cleanly");
+                }
+
+                // Shutdown closes the socket and executes tpIocp->drain(); any leaked inline ISB request deadlocks here.
+                ShutdownSocket(sock);
+
+                Assert::IsTrue(sock->IsShutdown(), L"ctsSocket must report IsShutdown after Shutdown");
+                Assert::AreEqual(INVALID_SOCKET, sock->AcquireSocketLock().GetSocket(), L"socket handle must be closed after Shutdown");
+                Assert::AreEqual(shared_ptr<ctl::ctThreadIocp>(nullptr), sock->GetIocpThreadpool(), L"IOCP threadpool must be drained and cleared after Shutdown");
+
+                if (pattern->m_isbCalls.load(std::memory_order_acquire) > 0u)
+                {
+                    Assert::IsTrue(pattern->m_lastIsb.load(std::memory_order_acquire) > 0u,
+                        L"observed ISB callback value must be positive");
+                }
+            }
+        }
+    }
+
+    TEST_METHOD(InitiateIsbNotification_UnconnectedSocketFailsSynchronouslyAndDrainsCleanly)
+    {
+        const auto savedPrePostSends = ctsConfig::g_configSettings->PrePostSends;
+        const auto savedOptions = ctsConfig::g_configSettings->Options;
+        const auto restoreGlobals = wil::scope_exit([&savedPrePostSends, &savedOptions]() noexcept {
+            ctsConfig::g_configSettings->PrePostSends = savedPrePostSends;
+            ctsConfig::g_configSettings->Options = savedOptions;
+            g_socketPattern.reset();
+        });
+
+        ctsConfig::g_configSettings->PrePostSends = 0;
+
+        for (const bool enableInlineIocp : {true, false})
+        {
+            if (enableInlineIocp)
+            {
+                ctsConfig::g_configSettings->Options = savedOptions | ctsConfig::OptionType::HandleInlineIocp;
+            }
+            else
+            {
+                ctsConfig::g_configSettings->Options = savedOptions & ~ctsConfig::OptionType::HandleInlineIocp;
+            }
+
+            wil::unique_socket unconnected(::WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED));
+            Assert::IsTrue(!!unconnected, L"fixture: unconnected TCP socket");
+            if (enableInlineIocp)
+            {
+                Assert::IsTrue(
+                    FALSE != SetFileCompletionNotificationModes(
+                        reinterpret_cast<HANDLE>(unconnected.get()), // NOLINT(performance-no-int-to-ptr)
+                        FILE_SKIP_COMPLETION_PORT_ON_SUCCESS),
+                    L"fixture: SetFileCompletionNotificationModes(FILE_SKIP_COMPLETION_PORT_ON_SUCCESS)");
+            }
+
+            const auto sock = MakeTimerSocket();
+            sock->SetSocket(unconnected.release());
+
+            const auto pattern = make_shared<IsbTrackingPattern>();
+            g_socketPattern = pattern;
+            sock->SetIoPattern();
+
+            // idealsendbacklognotify fails synchronously with WSAENOTCONN on an unconnected socket;
+            // InitiateIsbNotification must cancel the IOCP request so Shutdown/drain completes cleanly.
+            ShutdownSocket(sock);
+
+            Assert::IsTrue(sock->IsShutdown());
+            Assert::AreEqual(INVALID_SOCKET, sock->AcquireSocketLock().GetSocket());
+            Assert::AreEqual(shared_ptr<ctl::ctThreadIocp>(nullptr), sock->GetIocpThreadpool());
+            Assert::AreEqual(0u, pattern->m_isbCalls.load(std::memory_order_acquire));
+        }
+    }
+
 private:
+    static std::pair<wil::unique_socket, wil::unique_socket> CreateConnectedLoopbackPair(bool enableInlineIocp)
+    {
+        wil::unique_socket listener(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        Assert::IsTrue(!!listener, L"fixture: listen socket");
+
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        Assert::AreEqual(0, ::bind(listener.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)), L"fixture: bind");
+        Assert::AreEqual(0, ::listen(listener.get(), 1), L"fixture: listen");
+
+        int length = sizeof(address);
+        Assert::AreEqual(0, ::getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &length), L"fixture: getsockname");
+
+        wil::unique_socket client(::WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED));
+        Assert::IsTrue(!!client, L"fixture: client socket");
+        if (enableInlineIocp)
+        {
+            Assert::IsTrue(
+                FALSE != SetFileCompletionNotificationModes(
+                    reinterpret_cast<HANDLE>(client.get()), // NOLINT(performance-no-int-to-ptr)
+                    FILE_SKIP_COMPLETION_PORT_ON_SUCCESS),
+                L"fixture: SetFileCompletionNotificationModes(FILE_SKIP_COMPLETION_PORT_ON_SUCCESS)");
+        }
+
+        Assert::AreEqual(0, ::connect(client.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)), L"fixture: connect");
+        wil::unique_socket peer(::accept(listener.get(), nullptr, nullptr));
+        Assert::IsTrue(!!peer, L"fixture: accept");
+
+        return {std::move(client), std::move(peer)};
+    }
+
     static int64_t NowMs() noexcept
     {
         return std::chrono::duration_cast<std::chrono::milliseconds>(

@@ -14,8 +14,10 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // cpp headers
 // ReSharper disable CppClangTidyCppcoreguidelinesInterfacesGlobalInit
 // ReSharper disable CppClangTidyClangDiagnosticExitTimeDestructors
+#include <atomic>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <algorithm>
 // os headers
 #include <Windows.h>
@@ -68,8 +70,8 @@ namespace ctsTraffic::ctsConfig
 	// Free functions below provide proper access to this information
 	// This design avoids having to pass a "config" object all over to share this information
 	//
-	static wil::critical_section g_statusUpdateLock{ ctsConfigSettings::c_CriticalSectionSpinlock };
-	static wil::critical_section g_shutdownLock{ ctsConfigSettings::c_CriticalSectionSpinlock };
+	static SRWLOCK g_statusUpdateLock = SRWLOCK_INIT;
+	static SRWLOCK g_shutdownLock = SRWLOCK_INIT;
 
 	constexpr WORD c_defaultPort = 4444;
 
@@ -88,9 +90,10 @@ namespace ctsTraffic::ctsConfig
 	constexpr uint32_t c_defaultConnectionThrottleLimit = 1000;
 	constexpr uint32_t c_maxIocpBatchSize = 256U;
 
-	static PTP_POOL g_threadPool = nullptr;
-	static TP_CALLBACK_ENVIRON g_threadPoolEnvironment;
-	static uint32_t g_threadPoolThreadCount = 0;
+    static ctsThreadpoolEnvironment* g_ioThreadPoolEnvironment = nullptr;
+    static ctsThreadpoolEnvironment* g_socketStateThreadPoolEnvironment = nullptr;
+    static uint32_t g_threadPoolThreadCount = 0;
+    static bool g_threadPoolRunsLong = false;
 
 	static const wchar_t* g_createFunctionName = nullptr;
 	static const wchar_t* g_connectFunctionName = nullptr;
@@ -123,7 +126,6 @@ namespace ctsTraffic::ctsConfig
 	static int64_t g_printTimeSliceCount{};
 
 	static NET_IF_COMPARTMENT_ID g_compartmentId = NET_IF_COMPARTMENT_ID_UNSPECIFIED;
-	static ctNetAdapterAddresses* g_netAdapterAddresses = nullptr;
 
 	static MediaStreamSettings g_mediaStreamSettings;
 	static ctRandomTwister g_randomTwister;  // NOLINT(bugprone-throwing-static-initialization)
@@ -144,7 +146,7 @@ namespace ctsTraffic::ctsConfig
 	static bool g_isRssEnabledOnAnyProcessor = false;
 
 	static bool g_breakOnError = false;
-	static ExitProcessType g_processStatus = ExitProcessType::Running;
+	static std::atomic<ExitProcessType> g_processStatus{ ExitProcessType::Running };
 
 	static INIT_ONCE g_configInitImpl = INIT_ONCE_STATIC_INIT;
 	static BOOL CALLBACK InitOnceConfigImpl(PINIT_ONCE, PVOID, PVOID*)
@@ -677,12 +679,18 @@ namespace ctsTraffic::ctsConfig
 				{
 					throw invalid_argument("using both -Listen and -ListenCompat requires -Acc:AcceptEx");
 				}
-				g_configSettings->AcceptFunction = ctsSimpleAccept;
+				g_configSettings->AcceptFunction = ctsSocketFunctor(
+					ctsSimpleAccept,
+					InitializeSimpleAccept,
+					ShutdownSimpleAccept);
 				g_acceptFunctionName = L"accept";
 			}
 			else if (ctString::iordinal_equals(L"AcceptEx", value))
 			{
-				g_configSettings->AcceptFunction = ctsAcceptEx;
+				g_configSettings->AcceptFunction = ctsSocketFunctor(
+					ctsAcceptEx,
+					InitializeAcceptEx,
+					ShutdownAcceptEx);
 				g_acceptFunctionName = L"AcceptEx";
 			}
 			else
@@ -697,12 +705,18 @@ namespace ctsTraffic::ctsConfig
 			if (IoPatternType::MediaStream != g_configSettings->IoPattern)
 			{
 				// only default an Accept function if listening
-				g_configSettings->AcceptFunction = ctsAcceptEx;
+				g_configSettings->AcceptFunction = ctsSocketFunctor(
+					ctsAcceptEx,
+					InitializeAcceptEx,
+					ShutdownAcceptEx);
 				g_acceptFunctionName = L"AcceptEx";
 			}
 			else
 			{
-				g_configSettings->AcceptFunction = ctsMediaStreamServerListener;
+				g_configSettings->AcceptFunction = ctsSocketFunctor(
+					ctsMediaStreamServerListener,
+					ctsMediaStreamServerImpl::Initialize,
+					ctsMediaStreamServerImpl::Shutdown);
 				g_acceptFunctionName = L"MediaStream Server Listener";
 			}
 		}
@@ -749,7 +763,10 @@ namespace ctsTraffic::ctsConfig
 			}
 			else if (ctString::iordinal_equals(L"rioiocp", value))
 			{
-				g_configSettings->IoFunction = ctsRioIocp;
+				g_configSettings->IoFunction = ctsSocketFunctor(
+					ctsRioIocp,
+					InitializeRioIocp,
+					ShutdownRioIocp);
 				WI_SetFlag(g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO);
 				g_ioFunctionName = L"RioIocp (RIO using IOCP notifications)";
 			}
@@ -1009,6 +1026,70 @@ namespace ctsTraffic::ctsConfig
 				break;
 			}
 		}
+	}
+
+	//
+	// Parses for opt-in OS bug workarounds
+	// - allows comma-separated lists and repeated flags
+	// -Workaround:<name>[,<name>...] [-Workaround:<...>]
+	//
+	static void ParseForWorkarounds(vector<const wchar_t*>& args)
+	{
+		constexpr auto* invalidWorkaroundMessage = "-Workaround (valid values: AfdRioCloseHang)";
+		auto parsedWorkarounds = NoWorkaroundSet;
+
+		for (;;)
+		{
+			const auto foundArgument = ranges::find_if(args, [](const wchar_t* parameter) -> bool
+				{
+					const auto* const value = ParseArgument(parameter, L"-Workaround");
+					return value != nullptr;
+				});
+
+			if (foundArgument == end(args))
+			{
+				break;
+			}
+
+			const auto* const value = ParseArgument(*foundArgument, L"-Workaround");
+			const wstring_view valueView(value != nullptr ? value : L"");
+			if (valueView.empty())
+			{
+				throw invalid_argument(invalidWorkaroundMessage);
+			}
+
+			size_t tokenStart = 0;
+			for (;;)
+			{
+				const size_t comma = valueView.find(L',', tokenStart);
+				const size_t tokenEnd = comma != wstring_view::npos ? comma : valueView.size();
+				if (tokenEnd == tokenStart)
+				{
+					throw invalid_argument(invalidWorkaroundMessage);
+				}
+
+				const wstring token(valueView.substr(tokenStart, tokenEnd - tokenStart));
+				if (ctString::iordinal_equals(L"AfdRioCloseHang", token))
+				{
+					parsedWorkarounds |= AfdRioCloseHang;
+				}
+				else
+				{
+					throw invalid_argument(invalidWorkaroundMessage);
+				}
+
+				if (comma == wstring_view::npos)
+				{
+					break;
+				}
+				tokenStart = tokenEnd + 1;
+			}
+
+			// always remove the arg from our vector
+			args.erase(foundArgument);
+		}
+
+		g_configSettings->Workarounds = parsedWorkarounds;
 	}
 
 	//////////////////////////////////////////////////////////////////////////////////////////
@@ -1813,34 +1894,32 @@ namespace ctsTraffic::ctsConfig
 	static void ReadRangeValues(_In_z_ const wchar_t* value, T& outLow, T& outHigh)
 	{
 		// a range was specified
-		// - find the ',' the '[', and the ']'
-		const auto valueLength = wcslen(value);
-		const auto* const valueEnd = value + valueLength;
-		if (valueLength < 5 || value[0] != L'[' || value[valueLength - 1] != L']')
+		// - find the ',', the '[', and the ']'
+		const wstring_view valueView(value != nullptr ? value : L"");
+		if (valueView.size() < 5 || valueView.front() != L'[' || valueView.back() != L']')
 		{
 			throw invalid_argument("range value [###,###]");
 		}
-		const auto* const commaDelimiter = find(value, valueEnd, L',');
-		if (!(valueEnd > commaDelimiter + 1))
+		const wstring_view innerView = valueView.substr(1, valueView.size() - 2);
+		const size_t commaOffset = innerView.find(L',');
+		if (commaOffset == wstring_view::npos || commaOffset == 0 || commaOffset + 1 == innerView.size())
 		{
 			throw invalid_argument("range value [###,###]");
 		}
 
-		// null-terminate the first number at the delimiter to do a string -> int conversion
-		*const_cast<wchar_t*>(commaDelimiter) = L'\0';
-		const auto* const valueLow = value + 1; // move past the '['
-		outLow = ConvertToIntegral<T>(valueLow);
+		const wstring lowString(innerView.substr(0, commaOffset));
+		const wstring highString(innerView.substr(commaOffset + 1));
+		const auto parsedLow = ConvertToIntegral<T>(lowString);
+		const auto parsedHigh = ConvertToIntegral<T>(highString);
 
-		// null-terminate for the 2nd number over the last ']' to doa string -> int conversion
-		const_cast<wchar_t*>(value)[valueLength - 1] = L'\0';
-		const auto* const valueHigh = commaDelimiter + 1;
-		outHigh = ConvertToIntegral<T>(valueHigh);
-
-		// validate buffer values
-		if (outHigh < outLow)
+		// validate range values before writing outputs
+		if (parsedHigh < parsedLow)
 		{
 			throw invalid_argument("range value [###,###]");
 		}
+
+		outLow = parsedLow;
+		outHigh = parsedHigh;
 	}
 
 	//
@@ -2591,9 +2670,9 @@ namespace ctsTraffic::ctsConfig
 		{
 			// delay-load IPHLPAPI.DLL
 			const auto* const value = ParseArgument(*foundArgument, L"-Compartment");
-			g_netAdapterAddresses = new ctNetAdapterAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_ALL_COMPARTMENTS);
+			const ctNetAdapterAddresses netAdapterAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_ALL_COMPARTMENTS);
 			const auto foundInterface = ranges::find_if(
-				*g_netAdapterAddresses,
+				netAdapterAddresses,
 				[&value](const IP_ADAPTER_ADDRESSES& adapterAddress)
 				{
 					return ctString::iordinal_equals(
@@ -2601,7 +2680,7 @@ namespace ctsTraffic::ctsConfig
 				});
 			THROW_HR_IF_MSG(
 				HRESULT_FROM_WIN32(ERROR_NOT_FOUND),
-				foundInterface == g_netAdapterAddresses->end(),
+				foundInterface == netAdapterAddresses.end(),
 				"GetAdaptersAddresses could not find the interface alias '%ws'",
 				value);
 
@@ -2611,66 +2690,79 @@ namespace ctsTraffic::ctsConfig
 		}
 	}
 
-	//
-	// Sets a threadpool environment for TP APIs to consume
-	//
-	// Configuring for max threads == number of processors * 2
-	//
-	// currently not exposing this as a command-line parameter
-	//
-	static void ParseForThreadpool(vector<const wchar_t*>& args)
-	{
-		auto setRunsLong = false;
+    static uint32_t ComputeThreadPoolThreadCount() noexcept
+    {
+        SYSTEM_INFO systemInfo{};
+        GetSystemInfo(&systemInfo);
+        auto threadCount = systemInfo.dwNumberOfProcessors;
+        if (threadCount < 48)
+        {
+            threadCount = (threadCount * 5u) / 4u;
+        }
+        else if (threadCount > 96)
+        {
+            threadCount = (threadCount / 5u) * 4u + ((threadCount % 5u) * 4u) / 5u;
+        }
+        return threadCount > 0 ? threadCount : 1u;
+    }
 
-		const auto foundArgument = ranges::find_if(args, [](const wchar_t* parameter) -> bool
-			{
-				const auto* const value = ParseArgument(parameter, L"-threadpool");
-				return value != nullptr;
-			});
-		if (foundArgument != end(args))
-		{
-			const auto* const value = ParseArgument(*foundArgument, L"-threadpool");
-			if (ctString::iordinal_equals(L"default", value))
-			{
-				setRunsLong = false;
-			}
-			else if (ctString::iordinal_equals(L"runslong", value))
-			{
-				setRunsLong = true;
-			}
+    std::unique_ptr<ctsThreadpoolEnvironment> CreateThreadpoolEnvironment()
+    {
+        const auto threadCount = g_threadPoolThreadCount > 0 ? g_threadPoolThreadCount : ComputeThreadPoolThreadCount();
+        return std::make_unique<ctsThreadpoolEnvironment>(threadCount, g_threadPoolRunsLong);
+    }
 
-			// always remove the arg from our vector
-			args.erase(foundArgument);
-		}
+    //
+    // Sets threadpool environments for TP APIs to consume:
+    // - pTpEnvironment: bounded pool for non-blocking IOCP completions and timers
+    // - pSocketStateTpEnvironment: disjoint bounded pool sharing all ctsConfig threadpool
+    //   policies, used by ctsSocketState lifecycle transitions that synchronously drain
+    //   callbacks queued to pTpEnvironment
+    //
+    static void ParseForThreadpool(vector<const wchar_t*>& args)
+    {
+        auto setRunsLong = false;
 
-		SYSTEM_INFO systemInfo;
-		GetSystemInfo(&systemInfo);
-		g_threadPoolThreadCount = systemInfo.dwNumberOfProcessors;
-		if (g_threadPoolThreadCount < 48)
-		{
-			g_threadPoolThreadCount = static_cast<uint32_t>(static_cast<float>(g_threadPoolThreadCount) * 1.25f);
-		}
-		if (g_threadPoolThreadCount > 96)
-		{
-			g_threadPoolThreadCount = static_cast<uint32_t>(static_cast<float>(g_threadPoolThreadCount) / 1.25f);
-		}
+        const auto foundArgument = ranges::find_if(args, [](const wchar_t* parameter) -> bool
+            {
+                const auto* const value = ParseArgument(parameter, L"-threadpool");
+                return value != nullptr;
+            });
+        if (foundArgument != end(args))
+        {
+            const auto* const value = ParseArgument(*foundArgument, L"-threadpool");
+            if (ctString::iordinal_equals(L"default", value))
+            {
+                setRunsLong = false;
+            }
+            else if (ctString::iordinal_equals(L"runslong", value))
+            {
+                setRunsLong = true;
+            }
 
-		g_threadPool = CreateThreadpool(nullptr);
-		if (!g_threadPool)
-		{
-			THROW_WIN32_MSG(GetLastError(), "CreateThreadPool");
-		}
-		SetThreadpoolThreadMaximum(g_threadPool, g_threadPoolThreadCount);
+            // always remove the arg from our vector
+            args.erase(foundArgument);
+        }
 
-		InitializeThreadpoolEnvironment(&g_threadPoolEnvironment);
-		if (setRunsLong)
-		{
-			SetThreadpoolCallbackRunsLong(&g_threadPoolEnvironment);
-		}
-		SetThreadpoolCallbackPool(&g_threadPoolEnvironment, g_threadPool);
+        g_threadPoolRunsLong = setRunsLong;
+        g_threadPoolThreadCount = ComputeThreadPoolThreadCount();
 
-		g_configSettings->pTpEnvironment = &g_threadPoolEnvironment;
-	}
+        auto ioEnvironment = CreateThreadpoolEnvironment();
+        auto socketStateEnvironment = CreateThreadpoolEnvironment();
+
+        // Keep the active threadpool environments alive for process lifetime (matching
+        // g_configSettings) to avoid exit-time static-destructor ordering hazards.
+        // On repeated Startup() calls in unit tests, release superseded instances only
+        // after publishing the replacements (CloseThreadpool defers teardown if work remains).
+        const std::unique_ptr<ctsThreadpoolEnvironment> previousIoEnvironment(g_ioThreadPoolEnvironment);
+        const std::unique_ptr<ctsThreadpoolEnvironment> previousSocketStateEnvironment(g_socketStateThreadPoolEnvironment);
+
+        g_ioThreadPoolEnvironment = ioEnvironment.release();
+        g_socketStateThreadPoolEnvironment = socketStateEnvironment.release();
+
+        g_configSettings->pTpEnvironment = g_ioThreadPoolEnvironment->Get();
+        g_configSettings->pSocketStateTpEnvironment = g_socketStateThreadPoolEnvironment->Get();
+    }
 
 	//
 	// Parses for whether to verify buffer contents on receiver
@@ -2780,10 +2872,57 @@ namespace ctsTraffic::ctsConfig
 		}
 	}
 
+	struct ParsedDurationMilliseconds
+	{
+		uint32_t Value = 0;
+		uint32_t Low = 0;
+		uint32_t High = 0;
+	};
+
+	static ParsedDurationMilliseconds ParseDurationMilliseconds(_In_z_ const wchar_t* value, _In_z_ const char* optionName)
+	{
+		const wstring_view valueView(value != nullptr ? value : L"");
+		if (valueView.empty() || valueView.find(L'-') != wstring_view::npos)
+		{
+			throw invalid_argument(optionName);
+		}
+
+		const auto validateBound = [&optionName](uint32_t bound) -> uint32_t
+		{
+			if (bound == 0 || bound == INFINITE)
+			{
+				throw invalid_argument(optionName);
+			}
+			return bound;
+		};
+
+		try
+		{
+			if (valueView.front() == L'[')
+			{
+				uint32_t parsedLow = 0;
+				uint32_t parsedHigh = 0;
+				ReadRangeValues(value, parsedLow, parsedHigh);
+				const auto low = validateBound(parsedLow);
+				const auto high = validateBound(parsedHigh);
+				const auto sampled = g_randomTwister.uniform_int<uint32_t>(low, high);
+				return { sampled, low, high };
+			}
+
+			const auto singleValue = validateBound(ConvertToIntegral<uint32_t>(wstring(valueView)));
+			return { singleValue, singleValue, 0 };
+		}
+		catch (const std::out_of_range&)
+		{
+			throw invalid_argument(optionName);
+		}
+	}
+
 	//
 	// Parses for the optional maximum time to run
 	//
 	// -TimeLimit:##
+	//           :[low,high]
 	// -PauseAtEnd:##
 	//
 	static void ParseForTimeLimit(vector<const wchar_t*>& args)
@@ -2795,14 +2934,20 @@ namespace ctsTraffic::ctsConfig
 			});
 		if (foundTimeLimitArgument != end(args))
 		{
-			g_configSettings->TimeLimit = ConvertToIntegral<uint32_t>(
-				ParseArgument(*foundTimeLimitArgument, L"-TimeLimit"));
-			if (0 == g_configSettings->TimeLimit)
-			{
-				throw invalid_argument("-TimeLimit");
-			}
+			const auto parsed = ParseDurationMilliseconds(
+				ParseArgument(*foundTimeLimitArgument, L"-TimeLimit"),
+				"-TimeLimit");
+			g_configSettings->TimeLimit = parsed.Value;
+			g_configSettings->TimeLimitLow = parsed.Low;
+			g_configSettings->TimeLimitHigh = parsed.High;
 			// always remove the arg from our vector
 			args.erase(foundTimeLimitArgument);
+		}
+		else
+		{
+			g_configSettings->TimeLimit = 0;
+			g_configSettings->TimeLimitLow = 0;
+			g_configSettings->TimeLimitHigh = 0;
 		}
 
 		const auto foundPauseAtEndArgument = ranges::find_if(args, [](const wchar_t* parameter) -> bool
@@ -2820,6 +2965,38 @@ namespace ctsTraffic::ctsConfig
 			}
 			// always remove the arg from our vector
 			args.erase(foundPauseAtEndArgument);
+		}
+	}
+
+	//
+	// Parses for the optional hard process termination timer
+	//
+	// -RudeExit:##
+	//          :[low,high]
+	//
+	static void ParseForRudeExit(vector<const wchar_t*>& args)
+	{
+		const auto foundRudeExitArgument = ranges::find_if(args, [](const wchar_t* parameter) -> bool
+			{
+				const auto* const value = ParseArgument(parameter, L"-RudeExit");
+				return value != nullptr;
+			});
+		if (foundRudeExitArgument != end(args))
+		{
+			const auto parsed = ParseDurationMilliseconds(
+				ParseArgument(*foundRudeExitArgument, L"-RudeExit"),
+				"-RudeExit");
+			g_configSettings->RudeExit = parsed.Value;
+			g_configSettings->RudeExitLow = parsed.Low;
+			g_configSettings->RudeExitHigh = parsed.High;
+			// always remove the arg from our vector
+			args.erase(foundRudeExitArgument);
+		}
+		else
+		{
+			g_configSettings->RudeExit = 0;
+			g_configSettings->RudeExitLow = 0;
+			g_configSettings->RudeExitHigh = 0;
 		}
 	}
 
@@ -3325,6 +3502,12 @@ namespace ctsTraffic::ctsConfig
 				L"     <default> == <not set>\n"
 				L"     note : this is only necessary to specify in carefully considered scenarios\n"
 				L"          : the default receive buffering is optimal for the majority of scenarios\n"
+				L"-RudeExit:#####\n"
+				L"   - hard-terminates the process after the specified number of milliseconds without graceful shutdown\n"
+				L"     <default> == <not set>\n"
+				L"   - supports range : [low,high] chooses one random duration in [low, high] ms at startup\n"
+				L"   - valid values are in [1, 4294967294] ms; terminates via TerminateProcess with exit code 1067\n"
+				L"     (ERROR_PROCESS_ABORTED) so the OS closes socket handles directly (sending TCP RST to peers)\n"
 				L"-SendBufValue:#####\n"
 				L"   - specifies the value to pass to the SO_SNDBUF socket option\n"
 				L"     <default> == <not set>\n"
@@ -3345,9 +3528,16 @@ namespace ctsTraffic::ctsConfig
 				L"-TimeLimit:#####\n"
 				L"   - the maximum number of milliseconds to run before the application is aborted and terminated\n"
 				L"     <default> == <no time limit>\n"
+				L"   - supports range : [low,high] chooses one random duration in [low, high] ms at startup\n"
+				L"   - valid values are in [1, 4294967294] ms\n"
 				L"     note : this is to be used only to cap the maximum time to run, as this will log an error\n"
 				L"            if this TimeLimit is exceeded; predictable results should have the scenario finish\n"
 				L"            before this time limit is hit\n"
+				L"-Workaround:<name>[,<name>...]  [-Workaround:<...>]\n"
+				L"   - opt-in workarounds for filed Windows OS bugs that can block stress runs\n"
+				L"     <default> == <none> (disabled so OS bugs remain reproducible and OS fixes remain testable)\n"
+				L"   - AfdRioCloseHang : on RIO TCP sockets, sets SO_LINGER {1,0} (TCP RST) before closing during\n"
+				L"                       ctsSocket::Shutdown() to avoid the afd.sys RIO graceful-close deadlock\n"
 			);
 			break;
 		}
@@ -3549,6 +3739,7 @@ namespace ctsTraffic::ctsConfig
 		// Next: capture other various settings which do not have explicit dependencies
 		//
 		ParseForOptions(args);
+		ParseForWorkarounds(args);
 		ParseForDscpValue(args);
 		ParseForKeepAlive(args);
 		ParseForCompartment(args);
@@ -3561,6 +3752,7 @@ namespace ctsTraffic::ctsConfig
 
 		ParseForRateLimit(args);
 		ParseForTimeLimit(args);
+		ParseForRudeExit(args);
 
 		if (g_rateLimitLow > 0LL && g_configSettings->BurstDelay.has_value())
 		{
@@ -3768,6 +3960,7 @@ namespace ctsTraffic::ctsConfig
 			{
 				THROW_WIN32_MSG(timerResult, "timeBeginPeriod");
 			}
+			const auto lock = wil::AcquireSRWLockExclusive(&g_shutdownLock);
 			++g_timePeriodRefCount;
 		}
 
@@ -3778,12 +3971,12 @@ namespace ctsTraffic::ctsConfig
 	{
 		ctsConfigInitOnce();
 
-		const auto lock = g_shutdownLock.lock();
+		const auto lock = wil::AcquireSRWLockExclusive(&g_shutdownLock);
 
 		// never overwrite a rude shutdown status
-		if (g_processStatus != ExitProcessType::Rude)
+		if (g_processStatus.load(std::memory_order_acquire) != ExitProcessType::Rude)
 		{
-			g_processStatus = type;
+			g_processStatus.store(type, std::memory_order_release);
 		}
 
 		if (g_configSettings->CtrlCHandle)
@@ -3795,10 +3988,11 @@ namespace ctsTraffic::ctsConfig
 					g_configSettings->CtrlCHandle, GetLastError());
 			}
 		}
+	}
 
-		delete g_netAdapterAddresses;
-		g_netAdapterAddresses = nullptr;
-
+	void CleanupTimerResolution() noexcept
+	{
+		const auto lock = wil::AcquireSRWLockExclusive(&g_shutdownLock);
 		while (g_timePeriodRefCount > 0)
 		{
 			(void)timeEndPeriod(1);
@@ -3918,7 +4112,7 @@ namespace ctsTraffic::ctsConfig
 	{
 		ctsConfigInitOnce();
 
-		if (g_processStatus != ExitProcessType::Running)
+		if (g_processStatus.load(std::memory_order_acquire) != ExitProcessType::Running)
 		{
 			return;
 		}
@@ -3938,7 +4132,7 @@ namespace ctsTraffic::ctsConfig
 	{
 		ctsConfigInitOnce();
 
-		if (g_processStatus != ExitProcessType::Running)
+		if (g_processStatus.load(std::memory_order_acquire) != ExitProcessType::Running)
 		{
 			return;
 		}
@@ -4037,7 +4231,7 @@ namespace ctsTraffic::ctsConfig
 	{
 		ctsConfigInitOnce();
 
-		if (g_processStatus != ExitProcessType::Running)
+		if (g_processStatus.load(std::memory_order_acquire) != ExitProcessType::Running)
 		{
 			return;
 		}
@@ -4106,7 +4300,7 @@ namespace ctsTraffic::ctsConfig
 
 	void PrintStatusUpdate() noexcept
 	{
-		if (g_processStatus != ExitProcessType::Running)
+		if (g_processStatus.load(std::memory_order_acquire) != ExitProcessType::Running)
 		{
 			return;
 		}
@@ -4137,7 +4331,7 @@ namespace ctsTraffic::ctsConfig
 			return;
 		}
 
-		if (const auto lock = g_statusUpdateLock.try_lock())
+		if (const auto lock = wil::TryAcquireSRWLockExclusive(&g_statusUpdateLock))
 		{
 			// capture the timeSlices
 			const auto lPreviousTimeSlice = g_previousPrintTimeSlice;
@@ -4198,7 +4392,7 @@ namespace ctsTraffic::ctsConfig
 
 	void PrintJitterUpdate(const JitterFrameEntry& currentFrame, const JitterFrameEntry& previousFrame) noexcept
 	{
-		if (g_processStatus != ExitProcessType::Running)
+		if (g_processStatus.load(std::memory_order_acquire) != ExitProcessType::Running)
 		{
 			return;
 		}
@@ -4228,7 +4422,7 @@ namespace ctsTraffic::ctsConfig
 	{
 		ctsConfigInitOnce();
 
-		if (g_processStatus != ExitProcessType::Running)
+		if (g_processStatus.load(std::memory_order_acquire) != ExitProcessType::Running)
 		{
 			return;
 		}
@@ -4294,7 +4488,7 @@ namespace ctsTraffic::ctsConfig
 
 		// write even after shutdown so can print the final summaries
 		// except for a rude exit - not printing connection summaries after a rude exit is triggered
-		if (g_processStatus == ExitProcessType::Rude)
+		if (g_processStatus.load(std::memory_order_acquire) == ExitProcessType::Rude)
 		{
 			return;
 		}
@@ -4428,7 +4622,7 @@ namespace ctsTraffic::ctsConfig
 
 		// write even after shutdown so can print the final summaries
 		// except for a rude exit - not printing connection summaries after a rude exit is triggered
-		if (g_processStatus == ExitProcessType::Rude)
+		if (g_processStatus.load(std::memory_order_acquire) == ExitProcessType::Rude)
 		{
 			return;
 		}
@@ -4602,7 +4796,7 @@ namespace ctsTraffic::ctsConfig
 
 		// write even after shutdown so can print the final summaries
 		// except for a rude exit - not printing connection summaries after a rude exit is triggered
-		if (g_processStatus == ExitProcessType::Rude)
+		if (g_processStatus.load(std::memory_order_acquire) == ExitProcessType::Rude)
 		{
 			return;
 		}
@@ -4771,7 +4965,7 @@ namespace ctsTraffic::ctsConfig
 	void PrintTcpDetails(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr, SOCKET socket,
 		const ctsTcpStatistics& stats) noexcept try
 	{
-		if (g_processStatus != ExitProcessType::Running)
+		if (g_processStatus.load(std::memory_order_acquire) != ExitProcessType::Running)
 		{
 			return;
 		}
@@ -4890,7 +5084,7 @@ namespace ctsTraffic::ctsConfig
 	{
 		ctsConfigInitOnce();
 
-		if (g_processStatus != ExitProcessType::Running)
+		if (g_processStatus.load(std::memory_order_acquire) != ExitProcessType::Running)
 		{
 			return;
 		}
@@ -5560,6 +5754,22 @@ namespace ctsTraffic::ctsConfig
 		}
 		settingString.append(L"\n");
 
+		if (g_configSettings->Workarounds != NoWorkaroundSet)
+		{
+			wstring workarounds;
+			if (WI_IsFlagSet(g_configSettings->Workarounds, AfdRioCloseHang))
+			{
+				if (!workarounds.empty())
+				{
+					workarounds.append(L", ");
+				}
+				workarounds.append(L"AfdRioCloseHang");
+			}
+			settingString.append(L"\tWorkarounds: ");
+			settingString.append(workarounds);
+			settingString.append(L"\n");
+		}
+
 		settingString.append(wil::str_printf<std::wstring>(L"\tIO function: %ws\n", g_ioFunctionName));
 
 		settingString.append(L"\tIoPattern: ");
@@ -5750,7 +5960,7 @@ namespace ctsTraffic::ctsConfig
 			}
 		}
 
-		if (g_netAdapterAddresses != nullptr)
+		if (g_compartmentId != NET_IF_COMPARTMENT_ID_UNSPECIFIED)
 		{
 			settingString.append(
 				wil::str_printf<std::wstring>(
@@ -5890,6 +6100,46 @@ namespace ctsTraffic::ctsConfig
 			}
 		}
 
+		if (g_configSettings->TimeLimit > 0)
+		{
+			if (g_configSettings->TimeLimitHigh > 0)
+			{
+				settingString.append(
+					wil::str_printf<std::wstring>(
+						L"\tTime limit: %u ms (range [%u, %u] ms)\n",
+						g_configSettings->TimeLimit,
+						g_configSettings->TimeLimitLow,
+						g_configSettings->TimeLimitHigh));
+			}
+			else
+			{
+				settingString.append(
+					wil::str_printf<std::wstring>(
+						L"\tTime limit: %u ms\n",
+						g_configSettings->TimeLimit));
+			}
+		}
+
+		if (g_configSettings->RudeExit > 0)
+		{
+			if (g_configSettings->RudeExitHigh > 0)
+			{
+				settingString.append(
+					wil::str_printf<std::wstring>(
+						L"\tRude exit: %u ms (range [%u, %u] ms)\n",
+						g_configSettings->RudeExit,
+						g_configSettings->RudeExitLow,
+						g_configSettings->RudeExitHigh));
+			}
+			else
+			{
+				settingString.append(
+					wil::str_printf<std::wstring>(
+						L"\tRude exit: %u ms\n",
+						g_configSettings->RudeExit));
+			}
+		}
+
 		if (g_configSettings->CpuGroupId)
 		{
 			settingString.append(
@@ -5944,11 +6194,8 @@ namespace ctsTraffic::ctsConfig
 		auto oldCompartmentId = NET_IF_COMPARTMENT_ID_UNSPECIFIED;
 		auto bCompartmentIdSet = false;
 
-		//
-		// g_netAdapterAddresses is created when the user has requested a CompartmentId
-		// - since we would have had to look up the interface
-		//
-		if (g_netAdapterAddresses != nullptr)
+		// g_compartmentId is resolved during startup when the user specifies -Compartment
+		if (g_compartmentId != NET_IF_COMPARTMENT_ID_UNSPECIFIED)
 		{
 			oldCompartmentId = GetCurrentThreadCompartmentId();
 			if (oldCompartmentId != g_compartmentId)
@@ -5990,7 +6237,7 @@ namespace ctsTraffic::ctsConfig
 
 	bool ShutdownCalled() noexcept
 	{
-		return g_processStatus != ExitProcessType::Running;
+		return g_processStatus.load(std::memory_order_acquire) != ExitProcessType::Running;
 	}
 
 	uint32_t ConsoleVerbosity() noexcept

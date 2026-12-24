@@ -95,6 +95,7 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="ctPendingCounterUnitTest.cpp" />
     <ClCompile Include="ctsThreadIocpBaseImplementationsTest.cpp" />
   </ItemGroup>
   <ItemGroup>

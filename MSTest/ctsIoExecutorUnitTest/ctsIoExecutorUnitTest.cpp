@@ -1274,6 +1274,297 @@ public:
         AssertNullIocpBehavior(ctsSendRecvIocp, ctsIoStatus::FailedIo, WSAENOBUFS);
     }
 
+    TEST_METHOD(ReadWriteInlineIocp_SynchronousWriteFileCompletesInlineAndDrains)
+    {
+        const auto savedOptions = ctsConfig::g_configSettings->Options;
+        const auto restoreOptions = wil::scope_exit([&savedOptions]() noexcept {
+            ctsConfig::g_configSettings->Options = savedOptions;
+        });
+        ctsConfig::g_configSettings->Options = savedOptions | ctsConfig::OptionType::HandleInlineIocp;
+
+        Connection connection(0, true);
+        char sendBuffer[40]{};
+        std::memset(sendBuffer, '!', sizeof sendBuffer);
+        constexpr char payload[] = "InlineWriteFilePayload0123456789";
+        static_assert(sizeof(payload) - 1 == 32);
+        std::memcpy(sendBuffer + 4, payload, 32);
+
+        const ctsTask sendTask{
+            .m_buffer = sendBuffer,
+            .m_bufferLength = 32,
+            .m_bufferOffset = 4,
+            .m_ioAction = ctsTaskAction::Send,
+            .m_bufferType = ctsTask::BufferType::Static,
+            .m_trackIo = true
+        };
+        Script({sendTask}, ctsIoStatus::CompletedIo, false);
+
+        ctsReadWriteIocp(connection.m_socket);
+
+        Assert::AreEqual(size_t{1}, CompletionCount(),
+            L"small loopback WriteFile with HandleInlineIocp must complete synchronously inline");
+        const auto completion = CompletionAt(0);
+        AssertSameTask(sendTask, completion.m_task);
+        Assert::AreEqual(static_cast<uint32_t>(NO_ERROR), completion.m_status);
+        Assert::AreEqual(32u, completion.m_bytes);
+        Assert::AreEqual(0u, connection.m_socket->GetPendedIoCount(), L"inline WriteFile must decrement IO count");
+        AssertCompleteStateOnce();
+        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), g_script->m_completeStateError);
+
+        char peerReceived[32]{};
+        RecvExact(connection.m_peer.get(), peerReceived, sizeof peerReceived);
+        Assert::IsTrue(std::memcmp(peerReceived, payload, sizeof peerReceived) == 0,
+            L"peer must receive exact WriteFile payload from buffer offset");
+
+        DrainConnectionIocp(connection);
+    }
+
+    TEST_METHOD(ReadWriteInlineIocp_SynchronousReadFileCompletesInlineAndDrains)
+    {
+        const auto savedOptions = ctsConfig::g_configSettings->Options;
+        const auto restoreOptions = wil::scope_exit([&savedOptions]() noexcept {
+            ctsConfig::g_configSettings->Options = savedOptions;
+        });
+        ctsConfig::g_configSettings->Options = savedOptions | ctsConfig::OptionType::HandleInlineIocp;
+
+        Connection connection(0, true);
+        constexpr char payload[] = "InlineReadFilePayload_9876543210";
+        static_assert(sizeof(payload) - 1 == 32);
+        Assert::AreEqual(32, send(connection.m_peer.get(), payload, 32, 0), L"fixture: pre-fill peer send");
+        {
+            const auto locked = connection.m_socket->AcquireSocketLock();
+            WaitUntilReadable(locked.GetSocket());
+        }
+
+        char recvBuffer[40]{};
+        std::memset(recvBuffer, '#', sizeof recvBuffer);
+        const ctsTask recvTask{
+            .m_buffer = recvBuffer,
+            .m_bufferLength = 32,
+            .m_bufferOffset = 4,
+            .m_ioAction = ctsTaskAction::Recv,
+            .m_bufferType = ctsTask::BufferType::Static,
+            .m_trackIo = true
+        };
+        Script({recvTask}, ctsIoStatus::CompletedIo, false);
+
+        ctsReadWriteIocp(connection.m_socket);
+
+        Assert::AreEqual(size_t{1}, CompletionCount(),
+            L"pre-filled loopback ReadFile with HandleInlineIocp must complete synchronously inline");
+        const auto completion = CompletionAt(0);
+        AssertSameTask(recvTask, completion.m_task);
+        Assert::AreEqual(static_cast<uint32_t>(NO_ERROR), completion.m_status);
+        Assert::AreEqual(32u, completion.m_bytes);
+        Assert::IsTrue(std::memcmp(recvBuffer, "####", 4) == 0, L"leading sentinel bytes must remain untouched");
+        Assert::IsTrue(std::memcmp(recvBuffer + 4, payload, 32) == 0, L"ReadFile must populate exact payload at offset");
+        Assert::IsTrue(std::memcmp(recvBuffer + 36, "####", 4) == 0, L"trailing sentinel bytes must remain untouched");
+        Assert::AreEqual(0u, connection.m_socket->GetPendedIoCount(), L"inline ReadFile must decrement IO count");
+        AssertCompleteStateOnce();
+        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), g_script->m_completeStateError);
+
+        DrainConnectionIocp(connection);
+    }
+
+    TEST_METHOD(ReadWriteInlineIocp_SynchronousReadFileEofCompletesInlineWithZeroBytes)
+    {
+        const auto savedOptions = ctsConfig::g_configSettings->Options;
+        const auto restoreOptions = wil::scope_exit([&savedOptions]() noexcept {
+            ctsConfig::g_configSettings->Options = savedOptions;
+        });
+        ctsConfig::g_configSettings->Options = savedOptions | ctsConfig::OptionType::HandleInlineIocp;
+
+        Connection connection(0, true);
+        Assert::AreEqual(0, shutdown(connection.m_peer.get(), SD_SEND), L"fixture: peer graceful FIN");
+        {
+            const auto locked = connection.m_socket->AcquireSocketLock();
+            WaitUntilReadable(locked.GetSocket());
+        }
+
+        char recvBuffer[32]{};
+        const ctsTask recvTask{
+            .m_buffer = recvBuffer,
+            .m_bufferLength = sizeof recvBuffer,
+            .m_bufferOffset = 0,
+            .m_ioAction = ctsTaskAction::Recv,
+            .m_bufferType = ctsTask::BufferType::Static,
+            .m_trackIo = true
+        };
+        Script({recvTask}, ctsIoStatus::CompletedIo, false);
+
+        ctsReadWriteIocp(connection.m_socket);
+
+        Assert::AreEqual(size_t{1}, CompletionCount(),
+            L"buffered FIN ReadFile with HandleInlineIocp must complete synchronously inline");
+        const auto completion = CompletionAt(0);
+        AssertSameTask(recvTask, completion.m_task);
+        Assert::AreEqual(static_cast<uint32_t>(NO_ERROR), completion.m_status);
+        Assert::AreEqual(0u, completion.m_bytes);
+        Assert::AreEqual(0u, connection.m_socket->GetPendedIoCount());
+        AssertCompleteStateOnce();
+        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), g_script->m_completeStateError);
+
+        DrainConnectionIocp(connection);
+    }
+
+    TEST_METHOD(ReadWriteInlineIocp_ChainedSendAndRecvContinueIoCompletesAndDrains)
+    {
+        const auto savedOptions = ctsConfig::g_configSettings->Options;
+        const auto restoreOptions = wil::scope_exit([&savedOptions]() noexcept {
+            ctsConfig::g_configSettings->Options = savedOptions;
+        });
+        ctsConfig::g_configSettings->Options = savedOptions | ctsConfig::OptionType::HandleInlineIocp;
+
+        Connection connection(0, true);
+        constexpr char peerToClient[] = "PeerToClient16B!";
+        static_assert(sizeof(peerToClient) - 1 == 16);
+        Assert::AreEqual(16, send(connection.m_peer.get(), peerToClient, 16, 0), L"fixture: pre-fill peer send");
+        {
+            const auto locked = connection.m_socket->AcquireSocketLock();
+            WaitUntilReadable(locked.GetSocket());
+        }
+
+        char sendBuffer[24]{};
+        constexpr char clientToPeer[] = "ClientToPeer_24BytesData";
+        static_assert(sizeof(clientToPeer) - 1 == 24);
+        std::memcpy(sendBuffer, clientToPeer, 24);
+
+        char recvBuffer[16]{};
+        const ctsTask sendTask{
+            .m_buffer = sendBuffer,
+            .m_bufferLength = 24,
+            .m_bufferOffset = 0,
+            .m_ioAction = ctsTaskAction::Send,
+            .m_bufferType = ctsTask::BufferType::Static,
+            .m_trackIo = true
+        };
+        const ctsTask recvTask{
+            .m_buffer = recvBuffer,
+            .m_bufferLength = 16,
+            .m_bufferOffset = 0,
+            .m_ioAction = ctsTaskAction::Recv,
+            .m_bufferType = ctsTask::BufferType::Static,
+            .m_trackIo = true
+        };
+        Script({sendTask, recvTask}, ctsIoStatus::ContinueIo, false);
+
+        ctsReadWriteIocp(connection.m_socket);
+
+        Assert::AreEqual(size_t{2}, CompletionCount(), L"both chained inline tasks must complete before returning");
+        Assert::AreEqual(3u, InitiateCount(), L"ContinueIo must poll once more until pattern returns None");
+        AssertSameTask(sendTask, CompletionAt(0).m_task);
+        Assert::AreEqual(static_cast<uint32_t>(NO_ERROR), CompletionAt(0).m_status);
+        Assert::AreEqual(24u, CompletionAt(0).m_bytes);
+        AssertSameTask(recvTask, CompletionAt(1).m_task);
+        Assert::AreEqual(static_cast<uint32_t>(NO_ERROR), CompletionAt(1).m_status);
+        Assert::AreEqual(16u, CompletionAt(1).m_bytes);
+        Assert::IsTrue(std::memcmp(recvBuffer, peerToClient, 16) == 0);
+        Assert::AreEqual(0u, connection.m_socket->GetPendedIoCount());
+        AssertCompleteStateOnce();
+        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), g_script->m_completeStateError);
+
+        char peerReceived[24]{};
+        RecvExact(connection.m_peer.get(), peerReceived, sizeof peerReceived);
+        Assert::IsTrue(std::memcmp(peerReceived, clientToPeer, sizeof peerReceived) == 0);
+
+        DrainConnectionIocp(connection);
+    }
+
+    TEST_METHOD(ReadWriteInlineIocp_FailedIoStopsLoopAndReportsPatternError)
+    {
+        const auto savedOptions = ctsConfig::g_configSettings->Options;
+        const auto restoreOptions = wil::scope_exit([&savedOptions]() noexcept {
+            ctsConfig::g_configSettings->Options = savedOptions;
+        });
+        ctsConfig::g_configSettings->Options = savedOptions | ctsConfig::OptionType::HandleInlineIocp;
+
+        Connection connection(0, true);
+        constexpr char peerToClient[] = "FailOnInlineRecv";
+        static_assert(sizeof(peerToClient) - 1 == 16);
+        Assert::AreEqual(16, send(connection.m_peer.get(), peerToClient, 16, 0), L"fixture: pre-fill peer send");
+        {
+            const auto locked = connection.m_socket->AcquireSocketLock();
+            WaitUntilReadable(locked.GetSocket());
+        }
+
+        char recvBuffer[16]{};
+        char sendBuffer[24]{};
+        std::memset(sendBuffer, 'X', sizeof sendBuffer);
+        const ctsTask recvTask{
+            .m_buffer = recvBuffer,
+            .m_bufferLength = 16,
+            .m_bufferOffset = 0,
+            .m_ioAction = ctsTaskAction::Recv,
+            .m_bufferType = ctsTask::BufferType::Static,
+            .m_trackIo = true
+        };
+        const ctsTask followOnSend{
+            .m_buffer = sendBuffer,
+            .m_bufferLength = 24,
+            .m_bufferOffset = 0,
+            .m_ioAction = ctsTaskAction::Send,
+            .m_bufferType = ctsTask::BufferType::Static,
+            .m_trackIo = true
+        };
+        Script({recvTask, followOnSend}, ctsIoStatus::FailedIo, false);
+
+        ctsReadWriteIocp(connection.m_socket);
+
+        Assert::AreEqual(size_t{1}, CompletionCount(), L"only the inline recv task should complete before stopping");
+        Assert::AreEqual(1u, InitiateCount(), L"FailedIo must stop initiating follow-on tasks");
+        AssertSameTask(recvTask, CompletionAt(0).m_task);
+        Assert::AreEqual(static_cast<uint32_t>(NO_ERROR), CompletionAt(0).m_status);
+        Assert::AreEqual(16u, CompletionAt(0).m_bytes);
+        Assert::AreEqual(0u, connection.m_socket->GetPendedIoCount());
+        AssertCompleteStateOnce();
+        Assert::AreEqual(static_cast<DWORD>(WSAENOBUFS), g_script->m_completeStateError,
+            L"CompleteState must receive pattern error when inline completion returns FailedIo");
+        connection.AssertPeerReceivedNothing();
+
+        DrainConnectionIocp(connection);
+    }
+
+    TEST_METHOD(ReadWriteInlineIocpOff_SynchronousWriteFileCompletesViaIocpCallback)
+    {
+        const auto savedOptions = ctsConfig::g_configSettings->Options;
+        const auto restoreOptions = wil::scope_exit([&savedOptions]() noexcept {
+            ctsConfig::g_configSettings->Options = savedOptions;
+        });
+        ctsConfig::g_configSettings->Options = savedOptions & ~ctsConfig::OptionType::HandleInlineIocp;
+
+        Connection connection(0, false);
+        char sendBuffer[32]{};
+        constexpr char payload[] = "IocpCallbackWriteFilePayload0123";
+        static_assert(sizeof(payload) - 1 == 32);
+        std::memcpy(sendBuffer, payload, 32);
+
+        const ctsTask sendTask{
+            .m_buffer = sendBuffer,
+            .m_bufferLength = 32,
+            .m_bufferOffset = 0,
+            .m_ioAction = ctsTaskAction::Send,
+            .m_bufferType = ctsTask::BufferType::Static,
+            .m_trackIo = true
+        };
+        Script({sendTask}, ctsIoStatus::CompletedIo, false);
+
+        ctsReadWriteIocp(connection.m_socket);
+
+        const auto completion = WaitForCompletion(0);
+        AssertSameTask(sendTask, completion.m_task);
+        Assert::AreEqual(static_cast<uint32_t>(NO_ERROR), completion.m_status);
+        Assert::AreEqual(32u, completion.m_bytes);
+        WaitForCompleteState();
+        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), g_script->m_completeStateError);
+        Assert::AreEqual(0u, connection.m_socket->GetPendedIoCount());
+
+        char peerReceived[32]{};
+        RecvExact(connection.m_peer.get(), peerReceived, sizeof peerReceived);
+        Assert::IsTrue(std::memcmp(peerReceived, payload, sizeof peerReceived) == 0);
+
+        DrainConnectionIocp(connection);
+    }
+
 private:
     struct Connection;
 
@@ -1337,7 +1628,7 @@ private:
         wil::unique_socket m_peer;
         char m_buffer[c_sendLength]{};
 
-        explicit Connection(DWORD socketFlags = 0)
+        explicit Connection(DWORD socketFlags = 0, bool enableInlineIocp = false)
         {
             wil::unique_socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
             Assert::IsTrue(!!listener, L"fixture: listen socket");
@@ -1351,6 +1642,14 @@ private:
 
             wil::unique_socket client(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED | socketFlags));
             Assert::IsTrue(!!client, L"fixture: client socket");
+            if (enableInlineIocp)
+            {
+                Assert::IsTrue(
+                    FALSE != SetFileCompletionNotificationModes(
+                        reinterpret_cast<HANDLE>(client.get()), // NOLINT(performance-no-int-to-ptr)
+                        FILE_SKIP_COMPLETION_PORT_ON_SUCCESS),
+                    L"fixture: SetFileCompletionNotificationModes(FILE_SKIP_COMPLETION_PORT_ON_SUCCESS)");
+            }
             Assert::AreEqual(0, connect(client.get(), reinterpret_cast<sockaddr*>(&address), sizeof address), L"fixture: connect");
             m_peer.reset(accept(listener.get(), nullptr, nullptr));
             Assert::IsTrue(!!m_peer, L"fixture: accept");
@@ -1650,6 +1949,39 @@ private:
         AssertCompleteStateOnce();
         Assert::AreEqual(expectedCompleteStateError, g_script->m_completeStateError);
         connection.AssertPeerReceivedNothing();
+    }
+
+    static void WaitUntilReadable(SOCKET sock)
+    {
+        fd_set readSet{};
+        FD_SET(sock, &readSet);
+        constexpr timeval timeout{.tv_sec = 5, .tv_usec = 0};
+        const int ready = select(0, &readSet, nullptr, nullptr, &timeout);
+        Assert::AreEqual(1, ready, L"fixture: expected socket to become readable before ReadFile");
+    }
+
+    static void RecvExact(SOCKET sock, char* buffer, int length)
+    {
+        const DWORD timeoutMs = 5000;
+        Assert::AreEqual(0, setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof timeoutMs),
+            L"fixture: SO_RCVTIMEO");
+        int received = 0;
+        while (received < length)
+        {
+            const int n = recv(sock, buffer + received, length - received, 0);
+            Assert::IsTrue(n > 0, L"fixture: expected peer to receive full payload");
+            received += n;
+        }
+    }
+
+    static void DrainConnectionIocp(const Connection& connection)
+    {
+        const auto tpIocp = connection.m_socket->GetIocpThreadpool();
+        connection.m_socket->CloseSocket();
+        if (tpIocp)
+        {
+            tpIocp->drain();
+        }
     }
 
     static void AssertCompleteStateOnce()

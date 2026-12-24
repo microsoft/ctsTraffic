@@ -15,6 +15,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 // cpp headers
 #include <memory>
+// os headers
+#include <Windows.h>
 // project headers
 #include "ctsSocket.h"
 #include "ctsIOTask.hpp"
@@ -33,6 +35,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctsTraffic { namespace ctsMediaStreamServerImpl
     {
+        [[nodiscard]] DWORD Initialize() noexcept;
+        void Shutdown() noexcept;
         void InitOnce();
 
         // Schedule the first IO on the specified ctsSocket

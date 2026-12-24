@@ -135,8 +135,8 @@ static uint32_t ctsReadWriteIocpInitiateIo(
     if (socket != INVALID_SOCKET)
     {
         auto ioDone = false;
-        const auto completeInline = [&](const ctsTask& task, const char* functionName = nullptr) noexcept {
-            switch (const auto status = lockedPattern->CompleteIo(task, 0, ioError))
+        const auto completeInline = [&](const ctsTask& task, uint32_t transferredBytes = 0, const char* functionName = nullptr) noexcept {
+            switch (const auto status = lockedPattern->CompleteIo(task, transferredBytes, ioError))
             {
                 case ctsIoStatus::ContinueIo:
                     ioError = NO_ERROR;
@@ -239,7 +239,7 @@ static uint32_t ctsReadWriteIocpInitiateIo(
                 ioError = ctsConfig::PrintThrownException();
             }
 
-            if (ioError == NO_ERROR && !ioThreadPool)
+            if (ioError == NO_ERROR && (!ioThreadPool || !pOverlapped))
             {
                 ioError = WSAECONNABORTED;
                 sharedSocket->DecrementIo();
@@ -256,6 +256,7 @@ static uint32_t ctsReadWriteIocpInitiateIo(
             }
 
             char* ioBuffer = nextIo.m_buffer + nextIo.m_bufferOffset;
+            const char* functionName = ctsTaskAction::Send == nextIo.m_ioAction ? "WriteFile" : "ReadFile";
             if (ctsTaskAction::Send == nextIo.m_ioAction)
             {
                 if (!WriteFile(reinterpret_cast<HANDLE>(socket), ioBuffer, nextIo.m_bufferLength, nullptr, pOverlapped)) // NOLINT(performance-no-int-to-ptr)
@@ -271,24 +272,36 @@ static uint32_t ctsReadWriteIocpInitiateIo(
                 }
             }
             //
-            // not calling complete_io on success, since the IO completion will handle that in the callback
+            // not calling complete_io if IO pended, or if it succeeded without inline IOCP completions enabled
             //
-            if (ERROR_IO_PENDING == ioError)
+            if (ERROR_IO_PENDING == ioError ||
+                (NO_ERROR == ioError && !(ctsConfig::g_configSettings->Options & ctsConfig::OptionType::HandleInlineIocp)))
             {
                 ioError = NO_ERROR;
             }
-
-            if (ioError != NO_ERROR)
+            else
             {
-                // must cancel the IOCP TP if the IO call fails
+                DWORD bytesTransferred = 0;
+                if (NO_ERROR == ioError)
+                {
+                    DWORD flags = 0;
+                    if (!WSAGetOverlappedResult(socket, pOverlapped, &bytesTransferred, FALSE, &flags))
+                    {
+                        ioError = WSAGetLastError();
+                    }
+                }
+
+                // must cancel the IOCP TP since IO is not pended
                 ioThreadPool->cancel_request(pOverlapped);
                 // decrement the IO count since it was not pended
                 sharedSocket->DecrementIo();
 
-                const char* functionName = ctsTaskAction::Send == nextIo.m_ioAction ? "WriteFile" : "ReadFile";
-                PRINT_DEBUG_INFO(L"\t\tIO Failed: %hs (%u) [ctsReadWriteIocp]\n", functionName, ioError);
+                if (ioError != NO_ERROR)
+                {
+                    PRINT_DEBUG_INFO(L"\t\tIO Failed: %hs (%u) [ctsReadWriteIocp]\n", functionName, ioError);
+                }
 
-                completeInline(nextIo, functionName);
+                completeInline(nextIo, bytesTransferred, functionName);
             }
         }
     }

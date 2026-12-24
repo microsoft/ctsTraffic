@@ -274,6 +274,12 @@
     <ClInclude Include="..\ctl\ctPerformanceCounter.hpp">
       <Filter>ctl</Filter>
     </ClInclude>
+    <ClInclude Include="..\ctl\ctPendingCounter.hpp">
+      <Filter>ctl</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ctl\ctRundownCounter.hpp">
+      <Filter>ctl</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <None Include="..\TestScripts\ctsTraffic_acceptance_test.cmd">

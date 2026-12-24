@@ -55,19 +55,26 @@ pointers, the same state machine drives every IO model.
 
 ### 3.1 Entry point — `ctsTraffic.cpp`
 `wmain` performs `WSAStartup`, calls `ctsConfig::Startup` (parses args, wires
-function pointers), installs a Ctrl-Break handler, prints settings/legend,
-creates a single `ctsSocketBroker`, starts it, and waits on it (optionally
-bounded by `TimeLimit`). On completion it prints historic connection/byte/frame
-statistics and returns the aggregate error count as the process exit code.
+function pointers), installs a Ctrl-Break handler, prints and flushes
+settings/legend, creates a single `ctsSocketBroker`, starts it, optionally arms
+a one-shot `RudeExit` threadpool timer (calling `TerminateProcess` with
+`ERROR_PROCESS_ABORTED`), and waits on the broker (optionally bounded by
+`TimeLimit`, which accepts a single duration or `[low,high]` range). Once
+`broker->Wait` returns, `RudeExit` is disarmed before `PauseAtEnd` and broker
+shutdown; on completion `wmain` prints historic connection/byte/frame statistics
+and returns the aggregate error count as the process exit code.
 
 ### 3.2 Configuration & services — `ctsConfig.{h,cpp}`
 The central singleton. Owns the global `g_configSettings` pointer and:
 - Parses all command-line options and validates combinations.
 - Selects/assigns the five function pointers (the "plug-in" selection).
-- Holds the threadpool environment (`pTpEnvironment`), addresses
-  (Listen/Target/Bind), limits (Iterations, ConnectionLimit, AcceptLimit,
-  ConnectionThrottleLimit, ServerExitLimit), buffer/protocol/pattern settings,
-  and UDP receive-sharding config.
+- Holds the disjoint threadpool environments created via
+  `ctsConfig::CreateThreadpoolEnvironment()` (`pTpEnvironment` for non-blocking
+  IOCP completions and timers, and `pSocketStateTpEnvironment` for
+  `ctsSocketState` lifecycle transitions that synchronously drain callbacks),
+  addresses (Listen/Target/Bind), limits (Iterations, ConnectionLimit,
+  AcceptLimit, ConnectionThrottleLimit, ServerExitLimit), buffer/protocol/pattern
+  settings, and UDP receive-sharding config.
 - Provides shared services: socket creation helpers (`CreateSocket`,
   `SetPreBindOptions`, `SetPostConnectOptions`), statistics aggregation
   (`ConnectionStatusDetails`, `TcpStatusDetails`, `UdpStatusDetails`), and all
@@ -125,7 +132,10 @@ async engine.
   is only completed when the last IO finishes.
 - `CompleteState(error)` forwards to the parent `ctsSocketState`.
 - `CloseSocket()` is the only allowed way to close; direct `closesocket()` by
-  callers is forbidden (would desync container state).
+  callers is forbidden (would desync container state). During `Shutdown()`,
+  sockets close with `NO_ERROR` by default, or with `WSAECONNABORTED`
+  (`SO_LINGER {1,0}` / TCP RST) on RIO TCP sockets when the opt-in
+  `-Workaround:AfdRioCloseHang` flag is enabled.
 
 ### 3.6 The IO pattern engine — `ctsIOPattern.{h,cpp}` (+ policies)
 `ctsIoPattern` decides **what** IO to perform and validates results; it is

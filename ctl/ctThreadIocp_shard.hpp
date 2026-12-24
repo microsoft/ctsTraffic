@@ -75,6 +75,7 @@ namespace ctl
 		{
 			auto* new_callback = new ctThreadIocpCallbackInfo(std::move(_callback));
 			ZeroMemory(&new_callback->ov, sizeof OVERLAPPED);
+			m_pendingRequests.fetch_add(1, std::memory_order_seq_cst);
 			return &new_callback->ov;
 		}
 
@@ -84,6 +85,11 @@ namespace ctl
 		{
 			const auto* const old_request = reinterpret_cast<const ctThreadIocpCallbackInfo*>(pOverlapped);
 			delete old_request;
+			if (m_pendingRequests.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+				m_shutdown.load(std::memory_order_seq_cst))
+			{
+				PostShutdownSentinels();
+			}
 		}
 
 		// Post a custom completion packet for testing or to inject a completion
@@ -96,8 +102,17 @@ namespace ctl
 		wil::unique_handle m_iocp;
 		std::vector<std::thread> m_workers;
 		std::atomic<bool> m_shutdown;
+		mutable std::atomic<size_t> m_pendingRequests{ 0 };
 		std::vector<GroupAffinity> m_groupAffinities;
 		const size_t m_batchSize;
+
+		void PostShutdownSentinels() const noexcept
+		{
+			for (size_t i = 0; i < m_workers.size(); ++i)
+			{
+				PostQueuedCompletionStatus(m_iocp.get(), 0, 0, nullptr);
+			}
+		}
 
 		void Init(HANDLE _handle, size_t numThreads)
 		{
@@ -116,11 +131,15 @@ namespace ctl
 			{
 				numThreads = std::max<size_t>(1, std::thread::hardware_concurrency());
 			}
+			auto rollbackWorkers = wil::scope_exit([this]() noexcept {
+				ShutdownAndJoin();
+			});
 			m_workers.reserve(numThreads);
 			for (size_t threadCount = 0; threadCount < numThreads; ++threadCount)
 			{
 				m_workers.emplace_back(&ctThreadIocp_shard::WorkerLoop, this, threadCount);
 			}
+			rollbackWorkers.release();
 		}
 
 		void WorkerLoop(size_t index) const noexcept
@@ -147,28 +166,59 @@ namespace ctl
 			{
 				std::vector<OVERLAPPED_ENTRY> entries(m_batchSize);
 
-				while (!m_shutdown.load(std::memory_order_acquire))
+				while (!m_shutdown.load(std::memory_order_acquire) ||
+					   m_pendingRequests.load(std::memory_order_acquire) > 0)
 				{
 					ULONG numRemoved = 0;
 					const BOOL ok = GetQueuedCompletionStatusEx(m_iocp.get(), entries.data(), static_cast<ULONG>(entries.size()), &numRemoved, INFINITE, FALSE);
-					LOG_LAST_ERROR_IF(!ok);
+					if (!ok)
+					{
+						LOG_LAST_ERROR();
+						break;
+					}
 
+					size_t nullCount = 0;
 					for (ULONG i = 0; i < numRemoved; ++i)
 					{
 						const OVERLAPPED_ENTRY& e = entries[i];
 						if (e.lpOverlapped)
 						{
-							const auto* request = reinterpret_cast<ctThreadIocpCallbackInfo*>(e.lpOverlapped);
-							request->callback(e.lpOverlapped);
-							delete request;
+							// Declared before `request` so reverse destruction destroys `request`
+							// (and its callback captures) before decrementing `m_pendingRequests`.
+							const auto completeRequest = wil::scope_exit([this]() noexcept {
+								if (m_pendingRequests.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+									m_shutdown.load(std::memory_order_seq_cst))
+								{
+									PostShutdownSentinels();
+								}
+							});
+							const std::unique_ptr<const ctThreadIocpCallbackInfo> request(
+								reinterpret_cast<const ctThreadIocpCallbackInfo*>(e.lpOverlapped));
+							try
+							{
+								request->callback(e.lpOverlapped);
+							}
+							catch (...)
+							{
+								LOG_CAUGHT_EXCEPTION();
+							}
 						}
 						else
 						{
-							if (m_shutdown.load(std::memory_order_acquire))
-							{
-								break;
-							}
+							++nullCount;
 						}
+					}
+
+					if (nullCount > 0 &&
+						m_shutdown.load(std::memory_order_seq_cst) &&
+						m_pendingRequests.load(std::memory_order_seq_cst) == 0)
+					{
+						// Re-post extra null sentinels consumed in this batch so sibling workers are not starved.
+						for (size_t extra = 1; extra < nullCount; ++extra)
+						{
+							PostQueuedCompletionStatus(m_iocp.get(), 0, 0, nullptr);
+						}
+						break;
 					}
 				}
 			}
@@ -182,16 +232,17 @@ namespace ctl
 		void ShutdownAndJoin() noexcept
 		{
 			bool expected = false;
-			if (!m_shutdown.compare_exchange_strong(expected, true))
+			if (!m_shutdown.compare_exchange_strong(expected, true, std::memory_order_seq_cst))
 			{
 				// already shutting down
 				return;
 			}
 
-			// wake up all workers by posting null OVERLAPPEDs
-			for (size_t i = 0; i < m_workers.size(); ++i)
+			// Wake all workers immediately if no requests remain; otherwise the worker completing
+			// the final pending request posts the sentinels once drained.
+			if (m_pendingRequests.load(std::memory_order_seq_cst) == 0)
 			{
-				PostQueuedCompletionStatus(m_iocp.get(), 0, 0, nullptr);
+				PostShutdownSentinels();
 			}
 
 			for (auto& t : m_workers)

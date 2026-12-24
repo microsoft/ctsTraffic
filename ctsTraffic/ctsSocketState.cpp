@@ -35,7 +35,17 @@ namespace
         _In_ PTP_WORK_CALLBACK callback,
         _Inout_opt_ PVOID context)
     {
-        wil::unique_threadpool_work worker(CreateThreadpoolWork(callback, context, g_configSettings->pTpEnvironment));
+        // Deadlock invariant: anything that synchronously drains (ctsSocketState::Closing,
+        // ctThreadIocp::drain(), ~ctThreadIocp()) must never share a bounded threadpool with
+        // what it drains (IOCP completions or timers). Timer callbacks themselves are fast
+        // and non-blocking (they only kick off the next I/O, never Shutdown()/drain()), so
+        // timers and IOCP completions can safely share pTpEnvironment, whereas ctsSocketState
+        // lifecycle transitions must run on a disjoint pool (pSocketStateTpEnvironment) so
+        // concurrent Closing workers cannot saturate pTpEnvironment and starve the completions
+        // they wait on. Falls back to nullptr (process default pool) when pSocketStateTpEnvironment
+        // is unset in standalone unit tests.
+        const auto tpEnvironment = g_configSettings ? g_configSettings->pSocketStateTpEnvironment : nullptr;
+        wil::unique_threadpool_work worker(CreateThreadpoolWork(callback, context, tpEnvironment));
         THROW_LAST_ERROR_IF_NULL(worker.get());
         return worker;
     }

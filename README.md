@@ -248,23 +248,32 @@ The manual approach is to just hit CTRL-C in the command-shell.
 ctsTraffic recognizes the key-press and will gracefully exit, ensuring
 data is accurately flushed to all log files.
 
-The client can control its exit through 2 possible parameter
-combinations:
+Both clients and servers can bound a run by elapsed time:
+
+-   **-timeLimit**
+    -   Sets the maximum number of milliseconds to run before exiting
+        gracefully (`-TimeLimit:<ms>` or `-TimeLimit:[<low>,<high>]` to
+        sample one random duration in `[low, high]` ms at startup; valid
+        values are in `[1, 4294967294]`).
+-   **-rudeExit**
+    -   Arms a hard-termination timer (`-RudeExit:<ms>` or
+        `-RudeExit:[<low>,<high>]`; valid values are in
+        `[1, 4294967294]`) that calls `TerminateProcess` with exit code
+        `1067` (`ERROR_PROCESS_ABORTED`) without graceful shutdown,
+        letting the OS close socket handles directly (sending TCP RST to
+        peers) for resilience testing.
+
+Clients can also exit based on total connection count:
 
 -   **-connections and -iterations**
-    -   ctsTraffic semantics to track TCP connections are with the sum
+    -   ctsTraffic semantics to track TCP connections are with the product
         of these 2 options. If a client needs to eventually go through
-        1,000 connections but only keeping 100 connections active at any
-        one time, one should say **-connections:100 -iterations:10**.
+        1,000 connections while keeping 100 connections active at any
+        one time, specify **-connections:100 -iterations:10**.
         After 1,000 total connections, ctsTraffic for that client will
         gracefully exit.
--   **-timeLimit**
-    -   ctsTraffic clients can also run for a specified period of time
-        based off the **-timeLimit** parameter. The parameter expresses the
-        number of milliseconds to run before exiting.
 
-The server can control its exit through just 1 option -- as it is
-designed to accept any number of connections from any number of clients.
+Servers can also exit based on accepted connection count:
 
 -   **-serverExitLimit**
     -   ctsTraffic servers can gracefully exit automatically after
@@ -276,6 +285,16 @@ designed to accept any number of connections from any number of clients.
         those 10. Any other connections attempted would not be accepted,
         and after completing those 10 connections the server would
         gracefully exit.
+
+### Opt-in OS bug workarounds ###
+
+-   **-Workaround:\<name\>\[,\<name\>...\]** (repeatable, disabled by default)
+    -   Enables opt-in workarounds for filed Windows OS bugs that can
+        block stress runs, while leaving default behavior unmodified so
+        OS bugs remain reproducible and OS fixes remain testable.
+    -   `AfdRioCloseHang`: on RIO TCP sockets, sets `SO_LINGER {1,0}`
+        (TCP RST) before closing during `ctsSocket::Shutdown()` to avoid
+        the `afd.sys` RIO graceful-close deadlock.
 
 
 ### Explaining the generate log files ###

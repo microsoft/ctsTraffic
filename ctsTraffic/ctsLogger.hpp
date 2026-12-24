@@ -144,12 +144,12 @@ public:
     ctsTextLogger& operator=(ctsTextLogger&&) = delete;
 
 private:
-    wil::critical_section m_fileLock{ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock};
+    SRWLOCK m_fileLock = SRWLOCK_INIT;
     wil::unique_hfile m_fileHandle;
 
     void WriteImpl(_In_ PCWSTR message) noexcept
     {
-        const auto lock = m_fileLock.lock();
+        const auto lock = wil::AcquireSRWLockExclusive(&m_fileLock);
         DWORD bytesWritten{};
         LOG_LAST_ERROR_IF(!WriteFile(
             m_fileHandle.get(),

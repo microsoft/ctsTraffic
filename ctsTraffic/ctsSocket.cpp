@@ -257,80 +257,101 @@ namespace ctsTraffic
 
     void ctsSocket::InitiateIsbNotification() noexcept try
     {
+        // High enough to avoid false positives on healthy Winsock/afd.sys stacks during
+        // bursts of immediate ISB updates, while immediately catching perpetual synchronous
+        // completion OS/provider regressions instead of looping forever.
+        constexpr uint32_t c_maxInlineIsbIterations = 128;
         const auto sharedThis = shared_from_this();
-        const auto lockedSocket(sharedThis->AcquireSocketLock());
-        if (lockedSocket.GetSocket() == INVALID_SOCKET)
-        {
-            return;
-        }
 
-        const auto sharedIocp = GetIocpThreadpool();
-        if (!sharedIocp)
+        for (uint32_t iteration = 0; iteration < c_maxInlineIsbIterations; ++iteration)
         {
-            return;
-        }
-
-        OVERLAPPED* ov = sharedIocp->new_request(
-            [weak_this_ptr = std::weak_ptr(shared_from_this())](OVERLAPPED* pOverlapped) noexcept
+            const auto lockedSocket(sharedThis->AcquireSocketLock());
+            const auto localSocket = lockedSocket.GetSocket();
+            if (localSocket == INVALID_SOCKET || IsShutdown())
             {
-                const auto lambdaSharedThis = weak_this_ptr.lock();
-                if (!lambdaSharedThis)
-                {
-                    return;
-                }
+                return;
+            }
 
-                DWORD gle = NO_ERROR;
-                const auto lambdaLockedSocket(lambdaSharedThis->AcquireSocketLock());
-                const auto lambdaSocket = lambdaLockedSocket.GetSocket();
-                if (lambdaSocket != INVALID_SOCKET)
-                {
-                    DWORD transferred; // unneeded
-                    DWORD flags; // unneeded
-                    if (!WSAGetOverlappedResult(lambdaSocket, pOverlapped, &transferred, FALSE, &flags))
-                    {
-                        gle = WSAGetLastError();
-                        if (gle != ERROR_OPERATION_ABORTED && gle != WSAEINTR)
-                        {
-                            // aborted is expected whenever the socket is closed
-                            ctsConfig::PrintErrorIfFailed("WSAIoctl(SIO_IDEAL_SEND_BACKLOG_CHANGE)", gle);
-                        }
-                    }
-                }
-                else
-                {
-                    gle = WSAECANCELLED;
-                }
+            const auto sharedIocp = GetIocpThreadpool();
+            if (!sharedIocp)
+            {
+                return;
+            }
 
-                if (gle == NO_ERROR)
+            // Capture a weak_ptr to avoid keeping ctsSocket alive via a reference cycle
+            // if the socket is destroyed before completion, locking safely when invoked.
+            OVERLAPPED* ov = sharedIocp->new_request(
+                [weakThis = std::weak_ptr(sharedThis)](OVERLAPPED* pOverlapped) noexcept
                 {
-                    // if the request succeeded, handle the ISB change
-                    // and issue the next
-                    ULONG isb;
-                    if (0 == idealsendbacklogquery(lambdaSocket, &isb))
+                    const auto lambdaSharedThis = weakThis.lock();
+                    if (!lambdaSharedThis)
                     {
-                        const auto lock = lambdaSharedThis->m_lock.lock();
-                        if (lambdaSharedThis->m_pattern)
-                        {
-                            PRINT_DEBUG_INFO(L"\t\tctsSocket::process_isb_notification : setting ISB to %lu bytes\n", isb);
-                            lambdaSharedThis->m_pattern->SetIdealSendBacklog(isb);
-                        }
-                    }
-                    else
-                    {
-                        gle = WSAGetLastError();
-                        if (gle != ERROR_OPERATION_ABORTED && gle != WSAEINTR)
-                        {
-                            ctsConfig::PrintErrorIfFailed("WSAIoctl(SIO_IDEAL_SEND_BACKLOG_QUERY)", gle);
-                        }
+                        return;
                     }
 
-                    lambdaSharedThis->InitiateIsbNotification();
-                }
-            }); // lambda for new_request
+                    bool shouldReissue = false;
+                    {
+                        // Hold the socket lock to serialize overlapped result inspection and
+                        // ISB queries with socket close/shutdown, ignore expected abort/cancel
+                        // errors during teardown, and push the updated ISB to m_pattern.
+                        DWORD gle = NO_ERROR;
+                        const auto lambdaLockedSocket(lambdaSharedThis->AcquireSocketLock());
+                        const auto lambdaSocket = lambdaLockedSocket.GetSocket();
+                        if (lambdaSocket != INVALID_SOCKET)
+                        {
+                            DWORD transferred = 0; // unneeded
+                            DWORD flags = 0; // unneeded
+                            if (!WSAGetOverlappedResult(lambdaSocket, pOverlapped, &transferred, FALSE, &flags))
+                            {
+                                gle = WSAGetLastError();
+                                if (gle != ERROR_OPERATION_ABORTED && gle != WSAEINTR)
+                                {
+                                    // aborted is expected whenever the socket is closed
+                                    ctsConfig::PrintErrorIfFailed("WSAIoctl(SIO_IDEAL_SEND_BACKLOG_CHANGE)", gle);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            gle = WSAECANCELLED;
+                        }
 
-        const auto localSocket = lockedSocket.GetSocket();
-        if (localSocket != INVALID_SOCKET)
-        {
+                        if (gle == NO_ERROR)
+                        {
+                            // if the request succeeded, handle the ISB change
+                            // and issue the next
+                            ULONG isb = 0;
+                            if (0 == idealsendbacklogquery(lambdaSocket, &isb))
+                            {
+                                const auto lock = lambdaSharedThis->m_lock.lock();
+                                if (lambdaSharedThis->m_pattern)
+                                {
+                                    PRINT_DEBUG_INFO(L"\t\tctsSocket::process_isb_notification : setting ISB to %lu bytes\n", isb);
+                                    lambdaSharedThis->m_pattern->SetIdealSendBacklog(isb);
+                                }
+                                shouldReissue = true;
+                            }
+                            else
+                            {
+                                gle = WSAGetLastError();
+                                if (gle != ERROR_OPERATION_ABORTED && gle != WSAEINTR)
+                                {
+                                    ctsConfig::PrintErrorIfFailed("WSAIoctl(SIO_IDEAL_SEND_BACKLOG_QUERY)", gle);
+                                }
+                            }
+                        }
+                    }
+
+                    // SIO_IDEAL_SEND_BACKLOG_CHANGE is one-shot; re-arm outside the inner scope
+                    // after releasing the socket lock to avoid re-entrantly holding it across
+                    // InitiateIsbNotification(). Because this runs asynchronously on an IOCP
+                    // threadpool callback stack, re-arming does not cause unbounded stack recursion.
+                    if (shouldReissue)
+                    {
+                        lambdaSharedThis->InitiateIsbNotification();
+                    }
+                }); // lambda for new_request
+
             if (SOCKET_ERROR == idealsendbacklognotify(localSocket, ov, nullptr))
             {
                 const auto gle = WSAGetLastError();
@@ -344,13 +365,45 @@ namespace ctsTraffic
                         ctsConfig::PrintErrorIfFailed("WSAIoctl(SIO_IDEAL_SEND_BACKLOG_CHANGE)", gle);
                     }
                 }
+                return;
             }
+
+            if (g_configSettings->Options & ctsConfig::OptionType::HandleInlineIocp)
+            {
+                // With FILE_SKIP_COMPLETION_PORT_ON_SUCCESS, synchronous success will not
+                // queue an IOCP completion; release the tracked request before querying/re-arming.
+                sharedIocp->cancel_request(ov);
+
+                ULONG isb = 0;
+                if (0 == idealsendbacklogquery(localSocket, &isb))
+                {
+                    const auto lock = m_lock.lock();
+                    if (m_pattern)
+                    {
+                        PRINT_DEBUG_INFO(L"\t\tctsSocket::process_isb_notification : setting ISB to %lu bytes\n", isb);
+                        m_pattern->SetIdealSendBacklog(isb);
+                    }
+                }
+                else
+                {
+                    const auto gle = WSAGetLastError();
+                    if (gle != ERROR_OPERATION_ABORTED && gle != WSAEINTR)
+                    {
+                        ctsConfig::PrintErrorIfFailed("WSAIoctl(SIO_IDEAL_SEND_BACKLOG_QUERY)", gle);
+                    }
+                    return;
+                }
+                continue;
+            }
+
+            // Synchronous success without FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: completion arrives on the IOCP.
+            return;
         }
-        else
-        {
-            // there wasn't a SOCKET to initiate the ISB notification, tell the TP to no longer track that IO
-            sharedIocp->cancel_request(ov);
-        }
+
+        CTS_FAIL_FAST_MSG(
+            "ctsSocket::InitiateIsbNotification exceeded %u consecutive inline ISB completions (this == %p)",
+            c_maxInlineIsbIterations,
+            this);
     }
     catch (...)
     {
@@ -392,7 +445,13 @@ namespace ctsTraffic
         {
             const auto lock = m_lock.lock();
             m_shutdown = true;
-            CloseSocketUnderLock(NO_ERROR);
+            const uint32_t shutdownCloseError =
+                (ctsConfig::ProtocolType::TCP == ctsConfig::g_configSettings->Protocol &&
+                 WI_IsFlagSet(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO) &&
+                 WI_IsFlagSet(ctsConfig::g_configSettings->Workarounds, ctsConfig::WorkaroundType::AfdRioCloseHang))
+                ? WSAECONNABORTED
+                : NO_ERROR;
+            CloseSocketUnderLock(shutdownCloseError);
             if (m_pattern)
             {
                 m_pattern->StopUnderLock();
@@ -407,6 +466,16 @@ namespace ctsTraffic
             pattern->DrainShutdown();
         }
         tpTimer.reset();
+        if (tpIocp)
+        {
+            // Explicitly drain before releasing our shared_ptr rather than relying on ~ctThreadIocp():
+            // IOCP callbacks (ctsSendRecvIocp, ctsReadWriteIocp, InitiateIsbNotification) acquire temporary
+            // shared_ptr<ctThreadIocp> copies via GetIocpThreadpool() while running inside
+            // ctThreadIocp::IoCompletionCallback (before m_pending->Decrement()). If Shutdown() reset
+            // its reference first, a callback thread could drop the final reference from inside
+            // IoCompletionCallback and self-deadlock in ~ctThreadIocp() -> drain().
+            tpIocp->drain();
+        }
         tpIocp.reset();
 
         // a pending task must still be run exactly once, so the caller can return it

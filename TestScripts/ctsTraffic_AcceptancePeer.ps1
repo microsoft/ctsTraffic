@@ -28,8 +28,9 @@
         directory helpers; Get-BoundedStressListener invokes Windows PowerShell
         (%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe) and expects
         Update-StressPeer in caller scope.
-      - Callers of Start-Peer must provide script-scoped $Debugger, $debugCommands, and
-        $debuggerBin (plus $clock when using -StressPeer).
+      - Callers of Start-Peer must provide script-scoped $Debugger, $debuggerBin, and
+        $debugCommands (default when -DebugCommandFile is omitted), plus $clock when using
+        -StressPeer.
       - Initialize-DuplexJobApi requires Windows kernel32.dll and Add-Type C# compilation.
       - New-PrivateRunDirectory requires %LOCALAPPDATA% on a fixed local drive with an
         existing, non-reparse directory chain owned by and writable only by the current
@@ -176,9 +177,9 @@ function New-PrivateRunDirectory {
 
 function Start-Peer {
     param([string] $Role, [string] $Directory, [string] $Exe, [string[]] $Arguments, [hashtable] $StressPeer,
-        [scriptblock] $BeforeStressLaunch)
+        [scriptblock] $BeforeStressLaunch, [string] $DebugCommandFile = $debugCommands)
     $symbolPath = Split-Path -Parent $Exe
-    $debuggerArgs = @('-snul', '-sins', '-failinc', '-noshell', '-nosqm', '-netsyms:no', '-o', '-y', $symbolPath, '-cf', $debugCommands, $Exe)
+    $debuggerArgs = @('-snul', '-sins', '-failinc', '-noshell', '-nosqm', '-netsyms:no', '-o', '-y', $symbolPath, '-cf', $DebugCommandFile, $Exe)
     $psi = [System.Diagnostics.ProcessStartInfo]::new($Debugger)
     # Only paths and harness-generated options are passed; none ends in a backslash.
     $psi.Arguments = (($debuggerArgs + $Arguments) | ForEach-Object {

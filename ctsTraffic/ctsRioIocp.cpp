@@ -21,6 +21,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <Windows.h>
 // ctl headers
 #include <ctFailfast.hpp>
+#include <ctPendingCounter.hpp>
 // project headers
 #include "ctsConfig.h"
 #include "ctsSocket.h"
@@ -45,14 +46,13 @@ namespace ctsTraffic { namespace Rioiocp
         {
             Uninitialized,
             Running,
-            ShuttingDown
+            ShuttingDown,
+            Stopped
         };
 
         //
         // forward-declaring CQ-functions leveraging the below variables
         //
-        static void AcquireActiveContext() noexcept;
-        static void ReleaseActiveContext() noexcept;
         static uint32_t MakeRoomInCq(uint32_t newSlots) noexcept;
         static void ReleaseRoomInCompletionQueue(uint32_t slots) noexcept;
         static uint32_t DequeFromCompletionQueue(_Out_writes_(c_rioResultArrayLength) RIORESULT* rioResults) noexcept;
@@ -65,14 +65,15 @@ namespace ctsTraffic { namespace Rioiocp
         //
         // Lock hierarchy (strict DAG):
         //   g_lifecycleLock -> ctsSocket::m_lock -> RioSocketContext::m_lock -> g_queueLock
+        //   g_lifecycleLock -> ctsSocket::m_lock -> g_activeContexts (never nested with g_queueLock)
         //
         static SRWLOCK g_lifecycleLock = SRWLOCK_INIT;
         static CONDITION_VARIABLE g_lifecycleCv = CONDITION_VARIABLE_INIT;
         static LifecycleState g_lifecycleState = LifecycleState::Uninitialized;
+        static bool g_explicitLifecycle = false;
 
         static SRWLOCK g_queueLock = SRWLOCK_INIT;
-        static CONDITION_VARIABLE g_contextsDrainedCv = CONDITION_VARIABLE_INIT;
-        static size_t g_activeContexts = 0;
+        static ctl::ctPendingCounter g_activeContexts;
 
         static RIO_NOTIFICATION_COMPLETION g_rioNotifySettings{};
         static OVERLAPPED g_rioNotifyOverlapped{};
@@ -81,30 +82,6 @@ namespace ctsTraffic { namespace Rioiocp
         static uint32_t g_rioCompletionQueueSize = 0;
         static uint32_t g_rioCompletionQueueUsed = 0;
         static std::vector<wil::unique_handle> g_rioWorkerThreads; // NOLINT(clang-diagnostic-exit-time-destructors)
-
-        static void AcquireActiveContext() noexcept
-        {
-            const auto lock = wil::AcquireSRWLockExclusive(&g_queueLock);
-            ++g_activeContexts;
-        }
-
-        static void ReleaseActiveContext() noexcept
-        {
-            bool drained = false;
-            {
-                const auto lock = wil::AcquireSRWLockExclusive(&g_queueLock);
-                CTS_FAIL_FAST_IF_MSG(
-                    0 == g_activeContexts,
-                    "ctsRioIocp::ReleaseActiveContext: underflow");
-                --g_activeContexts;
-                drained = (0 == g_activeContexts);
-            }
-
-            if (drained)
-            {
-                WakeAllConditionVariable(&g_contextsDrainedCv);
-            }
-        }
 
         static uint32_t MakeRoomInCq(uint32_t newSlots) noexcept
         {
@@ -350,25 +327,7 @@ namespace ctsTraffic { namespace Rioiocp
             // First member: constructed first (increments g_activeContexts) and destroyed last,
             // strictly after ~RioSocketContext deregisters m_rioRemoteAddress and releases CQ slots
             // and after m_socket releases ctsSocket/ctsIoPattern/RioRegistrations.
-            struct ContextRundownGuard
-            {
-                ContextRundownGuard() noexcept
-                {
-                    Rioiocp::AcquireActiveContext();
-                }
-
-                ~ContextRundownGuard() noexcept
-                {
-                    Rioiocp::ReleaseActiveContext();
-                }
-
-                ContextRundownGuard(const ContextRundownGuard&) = delete;
-                ContextRundownGuard& operator=(const ContextRundownGuard&) = delete;
-                ContextRundownGuard(ContextRundownGuard&&) = delete;
-                ContextRundownGuard& operator=(ContextRundownGuard&&) = delete;
-            };
-
-            ContextRundownGuard m_rundownGuard;
+            ctl::ctPendingCounter::ScopedRef m_rundownGuard{Rioiocp::g_activeContexts.AcquireScoped()};
             wil::critical_section m_lock{ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock};
             // Strong ownership keeps ctsSocket -> ctsIoPattern -> RioRegistrations alive until
             // all pended RIO completions and timers for this context have drained.
@@ -921,6 +880,29 @@ namespace ctsTraffic { namespace Rioiocp
         return 0;
     } // RioIocpThreadProc
 
+    [[nodiscard]] DWORD InitializeRioIocp() noexcept
+    {
+        const auto lock = wil::AcquireSRWLockExclusive(&Rioiocp::g_lifecycleLock);
+        while (Rioiocp::LifecycleState::ShuttingDown == Rioiocp::g_lifecycleState)
+        {
+            SleepConditionVariableSRW(&Rioiocp::g_lifecycleCv, &Rioiocp::g_lifecycleLock, INFINITE, 0);
+        }
+        if (Rioiocp::LifecycleState::Running == Rioiocp::g_lifecycleState)
+        {
+            Rioiocp::g_explicitLifecycle = true;
+            return NO_ERROR;
+        }
+
+        const DWORD error = Rioiocp::InitializeRioIocp();
+        if (NO_ERROR != error)
+        {
+            return error;
+        }
+        Rioiocp::g_explicitLifecycle = true;
+        Rioiocp::g_lifecycleState = Rioiocp::LifecycleState::Running;
+        return NO_ERROR;
+    }
+
     void ctsRioIocp(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
     {
         // attempt to get a reference to the socket
@@ -938,7 +920,8 @@ namespace ctsTraffic { namespace Rioiocp
             {
                 std::tie(ioCount, error) = IssueInitialIo(sharedSocket);
             }
-            else if (Rioiocp::LifecycleState::ShuttingDown == Rioiocp::g_lifecycleState)
+            else if (Rioiocp::LifecycleState::ShuttingDown == Rioiocp::g_lifecycleState ||
+                     Rioiocp::LifecycleState::Stopped == Rioiocp::g_lifecycleState)
             {
                 error = WSAECONNABORTED;
             }
@@ -946,7 +929,8 @@ namespace ctsTraffic { namespace Rioiocp
             {
                 sharedLock.reset();
                 const auto exclusiveLock = wil::AcquireSRWLockExclusive(&Rioiocp::g_lifecycleLock);
-                if (Rioiocp::LifecycleState::ShuttingDown == Rioiocp::g_lifecycleState)
+                if (Rioiocp::LifecycleState::ShuttingDown == Rioiocp::g_lifecycleState ||
+                    Rioiocp::LifecycleState::Stopped == Rioiocp::g_lifecycleState)
                 {
                     error = WSAECONNABORTED;
                 }
@@ -957,6 +941,7 @@ namespace ctsTraffic { namespace Rioiocp
                         error = Rioiocp::InitializeRioIocp();
                         if (NO_ERROR == error)
                         {
+                            Rioiocp::g_explicitLifecycle = false;
                             Rioiocp::g_lifecycleState = Rioiocp::LifecycleState::Running;
                         }
                     }
@@ -979,9 +964,11 @@ namespace ctsTraffic { namespace Rioiocp
 
     void ShutdownRioIocp() noexcept
     {
+        bool explicitLifecycle = false;
         {
             const auto lock = wil::AcquireSRWLockExclusive(&Rioiocp::g_lifecycleLock);
-            if (Rioiocp::LifecycleState::Uninitialized == Rioiocp::g_lifecycleState)
+            if (Rioiocp::LifecycleState::Uninitialized == Rioiocp::g_lifecycleState ||
+                Rioiocp::LifecycleState::Stopped == Rioiocp::g_lifecycleState)
             {
                 return;
             }
@@ -993,17 +980,17 @@ namespace ctsTraffic { namespace Rioiocp
                 }
                 return;
             }
+            explicitLifecycle = Rioiocp::g_explicitLifecycle;
+            Rioiocp::g_explicitLifecycle = false;
             Rioiocp::g_lifecycleState = Rioiocp::LifecycleState::ShuttingDown;
         }
 
-        // Wait outside g_lifecycleLock until every RioSocketContext has finished tearing down
+        // Wait outside all locks until every RioSocketContext has finished tearing down
         // (including m_rioRemoteAddress deregistration, CQ release, and ctsSocket/pattern release).
+        Rioiocp::g_activeContexts.WaitUntilZero();
+
         {
             const auto queueLock = wil::AcquireSRWLockExclusive(&Rioiocp::g_queueLock);
-            while (Rioiocp::g_activeContexts > 0)
-            {
-                SleepConditionVariableSRW(&Rioiocp::g_contextsDrainedCv, &Rioiocp::g_queueLock, INFINITE, 0);
-            }
             CTS_FAIL_FAST_IF_MSG(
                 Rioiocp::g_rioCompletionQueueUsed != 0,
                 "ctsRioIocp::ShutdownRioIocp: CQ slots still used (%u) after all contexts drained",
@@ -1014,7 +1001,9 @@ namespace ctsTraffic { namespace Rioiocp
 
         {
             const auto lock = wil::AcquireSRWLockExclusive(&Rioiocp::g_lifecycleLock);
-            Rioiocp::g_lifecycleState = Rioiocp::LifecycleState::Uninitialized;
+            Rioiocp::g_lifecycleState = explicitLifecycle
+                ? Rioiocp::LifecycleState::Stopped
+                : Rioiocp::LifecycleState::Uninitialized;
         }
         WakeAllConditionVariable(&Rioiocp::g_lifecycleCv);
     }
