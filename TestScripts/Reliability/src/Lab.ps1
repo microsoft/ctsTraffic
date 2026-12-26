@@ -1,4 +1,26 @@
-# Lab definition, derived topology, and small shared helpers.
+#Requires -Version 5.1
+<#
+Purpose:
+    Dot-sourced helper library for loading and validating the ctsTraffic reliability
+    lab definition (lab.v1.json plus optional lab.local.json override), validating
+    IPv4 management subnets, normalizing guest.rootPath, and deriving the lab VM,
+    switch, NIC, static MAC, and address topology.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows.
+    - Compatible with Set-StrictMode -Version Latest.
+    - When Get-CtsLabDefinition runs against disk, the definition JSON file (and any
+      existing local override JSON file) must be readable UTF-8/ASCII JSON.
+
+Post-conditions:
+    - Dot-sourcing defines functions and the reserved guest-root list without creating
+      files, Hyper-V objects, or network state.
+    - Get-CtsLabDefinition validates all required fields, integral numeric ranges
+      (1..1024 GiB for VM memory settings), dynamic/static memory bounds, and
+      guest.rootPath constraints, throwing on any invalid configuration.
+    - Get-CtsLabTopology returns a pure derived topology object with no side effects.
+#>
+
 
 function Test-CtsElevated {
     [CmdletBinding()]
@@ -72,8 +94,49 @@ function Get-CtsLabDefinition {
     if ($errors.Count -eq 0) {
         if ($definition.schemaVersion -ne 1) { $errors.Add("unsupported schemaVersion '$($definition.schemaVersion)'") }
         if ($definition.vm.count -lt 2 -or $definition.vm.count -gt 5) { $errors.Add('vm.count must be 2 through 5') }
-        if ($definition.vm.processorCount -lt 1) { $errors.Add('vm.processorCount must be at least 1') }
-        if ($definition.vm.memoryGB -lt 1) { $errors.Add('vm.memoryGB must be at least 1') }
+        $procProp = $definition.vm.PSObject.Properties['processorCount']
+        if (-not $procProp -or -not ($procProp.Value -is [int] -or $procProp.Value -is [long]) -or [long]$procProp.Value -lt 1) {
+            $errors.Add('vm.processorCount must be an integer of at least 1')
+        }
+        $memProp = $definition.vm.PSObject.Properties['memoryGB']
+        $memValid = ($null -ne $memProp -and ($memProp.Value -is [int] -or $memProp.Value -is [long]) -and [long]$memProp.Value -ge 1 -and [long]$memProp.Value -le 1024)
+        if (-not $memValid) {
+            $errors.Add('vm.memoryGB must be an integer from 1 through 1024')
+        }
+        $dynProp = $definition.vm.PSObject.Properties['dynamicMemoryEnabled']
+        $dynamicEnabled = $false
+        if ($null -ne $dynProp) {
+            if ($dynProp.Value -isnot [bool]) { $errors.Add('vm.dynamicMemoryEnabled must be a boolean') }
+            else { $dynamicEnabled = [bool]$dynProp.Value }
+        }
+        $minProp = $definition.vm.PSObject.Properties['minimumMemoryGB']
+        $minValue = $null
+        if ($null -ne $minProp) {
+            if (-not ($minProp.Value -is [int] -or $minProp.Value -is [long]) -or [long]$minProp.Value -lt 1 -or [long]$minProp.Value -gt 1024) {
+                $errors.Add('vm.minimumMemoryGB must be an integer from 1 through 1024')
+            }
+            else {
+                $minValue = [long]$minProp.Value
+                if ($memValid -and $minValue -gt [long]$memProp.Value) {
+                    $errors.Add('vm.minimumMemoryGB must not exceed vm.memoryGB')
+                }
+            }
+        }
+        $startupProp = $definition.vm.PSObject.Properties['startupMemoryGB']
+        if ($null -ne $startupProp) {
+            if (-not ($startupProp.Value -is [int] -or $startupProp.Value -is [long]) -or [long]$startupProp.Value -lt 1 -or [long]$startupProp.Value -gt 1024) {
+                $errors.Add('vm.startupMemoryGB must be an integer from 1 through 1024')
+            }
+            else {
+                $startupValue = [long]$startupProp.Value
+                if ($memValid -and $startupValue -gt [long]$memProp.Value) {
+                    $errors.Add('vm.startupMemoryGB must not exceed vm.memoryGB')
+                }
+                if ($dynamicEnabled -and $null -ne $minValue -and $startupValue -lt $minValue) {
+                    $errors.Add('vm.startupMemoryGB must be at least vm.minimumMemoryGB when dynamicMemoryEnabled is true')
+                }
+            }
+        }
         if ($definition.vm.diskMode -notin 'Differencing', 'Copy') { $errors.Add("vm.diskMode must be Differencing or Copy") }
         if ($definition.namePrefix -notmatch '^[A-Za-z][A-Za-z0-9-]{0,9}$') { $errors.Add('namePrefix must be 1-10 letters, digits, or hyphens, starting with a letter') }
         $rootPath = $definition.guest.PSObject.Properties['rootPath']

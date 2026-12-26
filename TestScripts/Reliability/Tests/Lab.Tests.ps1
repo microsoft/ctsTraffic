@@ -1,5 +1,20 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
-# Unit tests for src\Lab.ps1: lab definition validation, IPv4 helpers, and topology derivation.
+<#
+Purpose:
+    Offline Pester unit tests for src\Lab.ps1: lab.v1.json schema defaults,
+    lab.local.json merge and validation, dynamic/static memory parameter bounds,
+    guest.rootPath canonicalization, IPv4 subnet helpers, and derived topology.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester >= 5.0.
+    - Imports ..\CtsReliability.psm1; reads ..\lab.v1.json and writes temporary
+      definition files only under Pester $TestDrive.
+    - No elevation, Hyper-V cmdlets, or host lab files are required.
+
+Post-conditions:
+    - Executes purely in memory and $TestDrive without modifying host state,
+      network interfaces, or repository files.
+#>
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
@@ -20,6 +35,57 @@ Describe 'Get-CtsLabDefinition' {
         $d = Get-CtsLabDefinition
         $d.labId | Should -Be 'ctsrel-v1'
         $d.management.subnet | Should -Be '192.168.250.0/24'
+    }
+
+    It 'loads lab.v1.json with dynamic memory defaults (4 GiB min/startup, 8 GiB max)' {
+        $d = Get-CtsLabDefinition -LocalPath (Join-Path $TestDrive 'none.json')
+        $d.vm.dynamicMemoryEnabled | Should -BeTrue
+        $d.vm.minimumMemoryGB | Should -Be 4
+        $d.vm.startupMemoryGB | Should -Be 4
+        $d.vm.memoryGB | Should -Be 8
+        $spec = InModuleScope CtsReliability -Parameters @{ Definition = $d } {
+            param($Definition)
+            Get-CtsProvisionMemorySpec -Definition $Definition
+        }
+        $spec.DynamicMemoryEnabled | Should -BeTrue
+        $spec.MinimumGB | Should -Be 4
+        $spec.StartupGB | Should -Be 4
+        $spec.MaximumGB | Should -Be 8
+    }
+
+    It 'accepts dynamicMemoryEnabled = false over lab.v1.json and selects static 8 GB in Get-CtsProvisionMemorySpec' {
+        $local = Join-Path $TestDrive 'static-override.local.json'
+        '{ "vm": { "dynamicMemoryEnabled": false } }' | Set-Content -LiteralPath $local -Encoding UTF8
+        $d = Get-CtsLabDefinition -LocalPath $local
+        $d.vm.dynamicMemoryEnabled | Should -BeFalse
+        $d.vm.minimumMemoryGB | Should -Be 4
+        $d.vm.startupMemoryGB | Should -Be 4
+        $d.vm.memoryGB | Should -Be 8
+        $spec = InModuleScope CtsReliability -Parameters @{ Definition = $d } {
+            param($Definition)
+            Get-CtsProvisionMemorySpec -Definition $Definition
+        }
+        $spec.DynamicMemoryEnabled | Should -BeFalse
+        $spec.StartupGB | Should -Be 8
+        $spec.MinimumGB | Should -Be 0
+        $spec.MaximumGB | Should -Be 0
+    }
+
+    It 'accepts startupMemoryGB below minimumMemoryGB when dynamicMemoryEnabled is false' {
+        $path = New-TestDefinitionFile -Mutate {
+            param($d)
+            $d.vm.dynamicMemoryEnabled = $false
+            $d.vm.minimumMemoryGB = 6
+            $d.vm.startupMemoryGB = 4
+            $d.vm.memoryGB = 8
+        }
+        $d = Get-CtsLabDefinition -Path $path -LocalPath (Join-Path $TestDrive 'none.json')
+        $spec = InModuleScope CtsReliability -Parameters @{ Definition = $d } {
+            param($Definition)
+            Get-CtsProvisionMemorySpec -Definition $Definition
+        }
+        $spec.DynamicMemoryEnabled | Should -BeFalse
+        $spec.StartupGB | Should -Be 8
     }
 
     It 'keeps internal paths out of the checked-in definition' {
@@ -64,9 +130,40 @@ Describe 'Get-CtsLabDefinition' {
         @{ Case = 'a missing test IPv4 prefix'; Mutate = { param($d) $d.test.PSObject.Properties.Remove('ipv4Prefix') }; Message = '*test.ipv4Prefix must be 24*' }
         @{ Case = 'a test IPv6 prefix other than 64'; Mutate = { param($d) $d.test.ipv6Prefix = 48 }; Message = '*test.ipv6Prefix must be 64*' }
         @{ Case = 'a missing test IPv6 prefix'; Mutate = { param($d) $d.test.PSObject.Properties.Remove('ipv6Prefix') }; Message = '*test.ipv6Prefix must be 64*' }
+        @{ Case = 'non-boolean dynamicMemoryEnabled (string)'; Mutate = { param($d) $d.vm.dynamicMemoryEnabled = 'true' }; Message = '*vm.dynamicMemoryEnabled must be a boolean*' }
+        @{ Case = 'non-boolean dynamicMemoryEnabled (int)'; Mutate = { param($d) $d.vm.dynamicMemoryEnabled = 1 }; Message = '*vm.dynamicMemoryEnabled must be a boolean*' }
+        @{ Case = 'non-boolean dynamicMemoryEnabled (null)'; Mutate = { param($d) $d.vm.dynamicMemoryEnabled = $null }; Message = '*vm.dynamicMemoryEnabled must be a boolean*' }
+        @{ Case = 'minimumMemoryGB exceeding memoryGB'; Mutate = { param($d) $d.vm.minimumMemoryGB = 9; $d.vm.memoryGB = 8 }; Message = '*vm.minimumMemoryGB must not exceed vm.memoryGB*' }
+        @{ Case = 'startupMemoryGB exceeding memoryGB'; Mutate = { param($d) $d.vm.startupMemoryGB = 9; $d.vm.memoryGB = 8 }; Message = '*vm.startupMemoryGB must not exceed vm.memoryGB*' }
+        @{ Case = 'startupMemoryGB below minimumMemoryGB when dynamicMemoryEnabled is true'; Mutate = { param($d) $d.vm.dynamicMemoryEnabled = $true; $d.vm.minimumMemoryGB = 6; $d.vm.startupMemoryGB = 4; $d.vm.memoryGB = 8 }; Message = '*vm.startupMemoryGB must be at least vm.minimumMemoryGB when dynamicMemoryEnabled is true*' }
     ) {
         $path = New-TestDefinitionFile -Mutate $Mutate
-        { Get-CtsLabDefinition -Path $path } | Should -Throw -ExpectedMessage $Message
+        { Get-CtsLabDefinition -Path $path -LocalPath (Join-Path $TestDrive 'none.json') } | Should -Throw -ExpectedMessage $Message
+    }
+
+    It 'rejects invalid <Field> value (<Label>)' -ForEach @(
+        @{ Field = 'processorCount'; Label = 'string 8'; Value = '8'; Message = '*vm.processorCount must be an integer of at least 1*' }
+        @{ Field = 'processorCount'; Label = 'float 4.5'; Value = 4.5; Message = '*vm.processorCount must be an integer of at least 1*' }
+        @{ Field = 'processorCount'; Label = 'bool true'; Value = $true; Message = '*vm.processorCount must be an integer of at least 1*' }
+        @{ Field = 'processorCount'; Label = '0'; Value = 0; Message = '*vm.processorCount must be an integer of at least 1*' }
+        @{ Field = 'memoryGB'; Label = 'string 8'; Value = '8'; Message = '*vm.memoryGB must be an integer from 1 through 1024*' }
+        @{ Field = 'memoryGB'; Label = 'float 4.5'; Value = 4.5; Message = '*vm.memoryGB must be an integer from 1 through 1024*' }
+        @{ Field = 'memoryGB'; Label = 'bool true'; Value = $true; Message = '*vm.memoryGB must be an integer from 1 through 1024*' }
+        @{ Field = 'memoryGB'; Label = '0'; Value = 0; Message = '*vm.memoryGB must be an integer from 1 through 1024*' }
+        @{ Field = 'memoryGB'; Label = '1025'; Value = 1025; Message = '*vm.memoryGB must be an integer from 1 through 1024*' }
+        @{ Field = 'minimumMemoryGB'; Label = 'string 8'; Value = '8'; Message = '*vm.minimumMemoryGB must be an integer from 1 through 1024*' }
+        @{ Field = 'minimumMemoryGB'; Label = 'float 4.5'; Value = 4.5; Message = '*vm.minimumMemoryGB must be an integer from 1 through 1024*' }
+        @{ Field = 'minimumMemoryGB'; Label = 'bool true'; Value = $true; Message = '*vm.minimumMemoryGB must be an integer from 1 through 1024*' }
+        @{ Field = 'minimumMemoryGB'; Label = '0'; Value = 0; Message = '*vm.minimumMemoryGB must be an integer from 1 through 1024*' }
+        @{ Field = 'minimumMemoryGB'; Label = '1025'; Value = 1025; Message = '*vm.minimumMemoryGB must be an integer from 1 through 1024*' }
+        @{ Field = 'startupMemoryGB'; Label = 'string 8'; Value = '8'; Message = '*vm.startupMemoryGB must be an integer from 1 through 1024*' }
+        @{ Field = 'startupMemoryGB'; Label = 'float 4.5'; Value = 4.5; Message = '*vm.startupMemoryGB must be an integer from 1 through 1024*' }
+        @{ Field = 'startupMemoryGB'; Label = 'bool true'; Value = $true; Message = '*vm.startupMemoryGB must be an integer from 1 through 1024*' }
+        @{ Field = 'startupMemoryGB'; Label = '0'; Value = 0; Message = '*vm.startupMemoryGB must be an integer from 1 through 1024*' }
+        @{ Field = 'startupMemoryGB'; Label = '1025'; Value = 1025; Message = '*vm.startupMemoryGB must be an integer from 1 through 1024*' }
+    ) {
+        $path = New-TestDefinitionFile -Mutate { param($d) $d.vm.$Field = $Value }
+        { Get-CtsLabDefinition -Path $path -LocalPath (Join-Path $TestDrive 'none.json') } | Should -Throw -ExpectedMessage $Message
     }
 
     It 'accepts guest.rootPath <Root> as <Expected>' -ForEach @(

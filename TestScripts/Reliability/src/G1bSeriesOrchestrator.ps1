@@ -1,3 +1,27 @@
+<#
+Purpose:
+    Dot-sourced helper library loaded by `CtsReliability.psm1` implementing the
+    G1B baseline series state-machine orchestrator (`Invoke-CtsG1bOfflineSeries`)
+    and handle-pinned secure artifact persistence (`CtsReliability.G1bSecureArtifactStore`)
+    over injected adapters and a monotonic clock.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows under
+      `Set-StrictMode -Version Latest`, dot-sourced alongside sibling helpers in
+      `CtsReliability.psm1`.
+    - `-Apply` requires an explicit v2 approval (`scenarioVersion = 2`,
+      `watchdogMs = 6000000`), monotonic `GetElapsedMs`/`WaitMs`, and all 11
+      injected adapter scriptblocks; performs zero Hyper-V or PowerShell Direct
+      cmdlet calls directly.
+
+Post-conditions:
+    - Defines `Invoke-CtsG1bOfflineSeries` and supporting artifact-store helpers
+      in module scope without executing side effects on import.
+    - In `-Apply` mode, runs best-effort `StopClient` and bounded server stop
+      ladder cleanup on errors, persists closeout/snapshot evidence when
+      `-OutputDirectory` is supplied, and returns structured series/closeout
+      objects.
+#>
 # Strictly offline G1B baseline series state-machine orchestrator over injected adapters and a monotonic clock.
 # Zero Hyper-V, PowerShell Direct, or live VM cmdlets are called here.
 # Preemptive wall-clock kill of hung live guest calls is the responsibility of the future live transport adapter
@@ -837,6 +861,8 @@ function Invoke-CtsG1bOfflineSeries {
         $Approval = $null,
         [int]$PollIntervalMs = 5000,
         [int]$MeasuredIterations = 5,
+        [ValidateRange(0, 5000)][long]$IntervalJitterToleranceMs = 0,
+        [ValidateRange(0, [int]::MaxValue)][int]$MaxExpectedTimeLimitServerResets = 0,
         [switch]$Apply
     )
 
@@ -1314,7 +1340,8 @@ function Invoke-CtsG1bOfflineSeries {
             $ctx.noiseResult = Invoke-CtsG1bIdleNoiseSchedule -CaptureCallback $noiseCaptureCb `
                 -GetElapsedMs { & $readClock 'NoiseSchedule' } -WaitMs $WaitMs `
                 -SnapshotCount 3 -IntervalMs 60000 -MaxCaptureMs $maxCaptureMs `
-                -BudgetGuard $budgetGuardCb -HealthCheck $checkHealth
+                -BudgetGuard $budgetGuardCb -HealthCheck $checkHealth `
+                -IntervalJitterToleranceMs $IntervalJitterToleranceMs
 
             foreach ($item in @($ctx.noiseResult.snapshots)) {
                 $ctx.noiseServer.Add($item.server)
@@ -1422,11 +1449,13 @@ function Invoke-CtsG1bOfflineSeries {
                         break
                     }
 
+                    $sampleAddedMissingThisTick = $false
                     $rawSample = & $Adapters.SampleIteration $i $slotName $now
                     $now = & $readClock "Slot$i`:AfterSample"
                     if (-not (Test-CtsEvidenceMap $rawSample)) {
                         $slotMissingSamples++
                         $slotSamples.Add([pscustomobject][ordered]@{ elapsedMs = $now; status = 'Missing'; error = 'Sample returned null or invalid object.' })
+                        $sampleAddedMissingThisTick = $true
                     } else {
                         $sampleErr = Get-CtsPropValue $rawSample 'error'
                         $sampleStatus = Get-CtsPropValue $rawSample 'status'
@@ -1436,6 +1465,7 @@ function Invoke-CtsG1bOfflineSeries {
                             $slotMissingSamples++
                             $errText = if ($hasSampleErr) { [string]$sampleErr } else { 'Sample reported status Missing.' }
                             $slotSamples.Add([pscustomobject][ordered]@{ elapsedMs = $now; status = 'Missing'; error = $errText })
+                            $sampleAddedMissingThisTick = $true
                         } else {
                             $slotSamples.Add($rawSample)
                         }
@@ -1472,6 +1502,10 @@ function Invoke-CtsG1bOfflineSeries {
                         if ($pec -is [int]) {
                             $clientExitCode = $pec
                             $clientExitConfirmed = $true
+                            if ($pec -eq 0 -and $sampleAddedMissingThisTick -and $slotSamples.Count -gt 0) {
+                                $slotSamples.RemoveAt($slotSamples.Count - 1)
+                                $slotMissingSamples--
+                            }
                         } else {
                             $ctx.errors.Add("Client exited for $slotName without an integer exitCode.")
                         }
@@ -1726,7 +1760,8 @@ function Invoke-CtsG1bOfflineSeries {
                 }).Count -eq 0)
             $bootsAnchored = ($null -ne $ctx.bootAnchors.server) -and ($null -ne $ctx.bootAnchors.client) -and
                 ($null -ne $ctx.serverPidAnchor)
-            $serverExitClean = ($st.stopOutcome -ceq 'StoppedClean') -and ($st.exitCode -is [int]) -and ($st.exitCode -eq 0)
+            $serverExitClean = ($st.stopOutcome -ceq 'StoppedClean') -and ($st.exitCode -is [int]) -and
+                ($st.exitCode -ge 0) -and ($st.exitCode -le $MaxExpectedTimeLimitServerResets)
 
             $serverExtraReasons = @(if ($null -ne $serverLeakAnalysis) {
                 $serverLeakAnalysis.inconclusiveReasons | Where-Object { $_ -cne 'UnapprovedThresholds' }
@@ -1740,7 +1775,13 @@ function Invoke-CtsG1bOfflineSeries {
             $disqList = [System.Collections.Generic.List[string]]::new()
             $disqList.Add('InjectedOfflineAdapters')
             if ($seriesOutcome -cne 'CompletedCharacterization') { $disqList.Add("SeriesOutcome:$seriesOutcome") }
-            if (-not $serverExitClean) { $disqList.Add("ServerStopNotCleanZero:$($st.stopOutcome):$($st.exitCode)") }
+            if (-not $serverExitClean) {
+                if ($MaxExpectedTimeLimitServerResets -eq 0) {
+                    $disqList.Add("ServerStopNotCleanZero:$($st.stopOutcome):$($st.exitCode)")
+                } else {
+                    $disqList.Add("ServerStopOutOfBounds:$($st.stopOutcome):$($st.exitCode):max=$MaxExpectedTimeLimitServerResets")
+                }
+            }
             if (-not $allNoiseComplete) { $disqList.Add('IncompleteNoiseSchedule') }
             if (-not $allSCompleteQuiescent) { $disqList.Add('IncompleteOrNonQuiescentSeriesSnapshots') }
             if (-not $allSixSlotsClean) { $disqList.Add('IncompleteOrFailedClientSlots') }

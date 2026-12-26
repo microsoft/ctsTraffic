@@ -2,12 +2,15 @@
 <#
 Purpose:
     Dot-sourced, internal offline authority wrapper for PilotHostAdmissionStore.ps1.
-    Provides ephemeral in-memory ECDSA P-256 authority signing and boolean-or-throw
+    Provides ephemeral in-memory and persisted CNG KSP ECDSA P-256 authority
+    signing with protected key security descriptors, boolean-or-throw
     reconciliation verification, atomic Win32 RegCreateKeyExW registry anchor
     creation with full ancestor-to-leaf RegistrySecurity verification, cross-session
     or session-scoped named mutex locking with fail-closed abandoned-mutex handling,
-    DPAPI-protected anchor state with pre-mutation Pending intent tracking, and
-    mandatory signed reconciliation recovery. Defines functions only on import;
+    DPAPI-protected anchor state with complete StoreEnrollment persistence,
+    existing-only restart binding recovery, pre-mutation Pending intent tracking,
+    mandatory signed reconciliation recovery, and exact 11-key HostUseReceipt
+    projection for PilotGuestReservation.ps1. Defines functions only on import;
     performs no VM, Hyper-V, network, or process operations.
 
 Preconditions:
@@ -17,29 +20,37 @@ Preconditions:
       invoking store-backed authority operations.
     - Machine scope (-RequireMachineScope:$true, default) requires elevation
       (SYSTEM/Administrators) for HKLM:\SOFTWARE\ctsReliability\Anchor\<32hex>,
-      LocalMachine DPAPI scope, and Global\ctsPilotAnchor-<sha256> mutexes.
+      LocalMachine DPAPI scope, Global\ctsPilotAnchor-<sha256> mutexes, and
+      MachineKey-scoped CNG KSP keys.
     - User test scope (-RequireMachineScope:$false) uses
       HKCU:\Software\ctsReliability-Test\Anchor\<32hex>, CurrentUser DPAPI scope,
-      and Local\ctsPilotAnchor-<sha256> mutexes (session-scoped because unelevated
-      tokens lack SeCreateGlobalPrivilege for Global\).
+      Local\ctsPilotAnchor-<sha256> mutexes (session-scoped because unelevated
+      tokens lack SeCreateGlobalPrivilege for Global\), and user-scoped CNG KSP
+      keys.
     - Live debt documented by design:
-      1. CtsPilotAuthoritySigner uses ephemeral in-memory CNG keys only;
-         persistent HSM/service key custody is deferred.
+      1. Ephemeral CtsPilotAuthoritySigner uses in-memory CNG keys only
+         (EphemeralInMemoryCngOnly); persisted CNG KSP keys use
+         MicrosoftSoftwareKeyStorageProvider with protected key ACLs and
+         ExportPolicy = None (PersistedCngKeyStorageProvider).
       2. DPAPI + internal SHA-256 protect against casual tampering, NOT against an
          administrator controlling both filesystem and registry hives
-         (PrivilegeSeparatedAdminRollback remains Step 3B live debt).
+         (PrivilegeSeparatedAdminRollback remains live debt).
 
 Post-conditions:
     - Dot-sourcing defines functions only and does not create registry keys,
-      files, mutexes, processes, or jobs.
+      CNG keys, files, mutexes, processes, or jobs.
     - CtsPilotAuthoritySigner implements IDisposable and disposes the underlying
-      ECDsaCng key without ever exporting private scalar D.
+      ECDsaCng and CngKey handles without deleting persisted CNG keys or ever
+      exporting private scalar D.
+    - Remove-CtsPilotPersistedAuthoritySigner explicitly deletes a persisted
+      CNG key by validated name and scope.
     - Every mutating store operation writes and flushes Pending to the DPAPI
       registry anchor before touching the filesystem journal and clears Pending
       only after advancing and readback-verifying the anchor.
     - Interrupted Pending states, ahead-of-anchor journals with cleared Pending,
-      abandoned mutexes, ACL regressions, and invalid signatures all fail closed
-      with PilotHostAdmissionAuthority* terminating errors.
+      abandoned mutexes, ACL regressions (on registry anchors or persisted CNG
+      keys), and invalid signatures all fail closed with
+      PilotHostAdmissionAuthority* terminating errors.
 #>
 
 function Initialize-CtsPilotHostAdmissionAuthority {
@@ -118,16 +129,34 @@ namespace Cts.Pilot.HostAdmission.Authority
     {
         private readonly object gate = new object();
         private ECDsaCng key;
+        private CngKey persistedKey;
         private bool disposed;
 
         public string PublicKeyHex { get; private set; }
         public string PublicKeySha256 { get; private set; }
         public string Algorithm { get { return "ECDSA_P256_SHA256"; } }
-        public string KeyCustodyBoundary { get { return "EphemeralInMemoryCngOnly"; } }
+        public string KeyCustodyBoundary { get; private set; }
+        public string KeyName { get; private set; }
+        public bool RequireMachineScope { get; private set; }
 
         public bool IsDisposed
         {
             get { lock (gate) { return disposed; } }
+        }
+
+        private void InitPublicKey(ECDsaCng ecdsa)
+        {
+            ECParameters pub = ecdsa.ExportParameters(false);
+            if (pub.Q.X == null || pub.Q.X.Length != 32 || pub.Q.Y == null || pub.Q.Y.Length != 32)
+            {
+                throw AuthorityEngine.Fail(AuthorityError.NativeFailure, "Unexpected P-256 public key parameters.");
+            }
+            byte[] uncompressed = new byte[65];
+            uncompressed[0] = 0x04;
+            Buffer.BlockCopy(pub.Q.X, 0, uncompressed, 1, 32);
+            Buffer.BlockCopy(pub.Q.Y, 0, uncompressed, 33, 32);
+            PublicKeyHex = AuthorityEngine.ToUpperHex(uncompressed);
+            PublicKeySha256 = AuthorityEngine.Sha256UpperHex(uncompressed);
         }
 
         internal CtsPilotAuthoritySigner()
@@ -135,23 +164,39 @@ namespace Cts.Pilot.HostAdmission.Authority
             ECDsaCng generated = new ECDsaCng(256);
             try
             {
-                ECParameters pub = generated.ExportParameters(false);
-                if (pub.Q.X == null || pub.Q.X.Length != 32 || pub.Q.Y == null || pub.Q.Y.Length != 32)
-                {
-                    throw AuthorityEngine.Fail(AuthorityError.NativeFailure, "Unexpected P-256 public key parameters.");
-                }
-                byte[] uncompressed = new byte[65];
-                uncompressed[0] = 0x04;
-                Buffer.BlockCopy(pub.Q.X, 0, uncompressed, 1, 32);
-                Buffer.BlockCopy(pub.Q.Y, 0, uncompressed, 33, 32);
-                PublicKeyHex = AuthorityEngine.ToUpperHex(uncompressed);
-                PublicKeySha256 = AuthorityEngine.Sha256UpperHex(uncompressed);
+                InitPublicKey(generated);
+                KeyCustodyBoundary = "EphemeralInMemoryCngOnly";
+                KeyName = null;
+                RequireMachineScope = false;
                 key = generated;
                 generated = null;
             }
             finally
             {
                 if (generated != null) generated.Dispose();
+            }
+        }
+
+        internal CtsPilotAuthoritySigner(CngKey cngKey, string keyName, bool requireMachineScope)
+        {
+            if (cngKey == null)
+            {
+                throw AuthorityEngine.Fail(AuthorityError.InvalidInput, "Persisted CNG key handle cannot be null.");
+            }
+            ECDsaCng wrapped = new ECDsaCng(cngKey);
+            try
+            {
+                InitPublicKey(wrapped);
+                KeyCustodyBoundary = "PersistedCngKeyStorageProvider";
+                KeyName = keyName;
+                RequireMachineScope = requireMachineScope;
+                key = wrapped;
+                persistedKey = cngKey;
+                wrapped = null;
+            }
+            finally
+            {
+                if (wrapped != null) wrapped.Dispose();
             }
         }
 
@@ -187,6 +232,11 @@ namespace Cts.Pilot.HostAdmission.Authority
                 {
                     key.Dispose();
                     key = null;
+                }
+                if (persistedKey != null)
+                {
+                    persistedKey.Dispose();
+                    persistedKey = null;
                 }
             }
         }
@@ -412,6 +462,238 @@ namespace Cts.Pilot.HostAdmission.Authority
         public static CtsPilotAuthoritySigner CreateSigner()
         {
             return new CtsPilotAuthoritySigner();
+        }
+
+        public static string ValidateAuthorityKeyName(string keyName)
+        {
+            if (string.IsNullOrEmpty(keyName) ||
+                !Regex.IsMatch(keyName, @"\ActsPilotAuth-[A-Za-z0-9_-]{8,96}\z", RegexOptions.CultureInvariant))
+            {
+                throw Fail(AuthorityError.InvalidInput, "Authority KeyName must match ^ctsPilotAuth-[A-Za-z0-9_-]{8,96}$.");
+            }
+            return keyName;
+        }
+
+        private static byte[] BuildPersistedKeySecurityDescriptorBytes(bool requireMachineScope, string userSid)
+        {
+            SecurityIdentifier sys = new SecurityIdentifier(SystemSid);
+            SecurityIdentifier adm = new SecurityIdentifier(AdminSid);
+            SecurityIdentifier usr = new SecurityIdentifier(userSid);
+            SecurityIdentifier owner = requireMachineScope ? adm : usr;
+
+            bool addUserAce = !requireMachineScope && userSid != SystemSid && userSid != AdminSid;
+            RawAcl dacl = new RawAcl(2, addUserAce ? 3 : 2);
+            int idx = 0;
+            dacl.InsertAce(idx++, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, unchecked((int)NativeWin32.GenericAll), sys, false, null));
+            dacl.InsertAce(idx++, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, unchecked((int)NativeWin32.GenericAll), adm, false, null));
+            if (addUserAce)
+            {
+                dacl.InsertAce(idx++, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, unchecked((int)NativeWin32.GenericAll), usr, false, null));
+            }
+
+            RawSecurityDescriptor sd = new RawSecurityDescriptor(
+                ControlFlags.DiscretionaryAclPresent | ControlFlags.DiscretionaryAclProtected,
+                owner,
+                null,
+                null,
+                dacl);
+            byte[] sdBytes = new byte[sd.BinaryLength];
+            sd.GetBinaryForm(sdBytes, 0);
+            return sdBytes;
+        }
+
+        private static void VerifyPersistedKeySecurity(CngKey cngKey, bool requireMachineScope, string userSid)
+        {
+            if (cngKey.ExportPolicy != CngExportPolicies.None)
+            {
+                throw Fail(AuthorityError.UnsafeAcl, "Persisted authority key must enforce ExportPolicy = None.");
+            }
+            CngProperty prop;
+            try
+            {
+                prop = cngKey.GetProperty("Security Descr", (CngPropertyOptions)(NativeWin32.OwnerSecurityInformation | NativeWin32.DaclSecurityInformation));
+            }
+            catch (CryptographicException ex)
+            {
+                throw Fail(AuthorityError.UnsafeAcl, "Failed to read persisted authority key security descriptor: " + ex.Message);
+            }
+            byte[] sdBytes = prop.GetValue();
+            if (sdBytes == null || sdBytes.Length == 0)
+            {
+                throw Fail(AuthorityError.UnsafeAcl, "Persisted authority key security descriptor is missing.");
+            }
+            RawSecurityDescriptor sd;
+            try
+            {
+                sd = new RawSecurityDescriptor(sdBytes, 0);
+            }
+            catch (ArgumentException)
+            {
+                throw Fail(AuthorityError.UnsafeAcl, "Persisted authority key security descriptor is malformed.");
+            }
+            if (sd.Owner == null || !IsTrustedTrustee(sd.Owner.Value, requireMachineScope, userSid))
+            {
+                throw Fail(AuthorityError.UnsafeAcl, "Untrusted owner on persisted authority key.");
+            }
+            if ((sd.ControlFlags & ControlFlags.DiscretionaryAclPresent) == 0 ||
+                sd.DiscretionaryAcl == null || sd.DiscretionaryAcl.Count == 0)
+            {
+                throw Fail(AuthorityError.UnsafeAcl, "Missing or empty DACL on persisted authority key.");
+            }
+            if ((sd.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0)
+            {
+                throw Fail(AuthorityError.UnsafeAcl, "Persisted authority key DACL must have inheritance protection enabled.");
+            }
+            foreach (GenericAce ace in sd.DiscretionaryAcl)
+            {
+                CommonAce common = ace as CommonAce;
+                if (common == null || common.IsCallback || common.AceType != AceType.AccessAllowed)
+                {
+                    throw Fail(AuthorityError.UnsafeAcl, "Unsupported or non-allow ACE on persisted authority key.");
+                }
+                string sid = common.SecurityIdentifier.Value;
+                if (!IsTrustedTrustee(sid, requireMachineScope, userSid))
+                {
+                    throw Fail(AuthorityError.UnsafeAcl, "Untrusted trustee in persisted authority key DACL (" + sid + ").");
+                }
+            }
+        }
+
+        public static CtsPilotAuthoritySigner CreatePersistedSigner(string keyName, bool requireMachineScope)
+        {
+            ValidateAuthorityKeyName(keyName);
+            string userSid, logonSid;
+            GetCurrentUserAndLogonSids(out userSid, out logonSid);
+
+            CngKeyOpenOptions openOptions = requireMachineScope ? CngKeyOpenOptions.MachineKey : CngKeyOpenOptions.None;
+            if (CngKey.Exists(keyName, CngProvider.MicrosoftSoftwareKeyStorageProvider, openOptions))
+            {
+                throw Fail(AuthorityError.KeyExists, "Persisted authority key already exists: " + keyName);
+            }
+
+            byte[] sdBytes = BuildPersistedKeySecurityDescriptorBytes(requireMachineScope, userSid);
+            CngKeyCreationParameters creationParams = new CngKeyCreationParameters();
+            creationParams.Provider = CngProvider.MicrosoftSoftwareKeyStorageProvider;
+            creationParams.ExportPolicy = CngExportPolicies.None;
+            creationParams.KeyCreationOptions = requireMachineScope ? CngKeyCreationOptions.MachineKey : CngKeyCreationOptions.None;
+            creationParams.Parameters.Add(new CngProperty("Security Descr", sdBytes, unchecked((CngPropertyOptions)0x80000005)));
+
+            CngKey created = null;
+            try
+            {
+                created = CngKey.Create(CngAlgorithm.ECDsaP256, keyName, creationParams);
+            }
+            catch (CryptographicException ex)
+            {
+                if (ex.HResult == unchecked((int)0x8009000F))
+                {
+                    throw Fail(AuthorityError.KeyExists, "Persisted authority key already exists: " + keyName);
+                }
+                throw Fail(AuthorityError.NativeFailure, "CngKey.Create failed for persisted authority key: " + ex.Message);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                throw Fail(AuthorityError.NativeFailure, "Access denied creating persisted authority key: " + ex.Message);
+            }
+
+            try
+            {
+                CtsPilotAuthoritySigner signer = new CtsPilotAuthoritySigner(created, keyName, requireMachineScope);
+                created = null;
+                return signer;
+            }
+            finally
+            {
+                if (created != null)
+                {
+                    try { created.Delete(); } catch { }
+                    created.Dispose();
+                }
+            }
+        }
+
+        public static CtsPilotAuthoritySigner OpenPersistedSigner(string keyName, bool requireMachineScope)
+        {
+            ValidateAuthorityKeyName(keyName);
+            string userSid, logonSid;
+            GetCurrentUserAndLogonSids(out userSid, out logonSid);
+
+            CngKeyOpenOptions openOptions = requireMachineScope ? CngKeyOpenOptions.MachineKey : CngKeyOpenOptions.None;
+            if (!CngKey.Exists(keyName, CngProvider.MicrosoftSoftwareKeyStorageProvider, openOptions))
+            {
+                throw Fail(AuthorityError.KeyMissing, "Persisted authority key not found: " + keyName);
+            }
+
+            CngKey opened = null;
+            try
+            {
+                opened = CngKey.Open(keyName, CngProvider.MicrosoftSoftwareKeyStorageProvider, openOptions);
+            }
+            catch (CryptographicException ex)
+            {
+                if (ex.HResult == unchecked((int)0x80090016) || ex.HResult == unchecked((int)0x80090011))
+                {
+                    throw Fail(AuthorityError.KeyMissing, "Persisted authority key not found: " + keyName);
+                }
+                throw Fail(AuthorityError.NativeFailure, "CngKey.Open failed for persisted authority key: " + ex.Message);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                throw Fail(AuthorityError.NativeFailure, "Access denied opening persisted authority key: " + ex.Message);
+            }
+
+            try
+            {
+                if (opened.Algorithm != CngAlgorithm.ECDsaP256 || opened.KeySize != 256)
+                {
+                    throw Fail(AuthorityError.UnsafeAcl, "Persisted authority key must use ECDSA P-256.");
+                }
+                VerifyPersistedKeySecurity(opened, requireMachineScope, userSid);
+                CtsPilotAuthoritySigner signer = new CtsPilotAuthoritySigner(opened, keyName, requireMachineScope);
+                opened = null;
+                return signer;
+            }
+            finally
+            {
+                if (opened != null) opened.Dispose();
+            }
+        }
+
+        public static void DeletePersistedSigner(string keyName, bool requireMachineScope)
+        {
+            ValidateAuthorityKeyName(keyName);
+            CngKeyOpenOptions openOptions = requireMachineScope ? CngKeyOpenOptions.MachineKey : CngKeyOpenOptions.None;
+            if (!CngKey.Exists(keyName, CngProvider.MicrosoftSoftwareKeyStorageProvider, openOptions))
+            {
+                throw Fail(AuthorityError.KeyMissing, "Persisted authority key not found: " + keyName);
+            }
+
+            CngKey opened = null;
+            try
+            {
+                opened = CngKey.Open(keyName, CngProvider.MicrosoftSoftwareKeyStorageProvider, openOptions);
+            }
+            catch (CryptographicException ex)
+            {
+                if (ex.HResult == unchecked((int)0x80090016) || ex.HResult == unchecked((int)0x80090011))
+                {
+                    throw Fail(AuthorityError.KeyMissing, "Persisted authority key not found: " + keyName);
+                }
+                throw Fail(AuthorityError.NativeFailure, "CngKey.Open failed for persisted authority key deletion: " + ex.Message);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                throw Fail(AuthorityError.NativeFailure, "Access denied opening persisted authority key for deletion: " + ex.Message);
+            }
+
+            try
+            {
+                opened.Delete();
+            }
+            finally
+            {
+                opened.Dispose();
+            }
         }
 
         private static void ValidateCanonicalFieldText(string value, string name)
@@ -1717,6 +1999,20 @@ function Test-CtsPilotAuthorityBindingStructure {
         )
     }
 
+    $bindingKeyName = $null
+    if ($Binding.ContainsKey('AuthorityKeyName') -and $null -ne $Binding.AuthorityKeyName) {
+        if ($Binding.AuthorityKeyName -isnot [string]) {
+            throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                [Cts.Pilot.HostAdmission.Authority.AuthorityError]::BindingMismatch,
+                'PilotHostAdmissionAuthorityBindingMismatch',
+                'Binding AuthorityKeyName must be a string.'
+            )
+        }
+        if (-not [string]::IsNullOrEmpty($Binding.AuthorityKeyName)) {
+            $bindingKeyName = [Cts.Pilot.HostAdmission.Authority.AuthorityEngine]::ValidateAuthorityKeyName($Binding.AuthorityKeyName)
+        }
+    }
+
     return @{
         Enrollment               = $e
         EnrollmentReceiptSha256  = $actualReceiptHash
@@ -1726,6 +2022,7 @@ function Test-CtsPilotAuthorityBindingStructure {
         RequireMachineScope      = $reqMachine
         StrictVolumeRootAcl      = $strictAcl
         RequireAdminOwner        = [bool]$e.RequireAdminOwner
+        AuthorityKeyName         = $bindingKeyName
     }
 }
 
@@ -1773,6 +2070,16 @@ function Assert-CtsPilotAnchorMatchesBinding {
             [Cts.Pilot.HostAdmission.Authority.AuthorityError]::BindingMismatch,
             'PilotHostAdmissionAuthorityBindingMismatch',
             'Registry anchor state does not match the caller StoreEnrollment binding.'
+        )
+    }
+
+    $anchorKeyName = if ($AnchorBlob.ContainsKey('AuthorityKeyName') -and $null -ne $AnchorBlob.AuthorityKeyName) { [string]$AnchorBlob.AuthorityKeyName } else { '' }
+    $bindingKeyName = if ($VerifiedBinding.ContainsKey('AuthorityKeyName') -and $null -ne $VerifiedBinding.AuthorityKeyName) { [string]$VerifiedBinding.AuthorityKeyName } else { '' }
+    if ($anchorKeyName -cne $bindingKeyName) {
+        throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+            [Cts.Pilot.HostAdmission.Authority.AuthorityError]::BindingMismatch,
+            'PilotHostAdmissionAuthorityBindingMismatch',
+            'Registry anchor AuthorityKeyName does not match the caller binding.'
         )
     }
 
@@ -1853,6 +2160,51 @@ function New-CtsPilotAuthoritySigner {
     try {
         Initialize-CtsPilotHostAdmissionAuthority
         return [Cts.Pilot.HostAdmission.Authority.AuthorityEngine]::CreateSigner()
+    }
+    catch {
+        Throw-CtsPilotHostAdmissionAuthorityException -Cmdlet $PSCmdlet -ErrorRecordOrException $_
+    }
+}
+
+function New-CtsPilotPersistedAuthoritySigner {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$KeyName,
+        [bool]$RequireMachineScope = $true
+    )
+    try {
+        Initialize-CtsPilotHostAdmissionAuthority
+        return [Cts.Pilot.HostAdmission.Authority.AuthorityEngine]::CreatePersistedSigner($KeyName, $RequireMachineScope)
+    }
+    catch {
+        Throw-CtsPilotHostAdmissionAuthorityException -Cmdlet $PSCmdlet -ErrorRecordOrException $_
+    }
+}
+
+function Open-CtsPilotPersistedAuthoritySigner {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$KeyName,
+        [bool]$RequireMachineScope = $true
+    )
+    try {
+        Initialize-CtsPilotHostAdmissionAuthority
+        return [Cts.Pilot.HostAdmission.Authority.AuthorityEngine]::OpenPersistedSigner($KeyName, $RequireMachineScope)
+    }
+    catch {
+        Throw-CtsPilotHostAdmissionAuthorityException -Cmdlet $PSCmdlet -ErrorRecordOrException $_
+    }
+}
+
+function Remove-CtsPilotPersistedAuthoritySigner {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$KeyName,
+        [bool]$RequireMachineScope = $true
+    )
+    try {
+        Initialize-CtsPilotHostAdmissionAuthority
+        [Cts.Pilot.HostAdmission.Authority.AuthorityEngine]::DeletePersistedSigner($KeyName, $RequireMachineScope)
     }
     catch {
         Throw-CtsPilotHostAdmissionAuthorityException -Cmdlet $PSCmdlet -ErrorRecordOrException $_
@@ -2026,7 +2378,8 @@ function New-CtsPilotHostAuthorityBinding {
         [Parameter(Mandatory)][string]$AuthorityPublicKeySha256,
         [string]$RegistryAnchorPath,
         [bool]$RequireMachineScope = $true,
-        [switch]$StrictVolumeRootAcl
+        [switch]$StrictVolumeRootAcl,
+        [string]$AuthorityKeyName
     )
     try {
         Initialize-CtsPilotHostAdmissionAuthority
@@ -2042,6 +2395,11 @@ function New-CtsPilotHostAuthorityBinding {
                 'PilotHostAdmissionAuthorityBindingMismatch',
                 'Machine-scoped authority anchor requires RequireAdminOwner on the store enrollment.'
             )
+        }
+
+        $resolvedAuthorityKeyName = $null
+        if ($PSBoundParameters.ContainsKey('AuthorityKeyName')) {
+            $resolvedAuthorityKeyName = [Cts.Pilot.HostAdmission.Authority.AuthorityEngine]::ValidateAuthorityKeyName($AuthorityKeyName)
         }
 
         $pubHash = [Cts.Pilot.HostAdmission.Authority.AuthorityEngine]::ValidateUpperHex64($AuthorityPublicKeySha256, 'AuthorityPublicKeySha256')
@@ -2065,6 +2423,8 @@ function New-CtsPilotHostAuthorityBinding {
             -RequireMachineScope $RequireMachineScope `
             -StrictVolumeRootAcl $strictAcl
 
+        $enrollmentCopy = [Cts.Pilot.HostAdmission.Engine]::Enrollment($e)
+
         Invoke-CtsPilotWithAnchorMutex -RegistryAnchorPath $resolvedAnchorPath -RequireMachineScope $RequireMachineScope -ScriptBlock {
             $open = Open-CtsPilotHostAdmissionStore -Enrollment $e -RequireAdminOwner $requireAdmin -StrictVolumeRootAcl:$strictAcl
             if ([long]$open.Sequence -ne 0L -or $open.Disposition -cne 'Idle') {
@@ -2079,11 +2439,14 @@ function New-CtsPilotHostAuthorityBinding {
                 StoreId                  = [string]$e.StoreId
                 HostInstallation         = [string]$e.HostInstallation
                 SupervisorPin            = [string]$e.SupervisorPin
+                StoreEnrollment          = $enrollmentCopy
                 AuthorityPublicKeySha256 = $pubHash
                 EnrollmentReceiptSha256  = $receiptHash
                 AuthorityBindingSha256   = $bindingHash
                 RequireMachineScope      = $RequireMachineScope
                 StrictVolumeRootAcl      = $strictAcl
+                AuthorityKeyName         = $resolvedAuthorityKeyName
+                AuthorityKeyScope        = $RequireMachineScope
                 Sequence                 = [long]$open.Sequence
                 TailHash                 = [string]$open.TailHash
                 Pending                  = $null
@@ -2095,19 +2458,237 @@ function New-CtsPilotHostAuthorityBinding {
             )
         }
 
-        $enrollmentCopy = [Cts.Pilot.HostAdmission.Engine]::Enrollment($e)
+        $bindingEnrollmentCopy = [Cts.Pilot.HostAdmission.Engine]::Enrollment($e)
+        $liveDebt = if ($null -ne $resolvedAuthorityKeyName) {
+            'PrivilegeSeparatedAdminRollback'
+        }
+        else {
+            'PrivilegeSeparatedAdminRollback;EphemeralInMemoryCngKeyCustody'
+        }
         return @{
             Version                  = 1L
-            StoreEnrollment          = $enrollmentCopy
+            StoreEnrollment          = $bindingEnrollmentCopy
             EnrollmentReceiptSha256  = $receiptHash
             RegistryAnchorPath       = $resolvedAnchorPath
             AuthorityPublicKeySha256 = $pubHash
             RequireMachineScope      = $RequireMachineScope
             StrictVolumeRootAcl      = $strictAcl
             AuthorityBindingSha256   = $bindingHash
+            AuthorityKeyName         = $resolvedAuthorityKeyName
             AntiRollbackBoundary     = 'LocalDpapiRegistryAnchorWithPendingIntent'
             AuthorityModel           = 'SignedReconciliationWithLocalRegistryAnchor'
-            LiveDebt                 = 'PrivilegeSeparatedAdminRollback;EphemeralInMemoryCngKeyCustody'
+            LiveDebt                 = $liveDebt
+        }
+    }
+    catch {
+        Throw-CtsPilotHostAdmissionAuthorityException -Cmdlet $PSCmdlet -ErrorRecordOrException $_
+    }
+}
+
+function Open-CtsPilotHostAuthorityBinding {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$RegistryAnchorPath,
+        [bool]$RequireMachineScope = $true,
+        [string]$ExpectedAuthorityPublicKeySha256
+    )
+    try {
+        Initialize-CtsPilotHostAdmissionAuthority
+        Assert-CtsPilotStoreFunctionsLoaded
+        Initialize-CtsPilotHostAdmissionEngine
+
+        $subKey = $null
+        $null = [Cts.Pilot.HostAdmission.Authority.AuthorityEngine]::ValidateAnchorPath($RegistryAnchorPath, $RequireMachineScope, [ref]$subKey)
+
+        $expectedPubHash = $null
+        if ($PSBoundParameters.ContainsKey('ExpectedAuthorityPublicKeySha256')) {
+            $expectedPubHash = [Cts.Pilot.HostAdmission.Authority.AuthorityEngine]::ValidateUpperHex64(
+                $ExpectedAuthorityPublicKeySha256,
+                'ExpectedAuthorityPublicKeySha256'
+            )
+        }
+
+        return Invoke-CtsPilotWithAnchorMutex -RegistryAnchorPath $RegistryAnchorPath -RequireMachineScope $RequireMachineScope -ScriptBlock {
+            $anchor = [Cts.Pilot.HostAdmission.Authority.AuthorityEngine]::ReadAnchor($RegistryAnchorPath, $RequireMachineScope)
+
+            foreach ($req in @(
+                'Version', 'StoreId', 'HostInstallation', 'SupervisorPin', 'StoreEnrollment',
+                'AuthorityPublicKeySha256', 'EnrollmentReceiptSha256', 'AuthorityBindingSha256',
+                'RequireMachineScope', 'StrictVolumeRootAcl', 'Sequence', 'TailHash', 'Pending'
+            )) {
+                if (-not $anchor.ContainsKey($req)) {
+                    throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                        [Cts.Pilot.HostAdmission.Authority.AuthorityError]::CorruptAnchor,
+                        'PilotHostAdmissionAuthorityCorruptAnchor',
+                        "Registry anchor blob is missing field '$req'."
+                    )
+                }
+            }
+
+            if ($anchor.Version -isnot [long] -or [long]$anchor.Version -ne 1L -or
+                $anchor.Sequence -isnot [long] -or [long]$anchor.Sequence -lt 0L -or
+                $anchor.TailHash -isnot [string] -or $anchor.TailHash -cnotmatch '\A[0-9A-F]{64}\z' -or
+                $anchor.RequireMachineScope -isnot [bool] -or
+                $anchor.StrictVolumeRootAcl -isnot [bool] -or
+                $anchor.StoreEnrollment -isnot [hashtable]) {
+                throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                    [Cts.Pilot.HostAdmission.Authority.AuthorityError]::CorruptAnchor,
+                    'PilotHostAdmissionAuthorityCorruptAnchor',
+                    'Registry anchor blob contains malformed header or StoreEnrollment fields.'
+                )
+            }
+
+            $e = $null
+            try {
+                $e = [Cts.Pilot.HostAdmission.Engine]::Enrollment($anchor.StoreEnrollment)
+            }
+            catch {
+                throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                    [Cts.Pilot.HostAdmission.Authority.AuthorityError]::CorruptAnchor,
+                    'PilotHostAdmissionAuthorityCorruptAnchor',
+                    'Registry anchor StoreEnrollment failed schema validation.'
+                )
+            }
+
+            $anchorMachine = [bool]$anchor.RequireMachineScope
+            $strictAcl = [bool]$anchor.StrictVolumeRootAcl
+            if ($anchorMachine -ne $RequireMachineScope) {
+                throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                    [Cts.Pilot.HostAdmission.Authority.AuthorityError]::BindingMismatch,
+                    'PilotHostAdmissionAuthorityBindingMismatch',
+                    'Registry anchor RequireMachineScope does not match requested scope.'
+                )
+            }
+            if ($RequireMachineScope -and -not [bool]$e.RequireAdminOwner) {
+                throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                    [Cts.Pilot.HostAdmission.Authority.AuthorityError]::BindingMismatch,
+                    'PilotHostAdmissionAuthorityBindingMismatch',
+                    'Machine-scoped authority anchor requires RequireAdminOwner on StoreEnrollment.'
+                )
+            }
+            if ([bool]$e.StrictVolumeRootAcl -and -not $strictAcl) {
+                throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                    [Cts.Pilot.HostAdmission.Authority.AuthorityError]::BindingMismatch,
+                    'PilotHostAdmissionAuthorityBindingMismatch',
+                    'StrictVolumeRootAcl cannot be downgraded from StoreEnrollment.'
+                )
+            }
+            if ($anchor.ContainsKey('AuthorityKeyScope') -and $null -ne $anchor.AuthorityKeyScope) {
+                if ($anchor.AuthorityKeyScope -isnot [bool] -or [bool]$anchor.AuthorityKeyScope -ne $RequireMachineScope) {
+                    throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                        [Cts.Pilot.HostAdmission.Authority.AuthorityError]::BindingMismatch,
+                        'PilotHostAdmissionAuthorityBindingMismatch',
+                        'Registry anchor AuthorityKeyScope does not match requested scope.'
+                    )
+                }
+            }
+
+            if ($anchor.StoreId -cne $e.StoreId -or
+                $anchor.HostInstallation -cne $e.HostInstallation -or
+                $anchor.SupervisorPin -cne $e.SupervisorPin) {
+                throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                    [Cts.Pilot.HostAdmission.Authority.AuthorityError]::BindingMismatch,
+                    'PilotHostAdmissionAuthorityBindingMismatch',
+                    'Registry anchor identity fields do not match persisted StoreEnrollment.'
+                )
+            }
+
+            if ($anchor.AuthorityPublicKeySha256 -isnot [string] -or $anchor.AuthorityPublicKeySha256 -cnotmatch '\A[0-9A-F]{64}\z' -or
+                $anchor.EnrollmentReceiptSha256 -isnot [string] -or $anchor.EnrollmentReceiptSha256 -cnotmatch '\A[0-9A-F]{64}\z' -or
+                $anchor.AuthorityBindingSha256 -isnot [string] -or $anchor.AuthorityBindingSha256 -cnotmatch '\A[0-9A-F]{64}\z') {
+                throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                    [Cts.Pilot.HostAdmission.Authority.AuthorityError]::CorruptAnchor,
+                    'PilotHostAdmissionAuthorityCorruptAnchor',
+                    'Registry anchor digest fields are malformed.'
+                )
+            }
+
+            $pubHash = [string]$anchor.AuthorityPublicKeySha256
+            $storedReceiptHash = [string]$anchor.EnrollmentReceiptSha256
+            $storedBindingHash = [string]$anchor.AuthorityBindingSha256
+
+            $actualReceiptHash = ConvertTo-CtsPilotEnrollmentReceiptSha256 -ValidatedEnrollment $e
+            if ($actualReceiptHash -cne $storedReceiptHash) {
+                throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                    [Cts.Pilot.HostAdmission.Authority.AuthorityError]::BindingMismatch,
+                    'PilotHostAdmissionAuthorityBindingMismatch',
+                    'Persisted StoreEnrollment receipts do not match EnrollmentReceiptSha256.'
+                )
+            }
+
+            $actualBindingHash = ConvertTo-CtsPilotAuthorityBindingSha256 `
+                -ValidatedEnrollment $e `
+                -EnrollmentReceiptSha256 $actualReceiptHash `
+                -RegistryAnchorPath $RegistryAnchorPath `
+                -AuthorityPublicKeySha256 $pubHash `
+                -RequireMachineScope $RequireMachineScope `
+                -StrictVolumeRootAcl $strictAcl
+            if ($actualBindingHash -cne $storedBindingHash) {
+                throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                    [Cts.Pilot.HostAdmission.Authority.AuthorityError]::BindingMismatch,
+                    'PilotHostAdmissionAuthorityBindingMismatch',
+                    'Registry anchor binding fields do not match AuthorityBindingSha256.'
+                )
+            }
+
+            if ($null -ne $expectedPubHash -and $pubHash -cne $expectedPubHash) {
+                throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                    [Cts.Pilot.HostAdmission.Authority.AuthorityError]::BindingMismatch,
+                    'PilotHostAdmissionAuthorityBindingMismatch',
+                    'Registry anchor AuthorityPublicKeySha256 does not match ExpectedAuthorityPublicKeySha256.'
+                )
+            }
+
+            $authorityKeyName = $null
+            if ($anchor.ContainsKey('AuthorityKeyName') -and $null -ne $anchor.AuthorityKeyName) {
+                if ($anchor.AuthorityKeyName -isnot [string]) {
+                    throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                        [Cts.Pilot.HostAdmission.Authority.AuthorityError]::CorruptAnchor,
+                        'PilotHostAdmissionAuthorityCorruptAnchor',
+                        'Registry anchor AuthorityKeyName must be a string.'
+                    )
+                }
+                if (-not [string]::IsNullOrEmpty($anchor.AuthorityKeyName)) {
+                    $authorityKeyName = [Cts.Pilot.HostAdmission.Authority.AuthorityEngine]::ValidateAuthorityKeyName($anchor.AuthorityKeyName)
+                    $keyScope = if ($anchor.ContainsKey('AuthorityKeyScope') -and $anchor.AuthorityKeyScope -is [bool]) {
+                        [bool]$anchor.AuthorityKeyScope
+                    }
+                    else {
+                        $RequireMachineScope
+                    }
+                    $persistedSigner = $null
+                    try {
+                        $persistedSigner = Open-CtsPilotPersistedAuthoritySigner -KeyName $authorityKeyName -RequireMachineScope $keyScope
+                        if ($persistedSigner.PublicKeySha256 -cne $pubHash) {
+                            throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                                [Cts.Pilot.HostAdmission.Authority.AuthorityError]::BindingMismatch,
+                                'PilotHostAdmissionAuthorityBindingMismatch',
+                                'Persisted CNG authority key SHA-256 does not match anchored AuthorityPublicKeySha256.'
+                            )
+                        }
+                    }
+                    finally {
+                        if ($null -ne $persistedSigner) { $persistedSigner.Dispose() }
+                    }
+                }
+            }
+
+            $reconstructed = @{
+                Version                  = 1L
+                StoreEnrollment          = ([Cts.Pilot.HostAdmission.Engine]::Enrollment($e))
+                EnrollmentReceiptSha256  = $actualReceiptHash
+                RegistryAnchorPath       = $RegistryAnchorPath
+                AuthorityPublicKeySha256 = $pubHash
+                RequireMachineScope      = $RequireMachineScope
+                StrictVolumeRootAcl      = $strictAcl
+                AuthorityBindingSha256   = $actualBindingHash
+                AuthorityKeyName         = $authorityKeyName
+                AntiRollbackBoundary     = 'LocalDpapiRegistryAnchorWithPendingIntent'
+                AuthorityModel           = 'SignedReconciliationWithLocalRegistryAnchor'
+                LiveDebt                 = $(if ($null -ne $authorityKeyName) { 'PrivilegeSeparatedAdminRollback' } else { 'PrivilegeSeparatedAdminRollback;EphemeralInMemoryCngKeyCustody' })
+            }
+            $null = Test-CtsPilotAuthorityBindingStructure -Binding $reconstructed
+            return $reconstructed
         }
     }
     catch {
@@ -2680,3 +3261,127 @@ function Resolve-CtsPilotAuthorizedReconciliation {
         Throw-CtsPilotHostAdmissionAuthorityException -Cmdlet $PSCmdlet -ErrorRecordOrException $_
     }
 }
+
+function ConvertTo-CtsPilotConnectedHostUseReceipt {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$UseResult
+    )
+    try {
+        Initialize-CtsPilotHostAdmissionAuthority
+        $invErr = [Cts.Pilot.HostAdmission.Authority.AuthorityError]::InvalidInput
+        if ($null -eq $UseResult) {
+            throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                $invErr,
+                'PilotHostAdmissionAuthorityInvalidInput',
+                'UseResult cannot be null.'
+            )
+        }
+
+        $requiredKeys = @(
+            'Disposition', 'Kind', 'RecordId', 'StoreId',
+            'HostInstallation', 'SupervisorPin', 'Binding',
+            'Sequence', 'TailHash', 'AntiRollbackBoundary', 'AuthorityModel'
+        )
+        foreach ($req in $requiredKeys) {
+            if (-not $UseResult.ContainsKey($req) -or $null -eq $UseResult[$req]) {
+                throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                    $invErr,
+                    'PilotHostAdmissionAuthorityInvalidInput',
+                    "UseResult is missing required field '$req'."
+                )
+            }
+        }
+
+        if ($UseResult.Disposition -isnot [string] -or $UseResult.Disposition -cne 'Recorded') {
+            throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                $invErr,
+                'PilotHostAdmissionAuthorityInvalidInput',
+                'UseResult Disposition must be Recorded.'
+            )
+        }
+        if ($UseResult.Kind -isnot [string] -or $UseResult.Kind -cne 'Use') {
+            throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                $invErr,
+                'PilotHostAdmissionAuthorityInvalidInput',
+                'UseResult Kind must be Use.'
+            )
+        }
+        if ($UseResult.AntiRollbackBoundary -isnot [string] -or [string]::IsNullOrEmpty($UseResult.AntiRollbackBoundary) -or
+            $UseResult.AuthorityModel -isnot [string] -or [string]::IsNullOrEmpty($UseResult.AuthorityModel)) {
+            throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                $invErr,
+                'PilotHostAdmissionAuthorityInvalidInput',
+                'UseResult AntiRollbackBoundary and AuthorityModel must be non-empty strings.'
+            )
+        }
+
+        $null = ConvertTo-CtsPilotNormalizedGuid -Value $UseResult.RecordId -FieldName 'RecordId' -ErrorKind $invErr
+        $null = ConvertTo-CtsPilotNormalizedGuid -Value $UseResult.StoreId -FieldName 'StoreId' -ErrorKind $invErr
+        $null = ConvertTo-CtsPilotNormalizedGuid -Value $UseResult.HostInstallation -FieldName 'HostInstallation' -ErrorKind $invErr
+        $null = ConvertTo-CtsPilotNormalizedGuid -Value $UseResult.SupervisorPin -FieldName 'SupervisorPin' -ErrorKind $invErr
+
+        if (($UseResult.Sequence -isnot [long] -and $UseResult.Sequence -isnot [int]) -or [long]$UseResult.Sequence -lt 1L) {
+            throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                $invErr,
+                'PilotHostAdmissionAuthorityInvalidInput',
+                'UseResult Sequence must be a positive integer.'
+            )
+        }
+        if ($UseResult.TailHash -isnot [string]) {
+            throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                $invErr,
+                'PilotHostAdmissionAuthorityInvalidInput',
+                'UseResult TailHash must be a string.'
+            )
+        }
+        $tailHash = [Cts.Pilot.HostAdmission.Authority.AuthorityEngine]::ValidateUpperHex64($UseResult.TailHash, 'TailHash')
+
+        if ($UseResult.Binding -isnot [hashtable]) {
+            throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                $invErr,
+                'PilotHostAdmissionAuthorityInvalidInput',
+                'UseResult Binding must be a hashtable.'
+            )
+        }
+        $nestedBinding = $UseResult.Binding
+        if (-not $nestedBinding.ContainsKey('Binding') -or $nestedBinding['Binding'] -isnot [hashtable] -or
+            -not $nestedBinding.ContainsKey('Start') -or $null -eq $nestedBinding['Start']) {
+            throw [Cts.Pilot.HostAdmission.Authority.AuthorityException]::new(
+                $invErr,
+                'PilotHostAdmissionAuthorityInvalidInput',
+                'UseResult Binding must contain Binding and Start.'
+            )
+        }
+        $bindingCopy = @{}
+        foreach ($bk in $nestedBinding.Keys) {
+            $bv = $nestedBinding[$bk]
+            if ($bv -is [hashtable]) {
+                $innerCopy = @{}
+                foreach ($ik in $bv.Keys) { $innerCopy[$ik] = $bv[$ik] }
+                $bindingCopy[$bk] = $innerCopy
+            }
+            else {
+                $bindingCopy[$bk] = $bv
+            }
+        }
+
+        return @{
+            Disposition          = [string]$UseResult.Disposition
+            Kind                 = [string]$UseResult.Kind
+            RecordId             = [string]$UseResult.RecordId
+            StoreId              = [string]$UseResult.StoreId
+            HostInstallation     = [string]$UseResult.HostInstallation
+            SupervisorPin        = [string]$UseResult.SupervisorPin
+            Binding              = $bindingCopy
+            Sequence             = [long]$UseResult.Sequence
+            TailHash             = $tailHash
+            AntiRollbackBoundary = [string]$UseResult.AntiRollbackBoundary
+            AuthorityModel       = [string]$UseResult.AuthorityModel
+        }
+    }
+    catch {
+        Throw-CtsPilotHostAdmissionAuthorityException -Cmdlet $PSCmdlet -ErrorRecordOrException $_
+    }
+}
+

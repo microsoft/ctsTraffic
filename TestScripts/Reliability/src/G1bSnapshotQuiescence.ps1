@@ -1,3 +1,24 @@
+<#
+Purpose:
+    Dot-sourced helper library loaded by `CtsReliability.psm1` providing offline
+    G1B snapshot bundle validation/normalization, fixed-interval idle noise
+    scheduling, quiescence evaluation, and OLS leak series analysis.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows under
+      `Set-StrictMode -Version Latest`, dot-sourced alongside sibling helpers in
+      `CtsReliability.psm1` (uses `Get-CtsPropValue` and `Test-CtsEvidenceMap`).
+    - Callers supply monotonic millisecond clock (`GetElapsedMs`), wait
+      (`WaitMs`), probe, and capture scriptblocks; performs no live VM I/O.
+
+Post-conditions:
+    - Defines `New-CtsG1bSnapshotBundle`, `Invoke-CtsG1bIdleNoiseSchedule`,
+      `Test-CtsG1bQuiescence`, `Get-CtsG1bLeakSeriesAnalysis`, and supporting
+      helpers in module scope without executing side effects on import.
+    - Returns structured fail-closed results (`IntervalOverrun`, `CaptureOverrun`,
+      `CaptureFailed`, `HealthFailed`, `BudgetExhausted`, `WatchdogExpired`)
+      without modifying disk or system state.
+#>
 # Offline G1B snapshot bundle builder, idle noise scheduler, quiescence evaluator, and leak series analysis.
 # Compatible with Windows PowerShell 5.1 and PowerShell 7 under Set-StrictMode -Version Latest.
 
@@ -387,7 +408,8 @@ function Invoke-CtsG1bIdleNoiseSchedule {
         [long]$IntervalMs = 60000,
         [long]$MaxCaptureMs = 120000,
         [scriptblock]$BudgetGuard = $null,
-        [scriptblock]$HealthCheck = $null
+        [scriptblock]$HealthCheck = $null,
+        [ValidateRange(0, 5000)][long]$IntervalJitterToleranceMs = 0
     )
 
     if ($SnapshotCount -lt 2) { throw 'G1B idle noise schedule requires at least 2 snapshots.' }
@@ -451,7 +473,7 @@ function Invoke-CtsG1bIdleNoiseSchedule {
                     break
                 }
             }
-            if ($now -gt $targetMs) {
+            if ($now -gt ($targetMs + $IntervalJitterToleranceMs)) {
                 $intervalOverrun = $true
                 $overrunMs = $now - $targetMs
                 $fixedIntervalValid = $false
@@ -481,7 +503,7 @@ function Invoke-CtsG1bIdleNoiseSchedule {
                 }
             }
             if ($outcome -cne 'Completed') { break }
-            if ($now -gt $targetMs) {
+            if ($now -gt ($targetMs + $IntervalJitterToleranceMs)) {
                 $intervalOverrun = $true
                 $overrunMs = $now - $targetMs
                 $fixedIntervalValid = $false
@@ -1289,32 +1311,137 @@ function Get-CtsG1bLeakSeriesAnalysis {
     # G1B-06 per-tag metrics across all tags observed in S0..SN.
     $observedTags = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $firstSeenByTag = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
-    foreach ($s in $Snapshots) {
+    $snapshotTagMaps = [System.Collections.Generic.Dictionary[string, object[]][]]::new($Snapshots.Count)
+    $tagFieldNames = @('PagedUsed', 'NonPagedUsed', 'PagedDiff', 'NonPagedDiff')
+    for ($sIdx = 0; $sIdx -lt $Snapshots.Count; $sIdx++) {
+        $s = $Snapshots[$sIdx]
         $cp = Get-CtsPropValue $s 'capturePoint'
+        $tagMap = [System.Collections.Generic.Dictionary[string, object[]]]::new([StringComparer]::Ordinal)
+        $snapshotTagMaps[$sIdx] = $tagMap
         $rows = Get-CtsPropValue $s 'poolTags'
         if ($null -eq $rows) { continue }
         foreach ($row in @($rows)) {
-            $tag = Get-CtsPropValue $row 'Tag'
+            if ($null -eq $row) { continue }
+            $isDict = $row -is [System.Collections.IDictionary]
+            $tag = if ($isDict) {
+                if ($row.Contains('Tag')) { $row['Tag'] } else { $null }
+            } else {
+                $tp = $row.PSObject.Properties['Tag']
+                if ($null -ne $tp) { $tp.Value } else { $null }
+            }
             if ($tag -is [string] -and -not [string]::IsNullOrWhiteSpace($tag)) {
                 if ($observedTags.Add($tag)) { $firstSeenByTag[$tag] = $cp }
+                if (-not $tagMap.ContainsKey($tag)) {
+                    $vals4 = [object[]]::new(4)
+                    for ($fi = 0; $fi -lt 4; $fi++) {
+                        $fn = $tagFieldNames[$fi]
+                        $fv = if ($isDict) {
+                            if ($row.Contains($fn)) { $row[$fn] } else { $null }
+                        } else {
+                            $fp = $row.PSObject.Properties[$fn]
+                            if ($null -ne $fp) { $fp.Value } else { $null }
+                        }
+                        if ($fv -is [int] -or $fv -is [long] -or $fv -is [decimal]) {
+                            $vals4[$fi] = [double]$fv
+                        } elseif (($fv -is [double] -or $fv -is [single]) -and -not [double]::IsNaN([double]$fv) -and -not [double]::IsInfinity([double]$fv)) {
+                            $vals4[$fi] = [double]$fv
+                        }
+                    }
+                    $tagMap[$tag] = $vals4
+                }
             }
         }
     }
+    $noiseTagMaps = if ($noiseValid) {
+        $arr = [System.Collections.Generic.Dictionary[string, object[]][]]::new($validNoiseList.Count)
+        for ($nIdx = 0; $nIdx -lt $validNoiseList.Count; $nIdx++) {
+            $nMap = [System.Collections.Generic.Dictionary[string, object[]]]::new([StringComparer]::Ordinal)
+            $arr[$nIdx] = $nMap
+            $nRows = Get-CtsPropValue $validNoiseList[$nIdx] 'poolTags'
+            if ($null -eq $nRows) { continue }
+            foreach ($row in @($nRows)) {
+                if ($null -eq $row) { continue }
+                $isDict = $row -is [System.Collections.IDictionary]
+                $tag = if ($isDict) {
+                    if ($row.Contains('Tag')) { $row['Tag'] } else { $null }
+                } else {
+                    $tp = $row.PSObject.Properties['Tag']
+                    if ($null -ne $tp) { $tp.Value } else { $null }
+                }
+                if ($tag -is [string] -and -not [string]::IsNullOrWhiteSpace($tag)) {
+                    if (-not $nMap.ContainsKey($tag)) {
+                        $vals4 = [object[]]::new(4)
+                        for ($fi = 0; $fi -lt 4; $fi++) {
+                            $fn = $tagFieldNames[$fi]
+                            $fv = if ($isDict) {
+                                if ($row.Contains($fn)) { $row[$fn] } else { $null }
+                            } else {
+                                $fp = $row.PSObject.Properties[$fn]
+                                if ($null -ne $fp) { $fp.Value } else { $null }
+                            }
+                            if ($fv -is [int] -or $fv -is [long] -or $fv -is [decimal]) {
+                                $vals4[$fi] = [double]$fv
+                            } elseif (($fv -is [double] -or $fv -is [single]) -and -not [double]::IsNaN([double]$fv) -and -not [double]::IsInfinity([double]$fv)) {
+                                $vals4[$fi] = [double]$fv
+                            }
+                        }
+                        $nMap[$tag] = $vals4
+                    }
+                }
+            }
+        }
+        $arr
+    } else { $null }
     $tagSpecs = @(
-        @{ field = 'PagedUsed'; suffix = 'pagedUsed'; classes = @('G1B-06.bytes', 'poolTagBytes', 'G1B-06') }
-        @{ field = 'NonPagedUsed'; suffix = 'nonPagedUsed'; classes = @('G1B-06.bytes', 'poolTagBytes', 'G1B-06') }
-        @{ field = 'PagedDiff'; suffix = 'pagedDiff'; classes = @('G1B-06.counts', 'poolTagCounts', 'G1B-06') }
-        @{ field = 'NonPagedDiff'; suffix = 'nonPagedDiff'; classes = @('G1B-06.counts', 'poolTagCounts', 'G1B-06') }
+        @{ fieldIndex = 0; suffix = 'pagedUsed'; classes = @('G1B-06.bytes', 'poolTagBytes', 'G1B-06') }
+        @{ fieldIndex = 1; suffix = 'nonPagedUsed'; classes = @('G1B-06.bytes', 'poolTagBytes', 'G1B-06') }
+        @{ fieldIndex = 2; suffix = 'pagedDiff'; classes = @('G1B-06.counts', 'poolTagCounts', 'G1B-06') }
+        @{ fieldIndex = 3; suffix = 'nonPagedDiff'; classes = @('G1B-06.counts', 'poolTagCounts', 'G1B-06') }
     )
     foreach ($tag in @($observedTags | Sort-Object -CaseSensitive)) {
         $tagName = $tag
         $firstSeen = $firstSeenByTag[$tagName]
+        $snapRowsForTag = [object[]]::new($Snapshots.Count)
+        for ($sIdx = 0; $sIdx -lt $Snapshots.Count; $sIdx++) {
+            $sMap = $snapshotTagMaps[$sIdx]
+            if ($sMap.ContainsKey($tagName)) { $snapRowsForTag[$sIdx] = $sMap[$tagName] }
+        }
+        $noiseRowsForTag = $null
+        if ($noiseValid -and $validNoiseList.Count -ge 2) {
+            $noiseRowsForTag = [object[]]::new($validNoiseList.Count)
+            for ($nIdx = 0; $nIdx -lt $validNoiseList.Count; $nIdx++) {
+                $nMap = $noiseTagMaps[$nIdx]
+                if ($nMap.ContainsKey($tagName)) { $noiseRowsForTag[$nIdx] = $nMap[$tagName] }
+                else { $noiseRowsForTag = $null; break }
+            }
+        }
         foreach ($ts in $tagSpecs) {
-            $tf = $ts.field
-            $vals = @(foreach ($s in $Snapshots) { Get-CtsG1bPoolTagField $s $tagName $tf })
-            $ns = if ($noiseValid) {
-                Get-CtsG1bNoiseSpreadPoolTag -NoiseSnapshots $validNoiseList -Tag $tagName -Field $tf
-            } else { $null }
+            $fi = $ts.fieldIndex
+            $vals = [object[]]::new($Snapshots.Count)
+            for ($sIdx = 0; $sIdx -lt $Snapshots.Count; $sIdx++) {
+                $r = $snapRowsForTag[$sIdx]
+                if ($null -ne $r) { $vals[$sIdx] = $r[$fi] }
+            }
+            $ns = $null
+            if ($null -ne $noiseRowsForTag) {
+                $hasAllNoise = $true
+                [double]$nMin = 0.0
+                [double]$nMax = 0.0
+                for ($nIdx = 0; $nIdx -lt $noiseRowsForTag.Count; $nIdx++) {
+                    $nvRaw = $noiseRowsForTag[$nIdx][$fi]
+                    if ($null -eq $nvRaw) {
+                        $hasAllNoise = $false
+                        break
+                    }
+                    [double]$nv = $nvRaw
+                    if ($nIdx -eq 0) { $nMin = $nv; $nMax = $nv }
+                    else {
+                        if ($nv -lt $nMin) { $nMin = $nv }
+                        if ($nv -gt $nMax) { $nMax = $nv }
+                    }
+                }
+                if ($hasAllNoise) { $ns = $nMax - $nMin }
+            }
             $metricList.Add((New-CtsG1bMetricRecord -Name "poolTag.$tagName.$($ts.suffix)" -Criterion 'G1B-06' `
                 -ClassCandidates $ts.classes -Direction 'Increase' -Values $vals `
                 -NoiseSpread $ns -ConnDelta $connDelta -BytesDelta $bytesDelta `

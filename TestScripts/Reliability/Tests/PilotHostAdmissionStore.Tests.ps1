@@ -1107,4 +1107,130 @@ if ($null -eq $failure -or $failure.FullyQualifiedErrorId -notmatch '^PilotHostA
         { Assert-CtsFinitePilotExecutionSupported } |
             Should -Throw -ExceptionType ([NotSupportedException]) -ErrorId 'ExecutionUnsupported'
     }
+
+    It 'retires an unbound launch via PreLaunchAborted, rejects replay or clean completion, and reconciles cleanly with Loss' {
+        $null = Start-Admission $f
+        $boundLaunch = New-AdmissionLaunch $f 0
+        $null = Add-Admission $f (New-AdmissionObservation $f PositiveExit $boundLaunch)
+        $unboundLaunch = New-AdmissionLaunch $f 1 -Unbound
+
+        $beforeAbort = Get-AdmissionPreview $f
+        $beforeAbort.EligibleForReconciliation | Should -BeFalse
+        @($beforeAbort.OutstandingLaunches).Count | Should -Be 1
+
+        $preAbort = New-AdmissionObservation $f PreLaunchAborted
+        $preAbort.Reservation = $unboundLaunch.Binding.Reservation
+        $preAbort.Start = $unboundLaunch.Start
+        $null = Add-Admission $f $preAbort
+
+        $previewAfterAbort = Get-AdmissionPreview $f
+        $previewAfterAbort.EligibleForReconciliation | Should -BeTrue
+        @($previewAfterAbort.OutstandingLaunches).Count | Should -Be 0
+
+        $badChildBound = New-AdmissionObservation $f ChildBound $unboundLaunch
+        $badPositiveExit = New-AdmissionObservation $f PositiveExit $unboundLaunch
+        $dupPreAbort = New-AdmissionObservation $f PreLaunchAborted
+        $dupPreAbort.Reservation = $unboundLaunch.Binding.Reservation
+        $dupPreAbort.Start = $unboundLaunch.Start
+
+        foreach ($replayObs in @($badChildBound, $badPositiveExit, $dupPreAbort)) {
+            $before = Get-AdmissionBytes $f
+            $caught = $null
+            try {
+                $null = Add-CtsPilotHostAdmissionObservation -Enrollment $f.Enrollment -Observation $replayObs -RequireAdminOwner:$false
+            }
+            catch { $caught = $_ }
+            $caught | Should -Not -BeNullOrEmpty
+            $caught.FullyQualifiedErrorId | Should -Match '^PilotHostAdmissionReplay(?:,|$)'
+            (Get-AdmissionBytes $f) | Should -BeExactly $before
+        }
+
+        $cleanObs = New-AdmissionObservation $f CleanCompletionObserved
+        $beforeClean = Get-AdmissionBytes $f
+        $cleanErr = $null
+        try {
+            $null = Add-CtsPilotHostAdmissionObservation -Enrollment $f.Enrollment -Observation $cleanObs -RequireAdminOwner:$false
+        }
+        catch { $cleanErr = $_ }
+        $cleanErr | Should -Not -BeNullOrEmpty
+        $cleanErr.FullyQualifiedErrorId | Should -Match '^PilotHostAdmissionBlocked(?:,|$)'
+        (Get-AdmissionBytes $f) | Should -BeExactly $beforeClean
+
+        $null = Add-Admission $f (New-AdmissionObservation $f Loss)
+        $opened = Open-Admission $f
+        $opened.Disposition | Should -BeExactly 'Blocked'
+        $opened.Loss | Should -BeTrue
+
+        $previewWithLoss = Get-AdmissionPreview $f
+        $previewWithLoss.EligibleForReconciliation | Should -BeTrue
+        @($previewWithLoss.OutstandingLaunches).Count | Should -Be 0
+
+        $beforeClean2 = Get-AdmissionBytes $f
+        $cleanErr2 = $null
+        try {
+            $null = Add-CtsPilotHostAdmissionObservation -Enrollment $f.Enrollment -Observation (New-AdmissionObservation $f CleanCompletionObserved) -RequireAdminOwner:$false
+        }
+        catch { $cleanErr2 = $_ }
+        $cleanErr2 | Should -Not -BeNullOrEmpty
+        $cleanErr2.FullyQualifiedErrorId | Should -Match '^PilotHostAdmissionBlocked(?:,|$)'
+        (Get-AdmissionBytes $f) | Should -BeExactly $beforeClean2
+
+        $null = Resolve-Admission $f (New-AdmissionAuthorization $previewWithLoss)
+        (Open-Admission $f).Disposition | Should -BeExactly 'Idle'
+
+        $f.Run = [guid]::NewGuid()
+        $f.Attempt = [guid]::NewGuid()
+        $f.Epoch = [long]2
+        $null = Start-Admission $f
+    }
+
+    It 'rejects invalid PreLaunchAborted shapes including already ChildBound, non-empty ChildPin, positive Created, non-null ExitCode, or PositiveExitProof' {
+        $null = Start-Admission $f
+        $boundLaunch = New-AdmissionLaunch $f 0
+
+        $alreadyBound = New-AdmissionObservation $f PreLaunchAborted
+        $alreadyBound.Reservation = $boundLaunch.Binding.Reservation
+        $alreadyBound.Start = $boundLaunch.Start
+        $beforeBound = Get-AdmissionBytes $f
+        $boundErr = $null
+        try {
+            $null = Add-CtsPilotHostAdmissionObservation -Enrollment $f.Enrollment -Observation $alreadyBound -RequireAdminOwner:$false
+        }
+        catch { $boundErr = $_ }
+        $boundErr | Should -Not -BeNullOrEmpty
+        $boundErr.FullyQualifiedErrorId | Should -Match '^PilotHostAdmissionReplay(?:,|$)'
+        (Get-AdmissionBytes $f) | Should -BeExactly $beforeBound
+
+        $unboundLaunch = New-AdmissionLaunch $f 1 -Unbound
+        foreach ($invalid in @(
+                @{ Field = 'ChildPin'; Value = [guid]::NewGuid() },
+                @{ Field = 'Created'; Value = [long]1 },
+                @{ Field = 'ExitCode'; Value = [int]0 },
+                @{ Field = 'PositiveExitProof'; Value = $true })) {
+            $obs = New-AdmissionObservation $f PreLaunchAborted
+            $obs.Reservation = $unboundLaunch.Binding.Reservation
+            $obs.Start = $unboundLaunch.Start
+            $obs[$invalid.Field] = $invalid.Value
+
+            $before = Get-AdmissionBytes $f
+            $err = $null
+            try {
+                $null = Add-CtsPilotHostAdmissionObservation -Enrollment $f.Enrollment -Observation $obs -RequireAdminOwner:$false
+            }
+            catch { $err = $_ }
+            $err | Should -Not -BeNullOrEmpty
+            $err.FullyQualifiedErrorId | Should -Match '^PilotHostAdmissionInvalidInput(?:,|$)'
+            (Get-AdmissionBytes $f) | Should -BeExactly $before
+        }
+
+        $preview = Get-AdmissionPreview $f
+        $preview.EligibleForReconciliation | Should -BeFalse
+        @($preview.OutstandingLaunches).Count | Should -Be 2
+
+        $validPreAbort = New-AdmissionObservation $f PreLaunchAborted
+        $validPreAbort.Reservation = $unboundLaunch.Binding.Reservation
+        $validPreAbort.Start = $unboundLaunch.Start
+        $null = Add-Admission $f $validPreAbort
+        @((Get-AdmissionPreview $f).OutstandingLaunches).Count | Should -Be 1
+    }
 }

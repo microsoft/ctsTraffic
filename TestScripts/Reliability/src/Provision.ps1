@@ -1,13 +1,102 @@
-# Lab provisioning: read Hyper-V state, plan against the lab definition, and (only with -Apply) create the
-# owned resources, configure guests, install the debugger package, and take the clean checkpoint.
-# Ownership is recorded in <labRoot>\lab\ownership.json and in each VM's and switch's Notes. Existing
-# objects that are not recorded as owned are collisions: provisioning stops and never adopts or deletes them.
+#Requires -Version 5.1
+<#
+Purpose:
+    Dot-sourced library for reading Hyper-V lab state, planning lab resources
+    against the lab definition (Get-CtsProvisionPlan), and applying provisioning
+    with -Apply (Invoke-CtsLabProvision): switches, host management address,
+    differencing VHDs with unattend injection, static/dynamic-memory Hyper-V VMs,
+    guest OS configuration, debugger installation, reboot/verify/activation clear,
+    clean checkpoints, and post-provision snapshot capture. Ownership is recorded in
+    <labRoot>\lab\ownership.json and in each VM's and switch's Notes; unrecorded
+    existing objects are collisions and never adopted or deleted.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows, under Set-StrictMode -Version Latest.
+    - Hyper-V PowerShell module (Get-VMSwitch, Get-VM, Get-VHD, New-VM, Set-VM, etc.)
+      and Hyper-V Administrators rights for Get-CtsHyperVState; elevated host
+      session and stored guest credential for Invoke-CtsLabProvision -Apply.
+    - Sibling helpers loaded by CtsReliability.psm1 (Lab.ps1, Credential.ps1,
+      GoldenImage.ps1, Unattend.ps1, GuestConfig.ps1, DebuggerCache.ps1,
+      Snapshot.ps1, Transport.ps1).
+    - Golden image and metadata present when any VM disk is planned as Create.
+
+Post-conditions:
+    - Dot-sourcing defines functions and script constants without side effects.
+    - Without -Apply, Invoke-CtsLabProvision returns the plan only.
+    - With -Apply, stops at the first failure after flushing results.json and
+      provision.jsonl under <labRoot>\lab\provision-<utc>; created resources remain
+      recorded in <labRoot>\lab\ownership.json.
+    - Newly created <labRoot>\vhdx\vms directories receive Hyper-V S-1-5-83-0 and
+      CREATOR OWNER ACEs (failing closed if ACL setup fails); existing Keep disks
+      are not retroactively altered.
+#>
+
 
 $script:CtsCleanCheckpointName = 'ctsReliability-clean'
 # How long to look up the clean checkpoint by name when Checkpoint-VM -Passthru returns no object.
 $script:CtsCheckpointLookupSeconds = 30
 # Items whose Blocked verify status fails provisioning (other Blocked items are reported as findings only).
 $script:CtsGuestConfigFatalWhenBlocked = @('TimeSync', 'DefenderExclusions')
+
+function Get-CtsProvisionMemorySpec {
+    <#
+    .SYNOPSIS
+    Resolves static or dynamic Hyper-V memory settings (in GiB) from a lab definition.
+    #>
+    param([Parameter(Mandatory)]$Definition)
+    $vmDef = $Definition.vm
+    $dynProp = $vmDef.PSObject.Properties['dynamicMemoryEnabled']
+    $minProp = $vmDef.PSObject.Properties['minimumMemoryGB']
+    $startupProp = $vmDef.PSObject.Properties['startupMemoryGB']
+    $maxGB = [long]$vmDef.memoryGB
+    if ($null -ne $dynProp -and $null -ne $dynProp.Value -and [bool]$dynProp.Value) {
+        $startupGB = if ($null -ne $startupProp -and $null -ne $startupProp.Value) { [long]$startupProp.Value } else { $maxGB }
+        $minGB = if ($null -ne $minProp -and $null -ne $minProp.Value) { [long]$minProp.Value } else { $startupGB }
+        return [pscustomobject]@{
+            DynamicMemoryEnabled = $true
+            StartupGB            = $startupGB
+            MinimumGB            = $minGB
+            MaximumGB            = $maxGB
+        }
+    }
+    return [pscustomobject]@{
+        DynamicMemoryEnabled = $false
+        StartupGB            = $maxGB
+        MinimumGB            = 0L
+        MaximumGB            = 0L
+    }
+}
+
+function Set-CtsVmDiskDirectoryAcl {
+    <#
+    .SYNOPSIS
+    Grants Hyper-V VMMS (S-1-5-83-0) and CREATOR OWNER ACEs on a newly created VM disk directory.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $hvSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-83-0')
+    $hvRights = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute -bor
+        [System.Security.AccessControl.FileSystemRights]::WriteData -bor
+        [System.Security.AccessControl.FileSystemRights]::AppendData
+    $hvRule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+        $hvSid,
+        $hvRights,
+        [System.Security.AccessControl.InheritanceFlags]::ContainerInherit,
+        [System.Security.AccessControl.PropagationFlags]::None,
+        [System.Security.AccessControl.AccessControlType]::Allow
+    )
+    $coSid = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::CreatorOwnerSid, $null)
+    $coRule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+        $coSid,
+        [System.Security.AccessControl.FileSystemRights]::FullControl,
+        ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+        [System.Security.AccessControl.PropagationFlags]::InheritOnly,
+        [System.Security.AccessControl.AccessControlType]::Allow
+    )
+    $acl.AddAccessRule($hvRule)
+    $acl.AddAccessRule($coRule)
+    Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+}
 
 function Get-CtsLabPaths {
     param([Parameter(Mandatory)]$Definition)
@@ -83,6 +172,8 @@ function Get-CtsHyperVState {
                     Generation                  = [int]$vm.Generation
                     ProcessorCount              = [int]$vm.ProcessorCount
                     MemoryStartupBytes          = [long]$vm.MemoryStartup
+                    MemoryMinimumBytes          = if ($vm.PSObject.Properties['MemoryMinimum'] -and $null -ne $vm.MemoryMinimum) { [long]$vm.MemoryMinimum } else { $null }
+                    MemoryMaximumBytes          = if ($vm.PSObject.Properties['MemoryMaximum'] -and $null -ne $vm.MemoryMaximum) { [long]$vm.MemoryMaximum } else { $null }
                     DynamicMemoryEnabled        = [bool]$vm.DynamicMemoryEnabled
                     AutomaticCheckpointsEnabled = [bool]$vm.AutomaticCheckpointsEnabled
                     Disks                       = $disks
@@ -162,6 +253,7 @@ function Get-CtsProvisionPlan {
     $overlap = @(Test-CtsSubnetOverlap -Cidr $Topology.Management.Subnet -Existing @($State.HostAddresses | Where-Object { $_.InterfaceAlias -ne $mgmtAlias }))
     foreach ($o in $overlap) { $reasons.Add("Host address $($o.IPAddress)/$($o.PrefixLength) on '$($o.InterfaceAlias)' overlaps management subnet $($Topology.Management.Subnet)") }
 
+    $memSpec = Get-CtsProvisionMemorySpec -Definition $Definition
     $needGolden = $false
     foreach ($vm in $Topology.Vms) {
         $diskPath = Join-Path $paths.VmDisks "$($vm.Name).vhdx"
@@ -180,8 +272,18 @@ function Get-CtsProvisionPlan {
             $l = $liveVm[0]
             if ($l.Generation -ne [int]$Definition.vm.generation) { $diff.Add("generation $($l.Generation)") }
             if ($l.ProcessorCount -ne [int]$Definition.vm.processorCount) { $diff.Add("processorCount $($l.ProcessorCount)") }
-            if ($l.MemoryStartupBytes -ne [long]$Definition.vm.memoryGB * 1GB) { $diff.Add("memoryStartupBytes $($l.MemoryStartupBytes)") }
-            if ($l.DynamicMemoryEnabled) { $diff.Add('dynamic memory enabled') }
+            if ($memSpec.DynamicMemoryEnabled) {
+                if (-not $l.DynamicMemoryEnabled) { $diff.Add('dynamic memory disabled') }
+                if ($l.MemoryStartupBytes -ne $memSpec.StartupGB * 1GB) { $diff.Add("memoryStartupBytes $($l.MemoryStartupBytes)") }
+                $minBytes = Get-CtsProp $l 'MemoryMinimumBytes'
+                if ($null -eq $minBytes -or [long]$minBytes -ne $memSpec.MinimumGB * 1GB) { $diff.Add("memoryMinimumBytes $(if ($null -eq $minBytes) { 'missing' } else { $minBytes })") }
+                $maxBytes = Get-CtsProp $l 'MemoryMaximumBytes'
+                if ($null -eq $maxBytes -or [long]$maxBytes -ne $memSpec.MaximumGB * 1GB) { $diff.Add("memoryMaximumBytes $(if ($null -eq $maxBytes) { 'missing' } else { $maxBytes })") }
+            }
+            else {
+                if ($l.MemoryStartupBytes -ne $memSpec.StartupGB * 1GB) { $diff.Add("memoryStartupBytes $($l.MemoryStartupBytes)") }
+                if ($l.DynamicMemoryEnabled) { $diff.Add('dynamic memory enabled') }
+            }
             if ($l.AutomaticCheckpointsEnabled) { $diff.Add('automatic checkpoints enabled') }
             $diskChain = @($l.Disks) + @(Get-CtsProp $l 'DiskAncestors')
             if ($diskChain -notcontains $diskPath) { $diff.Add("disk $diskPath not attached") }
@@ -304,6 +406,7 @@ function Invoke-CtsLabProvision {
     $notes = "ctsReliability labId=$($Definition.labId). Owned by TestScripts\Reliability; do not edit."
     $golden = Get-CtsGoldenImagePath -Definition $Definition
     $arch = Get-CtsHostArchitecture
+    $memSpec = Get-CtsProvisionMemorySpec -Definition $Definition
 
     foreach ($item in @($plan.Items | Where-Object Action -eq 'Create')) {
         switch ($item.Kind) {
@@ -324,7 +427,17 @@ function Invoke-CtsLabProvision {
             'Disk' {
                 & $step "CreateDisk:$($item.Desired.VmName)" {
                     $d = $item.Desired
-                    if (-not (Test-Path -LiteralPath $paths.VmDisks)) { $null = New-Item -ItemType Directory -Path $paths.VmDisks -Force }
+                    # Grant Hyper-V directory ACEs when creating a new VmDisks folder; existing Keep disks are not retroactively altered.
+                    if (-not (Test-Path -LiteralPath $paths.VmDisks)) {
+                        $null = New-Item -ItemType Directory -Path $paths.VmDisks -Force -ErrorAction Stop
+                        try {
+                            Set-CtsVmDiskDirectoryAcl -Path $paths.VmDisks
+                        }
+                        catch {
+                            Remove-Item -LiteralPath $paths.VmDisks -Force -ErrorAction SilentlyContinue
+                            throw
+                        }
+                    }
                     $null = New-VHD -Path $d.Path -ParentPath $golden.Vhdx -Differencing -ErrorAction Stop
                     Add-CtsOwnershipRecord -Definition $Definition -Kind Disk -Name $d.Path -Id $d.Path -Detail "parent $($golden.Vhdx)"
                     $unattend = New-CtsUnattendXml -ComputerName $d.ComputerName -Credential $credential -Architecture $arch
@@ -334,9 +447,14 @@ function Invoke-CtsLabProvision {
             'VM' {
                 & $step "CreateVM:$($item.Name)" {
                     $d = $item.Desired
-                    $vm = New-VM -Name $d.Name -Generation ([int]$Definition.vm.generation) -MemoryStartupBytes ([long]$Definition.vm.memoryGB * 1GB) -VHDPath $d.DiskPath -SwitchName $topology.Management.SwitchName -Path $paths.VmConfig -ErrorAction Stop
+                    $vm = New-VM -Name $d.Name -Generation ([int]$Definition.vm.generation) -MemoryStartupBytes ($memSpec.StartupGB * 1GB) -VHDPath $d.DiskPath -SwitchName $topology.Management.SwitchName -Path $paths.VmConfig -ErrorAction Stop
                     Add-CtsOwnershipRecord -Definition $Definition -Kind VM -Name $d.Name -Id $vm.Id.ToString()
-                    Set-VM -VM $vm -ProcessorCount ([int]$Definition.vm.processorCount) -StaticMemory -AutomaticCheckpointsEnabled $false -CheckpointType Production -AutomaticStartAction Nothing -AutomaticStopAction ShutDown -Notes $notes -ErrorAction Stop
+                    if ($memSpec.DynamicMemoryEnabled) {
+                        Set-VM -VM $vm -ProcessorCount ([int]$Definition.vm.processorCount) -DynamicMemory -MemoryMinimumBytes ($memSpec.MinimumGB * 1GB) -MemoryStartupBytes ($memSpec.StartupGB * 1GB) -MemoryMaximumBytes ($memSpec.MaximumGB * 1GB) -AutomaticCheckpointsEnabled $false -CheckpointType Production -AutomaticStartAction Nothing -AutomaticStopAction ShutDown -Notes $notes -ErrorAction Stop
+                    }
+                    else {
+                        Set-VM -VM $vm -ProcessorCount ([int]$Definition.vm.processorCount) -StaticMemory -AutomaticCheckpointsEnabled $false -CheckpointType Production -AutomaticStartAction Nothing -AutomaticStopAction ShutDown -Notes $notes -ErrorAction Stop
+                    }
                     Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate $Definition.vm.secureBootTemplate -ErrorAction Stop
                     $mgmt = @(Get-VMNetworkAdapter -VM $vm)[0]
                     Rename-VMNetworkAdapter -VMNetworkAdapter $mgmt -NewName $d.Nics[0].Name -ErrorAction Stop

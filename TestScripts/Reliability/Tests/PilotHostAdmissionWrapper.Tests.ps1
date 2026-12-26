@@ -4,22 +4,29 @@
 <#
 Purpose:
     Independent offline Pester 6.2.0 contract tests for
-    `src\PilotHostAdmissionWrapper.ps1` (Step 3A Slice 3A-1). Covers ephemeral
-    ECDSA P-256 authority signing and verification (including cross-edition
-    interchange between PowerShell 5.1 and PowerShell 7+), atomic
-    `RegCreateKeyExW` registry anchor creation, full ancestor-to-leaf ACL
-    enforcement, DPAPI anchor corruption handling, monotonic anchored lifecycle
+    `src\PilotHostAdmissionWrapper.ps1` (Step 3A Slice 3A-1 & Step 3B Slice 3B-1).
+    Covers ephemeral and persisted CNG KSP ECDSA P-256 authority signing and
+    verification (including cross-edition interchange between PowerShell 5.1
+    and PowerShell 7+), persisted key ExportPolicy=None and Security Descr
+    protection, atomic `RegCreateKeyExW` registry anchor creation, full
+    ancestor-to-leaf ACL enforcement, DPAPI anchor corruption handling,
+    complete `StoreEnrollment` persistence and fresh-process
+    `Open-CtsPilotHostAuthorityBinding` recovery, monotonic anchored lifecycle
     transitions, rollback and ahead-of-anchor detection, pre-mutation Pending
     crash simulation, post-failure Pending rollback, post-commit Reconcile crash
     recovery, malformed Pending Reconcile rejection, EnrollmentReceipt
-    tampering, abandoned-mutex fail-closed handling, module non-export
-    boundaries, and preserved live execution refusals. Not a standalone runner.
+    tampering, abandoned-mutex fail-closed handling, exact 11-key
+    `ConvertTo-CtsPilotConnectedHostUseReceipt` projection verified against
+    `CtsReliability.PilotGuestReservation.Engine::HostReceipt`, module
+    non-export boundaries, and preserved live execution refusals. Not a
+    standalone runner.
 
 Preconditions:
     - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester 6.2.0.
     - Both `pwsh.exe` and `powershell.exe` available on PATH / System32 for
-      cross-edition signature interchange tests.
+      cross-edition signature interchange and fresh-process recovery tests.
     - Sibling `..\CtsReliability.psm1`, `..\src\PilotCustodyNative.ps1`,
+      `..\src\PilotFiniteFence.ps1`, `..\src\PilotGuestReservation.ps1`,
       `..\src\PilotHostAdmissionStore.ps1`, and
       `..\src\PilotHostAdmissionWrapper.ps1` exist.
     - Strictly offline and unelevated-safe (`-RequireMachineScope:$false`); uses
@@ -29,10 +36,12 @@ Post-conditions:
     - Pester owns test results; this file does not return a standalone exit code.
     - Disposes every signer, mutex, child process, and handle created per test
       in `AfterEach` `finally` blocks.
-    - Deletes all test-owned registry subkeys under
-      `HKCU:\Software\ctsReliability-Test\Anchor\<guid32>` and all test scratch
-      directories under `C:\cts-step3a-wrapper-scratch` in `AfterEach` /
-      `AfterAll` `finally` blocks so 0 test registry keys and 0 scratch items
+    - Deletes all test-owned persisted CNG keys (`Remove-CtsPilotPersistedAuthoritySigner`),
+      all test-owned registry subkeys under
+      `HKCU:\Software\ctsReliability-Test\Anchor\<guid32>`, and all test scratch
+      directories under `C:\cts-step3a-wrapper-scratch` and
+      `C:\cts-step3b1-wrapper-scratch` in `AfterEach` / `AfterAll` `finally`
+      blocks so 0 test CNG keys, 0 test registry keys, and 0 scratch items
       remain.
     - Leaves module exports and live execution refusals unchanged.
 #>
@@ -49,9 +58,18 @@ Describe 'PilotHostAdmissionWrapper offline authority contract' -Tag 'PilotHostA
 
         $script:ModulePath = Join-Path $PSScriptRoot '..\CtsReliability.psm1'
         $script:CustodyPath = Join-Path $PSScriptRoot '..\src\PilotCustodyNative.ps1'
+        $script:FencePath = Join-Path $PSScriptRoot '..\src\PilotFiniteFence.ps1'
+        $script:GuestReservationPath = Join-Path $PSScriptRoot '..\src\PilotGuestReservation.ps1'
         $script:StorePath = Join-Path $PSScriptRoot '..\src\PilotHostAdmissionStore.ps1'
         $script:WrapperPath = Join-Path $PSScriptRoot '..\src\PilotHostAdmissionWrapper.ps1'
-        foreach ($required in @($script:ModulePath, $script:CustodyPath, $script:StorePath, $script:WrapperPath)) {
+        foreach ($required in @(
+                $script:ModulePath,
+                $script:CustodyPath,
+                $script:FencePath,
+                $script:GuestReservationPath,
+                $script:StorePath,
+                $script:WrapperPath
+            )) {
             if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
                 throw "Fixture prerequisite missing: $required"
             }
@@ -60,18 +78,25 @@ Describe 'PilotHostAdmissionWrapper offline authority contract' -Tag 'PilotHostA
         $script:ProductModule = Import-Module $script:ModulePath -PassThru -Force -ErrorAction Stop
 
         . $script:CustodyPath
+        . $script:FencePath
+        . $script:GuestReservationPath
         . $script:StorePath
         . $script:WrapperPath
 
         $script:WrapperFunctionNames = @(
             'Initialize-CtsPilotHostAdmissionAuthority',
             'New-CtsPilotAuthoritySigner',
+            'New-CtsPilotPersistedAuthoritySigner',
+            'Open-CtsPilotPersistedAuthoritySigner',
+            'Remove-CtsPilotPersistedAuthoritySigner',
             'New-CtsPilotSignedReconciliation',
             'Test-CtsPilotSignedReconciliation',
             'New-CtsPilotHostAuthorityBinding',
+            'Open-CtsPilotHostAuthorityBinding',
             'Get-CtsPilotAnchoredReconciliationPreview',
             'Invoke-CtsPilotAnchoredAdmission',
-            'Resolve-CtsPilotAuthorizedReconciliation'
+            'Resolve-CtsPilotAuthorizedReconciliation',
+            'ConvertTo-CtsPilotConnectedHostUseReceipt'
         )
         foreach ($fnName in $script:WrapperFunctionNames) {
             $null = Get-Command -Name $fnName -CommandType Function -ErrorAction Stop
@@ -87,8 +112,16 @@ Describe 'PilotHostAdmissionWrapper offline authority contract' -Tag 'PilotHostA
             throw "Fixture prerequisite missing other PowerShell edition: $($script:OtherEditionExe)"
         }
 
+        $script:CurrentEditionExe = if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        }
+        else {
+            (Get-Command -Name 'pwsh.exe' -ErrorAction Stop).Source
+        }
+
         $script:CurrentUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
         $script:ScratchBase = 'C:\cts-step3a-wrapper-scratch'
+        $script:ScratchBase3b1 = 'C:\cts-step3b1-wrapper-scratch'
         $script:TestAnchorRootKey = 'HKCU:\Software\ctsReliability-Test'
         $script:TestAnchorContainerKey = 'HKCU:\Software\ctsReliability-Test\Anchor'
 
@@ -151,12 +184,15 @@ Describe 'PilotHostAdmissionWrapper offline authority contract' -Tag 'PilotHostA
         }
 
         function New-WrapperScratchDir {
-            param([string]$Prefix = 'store')
-            if (-not [IO.Directory]::Exists($script:ScratchBase)) {
-                $null = [IO.Directory]::CreateDirectory($script:ScratchBase)
+            param(
+                [string]$Prefix = 'store',
+                [string]$BasePath = $script:ScratchBase
+            )
+            if (-not [IO.Directory]::Exists($BasePath)) {
+                $null = [IO.Directory]::CreateDirectory($BasePath)
             }
             $name = "$Prefix-" + [guid]::NewGuid().ToString('N')
-            $dir = Join-Path $script:ScratchBase $name
+            $dir = Join-Path $BasePath $name
             if ([IO.Directory]::Exists($dir) -or [IO.File]::Exists($dir)) {
                 throw "Scratch path already exists: $dir"
             }
@@ -177,12 +213,21 @@ Describe 'PilotHostAdmissionWrapper offline authority contract' -Tag 'PilotHostA
             return $dir
         }
 
+        $script:OwnedRoots = $null
+        $script:OwnedPersistedKeyNames = $null
+
+        function New-Wrapper3b1ScratchDir {
+            param([string]$Prefix = 'store3b1')
+            return New-WrapperScratchDir -Prefix $Prefix -BasePath $script:ScratchBase3b1
+        }
+
         $compilerScratch = $null
         $oldTemp, $oldTmp = $env:TEMP, $env:TMP
         try {
             $compilerScratch = New-WrapperScratchDir -Prefix 'csc'
             $env:TEMP = $env:TMP = $compilerScratch
             Initialize-CtsPilotCustodyNative
+            Initialize-CtsPilotGuestReservationType
             Initialize-CtsPilotHostAdmissionEngine
             Initialize-CtsPilotHostAdmissionAuthority
             if (-not ('Cts.Pilot.TestHelpers.MutexAbandoner' -as [type])) {
@@ -254,27 +299,101 @@ namespace Cts.Pilot.TestHelpers
             return $s
         }
 
+        function New-TrackedPersistedKeyName {
+            $name = 'ctsPilotAuth-' + [guid]::NewGuid().ToString('N')
+            if ($null -ne $script:OwnedPersistedKeyNames) {
+                $script:OwnedPersistedKeyNames.Add($name)
+            }
+            return $name
+        }
+
+        function New-TrackedPersistedSigner {
+            param([string]$KeyName = (New-TrackedPersistedKeyName))
+            if ($null -ne $script:OwnedPersistedKeyNames -and -not $script:OwnedPersistedKeyNames.Contains($KeyName)) {
+                $script:OwnedPersistedKeyNames.Add($KeyName)
+            }
+            $s = New-CtsPilotPersistedAuthoritySigner -KeyName $KeyName -RequireMachineScope:$false
+            $script:OwnedSigners.Add($s)
+            return $s
+        }
+
+        function Set-TestPersistedKeySecurityDescriptor {
+            param(
+                [Parameter(Mandatory)][string]$KeyName,
+                [switch]$UnprotectDacl,
+                [string]$AddAllowSid
+            )
+            $ck = [System.Security.Cryptography.CngKey]::Open(
+                $KeyName,
+                [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider,
+                [System.Security.Cryptography.CngKeyOpenOptions]::None
+            )
+            try {
+                $prop = $ck.GetProperty('Security Descr', [System.Security.Cryptography.CngPropertyOptions](1 -bor 4))
+                $sd = [System.Security.AccessControl.RawSecurityDescriptor]::new($prop.GetValue(), 0)
+                $flags = $sd.ControlFlags
+                if ($UnprotectDacl) {
+                    $flags = $flags -band (-bnot [System.Security.AccessControl.ControlFlags]::DiscretionaryAclProtected)
+                }
+                else {
+                    $flags = $flags -bor [System.Security.AccessControl.ControlFlags]::DiscretionaryAclProtected
+                }
+                $dacl = $sd.DiscretionaryAcl
+                if (-not [string]::IsNullOrEmpty($AddAllowSid)) {
+                    $sid = [System.Security.Principal.SecurityIdentifier]::new($AddAllowSid)
+                    $dacl.InsertAce(
+                        $dacl.Count,
+                        [System.Security.AccessControl.CommonAce]::new(
+                            [System.Security.AccessControl.AceFlags]::None,
+                            [System.Security.AccessControl.AceQualifier]::AccessAllowed,
+                            0x10000000,
+                            $sid,
+                            $false,
+                            $null
+                        )
+                    )
+                }
+                $newSd = [System.Security.AccessControl.RawSecurityDescriptor]::new($flags, $sd.Owner, $sd.Group, $sd.SystemAcl, $dacl)
+                $bytes = New-Object byte[] $newSd.BinaryLength
+                $newSd.GetBinaryForm($bytes, 0)
+                $persistDacl = [System.Security.Cryptography.CngPropertyOptions]([int]-2147483644) # NCRYPT_PERSIST_FLAG | DACL_SECURITY_INFORMATION
+                $ck.SetProperty([System.Security.Cryptography.CngProperty]::new('Security Descr', $bytes, $persistDacl))
+            }
+            finally {
+                $ck.Dispose()
+            }
+        }
+
         function New-AnchoredStoreFixture {
-            param([switch]$SkipAnchor)
-            $root = New-WrapperScratchDir -Prefix 'store'
+            param(
+                [switch]$SkipAnchor,
+                [switch]$UsePersistedSigner,
+                [switch]$Use3b1Scratch
+            )
+            $root = if ($Use3b1Scratch) { New-Wrapper3b1ScratchDir -Prefix 'store3b1' } else { New-WrapperScratchDir -Prefix 'store' }
             $hostId = [guid]::NewGuid()
             $supervisor = [guid]::NewGuid()
             $created = New-CtsPilotHostAdmissionStoreOffline -TrustedRootPath $root `
                 -HostInstallation $hostId -SupervisorPin $supervisor -RequireAdminOwner:$false
             $created.Disposition | Should -BeExactly 'EnrolledOffline'
 
-            $signer = New-TrackedSigner
+            $signer = if ($UsePersistedSigner) { New-TrackedPersistedSigner } else { New-TrackedSigner }
             $storeIdN = ([guid]$created.Enrollment.StoreId).ToString('N')
             $anchorPath = "HKCU:\Software\ctsReliability-Test\Anchor\$storeIdN"
             $script:OwnedRegistryLeaves.Add($anchorPath)
 
             $binding = $null
             if (-not $SkipAnchor) {
-                $binding = New-CtsPilotHostAuthorityBinding `
-                    -StoreEnrollment $created.Enrollment `
-                    -AuthorityPublicKeySha256 $signer.PublicKeySha256 `
-                    -RegistryAnchorPath $anchorPath `
-                    -RequireMachineScope:$false
+                $bindArgs = @{
+                    StoreEnrollment          = $created.Enrollment
+                    AuthorityPublicKeySha256 = $signer.PublicKeySha256
+                    RegistryAnchorPath       = $anchorPath
+                    RequireMachineScope      = $false
+                }
+                if ($UsePersistedSigner) {
+                    $bindArgs['AuthorityKeyName'] = $signer.KeyName
+                }
+                $binding = New-CtsPilotHostAuthorityBinding @bindArgs
             }
 
             $roles = @(
@@ -374,9 +493,10 @@ namespace Cts.Pilot.TestHelpers
             param(
                 [Parameter(Mandatory)][string]$Executable,
                 [Parameter(Mandatory)][string]$ScriptText,
-                [hashtable]$Environment = @{}
+                [hashtable]$Environment = @{},
+                [switch]$Use3b1Scratch
             )
-            $childScratch = New-WrapperScratchDir -Prefix 'xplat'
+            $childScratch = if ($Use3b1Scratch) { New-Wrapper3b1ScratchDir -Prefix 'xplat3b1' } else { New-WrapperScratchDir -Prefix 'xplat' }
             $start = [Diagnostics.ProcessStartInfo]::new()
             $start.FileName = $Executable
             $start.Arguments = '-NoLogo -NoProfile -NonInteractive -EncodedCommand ' +
@@ -444,6 +564,7 @@ namespace Cts.Pilot.TestHelpers
         $script:OwnedRoots = [Collections.Generic.List[string]]::new()
         $script:OwnedRegistryLeaves = [Collections.Generic.List[string]]::new()
         $script:OwnedSigners = [Collections.Generic.List[object]]::new()
+        $script:OwnedPersistedKeyNames = [Collections.Generic.List[string]]::new()
         $script:OwnedMutexes = [Collections.Generic.List[System.Threading.Mutex]]::new()
     }
 
@@ -461,33 +582,50 @@ namespace Cts.Pilot.TestHelpers
         }
         finally {
             try {
-                foreach ($leaf in $script:OwnedRegistryLeaves) {
-                    if ($leaf -cnotmatch '\AHKCU:\\Software\\ctsReliability-Test\\Anchor\\[0-9a-f]{32}\z') {
-                        throw "Refusing registry cleanup outside test anchor grammar: $leaf"
+                foreach ($keyName in $script:OwnedPersistedKeyNames) {
+                    if ([System.Security.Cryptography.CngKey]::Exists(
+                            $keyName,
+                            [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider,
+                            [System.Security.Cryptography.CngKeyOpenOptions]::None)) {
+                        Remove-CtsPilotPersistedAuthoritySigner -KeyName $keyName -RequireMachineScope:$false
                     }
-                    if (Test-Path -LiteralPath $leaf) {
-                        try {
-                            $acl = New-Object System.Security.AccessControl.RegistrySecurity
-                            $acl.SetAccessRuleProtection($true, $false)
-                            $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule(
-                                $script:CurrentUserSid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
-                            Set-TestHkcuRegistryAcl -FullPath $leaf -Acl $acl
-                        }
-                        catch { }
-                        Remove-Item -LiteralPath $leaf -Recurse -Force -ErrorAction Stop
-                    }
-                    (Test-Path -LiteralPath $leaf) | Should -BeFalse
+                    [System.Security.Cryptography.CngKey]::Exists(
+                        $keyName,
+                        [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider,
+                        [System.Security.Cryptography.CngKeyOpenOptions]::None) | Should -BeFalse
                 }
+                $script:OwnedPersistedKeyNames.Clear()
             }
             finally {
-                foreach ($root in $script:OwnedRoots) {
-                    if ($root -cnotmatch '\AC:\\cts-step3a-wrapper-scratch\\[A-Za-z0-9_-]+\z') {
-                        throw "Refusing scratch cleanup outside owned directory grammar: $root"
+                try {
+                    foreach ($leaf in $script:OwnedRegistryLeaves) {
+                        if ($leaf -cnotmatch '\AHKCU:\\Software\\ctsReliability-Test\\Anchor\\[0-9a-f]{32}\z') {
+                            throw "Refusing registry cleanup outside test anchor grammar: $leaf"
+                        }
+                        if (Test-Path -LiteralPath $leaf) {
+                            try {
+                                $acl = New-Object System.Security.AccessControl.RegistrySecurity
+                                $acl.SetAccessRuleProtection($true, $false)
+                                $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule(
+                                    $script:CurrentUserSid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+                                Set-TestHkcuRegistryAcl -FullPath $leaf -Acl $acl
+                            }
+                            catch { }
+                            Remove-Item -LiteralPath $leaf -Recurse -Force -ErrorAction Stop
+                        }
+                        (Test-Path -LiteralPath $leaf) | Should -BeFalse
                     }
-                    if ([IO.Directory]::Exists($root)) {
-                        [IO.Directory]::Delete($root, $true)
+                }
+                finally {
+                    foreach ($root in $script:OwnedRoots) {
+                        if ($root -cnotmatch '\AC:\\cts-step(?:3a|3b1)-wrapper-scratch\\[A-Za-z0-9_-]+\z') {
+                            throw "Refusing scratch cleanup outside owned directory grammar: $root"
+                        }
+                        if ([IO.Directory]::Exists($root)) {
+                            [IO.Directory]::Delete($root, $true)
+                        }
+                        [IO.Directory]::Exists($root) | Should -BeFalse
                     }
-                    [IO.Directory]::Exists($root) | Should -BeFalse
                 }
             }
         }
@@ -509,10 +647,12 @@ namespace Cts.Pilot.TestHelpers
             }
         }
         finally {
-            if ([IO.Directory]::Exists($script:ScratchBase)) {
-                $remainingItems = @([IO.Directory]::GetFileSystemEntries($script:ScratchBase))
-                if ($remainingItems.Count -eq 0) {
-                    [IO.Directory]::Delete($script:ScratchBase, $false)
+            foreach ($baseDir in @($script:ScratchBase, $script:ScratchBase3b1)) {
+                if ([IO.Directory]::Exists($baseDir)) {
+                    $remainingItems = @([IO.Directory]::GetFileSystemEntries($baseDir))
+                    if ($remainingItems.Count -eq 0) {
+                        [IO.Directory]::Delete($baseDir, $false)
+                    }
                 }
             }
         }
@@ -1690,6 +1830,567 @@ if (-not $ok) { throw 'Expected true from Test-CtsPilotSignedReconciliation.' }
                         -Apply
                 } | Should -Throw -ErrorId 'ExecutionUnsupported*'
             }
+        }
+    }
+
+    Context '5. Persisted CNG Authority Signer (Slice 3B-1)' {
+        It 'creates non-exportable persisted CNG key with protected ACL, survives Dispose() + reopen, and removes cleanly' {
+            $kn = New-TrackedPersistedKeyName
+            $signer = New-TrackedPersistedSigner -KeyName $kn
+
+            $signer.IsDisposed | Should -BeFalse
+            $signer.Algorithm | Should -BeExactly 'ECDSA_P256_SHA256'
+            $signer.KeyCustodyBoundary | Should -BeExactly 'PersistedCngKeyStorageProvider'
+            $signer.KeyName | Should -BeExactly $kn
+            $signer.RequireMachineScope | Should -BeFalse
+            $signer.PublicKeyHex | Should -MatchExactly '\A04[0-9A-F]{128}\z'
+            $signer.PublicKeySha256 | Should -MatchExactly '\A[0-9A-F]{64}\z'
+
+            $origHex = $signer.PublicKeyHex
+            $origSha = $signer.PublicKeySha256
+
+            # Verify raw CngKey properties: ExportPolicy == None, non-exportable, protected ACL with SYSTEM/Administrators/CurrentUser
+            $rawKey = [System.Security.Cryptography.CngKey]::Open(
+                $kn,
+                [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider,
+                [System.Security.Cryptography.CngKeyOpenOptions]::None
+            )
+            try {
+                $rawKey.ExportPolicy | Should -Be ([System.Security.Cryptography.CngExportPolicies]::None)
+                { $rawKey.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPrivateBlob) } | Should -Throw
+
+                $prop = $rawKey.GetProperty('Security Descr', [System.Security.Cryptography.CngPropertyOptions](1 -bor 4))
+                $sd = [System.Security.AccessControl.RawSecurityDescriptor]::new($prop.GetValue(), 0)
+                ($sd.ControlFlags -band [System.Security.AccessControl.ControlFlags]::DiscretionaryAclPresent) | Should -Not -Be 0
+                ($sd.ControlFlags -band [System.Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) | Should -Not -Be 0
+                $sd.Owner.Value | Should -BeExactly $script:CurrentUserSid.Value
+
+                $actualSids = [System.Collections.Generic.List[string]]::new()
+                foreach ($ace in $sd.DiscretionaryAcl) {
+                    $ace.AceType | Should -Be ([System.Security.AccessControl.AceType]::AccessAllowed)
+                    $ace.IsCallback | Should -BeFalse
+                    $actualSids.Add($ace.SecurityIdentifier.Value)
+                }
+                $expectedSids = @('S-1-5-18', 'S-1-5-32-544')
+                if ($script:CurrentUserSid.Value -notin $expectedSids) {
+                    $expectedSids += $script:CurrentUserSid.Value
+                }
+                ($actualSids | Sort-Object -Unique) | Should -BeExactly ($expectedSids | Sort-Object -Unique)
+            }
+            finally {
+                $rawKey.Dispose()
+            }
+
+            # Disposing signer closes handle without deleting persisted CNG key
+            $signer.Dispose()
+            $signer.IsDisposed | Should -BeTrue
+            [System.Security.Cryptography.CngKey]::Exists(
+                $kn,
+                [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider,
+                [System.Security.Cryptography.CngKeyOpenOptions]::None) | Should -BeTrue
+
+            # Reopen and sign/verify
+            $reopened = Open-CtsPilotPersistedAuthoritySigner -KeyName $kn -RequireMachineScope:$false
+            $script:OwnedSigners.Add($reopened)
+            $reopened.KeyCustodyBoundary | Should -BeExactly 'PersistedCngKeyStorageProvider'
+            $reopened.KeyName | Should -BeExactly $kn
+            $reopened.PublicKeyHex | Should -BeExactly $origHex
+            $reopened.PublicKeySha256 | Should -BeExactly $origSha
+
+            $ids = @{
+                AuthorizationId  = [guid]::NewGuid()
+                StoreId          = [guid]::NewGuid()
+                HostInstallation = [guid]::NewGuid()
+                SupervisorPin    = [guid]::NewGuid()
+                Run              = [guid]::NewGuid()
+                Attempt          = [guid]::NewGuid()
+                Epoch            = [long]1
+                FrozenSequence   = [long]4
+                FrozenTailHash   = 'A' * 64
+                EvidenceDigest   = 'B' * 64
+            }
+            $auth = New-CtsPilotSignedReconciliation -Signer $reopened @ids
+            $auth.AuthorityCustodyBoundary | Should -BeExactly 'PersistedCngKeyStorageProvider'
+            (Test-CtsPilotSignedReconciliation `
+                -Authorization $auth `
+                -ExpectedPublicKeySha256 $origSha `
+                -ExpectedStoreId $ids.StoreId `
+                -ExpectedHostInstallation $ids.HostInstallation `
+                -ExpectedSupervisorPin $ids.SupervisorPin `
+                -ExpectedRun $ids.Run `
+                -ExpectedAttempt $ids.Attempt `
+                -ExpectedEpoch $ids.Epoch `
+                -ExpectedFrozenSequence $ids.FrozenSequence `
+                -ExpectedFrozenTailHash $ids.FrozenTailHash `
+                -ExpectedEvidenceDigest $ids.EvidenceDigest) | Should -BeTrue
+
+            $reopened.Dispose()
+            Remove-CtsPilotPersistedAuthoritySigner -KeyName $kn -RequireMachineScope:$false
+            [System.Security.Cryptography.CngKey]::Exists(
+                $kn,
+                [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider,
+                [System.Security.Cryptography.CngKeyOpenOptions]::None) | Should -BeFalse
+            { Open-CtsPilotPersistedAuthoritySigner -KeyName $kn -RequireMachineScope:$false } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityKeyMissing*'
+        }
+
+        It 'signs and verifies with persisted CNG keys bidirectionally across PowerShell 5.1 and 7+' {
+            $ids = @{
+                AuthorizationId  = [guid]::NewGuid().ToString('D')
+                StoreId          = [guid]::NewGuid().ToString('D')
+                HostInstallation = [guid]::NewGuid().ToString('D')
+                SupervisorPin    = [guid]::NewGuid().ToString('D')
+                Run              = [guid]::NewGuid().ToString('D')
+                Attempt          = [guid]::NewGuid().ToString('D')
+                Epoch            = [long]3
+                FrozenSequence   = [long]6
+                FrozenTailHash   = '1234567890ABCDEF' * 4
+                EvidenceDigest   = 'FEDCBA0987654321' * 4
+            }
+
+            # Direction 1: create persisted key in current edition, open + sign in other edition, verify in current edition
+            $kn1 = New-TrackedPersistedKeyName
+            $s1 = New-TrackedPersistedSigner -KeyName $kn1
+            $sha1 = $s1.PublicKeySha256
+            $s1.Dispose()
+
+            $childOpenAndSign = @'
+$ErrorActionPreference = 'Stop'
+. $env:CTS_WRAPPER_PATH
+Initialize-CtsPilotHostAdmissionAuthority
+$inputs = $env:CTS_SIGN_INPUT_JSON | ConvertFrom-Json
+$signer = Open-CtsPilotPersistedAuthoritySigner -KeyName $env:CTS_KEY_NAME -RequireMachineScope:$false
+try {
+    $auth = New-CtsPilotSignedReconciliation `
+        -Signer $signer `
+        -AuthorizationId ([guid]$inputs.AuthorizationId) `
+        -StoreId ([guid]$inputs.StoreId) `
+        -HostInstallation ([guid]$inputs.HostInstallation) `
+        -SupervisorPin ([guid]$inputs.SupervisorPin) `
+        -Run ([guid]$inputs.Run) `
+        -Attempt ([guid]$inputs.Attempt) `
+        -Epoch ([long]$inputs.Epoch) `
+        -FrozenSequence ([long]$inputs.FrozenSequence) `
+        -FrozenTailHash ([string]$inputs.FrozenTailHash) `
+        -EvidenceDigest ([string]$inputs.EvidenceDigest)
+    $auth | ConvertTo-Json -Compress
+}
+finally {
+    $signer.Dispose()
+}
+'@
+            $auth1Json = Invoke-ChildEditionScript -Executable $script:OtherEditionExe -ScriptText $childOpenAndSign -Use3b1Scratch -Environment @{
+                CTS_WRAPPER_PATH    = $script:WrapperPath
+                CTS_KEY_NAME        = $kn1
+                CTS_SIGN_INPUT_JSON = ($ids | ConvertTo-Json -Compress)
+            }
+            $parsed1 = $auth1Json | ConvertFrom-Json
+            $auth1 = @{
+                Purpose          = [string]$parsed1.Purpose
+                AuthorizationId  = [string]$parsed1.AuthorizationId
+                StoreId          = [string]$parsed1.StoreId
+                HostInstallation = [string]$parsed1.HostInstallation
+                SupervisorPin    = [string]$parsed1.SupervisorPin
+                Run              = [string]$parsed1.Run
+                Attempt          = [string]$parsed1.Attempt
+                Epoch            = [long]$parsed1.Epoch
+                FrozenSequence   = [long]$parsed1.FrozenSequence
+                FrozenTailHash   = [string]$parsed1.FrozenTailHash
+                EvidenceDigest   = [string]$parsed1.EvidenceDigest
+                PublicKeyHex     = [string]$parsed1.PublicKeyHex
+                PublicKeySha256  = [string]$parsed1.PublicKeySha256
+                SignatureBase64  = [string]$parsed1.SignatureBase64
+            }
+            (Test-CtsPilotSignedReconciliation `
+                -Authorization $auth1 `
+                -ExpectedPublicKeySha256 $sha1 `
+                -ExpectedStoreId ([guid]$ids.StoreId) `
+                -ExpectedHostInstallation ([guid]$ids.HostInstallation) `
+                -ExpectedSupervisorPin ([guid]$ids.SupervisorPin) `
+                -ExpectedRun ([guid]$ids.Run) `
+                -ExpectedAttempt ([guid]$ids.Attempt) `
+                -ExpectedEpoch ([long]$ids.Epoch) `
+                -ExpectedFrozenSequence ([long]$ids.FrozenSequence) `
+                -ExpectedFrozenTailHash $ids.FrozenTailHash `
+                -ExpectedEvidenceDigest $ids.EvidenceDigest) | Should -BeTrue
+
+            # Direction 2: create persisted key + sign in other edition, open + verify + re-sign in current edition, verify in other edition
+            $kn2 = New-TrackedPersistedKeyName
+            $childCreateAndSign = @'
+$ErrorActionPreference = 'Stop'
+. $env:CTS_WRAPPER_PATH
+Initialize-CtsPilotHostAdmissionAuthority
+$inputs = $env:CTS_SIGN_INPUT_JSON | ConvertFrom-Json
+$signer = New-CtsPilotPersistedAuthoritySigner -KeyName $env:CTS_KEY_NAME -RequireMachineScope:$false
+try {
+    $auth = New-CtsPilotSignedReconciliation `
+        -Signer $signer `
+        -AuthorizationId ([guid]$inputs.AuthorizationId) `
+        -StoreId ([guid]$inputs.StoreId) `
+        -HostInstallation ([guid]$inputs.HostInstallation) `
+        -SupervisorPin ([guid]$inputs.SupervisorPin) `
+        -Run ([guid]$inputs.Run) `
+        -Attempt ([guid]$inputs.Attempt) `
+        -Epoch ([long]$inputs.Epoch) `
+        -FrozenSequence ([long]$inputs.FrozenSequence) `
+        -FrozenTailHash ([string]$inputs.FrozenTailHash) `
+        -EvidenceDigest ([string]$inputs.EvidenceDigest)
+    $auth | ConvertTo-Json -Compress
+}
+finally {
+    $signer.Dispose()
+}
+'@
+            $auth2Json = Invoke-ChildEditionScript -Executable $script:OtherEditionExe -ScriptText $childCreateAndSign -Use3b1Scratch -Environment @{
+                CTS_WRAPPER_PATH    = $script:WrapperPath
+                CTS_KEY_NAME        = $kn2
+                CTS_SIGN_INPUT_JSON = ($ids | ConvertTo-Json -Compress)
+            }
+            $parsed2 = $auth2Json | ConvertFrom-Json
+            $auth2 = @{
+                Purpose          = [string]$parsed2.Purpose
+                AuthorizationId  = [string]$parsed2.AuthorizationId
+                StoreId          = [string]$parsed2.StoreId
+                HostInstallation = [string]$parsed2.HostInstallation
+                SupervisorPin    = [string]$parsed2.SupervisorPin
+                Run              = [string]$parsed2.Run
+                Attempt          = [string]$parsed2.Attempt
+                Epoch            = [long]$parsed2.Epoch
+                FrozenSequence   = [long]$parsed2.FrozenSequence
+                FrozenTailHash   = [string]$parsed2.FrozenTailHash
+                EvidenceDigest   = [string]$parsed2.EvidenceDigest
+                PublicKeyHex     = [string]$parsed2.PublicKeyHex
+                PublicKeySha256  = [string]$parsed2.PublicKeySha256
+                SignatureBase64  = [string]$parsed2.SignatureBase64
+            }
+
+            $reopened2 = Open-CtsPilotPersistedAuthoritySigner -KeyName $kn2 -RequireMachineScope:$false
+            $script:OwnedSigners.Add($reopened2)
+            $reopened2.PublicKeySha256 | Should -BeExactly $auth2.PublicKeySha256
+            (Test-CtsPilotSignedReconciliation `
+                -Authorization $auth2 `
+                -ExpectedPublicKeySha256 $reopened2.PublicKeySha256 `
+                -ExpectedStoreId ([guid]$ids.StoreId) `
+                -ExpectedHostInstallation ([guid]$ids.HostInstallation) `
+                -ExpectedSupervisorPin ([guid]$ids.SupervisorPin) `
+                -ExpectedRun ([guid]$ids.Run) `
+                -ExpectedAttempt ([guid]$ids.Attempt) `
+                -ExpectedEpoch ([long]$ids.Epoch) `
+                -ExpectedFrozenSequence ([long]$ids.FrozenSequence) `
+                -ExpectedFrozenTailHash $ids.FrozenTailHash `
+                -ExpectedEvidenceDigest $ids.EvidenceDigest) | Should -BeTrue
+        }
+
+        It 'rejects invalid KeyName, duplicate key, missing key, and tampered Security Descr' {
+            foreach ($badName in @('bad', 'ctsPilotAuth-short', 'ctsPilotAuth-has space', ('ctsPilotAuth-' + ('a' * 97)), 'otherPrefix-12345678')) {
+                { New-CtsPilotPersistedAuthoritySigner -KeyName $badName -RequireMachineScope:$false } |
+                    Should -Throw -ErrorId 'PilotHostAdmissionAuthorityInvalidInput*'
+                { Open-CtsPilotPersistedAuthoritySigner -KeyName $badName -RequireMachineScope:$false } |
+                    Should -Throw -ErrorId 'PilotHostAdmissionAuthorityInvalidInput*'
+                { Remove-CtsPilotPersistedAuthoritySigner -KeyName $badName -RequireMachineScope:$false } |
+                    Should -Throw -ErrorId 'PilotHostAdmissionAuthorityInvalidInput*'
+            }
+
+            $missingKey = 'ctsPilotAuth-missing-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+            { Open-CtsPilotPersistedAuthoritySigner -KeyName $missingKey -RequireMachineScope:$false } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityKeyMissing*'
+            { Remove-CtsPilotPersistedAuthoritySigner -KeyName $missingKey -RequireMachineScope:$false } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityKeyMissing*'
+
+            $kn = New-TrackedPersistedKeyName
+            $s = New-TrackedPersistedSigner -KeyName $kn
+            $s.Dispose()
+
+            { New-CtsPilotPersistedAuthoritySigner -KeyName $kn -RequireMachineScope:$false } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityKeyExists*'
+
+            # Tamper 1: unprotected DACL on persisted CNG key
+            Set-TestPersistedKeySecurityDescriptor -KeyName $kn -UnprotectDacl
+            { Open-CtsPilotPersistedAuthoritySigner -KeyName $kn -RequireMachineScope:$false } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityUnsafeAcl*'
+
+            # Tamper 2: protected DACL with extra untrusted ACE (Users S-1-5-32-545)
+            Set-TestPersistedKeySecurityDescriptor -KeyName $kn -AddAllowSid 'S-1-5-32-545'
+            { Open-CtsPilotPersistedAuthoritySigner -KeyName $kn -RequireMachineScope:$false } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityUnsafeAcl*'
+        }
+    }
+
+    Context '6. StoreEnrollment Persistence & Fresh-Process Recovery (Slice 3B-1)' {
+        It 'persists complete StoreEnrollment and recovers + reconciles a Blocked store in a brand-new child PowerShell process (same and cross edition)' {
+            foreach ($targetExe in @($script:CurrentEditionExe, $script:OtherEditionExe)) {
+                $f = New-AnchoredStoreFixture -UsePersistedSigner -Use3b1Scratch
+                $f.Binding.AuthorityKeyName | Should -BeExactly $f.Signer.KeyName
+                $f.Binding.LiveDebt | Should -BeExactly 'PrivilegeSeparatedAdminRollback'
+                $expectedPubSha = $f.Signer.PublicKeySha256
+                $f.Signer.Dispose()
+
+                $started = Invoke-CtsPilotAnchoredAdmission -Binding $f.Binding -Operation Start -Data @{
+                    Run = $f.Run; Attempt = $f.Attempt; Epoch = $f.Epoch; ExpectedRoles = $f.Roles
+                }
+                $f.Session = $started.AttemptSession
+
+                $slotBinding = New-BindingForSlot -Fixture $f -Slot 0
+                $null = Invoke-CtsPilotAnchoredAdmission -Binding $f.Binding -Operation Reserve -AttemptSession $f.Session -Data $slotBinding
+                $startId = [guid]::NewGuid()
+                $null = Invoke-CtsPilotAnchoredAdmission -Binding $f.Binding -Operation Use -AttemptSession $f.Session -Data @{
+                    Binding = $slotBinding; Start = $startId
+                }
+
+                # Drive store to Blocked (Loss) then close out launch so it is EligibleForReconciliation
+                $null = Invoke-CtsPilotAnchoredAdmission -Binding $f.Binding -Operation Observe `
+                    -Data (New-ObservationPayload -Fixture $f -Kind 'Loss' -Launch $null)
+                $launch = @{
+                    Binding = $slotBinding; Start = $startId
+                    Child = [guid]::NewGuid(); Created = [DateTime]::UtcNow.ToFileTimeUtc()
+                }
+                $null = Invoke-CtsPilotAnchoredAdmission -Binding $f.Binding -Operation Observe `
+                    -Data (New-ObservationPayload -Fixture $f -Kind 'ChildBound' -Launch $launch)
+                $null = Invoke-CtsPilotAnchoredAdmission -Binding $f.Binding -Operation Observe `
+                    -Data (New-ObservationPayload -Fixture $f -Kind 'PositiveExit' -Launch $launch)
+
+                $blocked = Invoke-CtsPilotAnchoredAdmission -Binding $f.Binding -Operation Open
+                $blocked.Disposition | Should -BeExactly 'Blocked'
+
+                # Fresh child process: receives ONLY RegistryAnchorPath + ExpectedAuthorityPublicKeySha256 (zero in-memory enrollment/binding/signer)
+                $recoverScript = @'
+$ErrorActionPreference = 'Stop'
+. $env:CTS_CUSTODY_PATH
+. $env:CTS_STORE_PATH
+. $env:CTS_WRAPPER_PATH
+
+$binding = Open-CtsPilotHostAuthorityBinding `
+    -RegistryAnchorPath $env:CTS_ANCHOR_PATH `
+    -RequireMachineScope:$false `
+    -ExpectedAuthorityPublicKeySha256 $env:CTS_EXPECTED_PUB_SHA256
+
+if ([string]::IsNullOrEmpty($binding.AuthorityKeyName)) { throw 'Reopened binding missing AuthorityKeyName.' }
+if ($binding.LiveDebt -cne 'PrivilegeSeparatedAdminRollback') { throw "Unexpected LiveDebt: $($binding.LiveDebt)" }
+
+$opened = Invoke-CtsPilotAnchoredAdmission -Binding $binding -Operation Open
+if ($opened.Disposition -cne 'Blocked') { throw "Expected Blocked, got $($opened.Disposition)" }
+
+$preview = Get-CtsPilotAnchoredReconciliationPreview -Binding $binding
+if (-not $preview.EligibleForReconciliation) { throw 'Expected EligibleForReconciliation = $true.' }
+
+$signer = Open-CtsPilotPersistedAuthoritySigner -KeyName $binding.AuthorityKeyName -RequireMachineScope:$false
+try {
+    $auth = New-CtsPilotSignedReconciliation `
+        -Signer $signer `
+        -AuthorizationId ([guid]::NewGuid()) `
+        -StoreId ([guid]$preview.StoreId) `
+        -HostInstallation ([guid]$preview.HostInstallation) `
+        -SupervisorPin ([guid]$preview.SupervisorPin) `
+        -Run ([guid]$preview.Run) `
+        -Attempt ([guid]$preview.Attempt) `
+        -Epoch ([long]$preview.Epoch) `
+        -FrozenSequence ([long]$preview.FrozenSequence) `
+        -FrozenTailHash ([string]$preview.FrozenTailHash) `
+        -EvidenceDigest ([string]$preview.EvidenceDigest)
+    $rec = Resolve-CtsPilotAuthorizedReconciliation -Binding $binding -Authorization $auth
+    if ($rec.Status -cne 'Reconciled') { throw "Expected Reconciled, got $($rec.Status)" }
+    $after = Invoke-CtsPilotAnchoredAdmission -Binding $binding -Operation Open
+    if ($after.Disposition -cne 'Idle') { throw "Expected Idle after reconciliation, got $($after.Disposition)" }
+    "$($rec.Sequence)|$($after.Disposition)"
+}
+finally {
+    $signer.Dispose()
+}
+'@
+                $childResult = Invoke-ChildEditionScript -Executable $targetExe -ScriptText $recoverScript -Use3b1Scratch -Environment @{
+                    CTS_CUSTODY_PATH          = $script:CustodyPath
+                    CTS_STORE_PATH            = $script:StorePath
+                    CTS_WRAPPER_PATH          = $script:WrapperPath
+                    CTS_ANCHOR_PATH           = $f.AnchorPath
+                    CTS_EXPECTED_PUB_SHA256   = $expectedPubSha
+                }
+                $childResult | Should -BeExactly '7|Idle'
+
+                $parentAfter = Invoke-CtsPilotAnchoredAdmission -Binding $f.Binding -Operation Open
+                $parentAfter.Disposition | Should -BeExactly 'Idle'
+                $parentAfter.Sequence | Should -Be 7
+            }
+        }
+
+        It 'rejects ExpectedAuthorityPublicKeySha256 mismatch on Open-CtsPilotHostAuthorityBinding' {
+            $f = New-AnchoredStoreFixture -UsePersistedSigner -Use3b1Scratch
+            $wrongSha = Flip-FirstHexChar $f.Signer.PublicKeySha256
+            $f.Signer.Dispose()
+
+            {
+                Open-CtsPilotHostAuthorityBinding `
+                    -RegistryAnchorPath $f.AnchorPath `
+                    -RequireMachineScope:$false `
+                    -ExpectedAuthorityPublicKeySha256 $wrongSha
+            } | Should -Throw -ErrorId 'PilotHostAdmissionAuthorityBindingMismatch*'
+
+            {
+                Open-CtsPilotHostAuthorityBinding `
+                    -RegistryAnchorPath $f.AnchorPath `
+                    -RequireMachineScope:$false `
+                    -ExpectedAuthorityPublicKeySha256 'not-valid-hex'
+            } | Should -Throw -ErrorId 'PilotHostAdmissionAuthorityInvalidInput*'
+        }
+
+        It 'fails closed on missing or corrupted StoreEnrollment, tampered CNG Security Descr, and missing CNG key' {
+            # (a) Missing StoreEnrollment in anchor blob -> CorruptAnchor
+            $fMissing = New-AnchoredStoreFixture -UsePersistedSigner -Use3b1Scratch
+            $fMissing.Signer.Dispose()
+            $blobMissing = Read-TestAnchorRaw -AnchorPath $fMissing.AnchorPath
+            $blobMissing.Remove('StoreEnrollment')
+            Write-TestAnchorRaw -AnchorPath $fMissing.AnchorPath -Blob $blobMissing
+            { Open-CtsPilotHostAuthorityBinding -RegistryAnchorPath $fMissing.AnchorPath -RequireMachineScope:$false } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityCorruptAnchor*'
+
+            # (b) Corrupted StoreEnrollment type/schema -> CorruptAnchor
+            $fBadType = New-AnchoredStoreFixture -UsePersistedSigner -Use3b1Scratch
+            $fBadType.Signer.Dispose()
+            $blobBadType = Read-TestAnchorRaw -AnchorPath $fBadType.AnchorPath
+            $blobBadType['StoreEnrollment'] = 'corrupted-enrollment-string'
+            Write-TestAnchorRaw -AnchorPath $fBadType.AnchorPath -Blob $blobBadType
+            { Open-CtsPilotHostAuthorityBinding -RegistryAnchorPath $fBadType.AnchorPath -RequireMachineScope:$false } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityCorruptAnchor*'
+
+            $fBadSchema = New-AnchoredStoreFixture -UsePersistedSigner -Use3b1Scratch
+            $fBadSchema.Signer.Dispose()
+            $blobBadSchema = Read-TestAnchorRaw -AnchorPath $fBadSchema.AnchorPath
+            $blobBadSchema['StoreEnrollment']['StoreId'] = 'not-a-guid'
+            Write-TestAnchorRaw -AnchorPath $fBadSchema.AnchorPath -Blob $blobBadSchema
+            { Open-CtsPilotHostAuthorityBinding -RegistryAnchorPath $fBadSchema.AnchorPath -RequireMachineScope:$false } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityCorruptAnchor*'
+
+            # (c) Tampered StoreEnrollment receipt inside anchor blob -> BindingMismatch
+            $fReceipt = New-AnchoredStoreFixture -UsePersistedSigner -Use3b1Scratch
+            $fReceipt.Signer.Dispose()
+            $blobReceipt = Read-TestAnchorRaw -AnchorPath $fReceipt.AnchorPath
+            $blobReceipt['StoreEnrollment']['JournalReceipt']['FileId'] = Flip-FirstHexChar ([string]$blobReceipt['StoreEnrollment']['JournalReceipt']['FileId'])
+            Write-TestAnchorRaw -AnchorPath $fReceipt.AnchorPath -Blob $blobReceipt
+            { Open-CtsPilotHostAuthorityBinding -RegistryAnchorPath $fReceipt.AnchorPath -RequireMachineScope:$false } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityBindingMismatch*'
+
+            # (d) Tampered Security Descr on persisted CNG key -> UnsafeAcl
+            $fKeyAcl = New-AnchoredStoreFixture -UsePersistedSigner -Use3b1Scratch
+            $knAcl = $fKeyAcl.Signer.KeyName
+            $fKeyAcl.Signer.Dispose()
+
+            Set-TestPersistedKeySecurityDescriptor -KeyName $knAcl -UnprotectDacl
+            { Open-CtsPilotHostAuthorityBinding -RegistryAnchorPath $fKeyAcl.AnchorPath -RequireMachineScope:$false } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityUnsafeAcl*'
+
+            Set-TestPersistedKeySecurityDescriptor -KeyName $knAcl -AddAllowSid 'S-1-5-32-545'
+            { Open-CtsPilotHostAuthorityBinding -RegistryAnchorPath $fKeyAcl.AnchorPath -RequireMachineScope:$false } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityUnsafeAcl*'
+
+            # (e) Missing persisted CNG key -> KeyMissing
+            Remove-CtsPilotPersistedAuthoritySigner -KeyName $knAcl -RequireMachineScope:$false
+            { Open-CtsPilotHostAuthorityBinding -RegistryAnchorPath $fKeyAcl.AnchorPath -RequireMachineScope:$false } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityKeyMissing*'
+        }
+    }
+
+    Context '7. Connected HostUseReceipt Projection (Slice 3B-1)' {
+        It 'projects 14-key Use output to exact 11 keys accepted directly by PilotGuestReservation.Engine::HostReceipt' {
+            $f = New-AnchoredStoreFixture -UsePersistedSigner -Use3b1Scratch
+            $started = Invoke-CtsPilotAnchoredAdmission -Binding $f.Binding -Operation Start -Data @{
+                Run = $f.Run; Attempt = $f.Attempt; Epoch = $f.Epoch; ExpectedRoles = $f.Roles
+            }
+            $f.Session = $started.AttemptSession
+
+            $slotBinding = New-BindingForSlot -Fixture $f -Slot 0
+            $null = Invoke-CtsPilotAnchoredAdmission -Binding $f.Binding -Operation Reserve -AttemptSession $f.Session -Data $slotBinding
+            $startId = [guid]::NewGuid()
+            $useResult = Invoke-CtsPilotAnchoredAdmission -Binding $f.Binding -Operation Use -AttemptSession $f.Session -Data @{
+                Binding = $slotBinding; Start = $startId
+            }
+
+            $useResult.Count | Should -Be 14
+            $useResult.ContainsKey('RegistryAnchorPath') | Should -BeTrue
+            $useResult.ContainsKey('AuthorityAnchorSequence') | Should -BeTrue
+            $useResult.ContainsKey('AuthorityAnchorTailHash') | Should -BeTrue
+
+            # Raw 14-key wrapper result must be rejected directly by PilotGuestReservation.Engine::HostReceipt
+            { [CtsReliability.PilotGuestReservation.Engine]::HostReceipt($useResult, $slotBinding) } |
+                Should -Throw
+
+            $receipt = ConvertTo-CtsPilotConnectedHostUseReceipt -UseResult $useResult
+            $expectedKeys = @(
+                'AntiRollbackBoundary', 'AuthorityModel', 'Binding', 'Disposition',
+                'HostInstallation', 'Kind', 'RecordId', 'Sequence',
+                'StoreId', 'SupervisorPin', 'TailHash'
+            )
+            $receipt.Count | Should -Be 11
+            (@($receipt.Keys) | Sort-Object) | Should -BeExactly $expectedKeys
+
+            # Direct verification against PilotGuestReservation.Engine::HostReceipt
+            $validated = [CtsReliability.PilotGuestReservation.Engine]::HostReceipt($receipt, $slotBinding)
+            $validated.Count | Should -Be 11
+            $validated.Disposition | Should -BeExactly 'Recorded'
+            $validated.Kind | Should -BeExactly 'Use'
+            $validated.RecordId | Should -BeExactly $startId.ToString('D')
+            $validated.StoreId | Should -BeExactly ([string]$f.Enrollment.StoreId)
+            $validated.HostInstallation | Should -BeExactly $f.Host.ToString('D')
+            $validated.SupervisorPin | Should -BeExactly $f.Supervisor.ToString('D')
+            ([long]$validated.Sequence) | Should -Be ([long]$useResult.Sequence)
+            $validated.TailHash | Should -BeExactly $useResult.TailHash
+            $validated.AuthorityModel | Should -BeExactly 'CallerSuppliedOfflineContract'
+            $validated.AntiRollbackBoundary | Should -BeExactly 'LocalCrashAndJournalTruncationOnly'
+
+            # Deep-copy isolation check
+            $useResult.Binding.Binding.Role = 'Mutated'
+            $receipt.Binding.Binding.Role | Should -BeExactly 'Server'
+        }
+
+        It 'rejects wrong Disposition, wrong Kind, missing required keys, and malformed fields with InvalidInput' {
+            $f = New-AnchoredStoreFixture -Use3b1Scratch
+            $started = Invoke-CtsPilotAnchoredAdmission -Binding $f.Binding -Operation Start -Data @{
+                Run = $f.Run; Attempt = $f.Attempt; Epoch = $f.Epoch; ExpectedRoles = $f.Roles
+            }
+            $f.Session = $started.AttemptSession
+            $slotBinding = New-BindingForSlot -Fixture $f -Slot 0
+            $null = Invoke-CtsPilotAnchoredAdmission -Binding $f.Binding -Operation Reserve -AttemptSession $f.Session -Data $slotBinding
+            $useResult = Invoke-CtsPilotAnchoredAdmission -Binding $f.Binding -Operation Use -AttemptSession $f.Session -Data @{
+                Binding = $slotBinding; Start = [guid]::NewGuid()
+            }
+
+            foreach ($badDisp in @('Idle', 'Blocked', 'Occupied')) {
+                $bad = $useResult.Clone()
+                $bad['Disposition'] = $badDisp
+                { ConvertTo-CtsPilotConnectedHostUseReceipt -UseResult $bad } |
+                    Should -Throw -ErrorId 'PilotHostAdmissionAuthorityInvalidInput*'
+            }
+
+            foreach ($badKind in @('Start', 'Reserve', 'Observe', 'Reconcile')) {
+                $bad = $useResult.Clone()
+                $bad['Kind'] = $badKind
+                { ConvertTo-CtsPilotConnectedHostUseReceipt -UseResult $bad } |
+                    Should -Throw -ErrorId 'PilotHostAdmissionAuthorityInvalidInput*'
+            }
+
+            foreach ($reqKey in @(
+                    'Disposition', 'Kind', 'RecordId', 'StoreId',
+                    'HostInstallation', 'SupervisorPin', 'Binding',
+                    'Sequence', 'TailHash', 'AntiRollbackBoundary', 'AuthorityModel'
+                )) {
+                $missing = $useResult.Clone()
+                $missing.Remove($reqKey)
+                { ConvertTo-CtsPilotConnectedHostUseReceipt -UseResult $missing } |
+                    Should -Throw -ErrorId 'PilotHostAdmissionAuthorityInvalidInput*'
+            }
+
+            $badSeq = $useResult.Clone()
+            $badSeq['Sequence'] = 0L
+            { ConvertTo-CtsPilotConnectedHostUseReceipt -UseResult $badSeq } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityInvalidInput*'
+
+            $badTail = $useResult.Clone()
+            $badTail['TailHash'] = 'not-64-hex'
+            { ConvertTo-CtsPilotConnectedHostUseReceipt -UseResult $badTail } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityInvalidInput*'
+
+            $badNested = $useResult.Clone()
+            $badNested['Binding'] = @{ Binding = $slotBinding }
+            { ConvertTo-CtsPilotConnectedHostUseReceipt -UseResult $badNested } |
+                Should -Throw -ErrorId 'PilotHostAdmissionAuthorityInvalidInput*'
         }
     }
 }

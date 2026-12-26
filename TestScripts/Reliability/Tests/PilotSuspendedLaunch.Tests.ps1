@@ -3,12 +3,13 @@
 <#
 Purpose:
     Independent Pester 6.2.0 contract tests for TestScripts\Reliability\src\PilotSuspendedLaunch.ps1
-    (Step 3A Slice 3A-2). Covers LaunchSpec validation and canonical hashing,
-    64-bit native and 64->32 WOW64 verified suspended launches, 32-bit parent ->
-    64-bit child rejection, suspended pre-resume state and marker proof,
-    custody disposal/faulting/locking between Start and Complete, binding snapshot
-    immutability, session state-machine enforcement, and CtsReliability module
-    non-export/refusal boundaries.
+    (Step 3A Slice 3A-2 and Step 3B Slice 3B-1). Covers LaunchSpec validation and
+    canonical hashing, 64-bit native and 64->32 WOW64 verified suspended launches,
+    32-bit parent -> 64-bit child rejection, suspended pre-resume state and
+    marker proof, custody disposal/faulting/locking between Start and Complete,
+    binding snapshot immutability, session state-machine enforcement,
+    ResumeArbitrator pre-resume gating / watchdog-loss arbitration / post-resume
+    ownership, and CtsReliability module non-export/refusal boundaries.
 
 Preconditions:
     - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester 6.2.0.
@@ -16,9 +17,10 @@ Preconditions:
       PilotOriginalProcessHandle.ps1, PilotSuspendedLaunch.ps1, and
       CtsReliability.psm1 present.
     - System binaries C:\Windows\System32\cmd.exe, C:\Windows\SysWOW64\cmd.exe,
-      and C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe present.
+      C:\Windows\System32\PING.EXE, and
+      C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe present.
     - Current account (unelevated supported) can create protected directories
-      under C:\cts-step3a-suspended-scratch.
+      under C:\cts-step3a-suspended-scratch and C:\cts-step3b1-suspended-scratch.
     - Strictly offline: no network, VM, Hyper-V, service, or D: drive usage.
 
 Post-conditions:
@@ -26,7 +28,8 @@ Post-conditions:
     - Disposes every SuspendedSession, PilotOriginalProcessHandle, and
       FileCustody in AfterEach/finally, waits/terminates any child process
       before cleanup, and removes all created scratch folders under
-      C:\cts-step3a-suspended-scratch (plus the root if empty) in AfterAll.
+      C:\cts-step3a-suspended-scratch and C:\cts-step3b1-suspended-scratch
+      (plus the roots if empty) in AfterAll.
     - Leaves zero surviving child processes and zero persistent host changes.
 #>
 
@@ -49,6 +52,31 @@ BeforeAll {
     Initialize-CtsPilotCustodyNative
     Initialize-CtsPilotOriginalProcessHandleType
     Initialize-CtsPilotSuspendedLaunchType
+
+    if (-not ('TestPilotSuspendedTimerRelay' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Threading;
+
+public static class TestPilotSuspendedTimerRelay
+{
+    public static TimerCallback Wrap(TimerCallback callback, ManualResetEventSlim fired)
+    {
+        return delegate(object state)
+        {
+            try
+            {
+                callback(state);
+            }
+            finally
+            {
+                fired.Set();
+            }
+        };
+    }
+}
+'@
+    }
 
     $script:CurrentUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $script:SystemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
@@ -195,6 +223,25 @@ BeforeAll {
         -TrustedRoot $script:SuiteRoot `
         -TargetPath (Join-Path $script:BinDir 'cmd32.exe') `
         -SourcePath $sysCmd32
+
+    $script:ScratchBase3b1 = 'C:\cts-step3b1-suspended-scratch'
+    $script:SuiteRoot3b1 = Join-Path $script:ScratchBase3b1 $script:RunToken
+    $script:BinDir3b1 = Join-Path $script:SuiteRoot3b1 'bin'
+    $script:CreatedScratchBase3b1 = -not [IO.Directory]::Exists($script:ScratchBase3b1)
+    $null = [IO.Directory]::CreateDirectory($script:SuiteRoot3b1)
+    Set-TestProtectedDirAcl -Path $script:SuiteRoot3b1
+    $null = [IO.Directory]::CreateDirectory($script:BinDir3b1)
+    Set-TestProtectedDirAcl -Path $script:BinDir3b1
+
+    $sysPing64 = Join-Path $env:SystemRoot 'System32\PING.EXE'
+    $script:Exe64_3b1 = New-TestProtectedExecutable `
+        -TrustedRoot $script:SuiteRoot3b1 `
+        -TargetPath (Join-Path $script:BinDir3b1 'cmd64.exe') `
+        -SourcePath $sysCmd64
+    $script:Ping64_3b1 = New-TestProtectedExecutable `
+        -TrustedRoot $script:SuiteRoot3b1 `
+        -TargetPath (Join-Path $script:BinDir3b1 'ping64.exe') `
+        -SourcePath $sysPing64
 }
 
 AfterAll {
@@ -205,6 +252,15 @@ AfterAll {
         $remaining = @(Get-ChildItem -LiteralPath $script:ScratchBase -Force -ErrorAction SilentlyContinue)
         if ($remaining.Count -eq 0) {
             Remove-Item -LiteralPath $script:ScratchBase -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ($null -ne $script:SuiteRoot3b1 -and [IO.Directory]::Exists($script:SuiteRoot3b1)) {
+        Remove-Item -LiteralPath $script:SuiteRoot3b1 -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($script:CreatedScratchBase3b1 -and $null -ne $script:ScratchBase3b1 -and [IO.Directory]::Exists($script:ScratchBase3b1)) {
+        $remaining3b1 = @(Get-ChildItem -LiteralPath $script:ScratchBase3b1 -Force -ErrorAction SilentlyContinue)
+        if ($remaining3b1.Count -eq 0) {
+            Remove-Item -LiteralPath $script:ScratchBase3b1 -Force -ErrorAction SilentlyContinue
         }
     }
 }
@@ -927,6 +983,440 @@ Describe 'Suspended session state, fail-closed aborts, custody locking, and bind
     }
 }
 
+Describe 'ResumeArbitrator pre-resume gating, watchdog loss, and post-resume ownership' -Tag 'PilotSuspendedLaunch' {
+    BeforeEach {
+        $caseToken = 'case3b1-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+        $case = @{
+            Work        = Join-Path $script:SuiteRoot3b1 $caseToken
+            Custodies   = [Collections.Generic.List[IDisposable]]::new()
+            Handles     = [Collections.Generic.List[IDisposable]]::new()
+            Sessions    = [Collections.Generic.List[IDisposable]]::new()
+            Disposables = [Collections.Generic.List[IDisposable]]::new()
+            Pids        = [Collections.Generic.List[uint32]]::new()
+        }
+        $null = [IO.Directory]::CreateDirectory($case.Work)
+        Set-TestProtectedDirAcl -Path $case.Work
+    }
+
+    AfterEach {
+        if ($null -eq $case) { return }
+        for ($i = $case.Disposables.Count - 1; $i -ge 0; $i--) {
+            try { $case.Disposables[$i].Dispose() } catch {}
+        }
+        for ($i = $case.Sessions.Count - 1; $i -ge 0; $i--) {
+            try { $case.Sessions[$i].Dispose() } catch {}
+        }
+        for ($i = $case.Handles.Count - 1; $i -ge 0; $i--) {
+            try { $case.Handles[$i].Dispose() } catch {}
+        }
+        for ($i = $case.Custodies.Count - 1; $i -ge 0; $i--) {
+            try { $case.Custodies[$i].Dispose() } catch {}
+        }
+        foreach ($procId in $case.Pids) {
+            Assert-TestProcessNotRunning -ProcessId $procId
+        }
+        if ([IO.Directory]::Exists($case.Work)) {
+            Remove-Item -LiteralPath $case.Work -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'TS-1: aborts pre-resume when [Threading.Timer] watchdog callback fires without a PowerShell runspace' {
+        $marker = Join-Path $case.Work 'ts1-timer-pre-resume.marker'
+        $custody = Open-CtsPilotVerifiedExecutable `
+            -TrustedRoot $script:SuiteRoot3b1 `
+            -FilePath $script:Exe64_3b1.Path `
+            -Receipt $script:Exe64_3b1.Receipt
+        $case.Custodies.Add($custody)
+
+        $spec = New-CtsPilotLaunchSpec `
+            -ApplicationPath $script:Exe64_3b1.Path `
+            -Arguments "/c `"echo ran > `"$marker`" && exit 0`"" `
+            -WorkingDirectory $case.Work
+        $binding = New-TestRoleBinding -SpecSha256 $spec.SpecSha256 -ExecutableSha256 $custody.ContentReceipt.Sha256
+
+        $session = $null
+        $timer = $null
+        $arbitrator = New-CtsPilotSuspendedResumeArbitrator
+        try {
+            $session = Start-CtsPilotSuspendedSession `
+                -Custody $custody -LaunchSpec $spec -RoleBinding $binding `
+                -StartId ([guid]::NewGuid()) -ChildPin ([guid]::NewGuid())
+            $case.Sessions.Add($session)
+            $case.Pids.Add($session.ProcessId)
+
+            # Fire CreateWatchdogTimerCallback from a CLR ThreadPool timer thread (no PowerShell runspace).
+            $callback = $arbitrator.CreateWatchdogTimerCallback()
+            $timer = [Threading.Timer]::new($callback, 'TimerExpired', 10, [Threading.Timeout]::Infinite)
+            $case.Disposables.Add($timer)
+
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $arbitrator.IsWatchdogLost) {
+                if ($sw.ElapsedMilliseconds -ge 5000) {
+                    throw 'Timed out waiting for Threading.Timer watchdog loss callback.'
+                }
+                [Threading.Thread]::Sleep(10)
+            }
+
+            $gateState = @{ Entered = $false }
+            $caught = $null
+            try {
+                $null = Complete-CtsPilotSuspendedLaunch `
+                    -Session $session `
+                    -Arbitrator $arbitrator `
+                    -PreResumeGate { $gateState.Entered = $true }
+                throw 'Expected PilotSuspendedLaunchWatchdogLost error.'
+            }
+            catch {
+                $caught = $_
+            }
+
+            $caught.FullyQualifiedErrorId | Should -BeLike 'PilotSuspendedLaunchWatchdogLost*'
+            $gateState.Entered | Should -BeFalse
+            $arbitrator.IsWatchdogLost | Should -BeTrue
+            $arbitrator.LossReason | Should -BeExactly 'TimerExpired'
+            $arbitrator.IsResumed | Should -BeFalse
+            $arbitrator.PostResumeStopIssued | Should -BeTrue
+            $session.Terminated | Should -BeTrue
+            $caught.TargetObject.Terminated | Should -BeTrue
+            $caught.TargetObject.TerminationUnconfirmed | Should -BeFalse
+            [IO.File]::Exists($marker) | Should -BeFalse
+            Assert-TestProcessNotRunning -ProcessId $session.ProcessId
+        }
+        finally {
+            if ($null -ne $timer) { $timer.Dispose() }
+            if ($null -ne $session) { $session.Dispose() }
+            foreach ($procId in $case.Pids) {
+                Assert-TestProcessNotRunning -ProcessId $procId
+            }
+        }
+    }
+
+    It 'TS-2: aborts and terminates suspended child when PreResumeGate throws an exception' {
+        $marker = Join-Path $case.Work 'ts2-gate-throw.marker'
+        $custody = Open-CtsPilotVerifiedExecutable `
+            -TrustedRoot $script:SuiteRoot3b1 `
+            -FilePath $script:Exe64_3b1.Path `
+            -Receipt $script:Exe64_3b1.Receipt
+        $case.Custodies.Add($custody)
+
+        $spec = New-CtsPilotLaunchSpec `
+            -ApplicationPath $script:Exe64_3b1.Path `
+            -Arguments "/c `"echo ran > `"$marker`" && exit 0`"" `
+            -WorkingDirectory $case.Work
+        $binding = New-TestRoleBinding -SpecSha256 $spec.SpecSha256 -ExecutableSha256 $custody.ContentReceipt.Sha256
+
+        $session = $null
+        $arbitrator = New-CtsPilotSuspendedResumeArbitrator
+        try {
+            $session = Start-CtsPilotSuspendedSession `
+                -Custody $custody -LaunchSpec $spec -RoleBinding $binding `
+                -StartId ([guid]::NewGuid()) -ChildPin ([guid]::NewGuid())
+            $case.Sessions.Add($session)
+            $case.Pids.Add($session.ProcessId)
+
+            $caught = $null
+            try {
+                $null = Complete-CtsPilotSuspendedLaunch `
+                    -Session $session `
+                    -Arbitrator $arbitrator `
+                    -PreResumeGate { throw 'ListenerStale' }
+                throw 'Expected PreResumeGate exception.'
+            }
+            catch {
+                $caught = $_
+            }
+
+            $caught.Exception.Message | Should -Match 'ListenerStale'
+            $caught.TargetObject | Should -Not -BeNullOrEmpty
+            $caught.TargetObject.Terminated | Should -BeTrue
+            $caught.TargetObject.TerminationUnconfirmed | Should -BeFalse
+            $session.Terminated | Should -BeTrue
+            $session.State.ToString() | Should -Be 'Terminated'
+            $arbitrator.IsResumed | Should -BeFalse
+            $arbitrator.IsWatchdogLost | Should -BeFalse
+            $arbitrator.PostResumeStopIssued | Should -BeFalse
+            [IO.File]::Exists($marker) | Should -BeFalse
+            Assert-TestProcessNotRunning -ProcessId $session.ProcessId
+        }
+        finally {
+            if ($null -ne $session) { $session.Dispose() }
+            foreach ($procId in $case.Pids) {
+                Assert-TestProcessNotRunning -ProcessId $procId
+            }
+        }
+    }
+
+    It 'TS-3: transfers post-resume watchdog ownership to ResumeArbitrator and terminates live child via RequestStop' {
+        $custody = Open-CtsPilotVerifiedExecutable `
+            -TrustedRoot $script:SuiteRoot3b1 `
+            -FilePath $script:Ping64_3b1.Path `
+            -Receipt $script:Ping64_3b1.Receipt
+        $case.Custodies.Add($custody)
+
+        $spec = New-CtsPilotLaunchSpec `
+            -ApplicationPath $script:Ping64_3b1.Path `
+            -Arguments '-n 20 127.0.0.1' `
+            -WorkingDirectory $case.Work `
+            -EnvironmentVariables @{
+                SystemRoot = [string]$env:SystemRoot
+            }
+        $binding = New-TestRoleBinding -SpecSha256 $spec.SpecSha256 -ExecutableSha256 $custody.ContentReceipt.Sha256
+
+        $timer = $null
+        $result = $null
+        $arbitrator = New-CtsPilotSuspendedResumeArbitrator
+        try {
+            $result = Invoke-CtsPilotSuspendedVerifiedLaunch `
+                -Custody $custody -LaunchSpec $spec -RoleBinding $binding `
+                -StartId ([guid]::NewGuid()) -ChildPin ([guid]::NewGuid()) `
+                -Arbitrator $arbitrator
+            $case.Handles.Add($result.OriginalProcessHandle)
+            $case.Pids.Add($result.ProcessId)
+
+            $arbitrator.IsResumed | Should -BeTrue
+            $arbitrator.IsWatchdogLost | Should -BeFalse
+            $arbitrator.PostResumeStopIssued | Should -BeFalse
+            [object]::ReferenceEquals($arbitrator.RetainedOriginalHandle, $result.OriginalProcessHandle) | Should -BeTrue
+
+            $runningObs = Get-CtsPilotOriginalProcessObservation -Handle $result.OriginalProcessHandle -Binding $result.StartedBinding
+            $runningObs.Outcome.ToString() | Should -Be 'ObservedRunning'
+
+            $callback = $arbitrator.CreateWatchdogTimerCallback()
+            $timer = [Threading.Timer]::new($callback, 'PostResumeTimerExpired', 25, [Threading.Timeout]::Infinite)
+            $case.Disposables.Add($timer)
+
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $arbitrator.PostResumeStopIssued) {
+                if ($sw.ElapsedMilliseconds -ge 10000) {
+                    throw 'Timed out waiting for post-resume watchdog stop.'
+                }
+                [Threading.Thread]::Sleep(10)
+            }
+
+            $arbitrator.IsWatchdogLost | Should -BeTrue
+            $arbitrator.LossReason | Should -BeExactly 'PostResumeTimerExpired'
+            $arbitrator.PostResumeStopIssued | Should -BeTrue
+
+            $exitObs = Wait-TestOriginalChildExit -Handle $result.OriginalProcessHandle -Binding $result.StartedBinding
+            $exitObs.OriginalExitObserved | Should -BeTrue
+            $exitObs.ExitState.ToString() | Should -Be 'Exited'
+            $exitObs.ExitCode | Should -Be 1
+
+            $arbitrator.TryTriggerWatchdogLoss('DuplicateAfterTimer') | Should -BeFalse
+            $arbitrator.LossReason | Should -BeExactly 'PostResumeTimerExpired'
+            Assert-TestProcessNotRunning -ProcessId $result.ProcessId
+        }
+        finally {
+            if ($null -ne $timer) { $timer.Dispose() }
+            if ($null -ne $result -and $null -ne $result.OriginalProcessHandle) {
+                $result.OriginalProcessHandle.Dispose()
+            }
+            foreach ($procId in $case.Pids) {
+                Assert-TestProcessNotRunning -ProcessId $procId
+            }
+        }
+    }
+
+    It 'TS-3b: aborts pre-resume without running ResumeThread when a [Threading.Timer] fires during PreResumeGate' {
+        $marker = Join-Path $case.Work 'ts3b-timer-gate-loss.marker'
+        $custody = Open-CtsPilotVerifiedExecutable `
+            -TrustedRoot $script:SuiteRoot3b1 `
+            -FilePath $script:Exe64_3b1.Path `
+            -Receipt $script:Exe64_3b1.Receipt
+        $case.Custodies.Add($custody)
+
+        $spec = New-CtsPilotLaunchSpec `
+            -ApplicationPath $script:Exe64_3b1.Path `
+            -Arguments "/c `"echo ran > `"$marker`" && exit 0`"" `
+            -WorkingDirectory $case.Work
+        $binding = New-TestRoleBinding -SpecSha256 $spec.SpecSha256 -ExecutableSha256 $custody.ContentReceipt.Sha256
+
+        $session = $null
+        $arbitrator = New-CtsPilotSuspendedResumeArbitrator
+        $timerFired = [Threading.ManualResetEventSlim]::new($false)
+        $case.Disposables.Add($timerFired)
+        $timerHolder = @{ Timer = $null }
+        $gateState = @{ TimerSignaled = $false }
+
+        try {
+            $session = Start-CtsPilotSuspendedSession `
+                -Custody $custody -LaunchSpec $spec -RoleBinding $binding `
+                -StartId ([guid]::NewGuid()) -ChildPin ([guid]::NewGuid())
+            $case.Sessions.Add($session)
+            $case.Pids.Add($session.ProcessId)
+
+            $wrappedCallback = [TestPilotSuspendedTimerRelay]::Wrap(
+                $arbitrator.CreateWatchdogTimerCallback(),
+                $timerFired)
+
+            $caught = $null
+            try {
+                $null = Complete-CtsPilotSuspendedLaunch `
+                    -Session $session `
+                    -Arbitrator $arbitrator `
+                    -PreResumeGate {
+                        $timerHolder.Timer = [Threading.Timer]::new(
+                            $wrappedCallback,
+                            'ConcurrentTimerDuringGate',
+                            10,
+                            [Threading.Timeout]::Infinite)
+                        $gateState.TimerSignaled = $timerFired.Wait(2000)
+                    }
+                throw 'Expected PilotSuspendedLaunchWatchdogLost error.'
+            }
+            catch {
+                $caught = $_
+            }
+
+            $gateState.TimerSignaled | Should -BeTrue
+            $caught.FullyQualifiedErrorId | Should -BeLike 'PilotSuspendedLaunchWatchdogLost*'
+            $caught.Exception.Message | Should -Match 'Watchdog loss was triggered during pre-resume gate'
+            $caught.Exception.Message | Should -Match 'ConcurrentTimerDuringGate'
+            $arbitrator.IsWatchdogLost | Should -BeTrue
+            $arbitrator.IsAtomicWatchdogLost | Should -BeTrue
+            $arbitrator.LossReason | Should -BeExactly 'ConcurrentTimerDuringGate'
+            $arbitrator.IsResumed | Should -BeFalse
+            $arbitrator.PostResumeStopIssued | Should -BeTrue
+            $session.Terminated | Should -BeTrue
+            $caught.TargetObject.Terminated | Should -BeTrue
+            $caught.TargetObject.TerminationUnconfirmed | Should -BeFalse
+            [IO.File]::Exists($marker) | Should -BeFalse
+            Assert-TestProcessNotRunning -ProcessId $session.ProcessId
+        }
+        finally {
+            if ($null -ne $timerHolder.Timer) {
+                $timerDisposed = [Threading.ManualResetEvent]::new($false)
+                try {
+                    if ($timerHolder.Timer.Dispose($timerDisposed)) {
+                        $null = $timerDisposed.WaitOne(2000)
+                    }
+                }
+                finally {
+                    $timerDisposed.Dispose()
+                }
+            }
+            $timerFired.Dispose()
+            if ($null -ne $session) { $session.Dispose() }
+            foreach ($procId in $case.Pids) {
+                Assert-TestProcessNotRunning -ProcessId $procId
+            }
+        }
+    }
+
+    It 'TS-4: enforces synchronous TryTriggerWatchdogLoss inside PreResumeGate and PublishRetainedHandle contracts' {
+        $marker = Join-Path $case.Work 'ts4-sync-gate-loss.marker'
+        $custody = Open-CtsPilotVerifiedExecutable `
+            -TrustedRoot $script:SuiteRoot3b1 `
+            -FilePath $script:Exe64_3b1.Path `
+            -Receipt $script:Exe64_3b1.Receipt
+        $case.Custodies.Add($custody)
+
+        $spec = New-CtsPilotLaunchSpec `
+            -ApplicationPath $script:Exe64_3b1.Path `
+            -Arguments "/c `"echo ran > `"$marker`" && exit 0`"" `
+            -WorkingDirectory $case.Work
+        $binding = New-TestRoleBinding -SpecSha256 $spec.SpecSha256 -ExecutableSha256 $custody.ContentReceipt.Sha256
+
+        $session = $null
+        $arbitrator = New-CtsPilotSuspendedResumeArbitrator
+        try {
+            $session = Start-CtsPilotSuspendedSession `
+                -Custody $custody -LaunchSpec $spec -RoleBinding $binding `
+                -StartId ([guid]::NewGuid()) -ChildPin ([guid]::NewGuid())
+            $case.Sessions.Add($session)
+            $case.Pids.Add($session.ProcessId)
+
+            $gateState = @{ First = $null; Second = $null }
+            $caught = $null
+            try {
+                $null = Complete-CtsPilotSuspendedLaunch `
+                    -Session $session `
+                    -Arbitrator $arbitrator `
+                    -PreResumeGate {
+                        $gateState.First = $arbitrator.TryTriggerWatchdogLoss('GateTriggeredLoss')
+                        $gateState.Second = $arbitrator.TryTriggerWatchdogLoss('DuplicateInGate')
+                    }
+                throw 'Expected PilotSuspendedLaunchWatchdogLost error.'
+            }
+            catch {
+                $caught = $_
+            }
+
+            $caught.FullyQualifiedErrorId | Should -BeLike 'PilotSuspendedLaunchWatchdogLost*'
+            $caught.Exception.Message | Should -Match 'GateTriggeredLoss'
+            $gateState.First | Should -BeTrue
+            $gateState.Second | Should -BeFalse
+            $arbitrator.IsWatchdogLost | Should -BeTrue
+            $arbitrator.LossReason | Should -BeExactly 'GateTriggeredLoss'
+            $arbitrator.IsResumed | Should -BeFalse
+            $arbitrator.PostResumeStopIssued | Should -BeTrue
+            $session.Terminated | Should -BeTrue
+            $caught.TargetObject.Terminated | Should -BeTrue
+            $caught.TargetObject.TerminationUnconfirmed | Should -BeFalse
+            [IO.File]::Exists($marker) | Should -BeFalse
+            Assert-TestProcessNotRunning -ProcessId $session.ProcessId
+
+            # PublishRetainedHandle null, invalid type, and duplicate publish checks.
+            $freshArb = New-CtsPilotSuspendedResumeArbitrator
+            $nullErr = $null
+            try { $freshArb.PublishRetainedHandle($null); throw 'Expected ArgumentNullException.' }
+            catch {
+                $nullErr = $_.Exception
+                while ($null -ne $nullErr.InnerException) { $nullErr = $nullErr.InnerException }
+            }
+            $nullErr | Should -BeOfType ([ArgumentNullException])
+
+            $invalidErr = $null
+            try { $freshArb.PublishRetainedHandle('not-a-handle'); throw 'Expected ArgumentException.' }
+            catch {
+                $invalidErr = $_.Exception
+                while ($null -ne $invalidErr.InnerException) { $invalidErr = $invalidErr.InnerException }
+            }
+            $invalidErr | Should -BeOfType ([ArgumentException])
+
+            $fakeIdentityErr = $null
+            try {
+                $freshArb.PublishRetainedHandle([pscustomobject]@{ Identity = 'invalid' })
+                throw 'Expected ArgumentException.'
+            }
+            catch {
+                $fakeIdentityErr = $_.Exception
+                while ($null -ne $fakeIdentityErr.InnerException) { $fakeIdentityErr = $fakeIdentityErr.InnerException }
+            }
+            $fakeIdentityErr | Should -BeOfType ([ArgumentException])
+
+            $dupErr = $null
+            try {
+                $arbitrator.PublishRetainedHandle($arbitrator.RetainedOriginalHandle)
+                throw 'Expected InvalidOperationException.'
+            }
+            catch {
+                $dupErr = $_.Exception
+                while ($null -ne $dupErr.InnerException) { $dupErr = $dupErr.InnerException }
+            }
+            $dupErr | Should -BeOfType ([InvalidOperationException])
+
+            $freshArb.TryTriggerWatchdogLoss('') | Should -BeTrue
+            $freshArb.LossReason | Should -BeExactly 'Watchdog lost.'
+            $freshArb.TryTriggerWatchdogLoss('Ignored') | Should -BeFalse
+
+            # Invalid -Arbitrator argument rejection on Complete and Invoke.
+            {
+                Invoke-CtsPilotSuspendedVerifiedLaunch `
+                    -Custody $custody -LaunchSpec $spec -RoleBinding $binding `
+                    -StartId ([guid]::NewGuid()) -ChildPin ([guid]::NewGuid()) `
+                    -Arbitrator 'not-an-arbitrator'
+            } | Should -Throw -ErrorId 'PilotSuspendedLaunchInvalidArgument*'
+        }
+        finally {
+            if ($null -ne $session) { $session.Dispose() }
+            foreach ($procId in $case.Pids) {
+                Assert-TestProcessNotRunning -ProcessId $procId
+            }
+        }
+    }
+}
+
 Describe 'CtsReliability module non-export and existing live-operation refusals' -Tag 'PilotSuspendedLaunch' {
     It 'does not export any PilotSuspendedLaunch functions from CtsReliability.psm1' {
         $mod = Get-Module CtsReliability
@@ -934,6 +1424,7 @@ Describe 'CtsReliability module non-export and existing live-operation refusals'
             'Initialize-CtsPilotSuspendedLaunchType',
             'Assert-CtsPilotSuspendedLaunchPrerequisites',
             'ConvertTo-CtsPilotSuspendedErrorRecord',
+            'New-CtsPilotSuspendedResumeArbitrator',
             'New-CtsPilotLaunchSpec',
             'Start-CtsPilotSuspendedSession',
             'New-CtsPilotStartedBindingFromSnapshot',
@@ -943,6 +1434,7 @@ Describe 'CtsReliability module non-export and existing live-operation refusals'
         foreach ($name in $internalNames) {
             $mod.ExportedCommands.ContainsKey($name) | Should -BeFalse -Because "$name must stay internal"
         }
+        Get-Command -Module CtsReliability -Name '*Arbitrator*' | Should -BeNullOrEmpty
     }
 
     It 'preserves existing live-operation refusals in CtsReliability' {

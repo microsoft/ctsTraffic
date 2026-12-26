@@ -1,7 +1,23 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
-# Unit tests for src\Provision.ps1.
-# - Get-CtsProvisionPlan is pure; each case builds a synthetic Hyper-V state.
-# - Journal and Apply tests use a temporary lab root; Hyper-V cmdlets are mocked, so nothing is created.
+<#
+Purpose:
+    Offline Pester unit tests for src\Provision.ps1: Get-CtsProvisionPlan (Create,
+    Keep, Drift, and Collision planning for switches, host address, disks, static
+    and dynamic memory VM configs, and clean checkpoints), Set-CtsVmDiskDirectoryAcl,
+    ownership journal persistence, Get-CtsHyperVState capture, and
+    Invoke-CtsLabProvision -Apply host/guest orchestration under Hyper-V mocks.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester >= 5.0.
+    - Imports ..\CtsReliability.psm1; uses synthetic state and Pester $TestDrive.
+    - Get-CtsHyperVState and Invoke-CtsLabProvision blocks require Hyper-V module
+      cmdlets to be discoverable for mocking (-Skip when absent) and mock all
+      Hyper-V, disk, and guest-session cmdlets so no live VMs are touched.
+
+Post-conditions:
+    - Executes offline without creating Hyper-V objects or altering host state;
+      temporary files, journals, and directory ACL checks remain confined to $TestDrive.
+#>
 
 BeforeDiscovery {
     $script:HasHyperV = [bool](Get-Command -Name New-VMSwitch -ErrorAction SilentlyContinue)
@@ -21,19 +37,28 @@ BeforeAll {
             GoldenImage = [pscustomobject]@{ Path = 'C:\ctsReliability\vhdx\golden-win11-arm64.vhdx'; Exists = $Golden; MetadataExists = $Metadata }
         }
     }
+    function New-StaticDefinition {
+        $d = $script:Def | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+        $d.vm.dynamicMemoryEnabled = $false
+        return $d
+    }
     function Get-DiskPath($vmName, [string]$LabRoot = $script:Def.labRoot) { Join-Path $LabRoot "vhdx\vms\$vmName.vhdx" }
-    function New-LiveVm($vm, [string]$Id = [guid]::NewGuid().ToString(), [string]$LabRoot = $script:Def.labRoot) {
+    function New-LiveVm($vm, [string]$Id = [guid]::NewGuid().ToString(), [string]$LabRoot = $script:Def.labRoot, [switch]$Static) {
         [pscustomobject]@{
-            Name = $vm.Name; Id = $Id; State = 'Running'; Notes = ''; Generation = 2; ProcessorCount = 4; MemoryStartupBytes = 8GB
-            DynamicMemoryEnabled = $false; AutomaticCheckpointsEnabled = $false; Disks = @(Get-DiskPath $vm.Name $LabRoot); Checkpoints = @()
+            Name = $vm.Name; Id = $Id; State = 'Running'; Notes = ''; Generation = 2; ProcessorCount = 4
+            MemoryStartupBytes = $(if ($Static) { 8GB } else { 4GB })
+            MemoryMinimumBytes = $(if ($Static) { $null } else { 4GB })
+            MemoryMaximumBytes = $(if ($Static) { $null } else { 8GB })
+            DynamicMemoryEnabled = (-not $Static)
+            AutomaticCheckpointsEnabled = $false; Disks = @(Get-DiskPath $vm.Name $LabRoot); Checkpoints = @()
             Adapters = @(@($vm.MgmtNic) + @($vm.TestNics) | ForEach-Object { [pscustomobject]@{ Name = $_.Name; SwitchName = $_.SwitchName; MacAddress = $_.MacAddress; DynamicMacAddressEnabled = $false; DeviceNaming = 'On' } })
         }
     }
     # A fully provisioned, fully owned two-VM lab (disk paths under -LabRoot).
-    function New-OwnedState([string]$LabRoot = $script:Def.labRoot) {
+    function New-OwnedState([string]$LabRoot = $script:Def.labRoot, [switch]$Static) {
         $switches = @([pscustomobject]@{ Name = 'ctsRel-Mgmt'; Id = [guid]::NewGuid().ToString(); SwitchType = 'Internal'; Notes = '' }) +
         @($script:Top.Links | ForEach-Object { [pscustomobject]@{ Name = $_.SwitchName; Id = [guid]::NewGuid().ToString(); SwitchType = 'Private'; Notes = '' } })
-        $vms = @($script:Top.Vms | ForEach-Object { New-LiveVm $_ -LabRoot $LabRoot })
+        $vms = @($script:Top.Vms | ForEach-Object { New-LiveVm $_ -LabRoot $LabRoot -Static:$Static })
         foreach ($v in $vms) { $v.Checkpoints = @([pscustomobject]@{ Name = 'ctsReliability-clean'; Id = [guid]::NewGuid().ToString() }) }
         $journal = @($switches | ForEach-Object { [pscustomobject]@{ kind = 'Switch'; name = $_.Name; id = $_.Id } }) +
         @($vms | ForEach-Object { [pscustomobject]@{ kind = 'VM'; name = $_.Name; id = $_.Id }; [pscustomobject]@{ kind = 'Disk'; name = (Get-DiskPath $_.Name $LabRoot); id = (Get-DiskPath $_.Name $LabRoot) }; [pscustomobject]@{ kind = 'Checkpoint'; name = "$($_.Name)/ctsReliability-clean"; id = $_.Checkpoints[0].Id } })
@@ -52,8 +77,32 @@ BeforeAll {
             default { throw "Unknown checkpoint case '$Case'." }
         }
     }
-    function Get-Plan($State, $Topology = $script:Top) { Get-CtsProvisionPlan -Definition $script:Def -Topology $Topology -State $State }
+    function Get-Plan($State, $Topology = $script:Top, $Definition = $script:Def) { Get-CtsProvisionPlan -Definition $Definition -Topology $Topology -State $State }
     function Get-PlanItem($Plan, $Kind, $Name) { @($Plan.Items | Where-Object { $_.Kind -eq $Kind -and $_.Name -eq $Name })[0] }
+    function Assert-VmDisksDirectoryAcl([string]$Path) {
+        $acl = Get-Acl -LiteralPath $Path
+        $expectedHvRights = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute -bor
+            [System.Security.AccessControl.FileSystemRights]::WriteData -bor
+            [System.Security.AccessControl.FileSystemRights]::AppendData
+        $hvAce = @($acl.Access | Where-Object {
+            try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-83-0' } catch { $false }
+        })
+        $hvAce.Count | Should -BeGreaterOrEqual 1
+        $hvAce[0].AccessControlType | Should -Be 'Allow'
+        $hvAce[0].InheritanceFlags | Should -Be ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit)
+        $hvAce[0].PropagationFlags | Should -Be ([System.Security.AccessControl.PropagationFlags]::None)
+        ($hvAce[0].FileSystemRights -band $expectedHvRights) | Should -Be $expectedHvRights
+
+        $coSid = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::CreatorOwnerSid, $null).Value
+        $coAce = @($acl.Access | Where-Object {
+            try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq $coSid } catch { $false }
+        })
+        $coAce.Count | Should -BeGreaterOrEqual 1
+        $coAce[0].AccessControlType | Should -Be 'Allow'
+        $coAce[0].InheritanceFlags | Should -Be ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+        $coAce[0].PropagationFlags | Should -Be ([System.Security.AccessControl.PropagationFlags]::InheritOnly)
+        ($coAce[0].FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) | Should -Be ([System.Security.AccessControl.FileSystemRights]::FullControl)
+    }
 }
 
 Describe 'Get-CtsProvisionPlan' {
@@ -131,14 +180,53 @@ Describe 'Get-CtsProvisionPlan' {
     It 'reports owned VM differences as Drift, lists them, and blocks without repairing' {
         $state = New-OwnedState
         $state.Vms[1].ProcessorCount = 2
-        $state.Vms[1].DynamicMemoryEnabled = $true
+        $state.Vms[1].DynamicMemoryEnabled = $false
         $state.Vms[1].Adapters[1].DynamicMacAddressEnabled = $true
         $plan = Get-Plan $state
         $item = Get-PlanItem $plan 'VM' 'ctsRel-B'
         $item.Action | Should -Be 'Drift'
         $item.Detail | Should -Match 'processorCount 2'
-        $item.Detail | Should -Match 'dynamic memory'
+        $item.Detail | Should -Match 'dynamic memory disabled'
         $item.Detail | Should -Match 'dynamic'
+        $plan.Blocked | Should -BeTrue
+    }
+
+    It 'reports dynamic memory drift for <Case>' -ForEach @(
+        @{ Case = 'DynamicMemoryEnabled = false'; Mutate = { param($v) $v.DynamicMemoryEnabled = $false }; Expected = 'dynamic memory disabled' }
+        @{ Case = 'MemoryStartupBytes mismatch'; Mutate = { param($v) $v.MemoryStartupBytes = 8GB }; Expected = 'memoryStartupBytes 8589934592' }
+        @{ Case = 'MemoryMinimumBytes mismatch'; Mutate = { param($v) $v.MemoryMinimumBytes = 2GB }; Expected = 'memoryMinimumBytes 2147483648' }
+        @{ Case = 'MemoryMinimumBytes null'; Mutate = { param($v) $v.MemoryMinimumBytes = $null }; Expected = 'memoryMinimumBytes missing' }
+        @{ Case = 'MemoryMaximumBytes mismatch'; Mutate = { param($v) $v.MemoryMaximumBytes = 12GB }; Expected = 'memoryMaximumBytes 12884901888' }
+        @{ Case = 'MemoryMaximumBytes null'; Mutate = { param($v) $v.MemoryMaximumBytes = $null }; Expected = 'memoryMaximumBytes missing' }
+    ) {
+        $state = New-OwnedState
+        & $Mutate $state.Vms[0]
+        $plan = Get-Plan $state
+        $item = Get-PlanItem $plan 'VM' 'ctsRel-A'
+        $item.Action | Should -Be 'Drift'
+        $item.Detail | Should -Match $Expected
+        $plan.Blocked | Should -BeTrue
+    }
+
+    It 'keeps an owned static VM when dynamicMemoryEnabled is false' {
+        $staticDef = New-StaticDefinition
+        $state = New-OwnedState -Static
+        $plan = Get-Plan $state $script:Top $staticDef
+        $plan.Blocked | Should -BeFalse
+        $plan.Counts.Keep | Should -Be 9
+    }
+
+    It 'reports static memory drift when dynamicMemoryEnabled is false (<Case>)' -ForEach @(
+        @{ Case = 'MemoryStartupBytes mismatch'; Mutate = { param($v) $v.MemoryStartupBytes = 4GB }; Expected = 'memoryStartupBytes 4294967296' }
+        @{ Case = 'DynamicMemoryEnabled = true'; Mutate = { param($v) $v.DynamicMemoryEnabled = $true }; Expected = 'dynamic memory enabled' }
+    ) {
+        $staticDef = New-StaticDefinition
+        $state = New-OwnedState -Static
+        & $Mutate $state.Vms[0]
+        $plan = Get-Plan $state $script:Top $staticDef
+        $item = Get-PlanItem $plan 'VM' 'ctsRel-A'
+        $item.Action | Should -Be 'Drift'
+        $item.Detail | Should -Match $Expected
         $plan.Blocked | Should -BeTrue
     }
 
@@ -247,19 +335,31 @@ Describe 'Ownership journal' {
     }
 }
 
+Describe 'Set-CtsVmDiskDirectoryAcl' {
+    It 'grants S-1-5-83-0 and CREATOR OWNER ACEs on a newly created directory in TestDrive' {
+        $dir = Join-Path $TestDrive ("vm-disks-{0}" -f [guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $dir -Force
+        InModuleScope CtsReliability -Parameters @{ Path = $dir } {
+            param($Path)
+            Set-CtsVmDiskDirectoryAcl -Path $Path
+        }
+        Assert-VmDisksDirectoryAcl $dir
+    }
+}
+
 Describe 'Get-CtsHyperVState' -Skip:(-not $script:HasHyperV) {
     It 'turns a Hyper-V access failure into a clear rights message' {
         Mock -ModuleName CtsReliability Get-VMSwitch { throw 'You do not have the required permission' }
         { Get-CtsHyperVState -Definition $script:Def -Topology $script:Top } | Should -Throw '*Hyper-V Administrators*'
     }
 
-    It 'captures lab-prefixed resources and disk ancestry without hiding the attached disk (<DiskPath>)' -TestCases @(
+    It 'captures lab-prefixed resources, all four memory fields, and disk ancestry without hiding the attached disk (<DiskPath>)' -TestCases @(
         @{ DiskPath = 'C:\d.vhdx'; Parents = @() }
         @{ DiskPath = 'C:\checkpoint2.avhdx'; Parents = @('C:\checkpoint1.avhdx', 'C:\d.vhdx') }
     ) {
         param($DiskPath, $Parents)
         Mock -ModuleName CtsReliability Get-VMSwitch { @([pscustomobject]@{ Name = 'ctsRel-Mgmt'; Id = [guid]::Empty; SwitchType = 'Internal'; Notes = 'n' }, [pscustomobject]@{ Name = 'Default Switch'; Id = [guid]::Empty; SwitchType = 'Internal'; Notes = '' }) }
-        Mock -ModuleName CtsReliability Get-VM { @([pscustomobject]@{ Name = 'ctsRel-A'; Id = [guid]::Empty; State = 'Off'; Notes = ''; Generation = 2; ProcessorCount = 4; MemoryStartup = 8GB; DynamicMemoryEnabled = $false; AutomaticCheckpointsEnabled = $false }, [pscustomobject]@{ Name = 'Unrelated'; Id = [guid]::Empty }) }
+        Mock -ModuleName CtsReliability Get-VM { @([pscustomobject]@{ Name = 'ctsRel-A'; Id = [guid]::Empty; State = 'Off'; Notes = ''; Generation = 2; ProcessorCount = 4; MemoryStartup = 4GB; MemoryMinimum = 4GB; MemoryMaximum = 8GB; DynamicMemoryEnabled = $true; AutomaticCheckpointsEnabled = $false }, [pscustomobject]@{ Name = 'Unrelated'; Id = [guid]::Empty }) }
         Mock -ModuleName CtsReliability Get-VMHardDiskDrive { [pscustomobject]@{ Path = $DiskPath } } -RemoveParameterType VM
         Mock -ModuleName CtsReliability Get-VHD {
             [pscustomobject]@{ ParentPath = if ($Path -eq 'C:\checkpoint2.avhdx') { 'C:\checkpoint1.avhdx' } else { 'C:\d.vhdx' } }
@@ -269,10 +369,27 @@ Describe 'Get-CtsHyperVState' -Skip:(-not $script:HasHyperV) {
         $s = Get-CtsHyperVState -Definition $script:Def -Topology $script:Top
         @($s.Switches).Name | Should -Be @('ctsRel-Mgmt')
         @($s.Vms).Name | Should -Be @('ctsRel-A')
+        $s.Vms[0].MemoryStartupBytes | Should -Be 4GB
+        $s.Vms[0].MemoryMinimumBytes | Should -Be 4GB
+        $s.Vms[0].MemoryMaximumBytes | Should -Be 8GB
+        $s.Vms[0].DynamicMemoryEnabled | Should -BeTrue
         $s.Vms[0].Disks | Should -Be @($DiskPath)
         @($s.Vms[0].DiskAncestors).Count | Should -Be @($Parents).Count
         if ($Parents.Count -gt 0) { $s.Vms[0].DiskAncestors | Should -Be $Parents }
         $s.Vms[0].Adapters[0].MacAddress | Should -Be '00155DCE01FE'
+    }
+
+    It 'captures null MemoryMinimumBytes and MemoryMaximumBytes when Get-VM omits or returns null' {
+        Mock -ModuleName CtsReliability Get-VMSwitch { @() }
+        Mock -ModuleName CtsReliability Get-VM { @([pscustomobject]@{ Name = 'ctsRel-A'; Id = [guid]::Empty; State = 'Off'; Notes = ''; Generation = 2; ProcessorCount = 4; MemoryStartup = 8GB; MemoryMinimum = $null; DynamicMemoryEnabled = $false; AutomaticCheckpointsEnabled = $false }) }
+        Mock -ModuleName CtsReliability Get-VMHardDiskDrive { @() } -RemoveParameterType VM
+        Mock -ModuleName CtsReliability Get-VMSnapshot { @() } -RemoveParameterType VM
+        Mock -ModuleName CtsReliability Get-VMNetworkAdapter { @() } -RemoveParameterType VM
+        $s = Get-CtsHyperVState -Definition $script:Def -Topology $script:Top
+        $s.Vms[0].MemoryStartupBytes | Should -Be 8GB
+        $s.Vms[0].DynamicMemoryEnabled | Should -BeFalse
+        $s.Vms[0].MemoryMinimumBytes | Should -BeNullOrEmpty
+        $s.Vms[0].MemoryMaximumBytes | Should -BeNullOrEmpty
     }
 }
 
@@ -322,13 +439,50 @@ Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
         Should -Invoke -ModuleName CtsReliability New-NetIPAddress -Times 1 -Exactly -ParameterFilter { $IPAddress -eq '192.168.250.254' -and $InterfaceAlias -eq 'vEthernet (ctsRel-Mgmt)' }
         Should -Invoke -ModuleName CtsReliability New-VHD -Times 2 -Exactly -ParameterFilter { $Differencing -and $ParentPath -like "*golden-win11-$(Get-CtsHostArchitecture).vhdx" }
         Should -Invoke -ModuleName CtsReliability Set-CtsVhdUnattend -Times 1 -Exactly -ParameterFilter { $UnattendXml -match '<ComputerName>CTSREL-A</ComputerName>' -and $UnattendXml -notmatch 'unused-Pw1' }
-        Should -Invoke -ModuleName CtsReliability New-VM -Times 2 -Exactly -ParameterFilter { $SwitchName -eq 'ctsRel-Mgmt' -and $MemoryStartupBytes -eq 8GB }
-        Should -Invoke -ModuleName CtsReliability Set-VM -Times 2 -Exactly -ParameterFilter { $StaticMemory -and $AutomaticCheckpointsEnabled -eq $false -and $ProcessorCount -eq 4 }
+        Should -Invoke -ModuleName CtsReliability New-VM -Times 2 -Exactly -ParameterFilter { $SwitchName -eq 'ctsRel-Mgmt' -and $MemoryStartupBytes -eq 4GB }
+        Should -Invoke -ModuleName CtsReliability Set-VM -Times 2 -Exactly -ParameterFilter { $DynamicMemory -and $MemoryMinimumBytes -eq 4GB -and $MemoryStartupBytes -eq 4GB -and $MemoryMaximumBytes -eq 8GB -and $AutomaticCheckpointsEnabled -eq $false -and $ProcessorCount -eq 4 }
+        Assert-VmDisksDirectoryAcl (Join-Path $script:PDef.labRoot 'vhdx\vms')
         Should -Invoke -ModuleName CtsReliability Set-VMNetworkAdapter -Times 1 -Exactly -ParameterFilter { $StaticMacAddress -eq '00155DCE01FE' -and $DeviceNaming -eq 'On' }
         Should -Invoke -ModuleName CtsReliability Add-VMNetworkAdapter -Times 1 -Exactly -ParameterFilter { $Name -eq 'NIC-BA' -and $StaticMacAddress -eq '00155DCE0201' -and $SwitchName -eq 'ctsRel-Private-AB' }
         $journal = Get-CtsOwnershipJournal -Definition $script:PDef
         @($journal.resources | Group-Object kind | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Count)" }) | Should -Be @('Disk=2', 'HostAddress=1', 'Switch=2', 'VM=2')
         foreach ($f in 'plan.json', 'state-before.json', 'results.json') { Test-Path -LiteralPath (Join-Path $r.Evidence $f) | Should -BeTrue }
+    }
+
+    It 'creates static-memory VMs when dynamicMemoryEnabled is false' {
+        $staticDef = New-StaticDefinition
+        $staticDef.labRoot = $script:PDef.labRoot
+        $r = Invoke-CtsLabProvision -Definition $staticDef -Apply -SkipGuestConfiguration
+        @($r.Results | Where-Object { -not $_.success }).Count | Should -Be 0
+        Should -Invoke -ModuleName CtsReliability New-VM -Times 2 -Exactly -ParameterFilter { $SwitchName -eq 'ctsRel-Mgmt' -and $MemoryStartupBytes -eq 8GB }
+        Should -Invoke -ModuleName CtsReliability Set-VM -Times 2 -Exactly -ParameterFilter { $StaticMemory -and -not $DynamicMemory -and $AutomaticCheckpointsEnabled -eq $false -and $ProcessorCount -eq 4 }
+    }
+
+    It 'cleans up newly created empty VmDisks directory and stops when Set-CtsVmDiskDirectoryAcl fails' {
+        $vmDisks = Join-Path $script:PDef.labRoot 'vhdx\vms'
+        Mock -ModuleName CtsReliability Set-CtsVmDiskDirectoryAcl { throw 'simulated acl failure' }
+        { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipGuestConfiguration } | Should -Throw '*CreateDisk:ctsRel-A*simulated acl failure*'
+        Test-Path -LiteralPath $vmDisks | Should -BeFalse
+        Should -Invoke -ModuleName CtsReliability New-VHD -Times 0
+    }
+
+    It 'does not alter existing VmDisks directory ACL when existing disks are Keep' {
+        $vmDisks = Join-Path $script:PDef.labRoot 'vhdx\vms'
+        $null = New-Item -ItemType Directory -Path $vmDisks -Force
+        $sddlBefore = (Get-Acl -LiteralPath $vmDisks).Sddl
+        $state = New-OwnedState $script:PDef.labRoot
+        # Recreate only VM ctsRel-B while both disks are Keep.
+        $state.Vms = @($state.Vms | Where-Object Name -ne 'ctsRel-B')
+        Mock -ModuleName CtsReliability Get-CtsHyperVState { $state }
+        Mock -ModuleName CtsReliability Set-CtsVmDiskDirectoryAcl { throw 'must not modify existing disk directory ACL' }
+        $r = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipGuestConfiguration
+        @($r.Results | Where-Object { -not $_.success }).Count | Should -Be 0
+        Should -Invoke -ModuleName CtsReliability Set-CtsVmDiskDirectoryAcl -Times 0
+        $aclAfter = Get-Acl -LiteralPath $vmDisks
+        $aclAfter.Sddl | Should -BeExactly $sddlBefore
+        @($aclAfter.Access | Where-Object {
+            try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-83-0' } catch { $false }
+        }).Count | Should -Be 0
     }
 
     It 'stops at the first failure, keeps what it created in the journal, and records the failed step' {

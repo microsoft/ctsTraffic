@@ -1,22 +1,64 @@
 # Reliability Automation Status
 
-Last reviewed: **2026-12-22**, base `2a578e4` on
-`docs/windows-networking-reliability-plan` (which committed Roadmap Step 2
-and the nested Pester/custody harness fixes), plus uncommitted **Step 3A**
-offline authority, suspended-launch, and peer-transport primitives (`3` new
-internal `src/` libraries and `3` new independent test suites). **Full
-80-file offline verification is green in both PowerShell editions**
-(`Invoke-CtsReliabilityTests.ps1 -ExcludeLive`, unelevated, Pester 6.2.0):
-PowerShell 7.7.1 **2,404 passed, 0 failed** (`16` skipped, `25` NotRun) and
-Windows PowerShell 5.1.29728.1003 **2,405 passed, 0 failed** (`15` skipped,
-`25` NotRun) prior to the `PilotHostAdmissionWrapper` `Reconcile` recovery fix
-and 8 added regression tests, after which `Tests/PilotHostAdmissionWrapper.Tests.ps1`
-passed **39 passed, 0 failed, 0 skipped** in both editions (**112 passed, 0
-failed, 0 skipped** across the current Step 3A suites and **256 passed, 7
-skipped, 0 failed** across the Step 2 suites per edition), with `0` CLR
-crashes, `0` custody blocks, `0` registry leftovers, and `0` scratch leftovers.
-Live refusals and `CtsReliability.psm1` exports remain unchanged; no
-Hyper-V/VM contact or commit/push occurred.
+Last reviewed: **2026-12-24**, base `57f04f1` on
+`docs/windows-networking-reliability-plan` (which committed Step 3A), plus
+uncommitted **Step 3B Dynamic Memory (4–8 GiB) policy/provisioning**,
+**Step 3B-1/3B-2 connected guardian & host supervisor**
+(`support/PilotConnectedGuardian.ps1`, `src/PilotConnectedLaunch.ps1`,
+`Tests/PilotConnectedLaunch.Tests.ps1`), **`PreLaunchAborted` custody hardening**
+(`src/PilotHostAdmissionStore.ps1`), and **Step 4 G1B live series adapter**
+(`src/G1bLiveSeriesAdapter.ps1`, `Tests/G1bLiveSeriesAdapter.Tests.ps1`, opt-in
+`CreateNewProcessGroup`/`StdoutPath`/`StderrPath` and `IntervalJitterToleranceMs`).
+
+**Offline verification passed** (`Invoke-CtsReliabilityTests.ps1 -ExcludeLive`,
+unelevated `IsAdmin=False`, Pester `6.2.0`):
+- **82-file full offline suite (`build-step4`, `20261224T044017Z`):** PowerShell
+  7.7.1 **2,530 passed, 0 failed** (`16` skipped, `25` NotRun) and Windows
+  PowerShell 5.1.29728.1003 **2,531 passed, 0 failed** (`15` skipped, `25`
+  NotRun), covering all 82 suites.
+- **Series 1 calibration-readiness fixes (`20261225T031857Z`, pinned `319111C1...` /
+  `F6E0FF98...` / `FE7EFAEF...`):** Fixed all 4 Series 1 findings plus `CAL-1`
+  (exit-tick post-exit `'Missing'` pop on `exitCode=0`; `client-$SlotIndex-{connection,status}.csv`
+  paths + non-silent server/client copy/parse errors + `clientCumulativeWork`; native
+  `GetSystemTimes` quiescence CPU probe + unconditional server `server-stdout.txt`/
+  `server-connection.csv` provenance validation for `serverExitCode >= 0` up to
+  `MaxExpectedTimeLimitServerResets`; O(N) dictionary-indexed `poolTags`
+  benchmarking `3.77 s` vs `~42 min`). Targeted 6-suite rerun passed **228/228**
+  (`0` failed/skipped) in both `pwsh` 7.7.1 and `powershell` 5.1.
+- **Final Step 4 pre-fix baseline (`20261224T062616Z`, pinned `CB56F2C8...` /
+  `C16C747A...`):** **168 passed, 0 failed, 0 skipped** in both editions across
+  `G1bLiveSeriesAdapter.Tests.ps1` (`19/19`), `G1bSeriesOrchestrator.Tests.ps1`
+  (`41/41`), `G1bSnapshotQuiescence.Tests.ps1` (`52/52`), and
+  `EntryScripts.Tests.ps1` (`56/56`), with unanimous `PASS` (`security-sdl`,
+  `security-review`, `bug-hunter`, `Vault`) and `0` offline leftovers. Earlier
+  `20261224T005629Z` passed **176/176** (`0` skipped, including `43/43`
+  `PilotOfflineIntegrated.Tests.ps1` with `CTS_PILOT_INTEGRATED_SCRATCH`). Live
+  refusals and `CtsReliability.psm1` exports (`68`) remain unchanged.
+
+**Live Step 3B qualification (`ctsRel-A` `192.168.1.1` / `ctsRel-B` `192.168.1.2`, PowerShell Direct, `2.0.4.0\x64\ctsTraffic.exe` `9AC0F6A1...`) — PASSED:**
+- Phase 0, **Gate 1** (`1a`, `1b`, `1c-i`, `1c-ii` + `PreLaunchAborted` live),
+  **Gate 2a** (`16/16`), **Gate 2b** (`-TimeLimit` cutoff), and **Gate 3**
+  (`snap-20261224T013948Z-DESKTOP-3QI97NR`, `RunId 02b9a7c7...`, **`1,024 / 1,024`
+  `Succeeded`**, `0` network/data errors, `ChildExitCode=0` on both guests,
+  reconciled `Sequence=131`, cleanly unregistered, retained lab `Ready`).
+
+**Live Step 4 cleanup rehearsal & Characterization Series 1 (`ctsRel-A` / `ctsRel-B`):**
+- **Cleanup Rehearsal (`WarmupAndAbort`, `RunId 486b5e60...`):** **PASSED**
+  (`rehearsalPassed=True`, `0` processes, `0` port `4444` listeners, reconciled `Idle`).
+- **Characterization Series 1 (`RunId 9a523d78-e4df-4d44-aade-b933123e1138`,
+  `Epoch 3`, `snap-20261224T063509Z-DESKTOP-3QI97NR`):** Executed `Noise0..Noise2`
+  + `1` warmup + `5×300 s` measured iterations (`7,163` TCP connections,
+  `~7.72 TB` duplex verified data, `0` protocol errors, `0` crashes/reboots,
+  `serverSummaryStatus=Present`, `serverProcess.privateBytes` `+16,384 B`,
+  `handleCount +0`, Dynamic Memory steady at `4 GiB`), stopping fail-closed with
+  **`seriesOutcome=Failed`**, **`validForCalibration=False`** (`S5NotQuiescent`
+  WMI CPU `0–7%` interrupting `60s <5%` window, `1` post-exit `'Missing'` sample
+  per slot, `clientCumulativeWork=0`, and `serverExitCode=48` from 8×6 client
+  `-TimeLimit` resets; O(T²) `Get-CtsG1bLeakSeriesAnalysis` took ~42 min). Store
+  `f0b50e02-2e19-4a2b-8d3e-b242eb449d6e` (`FrozenSequence=20`,
+  `EligibleForReconciliation=true`) and
+  `C:\ctsReliability\runs\baseline-9a523d78-e4df-4d44-aade-b933123e1138` are
+  preserved (`0` surviving guest processes, `0` port `4444` listeners).
 Current handoff only; dated
 evidence belongs in [tooling results](history/tooling-results.md). The
 [readiness plan](end-to-end-readiness-plan.md) owns phases and gates; the
@@ -36,7 +78,7 @@ checkpoints, snapshots, binary approvals and workload approvals do not apply.
 | Host lab storage | `D:\ctsReliability`: ISO, debugger cache, golden image, VM disks/configuration, snapshots and new validation evidence |
 | Guest lab directory | `C:\ctsReliability` inside each guest; its backing virtual disk is on host D: |
 | Guest image | Windows 11 Pro AMD64 `10.0.26300.9457` |
-| VM resources | Each guest: Generation 2, 4 vCPU, static 8 GiB; Secure Boot On |
+| VM resources | Each guest: Generation 2, 4 vCPU, 4–8 GiB Dynamic Memory (`4 GiB` min/startup, `8 GiB` max); Secure Boot On |
 | Management | Internal `ctsRel-Mgmt`; host `192.168.250.254/24`, A `.1`, B `.2`; PowerShell Direct used for administration |
 | Test link | Private `ctsRel-Private-AB`; A `192.168.1.1` / `fd00:1::1`, B `192.168.1.2` / `fd00:1::2` |
 | Guest credential | New `ctsadmin` credential stored locally as `ctsReliability/guest`; never record its password here |
@@ -50,6 +92,26 @@ checkpoints, snapshots, binary approvals and workload approvals do not apply.
 
 These are identity records, not authorization to restore, replace or crash
 either VM.
+
+**2026-12-22 Step 3B Dynamic Memory lab state:** On the current lab host,
+`ctsRel-A` and `ctsRel-B` were restored to `ctsReliability-clean` and
+reconfigured for **4–8 GiB Dynamic Memory** (`4 GiB` min/startup, `8 GiB` max),
+with fresh snapshot `snap-20261222T232612Z-DESKTOP-3QI97NR`, IPv4 `Ready`, and
+`1000 ms` clock baseline `ReadyWithWarnings`. Hyper-V `S-1-5-83-0` and
+`CREATOR OWNER` directory ACEs on `C:\ctsReliability\vhdx\vms` were applied as a
+host-only remediation for existing disks (`Invoke-CtsLabProvision` now sets
+those ACEs automatically only when creating a new `vhdx\vms` directory and does
+not retroactively alter existing `Keep` disks).
+
+**Memory policy reversal (`8 GiB static` -> `4–8 GiB Dynamic Memory`):** Host
+physical memory contention (`31 GiB` host RAM) prevented booting two `8 GiB`
+static VMs concurrently (`0x800705AA`), triggering the switch to Dynamic Memory
+(`minimumMemoryGB: 4`, `startupMemoryGB: 4`, `memoryGB: 8` ceiling). Cost and
+limitations: dynamic memory ballooning can perturb G1B memory and pool-tag
+characterization measurements (G1B characterization runs will need ballooning
+evidence or static pinning accounted for), and `src/Inventory.ps1` currently
+captures `memoryStartupBytes` and `dynamicMemoryEnabled` (not
+`MemoryMinimum`/`MemoryMaximum`) in guest snapshots.
 
 ## Verified on this host
 
@@ -225,29 +287,15 @@ multi-day testing.
 
 ## Next steps
 
-1. Review and commit the uncommitted Step 3A batch on top of `2a578e4`
-   (`PilotHostAdmissionWrapper.ps1`, `PilotSuspendedLaunch.ps1`,
-   `PilotTransportAuth.ps1`, their three independent Pester suites, and
-   doc updates; the full 80-file `-ExcludeLive` suite passed `2,404`/`2,405`
-   with `0` failures in both editions prior to the `PilotHostAdmissionWrapper`
-   `Reconcile` recovery fix, after which `Tests/PilotHostAdmissionWrapper.Tests.ps1`
-   passed `39/39` in both editions with `0` registry and `0` scratch leftovers;
-   see [Step 3A results](history/tooling-results.md#2026-12-22---roadmap-step-3a-offline-authority-suspended-launch-and-transport-primitives)).
-   Keep `-Apply` disabled; no lab contact is authorized.
-2. Execute Step 3B (privileged machine-scope `HKLM` / service installation,
-   connected benign-worker qualification, replacement-binary qualification,
-   setup rehearsal, and the first authorized finite IPv4 pilot — each with
-   its own separate approval packet). Do not reuse saved clock results, retry
-   uncertain starts, or reconcile without positive exit for every potentially
-   created child, including consumed but initially unbound starts.
-3. Implement and validate consistent host-root selection and explicit
-   scratch/log routing if approved; preserve the distinction between host
-   and guest roots.
-4. Continue the [G1B runner work](scenarios/goal1b-execution.md): wire a
-   live transport/process adapter and durable guardian onto the offline
-   G1B series engine once separately authorized. Calibration requires
-   separately approved live series (`validForCalibration` remains `$false`
-   for synthetic offline runs).
+1. Reconcile the preserved Series 1 store `f0b50e02-2e19-4a2b-8d3e-b242eb449d6e`
+   (`FrozenSequence=20`, `EligibleForReconciliation=true`) once authorized, and
+   review/commit the uncommitted **Step 3B + Step 4 + Series 1 readiness fixes**
+   on `57f04f1` (see [2026-12-25 results](history/tooling-results.md#2026-12-25---series-1-calibration-readiness-fixes)).
+2. Re-run **Characterization Series 1** (`Invoke-CtsG1bLiveSeries -Apply`) on
+   `ctsRel-A`/`ctsRel-B` to verify `validForCalibration=True` with the 4 fixes
+   applied, then proceed to **Roadmap Step 5**: collect >= 3 valid calibration
+   series, select approved work/leak thresholds, close Phase 3B (Direct vs WinRM
+   comparison), and qualify the AMD64 + ARM64 two- and three-VM release matrix.
 
 Earlier reference-lab work, including successful finite pilots and crash
 capture, remains historical. See [tooling results](history/tooling-results.md)

@@ -1,30 +1,50 @@
 #Requires -Version 5.1
 <#
 Purpose:
-    Definition-only, internal dot-sourced offline guest-reservation library.
-    Holds original share-zero custody from CLAIMED through disposal and records
-    one durable CREATE_INTENT, never a process creation or launch capability.
+    Definition-only, internal dot-sourced offline and connected guest-reservation
+    library. Holds original share-zero custody from CLAIMED through disposal
+    and records one durable CREATE_INTENT, never a process creation or launch
+    capability. Supports offline ticket enrollment
+    (New-CtsPilotGuestReservationOffline / New-CtsPilotGuestReservationGuard)
+    and cross-process connected provisioning/claiming
+    (New-CtsPilotGuestReservationConnected / New-CtsPilotGuestReservationGuardConnected).
 Preconditions:
     Windows PowerShell 5.1/.NET Framework 4.8 or PowerShell 7 on Windows;
     PilotCustodyNative.ps1 and PilotFiniteFence.ps1 loaded first. Operations
-    lazily compile the helper. Explicit offline provisioning needs an existing,
-    empty dedicated protected root; administrator ownership is the default.
-    The trusted caller retains the original opaque ticket and authentic host
-    Use receipt. All deadlines and listener observations use the verifier's
-    LOCAL Stopwatch domain. The owner serializes all guard calls and disposal.
+    lazily compile the helper. Provisioning needs an existing, empty dedicated
+    protected root; administrator ownership is the default. For offline mode,
+    the trusted caller retains the original opaque ticket and authentic host
+    Use receipt. For connected mode, New-CtsPilotGuestReservationConnected
+    returns an inert data receipt (no reusable enrollment object) and
+    New-CtsPilotGuestReservationGuardConnected requires -ConnectedContract,
+    reconstructs an internal single-use enrollment from the pinned directory
+    and reservation.pilot-lock custody, and accepts the caller's FileReceipt
+    and authentic HostUseReceipt. All deadlines and listener observations use
+    the verifier's LOCAL Stopwatch domain. The owner serializes all guard calls
+    and disposal.
 Post-conditions:
     Dot-sourcing performs no compilation, probing or I/O. Provisioning creates
     only reservation.pilot-lock (8192 bytes); failures never repair/delete it.
-    Every construction attempt consumes its original ticket. CLAIMED, intent,
-    and LOST remain on disk; disposal releases owned custody, not borrowed
-    executable custody. Uncertainty permanently blocks reuse. DO NOT retry,
-    reenroll, recover pristine state, or clear consumed-unbound host admission.
-    Results carry CallerSuppliedOfflineContract and
-    LocalCrashAndJournalTruncationOnly: no authentication or privileged,
-    same-SID, writable-mapping, coherent-rollback or kernel protection is proved.
-    No background work, VM/network operation, process creation, stop or inferred
-    exit occurs. Step 3 still needs protected service/authenticated transport,
-    conservative suspend/transport bounds and native suspended-section checks.
+    Offline construction consumes its original ticket. Connected guard
+    construction enforces a narrowed single-use attempt contract: parameter-type,
+    -ConnectedContract, and basic path/binding shape rejections that occur
+    before New-CtsPilotProtectedMutableFile (reservation.attempt) occur before
+    an attempt begins; once reservation.attempt is exclusively created
+    (FILE_CREATE), flushed (Flush($true)), and disposed in TrustedRootPath,
+    no retry is possible in that directory even if HostUseReceipt validation,
+    Open-CtsPilotProtectedMutableFile (reservation.pilot-lock), or Claim fails
+    (any retry hits PilotGuestReservationBlocked). CLAIMED, intent, LOST, and
+    reservation.attempt remain on disk; disposal releases owned custody, not
+    borrowed executable custody. Uncertainty permanently blocks reuse. DO NOT
+    retry, reenroll, recover pristine state, or clear consumed-unbound host
+    admission. Guard results carry CallerSuppliedOfflineContract and
+    LocalCrashAndJournalTruncationOnly; connected provisioning receipts carry
+    ConnectedGuestProvisionedState and LocalCrashAndJournalTruncationOnly: no
+    authentication or privileged, same-SID, writable-mapping, coherent-rollback
+    or kernel protection is proved. No background work, VM/network operation,
+    process creation, stop or inferred exit occurs. Step 3 still needs
+    protected service/authenticated transport, conservative suspend/transport
+    bounds and native suspended-section checks.
 #>
 
 enum PilotGuestReservationState { Claimed; Spent; Lost; Uncertain; Disposed }
@@ -160,14 +180,25 @@ public static class Engine {
         foreach(string name in names) { string v=Text(h[name],256); Input(v.Length>0); r.Add(name,v); }
         return r;
     }
+    public static void ValidateRootPath(string root) {
+        Text(root,1024);
+        string full;
+        try { Input(!String.IsNullOrEmpty(root) && Path.IsPathRooted(root)); full=Path.GetFullPath(root).TrimEnd('\\'); }
+        catch(PilotGuestReservationException) { throw; }
+        catch { Input(false); return; }
+        Input(root==full);
+    }
     static PilotGuestReservationEnrollment NewEnrollment(string root,Hashtable binding,
         Hashtable directory,Hashtable file,bool admin,bool strict) {
-        Text(root,1024);
-        Input(!String.IsNullOrEmpty(root) && root==Path.GetFullPath(root).TrimEnd('\\'));
+        ValidateRootPath(root);
         Hashtable d=Identity(directory,false), f=Identity(file,true);
         Input((string)d["VolumeGuid"]==(string)f["VolumeGuid"] &&
             (string)d["DirectoryFileId"]==(string)f["DirectoryFileId"]);
         return new PilotGuestReservationEnrollment(root,Binding(binding),d,f,admin,strict);
+    }
+    public static string EnrollmentDigest(PilotGuestReservationEnrollment e) {
+        Need(e!=null,"PilotGuestReservationInvalidEnrollment");
+        return BitConverter.ToString(Digest(Pack(0,Genesis(e)))).Replace("-","");
     }
     public static PilotGuestReservationEnrollment Consume(object value) {
         Need(value!=null && value.GetType()==typeof(PilotGuestReservationEnrollment),"PilotGuestReservationInvalidEnrollment");
@@ -293,6 +324,13 @@ public static class Engine {
         PilotGuestReservationEnrollment e=NewEnrollment(root,binding,directory,file,admin,strict);
         byte[] bytes=new byte[Total]; Buffer.BlockCopy(Pack(0,Genesis(e)),0,bytes,0,Slot);
         Write(stream,0,bytes); State(ReadState(stream,e,null)==0); return e;
+    }
+    public static PilotGuestReservationEnrollment OpenConnected(FileStream stream,string root,Hashtable binding,
+        Hashtable directory,Hashtable file,bool admin,bool strict) {
+        Need(stream!=null,"PilotGuestReservationInvalidInput");
+        PilotGuestReservationEnrollment e=NewEnrollment(root,binding,directory,file,admin,strict);
+        Need(ReadState(stream,e,null)==0,"PilotGuestReservationBlocked");
+        return e;
     }
     public static byte[] Claim(FileStream stream,PilotGuestReservationEnrollment e,Hashtable receipt,string server) {
         Need(ReadState(stream,e,null)==0,"PilotGuestReservationBlocked");
@@ -676,6 +714,45 @@ class PilotGuestReservationGuard : System.IDisposable {
     }
 }
 
+function New-CtsPilotGuestReservationConnected {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$TrustedRootPath,
+        [Parameter(Mandatory)][hashtable]$Binding,
+        [bool]$RequireAdminOwner = $true,
+        [switch]$StrictVolumeRootAcl
+    )
+    try {
+        Initialize-CtsPilotGuestReservationType
+        $engine = 'CtsReliability.PilotGuestReservation.Engine' -as [type]
+        $ticket = New-CtsPilotGuestReservationOffline -TrustedRootPath $TrustedRootPath -Binding $Binding `
+            -OfflineContract -RequireAdminOwner $RequireAdminOwner -StrictVolumeRootAcl:$StrictVolumeRootAcl.IsPresent
+        $fileReceipt = @{
+            VolumeGuid      = [string]$ticket.FileReceipt.VolumeGuid
+            DirectoryFileId = [string]$ticket.FileReceipt.DirectoryFileId
+            FileId          = [string]$ticket.FileReceipt.FileId
+        }
+        $directoryReceipt = @{
+            VolumeGuid      = [string]$ticket.RootReceipt.VolumeGuid
+            DirectoryFileId = [string]$ticket.RootReceipt.DirectoryFileId
+        }
+        return @{
+            TrustedRootPath      = [string]$ticket.TrustedRootPath
+            FileReceipt          = $fileReceipt
+            DirectoryReceipt     = $directoryReceipt
+            Binding              = $ticket.Binding
+            RequireAdminOwner    = [bool]$ticket.RequireAdminOwner
+            StrictVolumeRootAcl  = [bool]$ticket.StrictVolumeRootAcl
+            EnrollmentSha256     = [string]$engine::EnrollmentDigest($ticket)
+            AuthorityModel       = 'ConnectedGuestProvisionedState'
+            AntiRollbackBoundary = 'LocalCrashAndJournalTruncationOnly'
+        }
+    } catch {
+        $PSCmdlet.ThrowTerminatingError(
+            (New-CtsPilotGuestReservationError (Get-CtsPilotGuestReservationFailureCode $_.Exception) $_.Exception))
+    }
+}
+
 function New-CtsPilotGuestReservationGuard {
     [CmdletBinding()]
     param(
@@ -693,6 +770,87 @@ function New-CtsPilotGuestReservationGuard {
     } catch {
         $PSCmdlet.ThrowTerminatingError(
             (New-CtsPilotGuestReservationError (Get-CtsPilotGuestReservationFailureCode $_.Exception) $_.Exception))
+    }
+}
+
+function New-CtsPilotGuestReservationGuardConnected {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$TrustedRootPath,
+        [Parameter(Mandatory)][object]$FileReceipt,
+        [Parameter(Mandatory)][hashtable]$Binding,
+        [Parameter(Mandatory)][hashtable]$HostUseReceipt,
+        [AllowNull()][CtsFiniteStartedBinding]$OriginalServer,
+        [Parameter(Mandatory)][object]$LeaseDeadlineTimestamp,
+        [Parameter(Mandatory)][long]$MaximumLeaseTicks,
+        [Parameter(Mandatory)][long]$MaximumListenerAgeTicks,
+        [bool]$RequireAdminOwner = $true,
+        [switch]$StrictVolumeRootAcl,
+        [switch]$ConnectedContract
+    )
+    $directory = $null; $attemptFile = $null; $lockFile = $null
+    try {
+        Initialize-CtsPilotGuestReservationType
+        if (-not $ConnectedContract) {
+            throw (New-CtsPilotGuestReservationError 'PilotGuestReservationConnectedContractRequired')
+        }
+        $engine = 'CtsReliability.PilotGuestReservation.Engine' -as [type]
+        # Reject malformed parameters/path/binding before creating reservation.attempt.
+        $engine::ValidateRootPath($TrustedRootPath)
+        $tuple = $engine::Binding($Binding)
+        if ($LeaseDeadlineTimestamp -isnot [long] -or $MaximumLeaseTicks -le 0 -or $MaximumListenerAgeTicks -le 0) {
+            throw (New-CtsPilotGuestReservationError 'PilotGuestReservationInvalidInput')
+        }
+        $policy = @{ RequireAdminOwner = $RequireAdminOwner; StrictVolumeRootAcl = $StrictVolumeRootAcl.IsPresent }
+        $directory = Open-CtsPilotProtectedDirectory -TrustedRoot $TrustedRootPath -DirectoryPath $TrustedRootPath @policy
+        $directory.VerifyStillPinned()
+
+        # Durable single-use attempt marker created exclusively (FILE_CREATE) before FileReceipt/HostUseReceipt/Claim.
+        $attemptPath = Join-Path $TrustedRootPath 'reservation.attempt'
+        $attemptFile = New-CtsPilotProtectedMutableFile -TrustedRoot $TrustedRootPath -FilePath $attemptPath @policy
+        try {
+            $attemptFile.VerifyStillPinned()
+            $attemptFrame = "ATTEMPT|$($tuple.Run)|$($tuple.Attempt)|$($tuple.Epoch)|$($tuple.Role)|$($tuple.Reservation)`n"
+            $attemptBytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($attemptFrame)
+            $attemptStream = $attemptFile.BorrowStream()
+            $attemptStream.Position = 0
+            $attemptStream.Write($attemptBytes, 0, $attemptBytes.Length)
+            $attemptStream.Flush($true)
+            if ($attemptStream.Length -ne $attemptBytes.Length) {
+                throw (New-CtsPilotGuestReservationError 'PilotGuestReservationUncertainWrite')
+            }
+            $attemptFile.VerifyStillPinned()
+        } catch {
+            if ($_.Exception.PSObject.Properties['Code']) { throw }
+            throw (New-CtsPilotGuestReservationError 'PilotGuestReservationUncertainWrite' $_.Exception)
+        } finally {
+            if ($null -ne $attemptFile) { $attemptFile.Dispose(); $attemptFile = $null }
+        }
+        $directory.VerifyStillPinned()
+
+        $identity = ConvertTo-CtsPilotCustodyReceipt -Value $FileReceipt
+        $lockPath = Join-Path $TrustedRootPath 'reservation.pilot-lock'
+        $lockFile = Open-CtsPilotProtectedMutableFile -TrustedRoot $TrustedRootPath `
+            -FilePath $lockPath -IdentityReceipt $identity @policy
+        $lockFile.VerifyStillPinned()
+        $directory.VerifyStillPinned()
+        $internalEnrollment = $engine::OpenConnected($lockFile.BorrowStream(), $TrustedRootPath, $tuple,
+            (ConvertTo-CtsPilotGuestIdentity $directory), (ConvertTo-CtsPilotGuestIdentity $lockFile.IdentityReceipt -File),
+            $RequireAdminOwner, $StrictVolumeRootAcl.IsPresent)
+        $lockFile.Dispose(); $lockFile = $null
+        $directory.VerifyStillPinned()
+
+        return [PilotGuestReservationGuard]::new($internalEnrollment, $HostUseReceipt, $OriginalServer,
+            $LeaseDeadlineTimestamp, $MaximumLeaseTicks, $MaximumListenerAgeTicks, $true)
+    } catch {
+        $PSCmdlet.ThrowTerminatingError(
+            (New-CtsPilotGuestReservationError (Get-CtsPilotGuestReservationFailureCode $_.Exception) $_.Exception))
+    } finally {
+        try { if ($null -ne $lockFile) { $lockFile.Dispose() } }
+        finally {
+            try { if ($null -ne $attemptFile) { $attemptFile.Dispose() } }
+            finally { if ($null -ne $directory) { $directory.Dispose() } }
+        }
     }
 }
 

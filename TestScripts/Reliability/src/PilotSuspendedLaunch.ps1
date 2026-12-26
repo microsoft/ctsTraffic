@@ -1,12 +1,17 @@
 <#
 Purpose:
     Dot-sourced internal Windows suspended-launch verification library for Step 3A
-    Slice 3A-2. Builds immutable SHA-256 launch specifications, snapshots finite
-    role bindings, creates suspended child processes with explicit custody/spec
-    matching, verifies the kernel-mapped image section, paths, bitness, and
-    RTL_USER_PROCESS_PARAMETERS before ResumeThread, retains an original process
-    handle via PilotOriginalProcessHandle before resume, and fails closed on any
-    mismatch or uncertain resume/termination state. Defines functions only on import.
+    Slice 3A-2 and Step 3B Slice 3B-1. Builds immutable SHA-256 launch
+    specifications, snapshots finite role bindings, creates suspended child
+    processes with explicit custody/spec matching, verifies the kernel-mapped
+    image section, paths, bitness, and RTL_USER_PROCESS_PARAMETERS before
+    ResumeThread, retains an original process handle via
+    PilotOriginalProcessHandle before resume, coordinates watchdog-loss
+    arbitration and synchronous pre-resume gating via ResumeArbitrator, supports
+    opt-in CREATE_NEW_PROCESS_GROUP and inheritable stdout/stderr file redirection
+    strictly inside WorkingDirectory without altering LaunchSpec.SpecSha256, and
+    fails closed on any mismatch, watchdog loss, or uncertain resume/termination
+    state. Defines functions only on import.
 Preconditions:
     Windows PowerShell 5.1 / .NET Framework 4.8 or PowerShell 7+ on Windows, with
     Add-Type available. PilotCustodyNative.ps1, PilotFiniteFence.ps1, and
@@ -21,21 +26,28 @@ Post-conditions:
     lazily via Add-Type. Start-CtsPilotSuspendedSession takes exclusive in-process
     control of the FileCustody for the session lifetime without disposing the
     borrowed stream. Complete-CtsPilotSuspendedLaunch performs one-shot pre-resume
-    verification and original-handle retention before ResumeThread; any failure
-    before resume or non-1 ResumeThread return triggers fail-closed TerminateProcess
-    plus WaitForSingleObject(5000). When termination cannot be confirmed, the
-    last PilotOriginalProcessHandle is retained (never disposed by Session.Dispose)
-    on both Session.RetainedOriginalHandle and the thrown ErrorRecord.TargetObject.
+    verification and original-handle retention before ResumeThread, optionally
+    publishing the retained handle to ResumeArbitrator and gating ResumeThread on
+    watchdog loss and PreResumeGate; any failure before resume or non-1
+    ResumeThread return triggers fail-closed TerminateProcess plus
+    WaitForSingleObject(5000). When termination cannot be confirmed, the last
+    PilotOriginalProcessHandle is retained (never disposed by Session.Dispose or
+    ResumeArbitrator) on both Session.RetainedOriginalHandle and the thrown
+    ErrorRecord.TargetObject.
 #>
 
 function Initialize-CtsPilotSuspendedLaunchType {
     [CmdletBinding()]
     param()
 
+    if (Get-Command -Name 'Initialize-CtsPilotOriginalProcessHandleType' -ErrorAction SilentlyContinue) {
+        Initialize-CtsPilotOriginalProcessHandleType
+    }
+
     $typeNames = @(
         'SuspendedLaunchErrorCode', 'SuspendedLaunchException', 'SuspendedSessionState',
-        'LaunchSpec', 'BindingSnapshot', 'SuspendedSession', 'VerifiedLaunchResult',
-        'SuspendedLaunchHelpers'
+        'LaunchSpec', 'BindingSnapshot', 'ResumeArbitrator', 'SuspendedSession',
+        'VerifiedLaunchResult', 'SuspendedLaunchHelpers'
     )
     $loaded = @($typeNames | Where-Object { $null -ne (("CtsReliability.PilotSuspended.$_") -as [type]) })
     if ($loaded.Count -gt 0 -and $loaded.Count -ne $typeNames.Count) {
@@ -59,10 +71,12 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
 namespace CtsReliability.PilotSuspended
@@ -88,6 +102,7 @@ namespace CtsReliability.PilotSuspended
         DuplicateComplete,
         InvalidState,
         TerminationUnconfirmed,
+        WatchdogLost,
         NativeFailure
     }
 
@@ -346,7 +361,12 @@ namespace CtsReliability.PilotSuspended
     internal static class NativeInterop
     {
         internal const uint CREATE_SUSPENDED = 0x00000004;
+        internal const uint CREATE_NEW_PROCESS_GROUP = 0x00000200;
         internal const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+        internal const int STARTF_USESTDHANDLES = 0x00000100;
+        internal const uint GENERIC_WRITE = 0x40000000;
+        internal const uint CREATE_NEW = 1;
+        internal const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
         internal const uint VOLUME_NAME_DOS = 0x00000000;
         internal const uint VOLUME_NAME_NT = 0x00000002;
         internal const uint DRIVE_FIXED = 3;
@@ -371,6 +391,14 @@ namespace CtsReliability.PilotSuspended
         internal const int MemoryMappedFilenameInformation = 2;
         internal const int STATUS_INFO_LENGTH_MISMATCH = unchecked((int)0xC0000004);
         internal const int STATUS_BUFFER_OVERFLOW = unchecked((int)0x80000005);
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct SECURITY_ATTRIBUTES
+        {
+            public int nLength;
+            public IntPtr lpSecurityDescriptor;
+            public int bInheritHandle;
+        }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         internal struct STARTUPINFOW
@@ -487,6 +515,16 @@ namespace CtsReliability.PilotSuspended
             uint dwDesiredAccess,
             uint dwShareMode,
             IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern NativeOwnedHandle CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            ref SECURITY_ATTRIBUTES lpSecurityAttributes,
             uint dwCreationDisposition,
             uint dwFlagsAndAttributes,
             IntPtr hTemplateFile);
@@ -988,6 +1026,137 @@ namespace CtsReliability.PilotSuspended
         }
     }
 
+    public sealed class ResumeArbitrator
+    {
+        private readonly object sync = new object();
+        private int atomicPhase;
+        private int atomicStopTriggered;
+        private string atomicLossReason;
+        private bool watchdogLost;
+        private bool resumed;
+        private bool postResumeStopIssued;
+        private string lossReason;
+        private object retainedHandle;
+        private object retainedIdentity;
+        private MethodInfo requestStopMethod;
+
+        internal object SyncRoot { get { return sync; } }
+
+        public bool IsAtomicWatchdogLost { get { return Volatile.Read(ref atomicPhase) == 2; } }
+        public string AtomicLossReason { get { return Interlocked.CompareExchange(ref atomicLossReason, null, null); } }
+        public bool IsWatchdogLost { get { lock (sync) { return watchdogLost; } } }
+        public bool IsResumed { get { lock (sync) { return resumed; } } }
+        public bool PostResumeStopIssued { get { lock (sync) { return postResumeStopIssued; } } }
+        public string LossReason { get { lock (sync) { return lossReason; } } }
+        public object RetainedOriginalHandle { get { lock (sync) { return retainedHandle; } } }
+
+        internal bool IsWatchdogLostLocked { get { return watchdogLost; } }
+        internal string LossReasonLocked { get { return lossReason; } }
+
+        internal bool TryBeginResumeLocked()
+        {
+            if (watchdogLost || Interlocked.CompareExchange(ref atomicPhase, 1, 0) != 0)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        internal void MarkResumedLocked()
+        {
+            resumed = true;
+        }
+
+        public void PublishRetainedHandle(object handle)
+        {
+            if (handle == null)
+            {
+                throw new ArgumentNullException("handle");
+            }
+
+            Type handleType = handle.GetType();
+            if (!String.Equals(handleType.FullName, "CtsReliability.PilotOriginalProcessHandle", StringComparison.Ordinal))
+            {
+                throw new ArgumentException("A CtsReliability.PilotOriginalProcessHandle instance is required.", "handle");
+            }
+
+            PropertyInfo identityProp = handleType.GetProperty("Identity", BindingFlags.Public | BindingFlags.Instance);
+            object identity = identityProp != null ? identityProp.GetValue(handle, null) : null;
+            if (identity == null ||
+                !String.Equals(identity.GetType().FullName, "CtsReliability.PilotOriginalProcessIdentity", StringComparison.Ordinal))
+            {
+                throw new ArgumentException("Original process handle does not expose a valid Identity.", "handle");
+            }
+
+            MethodInfo stopMethod = handleType.GetMethod(
+                "RequestStop",
+                BindingFlags.Public | BindingFlags.Instance,
+                null,
+                new Type[] { identity.GetType(), typeof(uint) },
+                null);
+            if (stopMethod == null)
+            {
+                throw new ArgumentException("Original process handle does not expose RequestStop(Identity, uint).", "handle");
+            }
+
+            lock (sync)
+            {
+                if (retainedHandle != null)
+                {
+                    throw new InvalidOperationException("Retained original process handle has already been published.");
+                }
+                retainedHandle = handle;
+                retainedIdentity = identity;
+                requestStopMethod = stopMethod;
+
+                if ((watchdogLost || Volatile.Read(ref atomicPhase) == 2 || Interlocked.CompareExchange(ref atomicStopTriggered, 0, 0) != 0) && !postResumeStopIssued)
+                {
+                    IssueStopLocked();
+                }
+            }
+        }
+
+        public bool TryTriggerWatchdogLoss(string reason)
+        {
+            string resolvedReason = String.IsNullOrEmpty(reason) ? "Watchdog lost." : reason;
+            Interlocked.CompareExchange(ref atomicLossReason, resolvedReason, null);
+            bool firstTrigger = Interlocked.CompareExchange(ref atomicStopTriggered, 1, 0) == 0;
+            Interlocked.CompareExchange(ref atomicPhase, 2, 0);
+
+            lock (sync)
+            {
+                watchdogLost = true;
+                if (String.IsNullOrEmpty(lossReason))
+                {
+                    lossReason = AtomicLossReason ?? resolvedReason;
+                }
+
+                if (retainedHandle != null && !postResumeStopIssued)
+                {
+                    IssueStopLocked();
+                }
+
+                return firstTrigger;
+            }
+        }
+
+        public void OnWatchdogTimer(object state)
+        {
+            TryTriggerWatchdogLoss(state as string);
+        }
+
+        public TimerCallback CreateWatchdogTimerCallback()
+        {
+            return new TimerCallback(OnWatchdogTimer);
+        }
+
+        private void IssueStopLocked()
+        {
+            requestStopMethod.Invoke(retainedHandle, new object[] { retainedIdentity, 1u });
+            postResumeStopIssued = true;
+        }
+    }
+
     public sealed class SuspendedSession : IDisposable
     {
         private static readonly object custodyRegistryGate = new object();
@@ -1060,9 +1229,105 @@ namespace CtsReliability.PilotSuspended
             }
         }
 
+        private static string ValidateAndNormalizeStdOutputPath(string path, string workingDirectory, string parameterName)
+        {
+            string normalizedPath = SuspendedLaunchHelpers.ValidateAndNormalizeSpecPath(path, false, parameterName);
+            string wdPrefix = workingDirectory.EndsWith("\\", StringComparison.Ordinal)
+                ? workingDirectory
+                : workingDirectory + "\\";
+            if (!normalizedPath.StartsWith(wdPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new SuspendedLaunchException(SuspendedLaunchErrorCode.InvalidArgument,
+                    parameterName + " must reside strictly inside LaunchSpec.WorkingDirectory.");
+            }
+            string parentDir = Path.GetDirectoryName(normalizedPath);
+            if (String.IsNullOrEmpty(parentDir))
+            {
+                throw new SuspendedLaunchException(SuspendedLaunchErrorCode.InvalidArgument,
+                    parameterName + " must have a valid parent directory.");
+            }
+            uint parentAttrs = NativeInterop.GetFileAttributesW(parentDir);
+            if (parentAttrs == NativeInterop.INVALID_FILE_ATTRIBUTES ||
+                (parentAttrs & NativeInterop.FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+                (parentAttrs & NativeInterop.FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            {
+                throw new SuspendedLaunchException(SuspendedLaunchErrorCode.InvalidArgument,
+                    parameterName + " parent must be an existing non-reparse directory.");
+            }
+            return normalizedPath;
+        }
+
+        private static NativeOwnedHandle CreateInheritableStdOutputFile(string normalizedPath, string parameterName, out bool createdFile)
+        {
+            createdFile = false;
+            NativeInterop.SECURITY_ATTRIBUTES sa = new NativeInterop.SECURITY_ATTRIBUTES();
+            sa.nLength = Marshal.SizeOf(typeof(NativeInterop.SECURITY_ATTRIBUTES));
+            sa.lpSecurityDescriptor = IntPtr.Zero;
+            sa.bInheritHandle = 1;
+
+            NativeOwnedHandle handle = NativeInterop.CreateFileW(
+                normalizedPath,
+                NativeInterop.GENERIC_WRITE,
+                NativeInterop.FILE_SHARE_READ,
+                ref sa,
+                NativeInterop.CREATE_NEW,
+                NativeInterop.FILE_ATTRIBUTE_NORMAL,
+                IntPtr.Zero);
+            if (handle == null || handle.IsInvalid)
+            {
+                int err = Marshal.GetLastWin32Error();
+                if (handle != null) handle.Dispose();
+                throw new SuspendedLaunchException(SuspendedLaunchErrorCode.CreateProcessFailed,
+                    "CreateFileW failed for " + parameterName + ".", err);
+            }
+            createdFile = true;
+            try
+            {
+                string finalDos = SuspendedLaunchHelpers.GetFinalPath(handle, NativeInterop.VOLUME_NAME_DOS);
+                string normalizedFinal = SuspendedLaunchHelpers.NormalizeWin32Path(finalDos, false);
+                if (!String.Equals(normalizedFinal, normalizedPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new SuspendedLaunchException(SuspendedLaunchErrorCode.PathMismatch,
+                        parameterName + " final path does not match normalized path.");
+                }
+                NativeOwnedHandle owned = handle;
+                handle = null;
+                return owned;
+            }
+            finally
+            {
+                if (handle != null) handle.Dispose();
+            }
+        }
+
+        private static void TryDeleteEmptyCreatedFile(string path)
+        {
+            try
+            {
+                if (!String.IsNullOrEmpty(path) && File.Exists(path))
+                {
+                    FileInfo fi = new FileInfo(path);
+                    if (fi.Length == 0)
+                    {
+                        File.Delete(path);
+                    }
+                }
+            }
+            catch { }
+        }
+
         public static SuspendedSession CreateSuspended(object custodyOwner, LaunchSpec launchSpec,
             BindingSnapshot bindingSnapshot, Guid startId, Guid childPin,
             string applicationPath, Action preCreateCustodyCheck)
+        {
+            return CreateSuspended(custodyOwner, launchSpec, bindingSnapshot, startId, childPin,
+                applicationPath, preCreateCustodyCheck, false, null, null);
+        }
+
+        public static SuspendedSession CreateSuspended(object custodyOwner, LaunchSpec launchSpec,
+            BindingSnapshot bindingSnapshot, Guid startId, Guid childPin,
+            string applicationPath, Action preCreateCustodyCheck,
+            bool createNewProcessGroup, string stdoutPath, string stderrPath)
         {
             if (custodyOwner == null)
                 throw new SuspendedLaunchException(SuspendedLaunchErrorCode.CustodyInvalid, "Custody is required.");
@@ -1072,11 +1337,23 @@ namespace CtsReliability.PilotSuspended
                 throw new SuspendedLaunchException(SuspendedLaunchErrorCode.InvalidBinding, "BindingSnapshot is required.");
             if (startId == Guid.Empty || childPin == Guid.Empty)
                 throw new SuspendedLaunchException(SuspendedLaunchErrorCode.InvalidBinding, "StartId and ChildPin must be nonempty.");
+            bool hasStdout = !String.IsNullOrEmpty(stdoutPath);
+            bool hasStderr = !String.IsNullOrEmpty(stderrPath);
+            if (hasStdout != hasStderr)
+                throw new SuspendedLaunchException(SuspendedLaunchErrorCode.InvalidArgument, "StdoutPath and StderrPath must both be provided or both be empty.");
 
             AcquireCustodySlot(custodyOwner);
             bool ownershipTransferred = false;
             NativeOwnedHandle procHandle = null;
             NativeOwnedHandle threadHandle = null;
+            NativeOwnedHandle outHandle = null;
+            NativeOwnedHandle errHandle = null;
+            bool outRefAdded = false;
+            bool errRefAdded = false;
+            string normOut = null;
+            string normErr = null;
+            bool createdOut = false;
+            bool createdErr = false;
             try
             {
                 preCreateCustodyCheck();
@@ -1084,9 +1361,36 @@ namespace CtsReliability.PilotSuspended
 
                 NativeInterop.STARTUPINFOW si = new NativeInterop.STARTUPINFOW();
                 si.cb = Marshal.SizeOf(typeof(NativeInterop.STARTUPINFOW));
+                bool inheritHandles = false;
+                if (hasStdout)
+                {
+                    normOut = ValidateAndNormalizeStdOutputPath(stdoutPath, launchSpec.WorkingDirectory, "StdoutPath");
+                    normErr = ValidateAndNormalizeStdOutputPath(stderrPath, launchSpec.WorkingDirectory, "StderrPath");
+                    if (StringComparer.OrdinalIgnoreCase.Equals(normOut, normErr))
+                    {
+                        throw new SuspendedLaunchException(SuspendedLaunchErrorCode.InvalidArgument,
+                            "StdoutPath and StderrPath must be distinct files.");
+                    }
+
+                    outHandle = CreateInheritableStdOutputFile(normOut, "StdoutPath", out createdOut);
+                    errHandle = CreateInheritableStdOutputFile(normErr, "StderrPath", out createdErr);
+                    outHandle.DangerousAddRef(ref outRefAdded);
+                    errHandle.DangerousAddRef(ref errRefAdded);
+                    si.dwFlags = NativeInterop.STARTF_USESTDHANDLES;
+                    si.hStdInput = IntPtr.Zero;
+                    si.hStdOutput = outHandle.DangerousGetHandle();
+                    si.hStdError = errHandle.DangerousGetHandle();
+                    inheritHandles = true;
+                }
+
                 NativeInterop.PROCESS_INFORMATION pi;
                 StringBuilder cmdLine = new StringBuilder(launchSpec.CommandLine, Math.Max(launchSpec.CommandLine.Length + 1, 1));
                 byte[] envBlock = launchSpec.GetEnvironmentBlockCopy();
+                uint creationFlags = NativeInterop.CREATE_SUSPENDED | NativeInterop.CREATE_UNICODE_ENVIRONMENT;
+                if (createNewProcessGroup)
+                {
+                    creationFlags |= NativeInterop.CREATE_NEW_PROCESS_GROUP;
+                }
 
                 preCreateCustodyCheck();
 
@@ -1095,8 +1399,8 @@ namespace CtsReliability.PilotSuspended
                     cmdLine,
                     IntPtr.Zero,
                     IntPtr.Zero,
-                    false,
-                    NativeInterop.CREATE_SUSPENDED | NativeInterop.CREATE_UNICODE_ENVIRONMENT,
+                    inheritHandles,
+                    creationFlags,
                     envBlock,
                     launchSpec.WorkingDirectory,
                     ref si,
@@ -1135,10 +1439,16 @@ namespace CtsReliability.PilotSuspended
             }
             finally
             {
+                if (errRefAdded && errHandle != null) errHandle.DangerousRelease();
+                if (outRefAdded && outHandle != null) outHandle.DangerousRelease();
+                if (errHandle != null) errHandle.Dispose();
+                if (outHandle != null) outHandle.Dispose();
                 if (threadHandle != null) threadHandle.Dispose();
                 if (procHandle != null) procHandle.Dispose();
                 if (!ownershipTransferred)
                 {
+                    if (createdOut) TryDeleteEmptyCreatedFile(normOut);
+                    if (createdErr) TryDeleteEmptyCreatedFile(normErr);
                     lock (custodyRegistryGate) { activeCustodies.Remove(custodyOwner); }
                 }
             }
@@ -1337,6 +1647,12 @@ namespace CtsReliability.PilotSuspended
 
         public VerifiedLaunchResult ResumeVerified(Action checkCustodyBeforeResume, object retainedCandidateHandle, object startedBinding)
         {
+            return ResumeVerified(checkCustodyBeforeResume, retainedCandidateHandle, startedBinding, null, null);
+        }
+
+        public VerifiedLaunchResult ResumeVerified(Action checkCustodyBeforeResume, object retainedCandidateHandle,
+            object startedBinding, ResumeArbitrator arbitrator, Action preResumeGate)
+        {
             lock (gate)
             {
                 if (state != SuspendedSessionState.SuspendedVerified)
@@ -1349,9 +1665,51 @@ namespace CtsReliability.PilotSuspended
                         "Session is not in SuspendedVerified state: " + state + ".");
                 }
 
+                uint priorSuspendCount;
+                int resumeError;
                 try
                 {
-                    checkCustodyBeforeResume();
+                    if (arbitrator != null && (arbitrator.IsAtomicWatchdogLost || arbitrator.IsWatchdogLost))
+                    {
+                        string reason = arbitrator.AtomicLossReason ?? arbitrator.LossReason;
+                        throw new SuspendedLaunchException(SuspendedLaunchErrorCode.WatchdogLost,
+                            "Watchdog loss was triggered before ResumeThread: " + reason);
+                    }
+
+                    if (checkCustodyBeforeResume != null)
+                    {
+                        checkCustodyBeforeResume();
+                    }
+
+                    if (preResumeGate != null)
+                    {
+                        preResumeGate();
+                    }
+
+                    if (arbitrator != null)
+                    {
+                        lock (arbitrator.SyncRoot)
+                        {
+                            if (!arbitrator.TryBeginResumeLocked())
+                            {
+                                string reason = arbitrator.AtomicLossReason ?? arbitrator.LossReasonLocked;
+                                throw new SuspendedLaunchException(SuspendedLaunchErrorCode.WatchdogLost,
+                                    "Watchdog loss was triggered during pre-resume gate: " + reason);
+                            }
+
+                            priorSuspendCount = NativeInterop.ResumeThread(hThread);
+                            resumeError = priorSuspendCount == unchecked((uint)-1) ? Marshal.GetLastWin32Error() : 0;
+                            if (priorSuspendCount == 1)
+                            {
+                                arbitrator.MarkResumedLocked();
+                            }
+                        }
+                    }
+                    else
+                    {
+                        priorSuspendCount = NativeInterop.ResumeThread(hThread);
+                        resumeError = priorSuspendCount == unchecked((uint)-1) ? Marshal.GetLastWin32Error() : 0;
+                    }
                 }
                 catch
                 {
@@ -1364,7 +1722,6 @@ namespace CtsReliability.PilotSuspended
                     throw;
                 }
 
-                uint priorSuspendCount = NativeInterop.ResumeThread(hThread);
                 if (priorSuspendCount == 1)
                 {
                     ExecutionUnknown = false;
@@ -1385,7 +1742,6 @@ namespace CtsReliability.PilotSuspended
                         false);
                 }
 
-                int resumeError = priorSuspendCount == unchecked((uint)-1) ? Marshal.GetLastWin32Error() : 0;
                 bool execUnknown = (priorSuspendCount == 0);
                 ExecutionUnknown = execUnknown;
 
@@ -1441,6 +1797,14 @@ namespace CtsReliability.PilotSuspended
             int termErr = termOk ? 0 : Marshal.GetLastWin32Error();
             if (!termOk)
             {
+                uint alreadyExitedWait = NativeInterop.WaitForSingleObject(hProcess, NativeInterop.ABORT_WAIT_TIMEOUT_MS);
+                if (alreadyExitedWait == NativeInterop.WAIT_OBJECT_0)
+                {
+                    state = SuspendedSessionState.Terminated;
+                    CloseNativeHandlesLocked();
+                    ReleaseCustodySlot();
+                    return;
+                }
                 state = SuspendedSessionState.TerminationUnconfirmed;
                 ReleaseCustodySlot();
                 return;
@@ -1598,6 +1962,7 @@ function ConvertTo-CtsPilotSuspendedErrorRecord {
             'DuplicateComplete'        { [Management.Automation.ErrorCategory]::InvalidOperation; break }
             'InvalidState'             { [Management.Automation.ErrorCategory]::InvalidOperation; break }
             'TerminationUnconfirmed'   { [Management.Automation.ErrorCategory]::ResourceUnavailable; break }
+            'WatchdogLost'             { [Management.Automation.ErrorCategory]::OperationStopped; break }
             default                    { [Management.Automation.ErrorCategory]::OperationStopped }
         }
         return [Management.Automation.ErrorRecord]::new($ex, $id, $category, $TargetObject)
@@ -1605,6 +1970,14 @@ function ConvertTo-CtsPilotSuspendedErrorRecord {
 
     return [Management.Automation.ErrorRecord]::new(
         $ex, 'PilotSuspendedLaunchNativeFailure', [Management.Automation.ErrorCategory]::OperationStopped, $TargetObject)
+}
+
+function New-CtsPilotSuspendedResumeArbitrator {
+    [CmdletBinding()]
+    param()
+
+    Initialize-CtsPilotSuspendedLaunchType
+    return [CtsReliability.PilotSuspended.ResumeArbitrator]::new()
 }
 
 function New-CtsPilotLaunchSpec {
@@ -1633,7 +2006,10 @@ function Start-CtsPilotSuspendedSession {
         [Parameter(Mandatory)][AllowNull()][object]$LaunchSpec,
         [Parameter(Mandatory)][AllowNull()][object]$RoleBinding,
         [Parameter(Mandatory)][guid]$StartId,
-        [Parameter(Mandatory)][guid]$ChildPin
+        [Parameter(Mandatory)][guid]$ChildPin,
+        [switch]$CreateNewProcessGroup,
+        [string]$StdoutPath = '',
+        [string]$StderrPath = ''
     )
 
     Assert-CtsPilotSuspendedLaunchPrerequisites
@@ -1749,7 +2125,8 @@ function Start-CtsPilotSuspendedSession {
 
     try {
         return [CtsReliability.PilotSuspended.SuspendedSession]::CreateSuspended(
-            $Custody, $LaunchSpec, $snapshot, $StartId, $ChildPin, $Custody.FilePath, $preCreateCheck)
+            $Custody, $LaunchSpec, $snapshot, $StartId, $ChildPin, $Custody.FilePath, $preCreateCheck,
+            $CreateNewProcessGroup.IsPresent, $StdoutPath, $StderrPath)
     }
     catch {
         $PSCmdlet.ThrowTerminatingError((ConvertTo-CtsPilotSuspendedErrorRecord -Exception $_.Exception))
@@ -1788,7 +2165,9 @@ function New-CtsPilotStartedBindingFromSnapshot {
 function Complete-CtsPilotSuspendedLaunch {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)][AllowNull()][object]$Session
+        [Parameter(Mandatory)][AllowNull()][object]$Session,
+        [AllowNull()][object]$Arbitrator = $null,
+        [AllowNull()][scriptblock]$PreResumeGate = $null
     )
 
     Assert-CtsPilotSuspendedLaunchPrerequisites
@@ -1801,6 +2180,15 @@ function Complete-CtsPilotSuspendedLaunch {
                 [CtsReliability.PilotSuspended.SuspendedLaunchErrorCode]::InvalidArgument,
                 'A valid SuspendedSession is required.'),
             'PilotSuspendedLaunchInvalidSession', [Management.Automation.ErrorCategory]::InvalidArgument, $Session))
+    }
+
+    $arbitratorType = 'CtsReliability.PilotSuspended.ResumeArbitrator' -as [type]
+    if ($null -ne $Arbitrator -and $Arbitrator.GetType() -ne $arbitratorType) {
+        $PSCmdlet.ThrowTerminatingError([Management.Automation.ErrorRecord]::new(
+            [CtsReliability.PilotSuspended.SuspendedLaunchException]::new(
+                [CtsReliability.PilotSuspended.SuspendedLaunchErrorCode]::InvalidArgument,
+                'A valid CtsReliability.PilotSuspended.ResumeArbitrator is required.'),
+            'PilotSuspendedLaunchInvalidArgument', [Management.Automation.ErrorCategory]::InvalidArgument, $Arbitrator))
     }
 
     $custody = $Session.Custody
@@ -1860,6 +2248,10 @@ function Complete-CtsPilotSuspendedLaunch {
             -OriginalHandle $dupHandle `
             -Binding $startedBinding `
             -OfflineContract
+
+        if ($null -ne $Arbitrator) {
+            $Arbitrator.PublishRetainedHandle($originalHandle)
+        }
     }
     catch {
         $failure = $_.Exception
@@ -1894,6 +2286,9 @@ function Complete-CtsPilotSuspendedLaunch {
             }
             if ($null -ne $originalHandle) {
                 $Session.AttachRetainedOriginalHandle($originalHandle)
+                if ($null -ne $Arbitrator -and $null -eq $Arbitrator.RetainedOriginalHandle) {
+                    try { $Arbitrator.PublishRetainedHandle($originalHandle) } catch {}
+                }
             }
             $target = [pscustomobject]@{
                 Session                = $Session
@@ -1931,8 +2326,14 @@ function Complete-CtsPilotSuspendedLaunch {
         }
     }
 
+    $preResumeAction = $null
+    if ($null -ne $PreResumeGate) {
+        $gateBlock = $PreResumeGate
+        $preResumeAction = [Action]{ & $gateBlock }
+    }
+
     try {
-        return $Session.ResumeVerified($checkCustodyBeforeResume, $originalHandle, $startedBinding)
+        return $Session.ResumeVerified($checkCustodyBeforeResume, $originalHandle, $startedBinding, $Arbitrator, $preResumeAction)
     }
     catch {
         $failure = $_.Exception
@@ -1974,8 +2375,20 @@ function Invoke-CtsPilotSuspendedVerifiedLaunch {
         [Parameter(Mandatory)][AllowNull()][object]$LaunchSpec,
         [Parameter(Mandatory)][AllowNull()][object]$RoleBinding,
         [Parameter(Mandatory)][guid]$StartId,
-        [Parameter(Mandatory)][guid]$ChildPin
+        [Parameter(Mandatory)][guid]$ChildPin,
+        [AllowNull()][object]$Arbitrator = $null,
+        [AllowNull()][scriptblock]$PreResumeGate = $null
     )
+
+    Assert-CtsPilotSuspendedLaunchPrerequisites
+    $arbitratorType = 'CtsReliability.PilotSuspended.ResumeArbitrator' -as [type]
+    if ($null -ne $Arbitrator -and $Arbitrator.GetType() -ne $arbitratorType) {
+        $PSCmdlet.ThrowTerminatingError([Management.Automation.ErrorRecord]::new(
+            [CtsReliability.PilotSuspended.SuspendedLaunchException]::new(
+                [CtsReliability.PilotSuspended.SuspendedLaunchErrorCode]::InvalidArgument,
+                'A valid CtsReliability.PilotSuspended.ResumeArbitrator is required.'),
+            'PilotSuspendedLaunchInvalidArgument', [Management.Automation.ErrorCategory]::InvalidArgument, $Arbitrator))
+    }
 
     $session = $null
     try {
@@ -1985,7 +2398,10 @@ function Invoke-CtsPilotSuspendedVerifiedLaunch {
             -RoleBinding $RoleBinding `
             -StartId $StartId `
             -ChildPin $ChildPin
-        return Complete-CtsPilotSuspendedLaunch -Session $session
+        return Complete-CtsPilotSuspendedLaunch `
+            -Session $session `
+            -Arbitrator $Arbitrator `
+            -PreResumeGate $PreResumeGate
     }
     finally {
         if ($null -ne $session) {

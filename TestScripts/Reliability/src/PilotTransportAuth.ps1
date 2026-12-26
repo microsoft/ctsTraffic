@@ -178,6 +178,9 @@ namespace Cts.Pilot.TransportAuth
     {
         internal Guid RenewalId;
         internal long LocalNowTicks;
+        internal bool IsBridged;
+        internal bool HasCurrentDeadline;
+        internal long CurrentDeadlineTicks;
         internal long CandidateDeadlineTicks;
     }
 
@@ -843,6 +846,93 @@ namespace Cts.Pilot.TransportAuth
             }
         }
 
+        internal Hashtable IssueBridgedRenewalChallenge(
+            Guid renewalId,
+            long localNowTicks,
+            long currentDeadlineTicks,
+            long candidateDeadlineTicks)
+        {
+            lock (gate)
+            {
+                EnsureAliveAndNotFaulted();
+                Engine.Require(state == PeerAuthState.Authenticated,
+                    TransportAuthError.NotAuthenticated, "PilotTransportAuthNotAuthenticated",
+                    "Session must be Authenticated before issuing lease renewal challenges.");
+                Engine.Require(Role == "Guest",
+                    TransportAuthError.RoleMismatch, "PilotTransportAuthRoleMismatch",
+                    "Only Guest sessions can issue guest lease renewal challenges.");
+                Engine.Require(!leaseLost,
+                    TransportAuthError.LeaseLost, "PilotTransportAuthLeaseLost",
+                    "Guest lease is already lost.");
+                Engine.Require(pendingRenewal == null,
+                    TransportAuthError.RenewalPending, "PilotTransportAuthRenewalPending",
+                    "A single-use guest lease renewal challenge is already pending.");
+                Engine.Require(renewalId != Guid.Empty,
+                    TransportAuthError.InvalidInput, "PilotTransportAuthInvalidInput",
+                    "RenewalId must not be empty.");
+                Engine.Require(localNowTicks >= 0 && currentDeadlineTicks > 0,
+                    TransportAuthError.InvalidInput, "PilotTransportAuthInvalidInput",
+                    "LocalNowTicks must be >= 0 and CurrentDeadlineTicks must be > 0.");
+
+                if (hasCurrentDeadline)
+                {
+                    Engine.Require(currentDeadlineTicks == this.currentDeadlineTicks,
+                        TransportAuthError.InvalidInput, "PilotTransportAuthInvalidInput",
+                        "CurrentDeadlineTicks does not match established session CurrentDeadlineTicks.");
+                }
+
+                if (hasOldLastTicks && localNowTicks < oldLastTicks)
+                {
+                    leaseLost = true;
+                    throw new TransportAuthException(
+                        TransportAuthError.ClockRegression,
+                        "PilotTransportAuthClockRegression",
+                        "Guest local monotonic clock regressed.");
+                }
+
+                if (localNowTicks >= currentDeadlineTicks)
+                {
+                    leaseLost = true;
+                    throw new TransportAuthException(
+                        TransportAuthError.LeaseExpired,
+                        "PilotTransportAuthLeaseExpired",
+                        "Guest lease has already expired.");
+                }
+
+                Engine.Require(candidateDeadlineTicks > currentDeadlineTicks,
+                    TransportAuthError.InvalidInput, "PilotTransportAuthInvalidInput",
+                    "CandidateDeadlineTicks must strictly advance past CurrentDeadlineTicks.");
+
+                string payloadText = String.Format(
+                    CultureInfo.InvariantCulture,
+                    "CTSP1|RENEW_CHALLENGE|{0}|{1}|{2}|{3}",
+                    renewalId.ToString("N"),
+                    localNowTicks.ToString(CultureInfo.InvariantCulture),
+                    currentDeadlineTicks.ToString(CultureInfo.InvariantCulture),
+                    candidateDeadlineTicks.ToString(CultureInfo.InvariantCulture));
+
+                Hashtable frame = ProtectFrameLocked("LeaseRenewalChallenge", Encoding.ASCII.GetBytes(payloadText));
+                hasCurrentDeadline = true;
+                this.currentDeadlineTicks = currentDeadlineTicks;
+                hasOldLastTicks = true;
+                oldLastTicks = localNowTicks;
+                pendingRenewal = new PendingGuestRenewal
+                {
+                    RenewalId = renewalId,
+                    LocalNowTicks = localNowTicks,
+                    IsBridged = true,
+                    HasCurrentDeadline = true,
+                    CurrentDeadlineTicks = currentDeadlineTicks,
+                    CandidateDeadlineTicks = candidateDeadlineTicks
+                };
+                frame.Add("RenewalId", renewalId);
+                frame.Add("LocalNowTicks", localNowTicks);
+                frame.Add("CurrentDeadlineTicks", currentDeadlineTicks);
+                frame.Add("CandidateDeadlineTicks", candidateDeadlineTicks);
+                return frame;
+            }
+        }
+
         internal Hashtable ApproveGuestRenewalChallenge(object guestChallengeFrameObj)
         {
             lock (gate)
@@ -857,7 +947,7 @@ namespace Cts.Pilot.TransportAuth
 
                 Hashtable verified = UnprotectFrameLocked(
                     guestChallengeFrameObj,
-                    new string[] { "RenewalId", "LocalNowTicks", "CandidateDeadlineTicks" });
+                    new string[] { "RenewalId", "LocalNowTicks", "CurrentDeadlineTicks", "CandidateDeadlineTicks" });
 
                 Engine.Require((string)verified["FrameType"] == "LeaseRenewalChallenge",
                     TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
@@ -865,13 +955,15 @@ namespace Cts.Pilot.TransportAuth
 
                 string payloadText = Encoding.ASCII.GetString((byte[])verified["Payload"]);
                 string[] parts = payloadText.Split('|');
-                Engine.Require(parts.Length == 5 &&
-                    parts[0] == "CTSP1" && parts[1] == "RENEW-CHALLENGE",
+                bool isBridged = (parts.Length == 6 && parts[0] == "CTSP1" && parts[1] == "RENEW_CHALLENGE");
+                bool isLegacy = (parts.Length == 5 && parts[0] == "CTSP1" && parts[1] == "RENEW-CHALLENGE");
+                Engine.Require(isBridged || isLegacy,
                     TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
                     "Malformed guest renewal challenge payload.");
 
                 Guid renewalId;
                 long challengeLocalNow;
+                long challengeCurrentDeadline = 0;
                 long candidateDeadline;
                 Engine.Require(Guid.TryParseExact(parts[2], "N", out renewalId) && renewalId != Guid.Empty,
                     TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
@@ -879,9 +971,24 @@ namespace Cts.Pilot.TransportAuth
                 Engine.Require(Engine.TryParseCanonicalInt64(parts[3], out challengeLocalNow) && challengeLocalNow >= 0,
                     TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
                     "Invalid LocalNowTicks in challenge payload.");
-                Engine.Require(Engine.TryParseCanonicalInt64(parts[4], out candidateDeadline) && candidateDeadline > challengeLocalNow,
-                    TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
-                    "Invalid CandidateDeadlineTicks in challenge payload.");
+                if (isBridged)
+                {
+                    Engine.Require(Engine.TryParseCanonicalInt64(parts[4], out challengeCurrentDeadline) &&
+                        challengeCurrentDeadline > 0 && challengeLocalNow < challengeCurrentDeadline,
+                        TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
+                        "Invalid CurrentDeadlineTicks in challenge payload.");
+                    Engine.Require(Engine.TryParseCanonicalInt64(parts[5], out candidateDeadline) &&
+                        candidateDeadline > challengeCurrentDeadline,
+                        TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
+                        "Invalid CandidateDeadlineTicks in challenge payload.");
+                }
+                else
+                {
+                    Engine.Require(Engine.TryParseCanonicalInt64(parts[4], out candidateDeadline) &&
+                        candidateDeadline > challengeLocalNow,
+                        TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
+                        "Invalid CandidateDeadlineTicks in challenge payload.");
+                }
 
                 IDictionary rawFrame = (IDictionary)((guestChallengeFrameObj is PSObject)
                     ? ((PSObject)guestChallengeFrameObj).BaseObject : guestChallengeFrameObj);
@@ -901,6 +1008,23 @@ namespace Cts.Pilot.TransportAuth
                         TransportAuthError.VerificationFailed, "PilotTransportAuthVerificationFailed",
                         "Top-level LocalNowTicks does not match authenticated payload.");
                 }
+                if (isBridged)
+                {
+                    if (rawFrame.Contains("CurrentDeadlineTicks"))
+                    {
+                        long topCurrent = Engine.RequireInt64(rawFrame["CurrentDeadlineTicks"],
+                            TransportAuthError.VerificationFailed, "PilotTransportAuthVerificationFailed");
+                        Engine.Require(topCurrent == challengeCurrentDeadline,
+                            TransportAuthError.VerificationFailed, "PilotTransportAuthVerificationFailed",
+                            "Top-level CurrentDeadlineTicks does not match authenticated payload.");
+                    }
+                }
+                else
+                {
+                    Engine.Require(!rawFrame.Contains("CurrentDeadlineTicks"),
+                        TransportAuthError.VerificationFailed, "PilotTransportAuthVerificationFailed",
+                        "Unexpected CurrentDeadlineTicks on non-bridged renewal challenge.");
+                }
                 if (rawFrame.Contains("CandidateDeadlineTicks"))
                 {
                     long topDeadline = Engine.RequireInt64(rawFrame["CandidateDeadlineTicks"],
@@ -914,19 +1038,40 @@ namespace Cts.Pilot.TransportAuth
                     TransportAuthError.ReplayDetected, "PilotTransportAuthReplayDetected",
                     "RenewalId has already been processed by host.");
 
-                string grantPayload = String.Format(
-                    CultureInfo.InvariantCulture,
-                    "CTSP1|RENEW-GRANT|{0}|{1}|{2}",
-                    renewalId.ToString("N"),
-                    challengeLocalNow.ToString(CultureInfo.InvariantCulture),
-                    candidateDeadline.ToString(CultureInfo.InvariantCulture));
+                if (isBridged)
+                {
+                    string grantPayload = String.Format(
+                        CultureInfo.InvariantCulture,
+                        "CTSP1|RENEW_GRANT|{0}|{1}|{2}|{3}",
+                        renewalId.ToString("N"),
+                        challengeLocalNow.ToString(CultureInfo.InvariantCulture),
+                        challengeCurrentDeadline.ToString(CultureInfo.InvariantCulture),
+                        candidateDeadline.ToString(CultureInfo.InvariantCulture));
 
-                Hashtable grantFrame = ProtectFrameLocked("LeaseRenewalGrant", Encoding.ASCII.GetBytes(grantPayload));
-                grantFrame.Add("RenewalId", renewalId);
-                grantFrame.Add("LocalNowTicks", challengeLocalNow);
-                grantFrame.Add("CandidateDeadlineTicks", candidateDeadline);
-                grantFrame.Add("Granted", true);
-                return grantFrame;
+                    Hashtable grantFrame = ProtectFrameLocked("LeaseRenewalGrant", Encoding.ASCII.GetBytes(grantPayload));
+                    grantFrame.Add("RenewalId", renewalId);
+                    grantFrame.Add("LocalNowTicks", challengeLocalNow);
+                    grantFrame.Add("CurrentDeadlineTicks", challengeCurrentDeadline);
+                    grantFrame.Add("CandidateDeadlineTicks", candidateDeadline);
+                    grantFrame.Add("Granted", true);
+                    return grantFrame;
+                }
+                else
+                {
+                    string grantPayload = String.Format(
+                        CultureInfo.InvariantCulture,
+                        "CTSP1|RENEW-GRANT|{0}|{1}|{2}",
+                        renewalId.ToString("N"),
+                        challengeLocalNow.ToString(CultureInfo.InvariantCulture),
+                        candidateDeadline.ToString(CultureInfo.InvariantCulture));
+
+                    Hashtable grantFrame = ProtectFrameLocked("LeaseRenewalGrant", Encoding.ASCII.GetBytes(grantPayload));
+                    grantFrame.Add("RenewalId", renewalId);
+                    grantFrame.Add("LocalNowTicks", challengeLocalNow);
+                    grantFrame.Add("CandidateDeadlineTicks", candidateDeadline);
+                    grantFrame.Add("Granted", true);
+                    return grantFrame;
+                }
             }
         }
 
@@ -953,7 +1098,7 @@ namespace Cts.Pilot.TransportAuth
 
                 Hashtable verified = UnprotectFrameLocked(
                     hostGrantFrameObj,
-                    new string[] { "RenewalId", "LocalNowTicks", "CandidateDeadlineTicks", "Granted" });
+                    new string[] { "RenewalId", "LocalNowTicks", "CurrentDeadlineTicks", "CandidateDeadlineTicks", "Granted" });
 
                 PendingGuestRenewal expected = pendingRenewal;
                 pendingRenewal = null;
@@ -964,13 +1109,18 @@ namespace Cts.Pilot.TransportAuth
 
                 string payloadText = Encoding.ASCII.GetString((byte[])verified["Payload"]);
                 string[] parts = payloadText.Split('|');
-                Engine.Require(parts.Length == 5 &&
-                    parts[0] == "CTSP1" && parts[1] == "RENEW-GRANT",
+                bool isBridgedGrant = (parts.Length == 6 && parts[0] == "CTSP1" && parts[1] == "RENEW_GRANT");
+                bool isLegacyGrant = (parts.Length == 5 && parts[0] == "CTSP1" && parts[1] == "RENEW-GRANT");
+                Engine.Require(isBridgedGrant || isLegacyGrant,
                     TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
                     "Malformed host renewal grant payload.");
+                Engine.Require(isBridgedGrant == expected.IsBridged,
+                    TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
+                    "Host renewal grant format does not match pending guest renewal challenge.");
 
                 Guid grantRenewalId;
                 long grantChallengeNow;
+                long grantCurrentDeadline = 0;
                 long grantCandidateDeadline;
                 Engine.Require(Guid.TryParseExact(parts[2], "N", out grantRenewalId) && grantRenewalId != Guid.Empty,
                     TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
@@ -978,9 +1128,21 @@ namespace Cts.Pilot.TransportAuth
                 Engine.Require(Engine.TryParseCanonicalInt64(parts[3], out grantChallengeNow),
                     TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
                     "Invalid LocalNowTicks in grant payload.");
-                Engine.Require(Engine.TryParseCanonicalInt64(parts[4], out grantCandidateDeadline),
-                    TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
-                    "Invalid CandidateDeadlineTicks in grant payload.");
+                if (isBridgedGrant)
+                {
+                    Engine.Require(Engine.TryParseCanonicalInt64(parts[4], out grantCurrentDeadline),
+                        TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
+                        "Invalid CurrentDeadlineTicks in grant payload.");
+                    Engine.Require(Engine.TryParseCanonicalInt64(parts[5], out grantCandidateDeadline),
+                        TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
+                        "Invalid CandidateDeadlineTicks in grant payload.");
+                }
+                else
+                {
+                    Engine.Require(Engine.TryParseCanonicalInt64(parts[4], out grantCandidateDeadline),
+                        TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
+                        "Invalid CandidateDeadlineTicks in grant payload.");
+                }
 
                 IDictionary rawFrame = (IDictionary)((hostGrantFrameObj is PSObject)
                     ? ((PSObject)hostGrantFrameObj).BaseObject : hostGrantFrameObj);
@@ -1000,6 +1162,23 @@ namespace Cts.Pilot.TransportAuth
                         TransportAuthError.VerificationFailed, "PilotTransportAuthVerificationFailed",
                         "Top-level LocalNowTicks does not match authenticated grant payload.");
                 }
+                if (isBridgedGrant)
+                {
+                    if (rawFrame.Contains("CurrentDeadlineTicks"))
+                    {
+                        long topCurrent = Engine.RequireInt64(rawFrame["CurrentDeadlineTicks"],
+                            TransportAuthError.VerificationFailed, "PilotTransportAuthVerificationFailed");
+                        Engine.Require(topCurrent == grantCurrentDeadline,
+                            TransportAuthError.VerificationFailed, "PilotTransportAuthVerificationFailed",
+                            "Top-level CurrentDeadlineTicks does not match authenticated grant payload.");
+                    }
+                }
+                else
+                {
+                    Engine.Require(!rawFrame.Contains("CurrentDeadlineTicks"),
+                        TransportAuthError.VerificationFailed, "PilotTransportAuthVerificationFailed",
+                        "Unexpected CurrentDeadlineTicks on non-bridged renewal grant.");
+                }
                 if (rawFrame.Contains("CandidateDeadlineTicks"))
                 {
                     long topDeadline = Engine.RequireInt64(rawFrame["CandidateDeadlineTicks"],
@@ -1017,11 +1196,13 @@ namespace Cts.Pilot.TransportAuth
 
                 Engine.Require(grantRenewalId == expected.RenewalId &&
                     grantChallengeNow == expected.LocalNowTicks &&
-                    grantCandidateDeadline == expected.CandidateDeadlineTicks,
+                    grantCandidateDeadline == expected.CandidateDeadlineTicks &&
+                    (!expected.IsBridged || (grantCurrentDeadline == expected.CurrentDeadlineTicks &&
+                        (!hasCurrentDeadline || grantCurrentDeadline == currentDeadlineTicks))),
                     TransportAuthError.RenewalRejected, "PilotTransportAuthRenewalRejected",
                     "Host grant does not match pending guest renewal challenge.");
 
-                if (localNowTicks < oldLastTicks)
+                if (hasOldLastTicks && localNowTicks < oldLastTicks)
                 {
                     leaseLost = true;
                     throw new TransportAuthException(
@@ -1031,6 +1212,7 @@ namespace Cts.Pilot.TransportAuth
                 }
 
                 if ((hasCurrentDeadline && localNowTicks >= currentDeadlineTicks) ||
+                    (expected.IsBridged && localNowTicks >= expected.CurrentDeadlineTicks) ||
                     localNowTicks >= expected.CandidateDeadlineTicks)
                 {
                     leaseLost = true;
@@ -1040,7 +1222,8 @@ namespace Cts.Pilot.TransportAuth
                         "Guest lease expired before renewal completion.");
                 }
 
-                if (hasCurrentDeadline && expected.CandidateDeadlineTicks <= currentDeadlineTicks)
+                if ((hasCurrentDeadline && expected.CandidateDeadlineTicks <= currentDeadlineTicks) ||
+                    (expected.IsBridged && expected.CandidateDeadlineTicks <= expected.CurrentDeadlineTicks))
                 {
                     throw new TransportAuthException(
                         TransportAuthError.RenewalRejected,
@@ -1501,6 +1684,20 @@ namespace Cts.Pilot.TransportAuth
                 "Session is required.");
             return session.IssueGuestRenewalChallenge(
                 localNowTicks, leaseDurationTicks, hasDeadlineOverride, deadlineOverrideTicks);
+        }
+
+        public static Hashtable CreateBridgedRenewalChallenge(
+            PeerAuthSession session,
+            Guid renewalId,
+            long localNowTicks,
+            long currentDeadlineTicks,
+            long candidateDeadlineTicks)
+        {
+            Require(session != null,
+                TransportAuthError.InvalidInput, "PilotTransportAuthInvalidInput",
+                "Session is required.");
+            return session.IssueBridgedRenewalChallenge(
+                renewalId, localNowTicks, currentDeadlineTicks, candidateDeadlineTicks);
         }
 
         public static Hashtable ApproveGuestRenewalChallenge(PeerAuthSession hostSession, object guestChallengeFrame)
@@ -2116,6 +2313,27 @@ function New-CtsPilotGuestRenewalChallenge {
         }
         [Cts.Pilot.TransportAuth.Engine]::NewGuestRenewalChallenge(
             $Session, $LocalNowTicks, $LeaseDurationTicks, $hasDeadlineOverride, $CurrentDeadlineTicks)
+    }
+}
+
+function New-CtsPilotBridgedRenewalChallenge {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object]$Session,
+        [Parameter(Mandatory)][guid]$RenewalId,
+        [Parameter(Mandatory)][long]$LocalNowTicks,
+        [Parameter(Mandatory)][long]$CurrentDeadlineTicks,
+        [Parameter(Mandatory)][long]$CandidateDeadlineTicks
+    )
+    Invoke-CtsPilotTransportAuthCall -Cmdlet $PSCmdlet -Action {
+        if ($Session -isnot [Cts.Pilot.TransportAuth.PeerAuthSession]) {
+            throw [Cts.Pilot.TransportAuth.TransportAuthException]::new(
+                [Cts.Pilot.TransportAuth.TransportAuthError]::InvalidInput,
+                'PilotTransportAuthInvalidInput',
+                'Session must be a PeerAuthSession instance.')
+        }
+        [Cts.Pilot.TransportAuth.Engine]::CreateBridgedRenewalChallenge(
+            $Session, $RenewalId, $LocalNowTicks, $CurrentDeadlineTicks, $CandidateDeadlineTicks)
     }
 }
 

@@ -19,6 +19,9 @@
     "count": 2,
     "generation": 2,
     "processorCount": 4,
+    "dynamicMemoryEnabled": true,
+    "minimumMemoryGB": 4,
+    "startupMemoryGB": 4,
     "memoryGB": 8,
     "diskMode": "Differencing",
     "secureBootTemplate": "MicrosoftWindows"

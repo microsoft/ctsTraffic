@@ -197,6 +197,7 @@ public static class Engine {
         internal string Start=Empty, Child=Empty;
         internal long Created;
         internal bool Exit;
+        internal bool PreLaunchAborted;
     }
     sealed class Replay {
         internal Hashtable E, Attempt;
@@ -259,7 +260,7 @@ public static class Engine {
     static Hashtable Observation(Hashtable h) {
         Exact(h,"Kind,ObservationId,Run,Attempt,Epoch,Reservation,Start,ChildPin,Created,ExitCode,PositiveExitProof,EvidenceDigest");
         string kind=Text(h["Kind"],32);
-        Input(kind=="ChildBound" || kind=="PositiveExit" || kind=="Loss" || kind=="StopIntentObserved" ||
+        Input(kind=="ChildBound" || kind=="PositiveExit" || kind=="PreLaunchAborted" || kind=="Loss" || kind=="StopIntentObserved" ||
             kind=="StopDeliveryObserved" || kind=="CleanCompletionObserved");
         object exit=h["ExitCode"] == null ? null : (object)Number(h["ExitCode"],Int32.MinValue,Int32.MaxValue);
         return Map("Kind",kind,"ObservationId",GuidText(h["ObservationId"],false),"Run",GuidText(h["Run"],false),
@@ -269,12 +270,12 @@ public static class Engine {
             "EvidenceDigest",Hash(h["EvidenceDigest"]));
     }
     static bool AllConsumedExited(Replay s) {
-        foreach(Launch l in s.Launches.Values) if(l.Start!=Empty && (l.Child==Empty || !l.Exit)) return false;
+        foreach(Launch l in s.Launches.Values) if(l.Start!=Empty && !l.PreLaunchAborted && (l.Child==Empty || !l.Exit)) return false;
         return true;
     }
     static bool Complete(Replay s) {
         if(s.Expected.Count==0 || s.Launches.Count!=s.Expected.Count || s.Loss || s.Stop) return false;
-        foreach(Launch l in s.Launches.Values) if(l.Start==Empty || l.Child==Empty || !l.Exit) return false;
+        foreach(Launch l in s.Launches.Values) if(l.Start==Empty || l.PreLaunchAborted || l.Child==Empty || !l.Exit) return false;
         return true;
     }
     static Hashtable Candidate(Replay s) {
@@ -282,7 +283,7 @@ public static class Engine {
         List<object> outstanding=new List<object>();
         foreach(string id in SortedKeys(s.Launches)) {
             Launch l=s.Launches[id];
-            if(l.Start!=Empty && !l.Exit) outstanding.Add(Map("Binding",Copy(l.Binding),"Start",l.Start,"ChildPin",l.Child,"Created",l.Created));
+            if(l.Start!=Empty && !l.Exit && !l.PreLaunchAborted) outstanding.Add(Map("Binding",Copy(l.Binding),"Start",l.Start,"ChildPin",l.Child,"Created",l.Created));
         }
         Hashtable digestBody=Map("StoreId",s.E["StoreId"],"Sequence",s.Sequence,"TailHash",s.Tail);
         return Labels(Map("StoreId",s.E["StoreId"],"HostInstallation",s.E["HostInstallation"],"SupervisorPin",s.E["SupervisorPin"],
@@ -340,7 +341,12 @@ public static class Engine {
                 Launch l; Need(s.Launches.TryGetValue(reservation,out l) && l.Start!=Empty && l.Start==(string)d["Start"],"PilotHostAdmissionReplay");
                 if(observation=="ChildBound") {
                     Input((string)d["ChildPin"]!=Empty && (long)d["Created"]>0 && d["ExitCode"]==null && !(bool)d["PositiveExitProof"]);
+                    Need(!l.PreLaunchAborted,"PilotHostAdmissionReplay");
                     Need(l.Child==Empty,"PilotHostAdmissionReplay"); l.Child=(string)d["ChildPin"]; l.Created=(long)d["Created"];
+                } else if(observation=="PreLaunchAborted") {
+                    Input((string)d["ChildPin"]==Empty && (long)d["Created"]==0 && d["ExitCode"]==null && !(bool)d["PositiveExitProof"]);
+                    Need(l.Child==Empty && !l.Exit && !l.PreLaunchAborted,"PilotHostAdmissionReplay");
+                    l.PreLaunchAborted=true; s.Stop=true; s.Clean=false;
                 } else {
                     Need(l.Child!=Empty && l.Child==(string)d["ChildPin"] && l.Created==(long)d["Created"],"PilotHostAdmissionReplay");
                     if(observation=="PositiveExit") {

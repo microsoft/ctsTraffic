@@ -2,27 +2,33 @@
 #Requires -Modules @{ ModuleName = 'Pester'; RequiredVersion = '6.2.0' }
 <#
 Purpose:
-    Independent offline Pester 6.2.0 contract tests for the Step 3A
+    Independent offline Pester 6.2.0 contract tests for the Step 3A/3B-1
     `src\PilotTransportAuth.ps1` library loaded internally by
     `CtsReliability.psm1`. Covers per-guardian secrets, direction-bound mutual
     challenge-response authentication, monotonic authenticated framing,
     guest-issued single-use lease renewal with locally anchored deadlines,
-    overflow-safe conservative lease bounds, Step 3 enrollment manifest
-    validation, module non-export invariants, and preserved live refusals.
-    Not a standalone runner.
+    bridged lease renewal integration with `PilotGuestReservationGuard`
+    (`New-CtsPilotBridgedRenewalChallenge`), overflow-safe conservative lease
+    bounds, Step 3 enrollment manifest validation, module non-export
+    invariants, and preserved live refusals. Not a standalone runner.
 
 Preconditions:
     - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester 6.2.0.
-    - Sibling `..\CtsReliability.psm1` and `..\src\PilotTransportAuth.ps1` exist.
+    - Sibling `..\CtsReliability.psm1`, `..\src\PilotTransportAuth.ps1`, and
+      `..\src\PilotGuestReservation.ps1` exist.
     - Strictly offline; requires no elevation, no Hyper-V module, no VM, no
-      network, and no D: drive access.
+      network, and no D: drive access. The current user must be able to create
+      and ACL-protect temporary scratch folders under
+      `C:\ctsReliability\cts-pilot-scratch` (or `$env:TEMP` if absent).
 
 Post-conditions:
     - Pester owns test results; this file does not return a standalone exit code.
-    - Disposes every `GuardianSecret` and `PeerAuthSession` created by each
-      case in `try`/`finally` blocks.
-    - Creates no persistent files, registry entries, processes, jobs, or
-      remote sessions, and leaves module exports and live refusals unchanged.
+    - Disposes every `GuardianSecret`, `PeerAuthSession`,
+      `PilotGuestReservationGuard`, and admission session created by each case
+      and removes every temporary scratch folder in `try`/`finally` blocks.
+    - Leaves 0 scratch items, no persistent files, registry entries,
+      processes, jobs, or remote sessions, and leaves module exports and live
+      refusals unchanged.
 #>
 
 Describe 'PilotTransportAuth offline contract' -Tag 'PilotTransportAuth' {
@@ -53,6 +59,7 @@ Describe 'PilotTransportAuth offline contract' -Tag 'PilotTransportAuth' {
             'Protect-CtsPilotAuthenticatedFrame',
             'Unprotect-CtsPilotAuthenticatedFrame',
             'New-CtsPilotGuestRenewalChallenge',
+            'New-CtsPilotBridgedRenewalChallenge',
             'Approve-CtsPilotGuestRenewalChallenge',
             'Complete-CtsPilotGuestRenewal',
             'Get-CtsPilotLeaseBound',
@@ -214,6 +221,192 @@ Describe 'PilotTransportAuth offline contract' -Tag 'PilotTransportAuth' {
                 LeaseBound              = New-ValidLeaseBoundFixture
                 _ServerSecretObj        = $serverSecret
                 _ClientSecretObj        = $clientSecret
+            }
+        }
+
+        $script:CurrentUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $script:ClockFrequency = [Diagnostics.Stopwatch]::Frequency
+        $script:BridgedScratchBase = if (Test-Path -LiteralPath 'C:\ctsReliability\cts-pilot-scratch' -PathType Container) {
+            'C:\ctsReliability\cts-pilot-scratch'
+        }
+        else {
+            $env:TEMP
+        }
+
+        function Invoke-ModuleInternal {
+            param(
+                [Parameter(Mandatory)][string]$Name,
+                [Parameter(Mandatory)][hashtable]$Arguments
+            )
+            & $script:ProductModule {
+                param($FnName, $FnArgs)
+                & $FnName @FnArgs
+            } $Name $Arguments
+        }
+
+        function Protect-BridgedScratchDirectory {
+            param([Parameter(Mandatory)][string]$Path)
+            $acl = [Security.AccessControl.DirectorySecurity]::new()
+            $acl.SetOwner($script:CurrentUserSid)
+            $acl.SetAccessRuleProtection($true, $false)
+            foreach ($principal in @(
+                $script:CurrentUserSid,
+                [Security.Principal.SecurityIdentifier]::new('S-1-5-18'),
+                [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+            )) {
+                $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                    $principal, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+            }
+            Set-Acl -LiteralPath $Path -AclObject $acl
+        }
+
+        function New-BridgedGuardFixture {
+            param(
+                [long]$InitialLeaseSeconds = 30,
+                [long]$MaximumLeaseSeconds = 60,
+                [long]$MaximumListenerAgeSeconds = 10
+            )
+            $root = Join-Path $script:BridgedScratchBase ('pilot-auth-bridged-' + [guid]::NewGuid().ToString('N'))
+            if ([IO.Directory]::Exists($root) -or [IO.File]::Exists($root)) {
+                throw "Scratch path already exists: $root"
+            }
+
+            $guestDir = Join-Path $root 'guest'
+            $hostDir = Join-Path $root 'host'
+            $guard = $null
+            $admissionSession = $null
+
+            try {
+                $null = [IO.Directory]::CreateDirectory($root)
+                Protect-BridgedScratchDirectory -Path $root
+                foreach ($sub in @($guestDir, $hostDir)) {
+                    $null = [IO.Directory]::CreateDirectory($sub)
+                    Protect-BridgedScratchDirectory -Path $sub
+                }
+
+                $binding = @{
+                    HostInstallation  = [guid]::NewGuid()
+                    GuestInstallation = [guid]::NewGuid()
+                    Run               = [guid]::NewGuid()
+                    Attempt           = [guid]::NewGuid()
+                    Epoch             = [long]1
+                    Role              = 'Server'
+                    Vm                = [guid]::NewGuid()
+                    Boot              = [guid]::NewGuid()
+                    SpecHash          = ('A' * 64)
+                    ExecutableHash    = ('B' * 64)
+                    GuardianPin       = [guid]::NewGuid()
+                    Reservation       = [guid]::NewGuid()
+                }
+                $start = [guid]::NewGuid()
+
+                $hostCreated = Invoke-ModuleInternal -Name 'New-CtsPilotHostAdmissionStoreOffline' -Arguments @{
+                    TrustedRootPath   = $hostDir
+                    HostInstallation  = $binding.HostInstallation
+                    SupervisorPin     = [guid]::NewGuid()
+                    RequireAdminOwner = $false
+                }
+
+                $roleBinding = $binding.Clone()
+                foreach ($field in @('HostInstallation', 'Run', 'Attempt', 'Epoch', 'Reservation')) {
+                    $roleBinding.Remove($field)
+                }
+
+                $started = Invoke-ModuleInternal -Name 'Start-CtsPilotHostAdmissionAttempt' -Arguments @{
+                    Enrollment        = $hostCreated.Enrollment
+                    Run               = $binding.Run
+                    Attempt           = $binding.Attempt
+                    Epoch             = $binding.Epoch
+                    ExpectedRoles     = [hashtable[]]@($roleBinding)
+                    RequireAdminOwner = $false
+                }
+                $admissionSession = $started.AttemptSession
+
+                $null = Invoke-ModuleInternal -Name 'New-CtsPilotHostLaunchReservation' -Arguments @{
+                    Enrollment        = $hostCreated.Enrollment
+                    AttemptSession    = $admissionSession
+                    Binding           = $binding
+                    RequireAdminOwner = $false
+                }
+
+                $hostUse = Invoke-ModuleInternal -Name 'Use-CtsPilotHostLaunchReservation' -Arguments @{
+                    Enrollment        = $hostCreated.Enrollment
+                    AttemptSession    = $admissionSession
+                    Binding           = $binding
+                    Start             = $start
+                    RequireAdminOwner = $false
+                }
+
+                $guestEnrollment = Invoke-ModuleInternal -Name 'New-CtsPilotGuestReservationOffline' -Arguments @{
+                    TrustedRootPath   = $guestDir
+                    Binding           = $binding
+                    RequireAdminOwner = $false
+                    OfflineContract   = $true
+                }
+
+                $maxLeaseTicks = [long]($MaximumLeaseSeconds * $script:ClockFrequency)
+                $maxListenerTicks = [long]($MaximumListenerAgeSeconds * $script:ClockFrequency)
+                $initialDeadline = [long]([Diagnostics.Stopwatch]::GetTimestamp() + $InitialLeaseSeconds * $script:ClockFrequency)
+
+                $guard = Invoke-ModuleInternal -Name 'New-CtsPilotGuestReservationGuard' -Arguments @{
+                    Enrollment              = $guestEnrollment
+                    HostUseReceipt          = $hostUse
+                    LeaseDeadlineTimestamp  = $initialDeadline
+                    MaximumLeaseTicks       = $maxLeaseTicks
+                    MaximumListenerAgeTicks = $maxListenerTicks
+                    OfflineContract         = $true
+                }
+
+                $tuple = @{
+                    Direction   = $binding.Role
+                    RunId       = $binding.Run
+                    AttemptId   = $binding.Attempt
+                    Epoch       = $binding.Epoch
+                    VmId        = $binding.Vm
+                    BootId      = $binding.Boot
+                    GuardianPin = $binding.GuardianPin
+                }
+
+                return [pscustomobject]@{
+                    Root              = $root
+                    Binding           = $binding
+                    Tuple             = $tuple
+                    Guard             = $guard
+                    AdmissionSession  = $admissionSession
+                    InitialDeadline   = $initialDeadline
+                    MaximumLeaseTicks = $maxLeaseTicks
+                }
+            }
+            catch {
+                try { if ($null -ne $guard) { $guard.Dispose() } }
+                finally {
+                    try { if ($admissionSession -is [IDisposable]) { $admissionSession.Dispose() } }
+                    finally {
+                        if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }
+                    }
+                }
+                throw
+            }
+        }
+
+        function Dispose-BridgedGuardFixture {
+            param($Fixture)
+            if ($null -eq $Fixture) { return }
+            try {
+                if ($null -ne $Fixture.Guard) { $Fixture.Guard.Dispose() }
+            }
+            finally {
+                try {
+                    if ($Fixture.AdmissionSession -is [IDisposable]) { $Fixture.AdmissionSession.Dispose() }
+                }
+                finally {
+                    if ($Fixture.Root -and [IO.Directory]::Exists($Fixture.Root)) {
+                        [IO.Directory]::Delete($Fixture.Root, $true)
+                        if ([IO.Directory]::Exists($Fixture.Root)) {
+                            throw "Failed to clean up bridged guard scratch root: $($Fixture.Root)"
+                        }
+                    }
+                }
             }
         }
     }
@@ -1050,6 +1243,7 @@ Describe 'PilotTransportAuth offline contract' -Tag 'PilotTransportAuth' {
     Context '7. Preserved Refusals and Module Export Boundaries' {
         It 'does not export any PilotTransportAuth functions from CtsReliability.psm1' {
             $exported = $script:ProductModule.ExportedCommands
+            $exported.ContainsKey('New-CtsPilotBridgedRenewalChallenge') | Should -BeFalse -Because 'New-CtsPilotBridgedRenewalChallenge must remain internal'
             foreach ($fnName in $script:AuthFunctionNames) {
                 $exported.ContainsKey($fnName) | Should -BeFalse -Because "$fnName must remain internal"
             }
@@ -1073,6 +1267,354 @@ Describe 'PilotTransportAuth offline contract' -Tag 'PilotTransportAuth' {
                 $cred = [pscredential]::new('test', [Security.SecureString]::new())
                 { Invoke-CtsFinitePilotRun -Approval $dummyApproval -ReferenceSnapshotPath 'C:\ref' -ReferenceSnapshotId 'ref' -CurrentSnapshotPath 'C:\cur' -Credential $cred -Apply } |
                     Should -Throw -ErrorId 'ExecutionUnsupported*'
+            }
+        }
+    }
+
+    Context '8. Bridged Guest Lease Renewal (PilotGuestReservationGuard)' {
+        It 'completes sequential multi-renewal lifecycle with <InitialSessionMode> initial deadline and synchronizes deadlines across PeerAuthSession and guard' -ForEach @(
+            @{ InitialSessionMode = 'Unset' }
+            @{ InitialSessionMode = 'Set' }
+        ) {
+            $fixture = New-BridgedGuardFixture
+            $pair = $null
+            try {
+                $initialTick = $fixture.Guard.Tick()
+                ([string]$initialTick.Outcome) | Should -BeExactly 'LeaseValid'
+                $expectedCurrentDeadline = $initialTick.LeaseDeadlineTimestamp
+                $expectedCurrentDeadline | Should -Be $fixture.InitialDeadline
+
+                if ($InitialSessionMode -eq 'Set') {
+                    $pair = New-AuthenticatedPeerPair -Direction $fixture.Tuple.Direction -Tuple $fixture.Tuple `
+                        -GuestInitialDeadlineTicks $expectedCurrentDeadline
+                    $pair.Guest.HasCurrentDeadline | Should -BeTrue
+                    $pair.Guest.CurrentDeadlineTicks | Should -Be $expectedCurrentDeadline
+                }
+                else {
+                    $pair = New-AuthenticatedPeerPair -Direction $fixture.Tuple.Direction -Tuple $fixture.Tuple
+                    $pair.Guest.HasCurrentDeadline | Should -BeFalse
+                    $pair.Guest.CurrentDeadlineTicks | Should -Be 0
+                }
+
+                $lastIssueTick = [long]0
+                for ($round = 1; $round -le 3; $round++) {
+                    if ($round -gt 1) {
+                        while ([Diagnostics.Stopwatch]::GetTimestamp() -le $lastIssueTick) {
+                            [Threading.Thread]::Sleep(1)
+                        }
+                    }
+
+                    $issued = $fixture.Guard.IssueRenewalChallenge()
+                    ([string]$issued.Outcome) | Should -BeExactly 'RenewalChallengeIssued'
+                    ([string]$issued.State) | Should -BeExactly 'Claimed'
+                    $issued.Challenge | Should -Not -Be ([guid]::Empty)
+                    $issued.LeaseDeadlineTimestamp | Should -Be $expectedCurrentDeadline
+                    $issued.ChallengeDeadlineTimestamp | Should -BeGreaterThan $expectedCurrentDeadline
+                    $lastIssueTick = $issued.ChallengeDeadlineTimestamp - $fixture.MaximumLeaseTicks
+
+                    $issueNow = [Diagnostics.Stopwatch]::GetTimestamp()
+                    $challengeFrame = New-CtsPilotBridgedRenewalChallenge `
+                        -Session $pair.Guest `
+                        -RenewalId $issued.Challenge `
+                        -LocalNowTicks $issueNow `
+                        -CurrentDeadlineTicks $issued.LeaseDeadlineTimestamp `
+                        -CandidateDeadlineTicks $issued.ChallengeDeadlineTimestamp
+
+                    $challengeFrame.FrameType | Should -BeExactly 'LeaseRenewalChallenge'
+                    $challengeFrame.RenewalId | Should -Be $issued.Challenge
+                    $challengeFrame.LocalNowTicks | Should -Be $issueNow
+                    $challengeFrame.CurrentDeadlineTicks | Should -Be $issued.LeaseDeadlineTimestamp
+                    $challengeFrame.CandidateDeadlineTicks | Should -Be $issued.ChallengeDeadlineTimestamp
+
+                    $pair.Guest.HasCurrentDeadline | Should -BeTrue
+                    $pair.Guest.CurrentDeadlineTicks | Should -Be $issued.LeaseDeadlineTimestamp
+
+                    $grantFrame = Approve-CtsPilotGuestRenewalChallenge -HostSession $pair.Host -GuestChallengeFrame $challengeFrame
+                    $grantFrame.Granted | Should -BeTrue
+                    $grantFrame.RenewalId | Should -Be $issued.Challenge
+                    $grantFrame.LocalNowTicks | Should -Be $issueNow
+                    $grantFrame.CurrentDeadlineTicks | Should -Be $issued.LeaseDeadlineTimestamp
+                    $grantFrame.CandidateDeadlineTicks | Should -Be $issued.ChallengeDeadlineTimestamp
+
+                    $completeNow = [Diagnostics.Stopwatch]::GetTimestamp()
+                    $completed = Complete-CtsPilotGuestRenewal -GuestSession $pair.Guest -HostGrantFrame $grantFrame -LocalNowTicks $completeNow
+                    $completed.Renewed | Should -BeTrue
+                    $completed.RenewalId | Should -Be $issued.Challenge
+                    $completed.PreviousDeadlineTicks | Should -Be $issued.LeaseDeadlineTimestamp
+                    $completed.NewDeadlineTicks | Should -Be $issued.ChallengeDeadlineTimestamp
+
+                    $pair.Guest.HasCurrentDeadline | Should -BeTrue
+                    $pair.Guest.CurrentDeadlineTicks | Should -Be $issued.ChallengeDeadlineTimestamp
+                    $pair.Guest.LeaseLost | Should -BeFalse
+
+                    $accepted = $fixture.Guard.AcceptRenewal($fixture.Binding, $issued.Challenge)
+                    ([string]$accepted.Outcome) | Should -BeExactly 'Renewed'
+                    ([string]$accepted.State) | Should -BeExactly 'Claimed'
+                    $accepted.LeaseDeadlineTimestamp | Should -Be $issued.ChallengeDeadlineTimestamp
+                    $accepted.LeaseDeadlineTimestamp | Should -Be $pair.Guest.CurrentDeadlineTicks
+
+                    $tickAfter = $fixture.Guard.Tick()
+                    ([string]$tickAfter.Outcome) | Should -BeExactly 'LeaseValid'
+                    $tickAfter.LeaseDeadlineTimestamp | Should -Be $issued.ChallengeDeadlineTimestamp
+                    $tickAfter.LeaseDeadlineTimestamp | Should -Be $pair.Guest.CurrentDeadlineTicks
+
+                    $expectedCurrentDeadline = $issued.ChallengeDeadlineTimestamp
+                }
+            }
+            finally {
+                Dispose-PeerPair $pair
+                Dispose-BridgedGuardFixture $fixture
+            }
+        }
+
+        It 'rejects mismatched CurrentDeadlineTicks when Session.HasCurrentDeadline is already true' {
+            $pairSet = New-AuthenticatedPeerPair -Direction 'Client' -GuestInitialDeadlineTicks 1000
+            $pairAfterFirst = New-AuthenticatedPeerPair -Direction 'Client'
+            try {
+                { New-CtsPilotBridgedRenewalChallenge -Session $pairSet.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 500 -CurrentDeadlineTicks 999 -CandidateDeadlineTicks 1500 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthInvalidInput*'
+                { New-CtsPilotBridgedRenewalChallenge -Session $pairSet.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 500 -CurrentDeadlineTicks 1001 -CandidateDeadlineTicks 1500 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthInvalidInput*'
+                $pairSet.Guest.LeaseLost | Should -BeFalse
+                $pairSet.Guest.CurrentDeadlineTicks | Should -Be 1000
+
+                # Valid CurrentDeadlineTicks still succeeds cleanly
+                $okCh = New-CtsPilotBridgedRenewalChallenge -Session $pairSet.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 500 -CurrentDeadlineTicks 1000 -CandidateDeadlineTicks 1500
+                $okGrant = Approve-CtsPilotGuestRenewalChallenge -HostSession $pairSet.Host -GuestChallengeFrame $okCh
+                $okDone = Complete-CtsPilotGuestRenewal -GuestSession $pairSet.Guest -HostGrantFrame $okGrant -LocalNowTicks 600
+                $okDone.NewDeadlineTicks | Should -Be 1500
+
+                # Unset session establishes HasCurrentDeadline on first bridged renewal, then rejects mismatch
+                $ch1 = New-CtsPilotBridgedRenewalChallenge -Session $pairAfterFirst.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 500 -CurrentDeadlineTicks 1000 -CandidateDeadlineTicks 1500
+                $grant1 = Approve-CtsPilotGuestRenewalChallenge -HostSession $pairAfterFirst.Host -GuestChallengeFrame $ch1
+                $null = Complete-CtsPilotGuestRenewal -GuestSession $pairAfterFirst.Guest -HostGrantFrame $grant1 -LocalNowTicks 600
+                $pairAfterFirst.Guest.HasCurrentDeadline | Should -BeTrue
+                $pairAfterFirst.Guest.CurrentDeadlineTicks | Should -Be 1500
+
+                { New-CtsPilotBridgedRenewalChallenge -Session $pairAfterFirst.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 700 -CurrentDeadlineTicks 1000 -CandidateDeadlineTicks 2000 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthInvalidInput*'
+                $pairAfterFirst.Guest.LeaseLost | Should -BeFalse
+            }
+            finally {
+                Dispose-PeerPair $pairSet
+                Dispose-PeerPair $pairAfterFirst
+            }
+        }
+
+        It 'latches LeaseLost and throws PilotTransportAuthLeaseExpired when LocalNowTicks >= CurrentDeadlineTicks' {
+            $pairEq = New-AuthenticatedPeerPair -Direction 'Client' -GuestInitialDeadlineTicks 1000
+            $pairGt = New-AuthenticatedPeerPair -Direction 'Client'
+            $pairComplete = New-AuthenticatedPeerPair -Direction 'Client' -GuestInitialDeadlineTicks 1000
+            try {
+                # Boundary equality on bridged challenge issue
+                { New-CtsPilotBridgedRenewalChallenge -Session $pairEq.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 1000 -CurrentDeadlineTicks 1000 -CandidateDeadlineTicks 1500 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthLeaseExpired*'
+                $pairEq.Guest.LeaseLost | Should -BeTrue
+                { New-CtsPilotBridgedRenewalChallenge -Session $pairEq.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 500 -CurrentDeadlineTicks 1000 -CandidateDeadlineTicks 1500 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthLeaseLost*'
+
+                # Strictly past deadline on initially unset session
+                { New-CtsPilotBridgedRenewalChallenge -Session $pairGt.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 1001 -CurrentDeadlineTicks 1000 -CandidateDeadlineTicks 1500 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthLeaseExpired*'
+                $pairGt.Guest.LeaseLost | Should -BeTrue
+                { New-CtsPilotBridgedRenewalChallenge -Session $pairGt.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 500 -CurrentDeadlineTicks 1000 -CandidateDeadlineTicks 1500 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthLeaseLost*'
+
+                # Expired by arrival of bridged grant
+                $ch = New-CtsPilotBridgedRenewalChallenge -Session $pairComplete.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 500 -CurrentDeadlineTicks 1000 -CandidateDeadlineTicks 1500
+                $grant = Approve-CtsPilotGuestRenewalChallenge -HostSession $pairComplete.Host -GuestChallengeFrame $ch
+                { Complete-CtsPilotGuestRenewal -GuestSession $pairComplete.Guest -HostGrantFrame $grant -LocalNowTicks 1000 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthLeaseExpired*'
+                $pairComplete.Guest.LeaseLost | Should -BeTrue
+                $pairComplete.Guest.CurrentDeadlineTicks | Should -Be 1000
+                { New-CtsPilotBridgedRenewalChallenge -Session $pairComplete.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 900 -CurrentDeadlineTicks 1000 -CandidateDeadlineTicks 1500 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthLeaseLost*'
+            }
+            finally {
+                Dispose-PeerPair $pairEq
+                Dispose-PeerPair $pairGt
+                Dispose-PeerPair $pairComplete
+            }
+        }
+
+        It 'latches LeaseLost and throws PilotTransportAuthClockRegression when LocalNowTicks < OldLastTicks' {
+            $pairIssue = New-AuthenticatedPeerPair -Direction 'Client' -GuestInitialDeadlineTicks 1000
+            $pairComplete = New-AuthenticatedPeerPair -Direction 'Client' -GuestInitialDeadlineTicks 1000
+            try {
+                # Regression on bridged challenge issue
+                $ch1 = New-CtsPilotBridgedRenewalChallenge -Session $pairIssue.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 500 -CurrentDeadlineTicks 1000 -CandidateDeadlineTicks 1500
+                $grant1 = Approve-CtsPilotGuestRenewalChallenge -HostSession $pairIssue.Host -GuestChallengeFrame $ch1
+                $null = Complete-CtsPilotGuestRenewal -GuestSession $pairIssue.Guest -HostGrantFrame $grant1 -LocalNowTicks 600
+
+                { New-CtsPilotBridgedRenewalChallenge -Session $pairIssue.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 599 -CurrentDeadlineTicks 1500 -CandidateDeadlineTicks 2000 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthClockRegression*'
+                $pairIssue.Guest.LeaseLost | Should -BeTrue
+                { New-CtsPilotBridgedRenewalChallenge -Session $pairIssue.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 700 -CurrentDeadlineTicks 1500 -CandidateDeadlineTicks 2000 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthLeaseLost*'
+
+                # Regression on bridged renewal completion
+                $ch2 = New-CtsPilotBridgedRenewalChallenge -Session $pairComplete.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 500 -CurrentDeadlineTicks 1000 -CandidateDeadlineTicks 1500
+                $grant2 = Approve-CtsPilotGuestRenewalChallenge -HostSession $pairComplete.Host -GuestChallengeFrame $ch2
+                { Complete-CtsPilotGuestRenewal -GuestSession $pairComplete.Guest -HostGrantFrame $grant2 -LocalNowTicks 499 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthClockRegression*'
+                $pairComplete.Guest.LeaseLost | Should -BeTrue
+                $pairComplete.Guest.CurrentDeadlineTicks | Should -Be 1000
+                { New-CtsPilotBridgedRenewalChallenge -Session $pairComplete.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 700 -CurrentDeadlineTicks 1000 -CandidateDeadlineTicks 1500 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthLeaseLost*'
+            }
+            finally {
+                Dispose-PeerPair $pairIssue
+                Dispose-PeerPair $pairComplete
+            }
+        }
+
+        It 'rejects CandidateDeadlineTicks <= CurrentDeadlineTicks with PilotTransportAuthInvalidInput without latching LeaseLost' {
+            $pair = New-AuthenticatedPeerPair -Direction 'Client' -GuestInitialDeadlineTicks 1000
+            try {
+                { New-CtsPilotBridgedRenewalChallenge -Session $pair.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 500 -CurrentDeadlineTicks 1000 -CandidateDeadlineTicks 1000 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthInvalidInput*'
+                { New-CtsPilotBridgedRenewalChallenge -Session $pair.Guest -RenewalId ([guid]::NewGuid()) `
+                    -LocalNowTicks 500 -CurrentDeadlineTicks 1000 -CandidateDeadlineTicks 999 } |
+                    Should -Throw -ErrorId 'PilotTransportAuthInvalidInput*'
+                $pair.Guest.LeaseLost | Should -BeFalse
+                $pair.Guest.CurrentDeadlineTicks | Should -Be 1000
+            }
+            finally {
+                Dispose-PeerPair $pair
+            }
+        }
+
+        It 'rejects tampered top-level CurrentDeadlineTicks and forged grant payload CurrentDeadlineTicks while leaving guard unrenewed' {
+            $fixtureChallengeTamper = New-BridgedGuardFixture
+            $fixtureGrantTamper = New-BridgedGuardFixture
+            $fixtureForged = New-BridgedGuardFixture
+            $pairChallengeTamper = $null
+            $pairGrantTamper = $null
+            $pairForged = $null
+            try {
+                # 1a. Tampered top-level CurrentDeadlineTicks on bridged challenge
+                $pairChallengeTamper = New-AuthenticatedPeerPair -Direction $fixtureChallengeTamper.Tuple.Direction -Tuple $fixtureChallengeTamper.Tuple `
+                    -GuestInitialDeadlineTicks $fixtureChallengeTamper.InitialDeadline
+                $issuedChallenge = $fixtureChallengeTamper.Guard.IssueRenewalChallenge()
+                ([string]$issuedChallenge.Outcome) | Should -BeExactly 'RenewalChallengeIssued'
+                $nowChallenge = [Diagnostics.Stopwatch]::GetTimestamp()
+
+                $chTamperSource = New-CtsPilotBridgedRenewalChallenge -Session $pairChallengeTamper.Guest `
+                    -RenewalId $issuedChallenge.Challenge -LocalNowTicks $nowChallenge `
+                    -CurrentDeadlineTicks $issuedChallenge.LeaseDeadlineTimestamp `
+                    -CandidateDeadlineTicks $issuedChallenge.ChallengeDeadlineTimestamp
+
+                $tamperedCh = $chTamperSource.Clone()
+                $tamperedCh.CurrentDeadlineTicks = [long]($chTamperSource.CurrentDeadlineTicks + 1)
+                { Approve-CtsPilotGuestRenewalChallenge -HostSession $pairChallengeTamper.Host -GuestChallengeFrame $tamperedCh } |
+                    Should -Throw -ErrorId 'PilotTransportAuthVerificationFailed*'
+
+                $pairChallengeTamper.Guest.CurrentDeadlineTicks | Should -Be $fixtureChallengeTamper.InitialDeadline
+                $guardTickChallenge = $fixtureChallengeTamper.Guard.Tick()
+                ([string]$guardTickChallenge.Outcome) | Should -BeExactly 'LeaseValid'
+                ([string]$guardTickChallenge.State) | Should -BeExactly 'Claimed'
+                $guardTickChallenge.LeaseDeadlineTimestamp | Should -Be $fixtureChallengeTamper.InitialDeadline
+                $guardTickChallenge.LeaseDeadlineTimestamp | Should -Not -Be $issuedChallenge.ChallengeDeadlineTimestamp
+                $pendingChallenge = $fixtureChallengeTamper.Guard.IssueRenewalChallenge()
+                ([string]$pendingChallenge.Outcome) | Should -BeExactly 'Denied'
+                $pendingChallenge.Reason | Should -BeExactly 'RenewalPending'
+
+                # 1b. Tampered top-level CurrentDeadlineTicks on bridged grant
+                $pairGrantTamper = New-AuthenticatedPeerPair -Direction $fixtureGrantTamper.Tuple.Direction -Tuple $fixtureGrantTamper.Tuple `
+                    -GuestInitialDeadlineTicks $fixtureGrantTamper.InitialDeadline
+                $issuedGrant = $fixtureGrantTamper.Guard.IssueRenewalChallenge()
+                ([string]$issuedGrant.Outcome) | Should -BeExactly 'RenewalChallengeIssued'
+                $nowGrant = [Diagnostics.Stopwatch]::GetTimestamp()
+
+                $chGrantSource = New-CtsPilotBridgedRenewalChallenge -Session $pairGrantTamper.Guest `
+                    -RenewalId $issuedGrant.Challenge -LocalNowTicks $nowGrant `
+                    -CurrentDeadlineTicks $issuedGrant.LeaseDeadlineTimestamp `
+                    -CandidateDeadlineTicks $issuedGrant.ChallengeDeadlineTimestamp
+
+                $grantSource = Approve-CtsPilotGuestRenewalChallenge -HostSession $pairGrantTamper.Host -GuestChallengeFrame $chGrantSource
+                $tamperedGrant = $grantSource.Clone()
+                $tamperedGrant.CurrentDeadlineTicks = [long]($grantSource.CurrentDeadlineTicks + 1)
+                { Complete-CtsPilotGuestRenewal -GuestSession $pairGrantTamper.Guest -HostGrantFrame $tamperedGrant `
+                    -LocalNowTicks ([Diagnostics.Stopwatch]::GetTimestamp()) } |
+                    Should -Throw -ErrorId 'PilotTransportAuthVerificationFailed*'
+
+                $pairGrantTamper.Guest.CurrentDeadlineTicks | Should -Be $fixtureGrantTamper.InitialDeadline
+                $guardTickGrant = $fixtureGrantTamper.Guard.Tick()
+                ([string]$guardTickGrant.Outcome) | Should -BeExactly 'LeaseValid'
+                ([string]$guardTickGrant.State) | Should -BeExactly 'Claimed'
+                $guardTickGrant.LeaseDeadlineTimestamp | Should -Be $fixtureGrantTamper.InitialDeadline
+                $guardTickGrant.LeaseDeadlineTimestamp | Should -Not -Be $issuedGrant.ChallengeDeadlineTimestamp
+                $pendingGrant = $fixtureGrantTamper.Guard.IssueRenewalChallenge()
+                ([string]$pendingGrant.Outcome) | Should -BeExactly 'Denied'
+                $pendingGrant.Reason | Should -BeExactly 'RenewalPending'
+
+                # 2. Forged grant payload CurrentDeadlineTicks (authenticated Host frame with altered CurrentDeadlineTicks)
+                $pairForged = New-AuthenticatedPeerPair -Direction $fixtureForged.Tuple.Direction -Tuple $fixtureForged.Tuple `
+                    -GuestInitialDeadlineTicks $fixtureForged.InitialDeadline
+                $issuedForged = $fixtureForged.Guard.IssueRenewalChallenge()
+                ([string]$issuedForged.Outcome) | Should -BeExactly 'RenewalChallengeIssued'
+                $nowForged = [Diagnostics.Stopwatch]::GetTimestamp()
+
+                $null = New-CtsPilotBridgedRenewalChallenge -Session $pairForged.Guest `
+                    -RenewalId $issuedForged.Challenge -LocalNowTicks $nowForged `
+                    -CurrentDeadlineTicks $issuedForged.LeaseDeadlineTimestamp `
+                    -CandidateDeadlineTicks $issuedForged.ChallengeDeadlineTimestamp
+
+                $forgedCurrentDeadline = [long]($issuedForged.LeaseDeadlineTimestamp + 1)
+                $forgedPayloadText = [string]::Format(
+                    [System.Globalization.CultureInfo]::InvariantCulture,
+                    'CTSP1|RENEW_GRANT|{0}|{1}|{2}|{3}',
+                    $issuedForged.Challenge.ToString('N'),
+                    $nowForged.ToString([System.Globalization.CultureInfo]::InvariantCulture),
+                    $forgedCurrentDeadline.ToString([System.Globalization.CultureInfo]::InvariantCulture),
+                    $issuedForged.ChallengeDeadlineTimestamp.ToString([System.Globalization.CultureInfo]::InvariantCulture))
+
+                $forgedGrantFrame = Protect-CtsPilotAuthenticatedFrame -Session $pairForged.Host `
+                    -FrameType 'LeaseRenewalGrant' -Payload ([Text.Encoding]::ASCII.GetBytes($forgedPayloadText))
+                $forgedGrantFrame['RenewalId'] = $issuedForged.Challenge
+                $forgedGrantFrame['LocalNowTicks'] = $nowForged
+                $forgedGrantFrame['CurrentDeadlineTicks'] = $forgedCurrentDeadline
+                $forgedGrantFrame['CandidateDeadlineTicks'] = $issuedForged.ChallengeDeadlineTimestamp
+                $forgedGrantFrame['Granted'] = $true
+
+                { Complete-CtsPilotGuestRenewal -GuestSession $pairForged.Guest -HostGrantFrame $forgedGrantFrame `
+                    -LocalNowTicks ([Diagnostics.Stopwatch]::GetTimestamp()) } |
+                    Should -Throw -ErrorId 'PilotTransportAuthRenewalRejected*'
+
+                $pairForged.Guest.CurrentDeadlineTicks | Should -Be $fixtureForged.InitialDeadline
+                $guardTickForged = $fixtureForged.Guard.Tick()
+                ([string]$guardTickForged.Outcome) | Should -BeExactly 'LeaseValid'
+                ([string]$guardTickForged.State) | Should -BeExactly 'Claimed'
+                $guardTickForged.LeaseDeadlineTimestamp | Should -Be $fixtureForged.InitialDeadline
+                $guardTickForged.LeaseDeadlineTimestamp | Should -Not -Be $issuedForged.ChallengeDeadlineTimestamp
+                $pendingForged = $fixtureForged.Guard.IssueRenewalChallenge()
+                ([string]$pendingForged.Outcome) | Should -BeExactly 'Denied'
+                $pendingForged.Reason | Should -BeExactly 'RenewalPending'
+            }
+            finally {
+                Dispose-PeerPair $pairChallengeTamper
+                Dispose-PeerPair $pairGrantTamper
+                Dispose-PeerPair $pairForged
+                Dispose-BridgedGuardFixture $fixtureChallengeTamper
+                Dispose-BridgedGuardFixture $fixtureGrantTamper
+                Dispose-BridgedGuardFixture $fixtureForged
             }
         }
     }

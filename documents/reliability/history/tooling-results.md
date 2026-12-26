@@ -4,6 +4,208 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2026-12-25 - Series 1 calibration-readiness fixes
+
+**Uncommitted on top of `57f04f1bb385360dcbd281678af4fc896385569a`
+(`docs/windows-networking-reliability-plan`).** `D:` was not accessed;
+`CtsReliability.psm1` (`68` exports) and all throwing live refusals remain unchanged.
+
+- **`src\G1bSeriesOrchestrator.ps1` (`319111C1...`) & `Tests\G1bSeriesOrchestrator.Tests.ps1` (`04C3D540...`):**
+  Popped a single trailing post-exit `'Missing'` client sample only on the exact
+  `PollClient` tick where `exited=$true` and `exitCode=0` (preserving mid-run and
+  non-zero exit `'Missing'` accounting), and added opt-in
+  `-MaxExpectedTimeLimitServerResets` (`0` default) to accept bounded client
+  `-TimeLimit` peer-reset exit counts when proven clean by live provenance.
+- **`src\G1bLiveSeriesAdapter.ps1` (`FE7EFAEF...`) & `Tests\G1bLiveSeriesAdapter.Tests.ps1` (`89041261...`):**
+  Aligned `connCsvGuest`/`statusCsvGuest` to `client-$SlotIndex-{connection,status}.csv`,
+  propagated both server and client CSV/copy errors to `$State.errors`
+  (`LiveArtifactCopyOrParseFailed`), accumulated `clientWorkCumulative`, replaced
+  WMI CPU quiescence polling with native Win32 `GetSystemTimes`
+  (`CtsReliability.G1bCpuTimeProbe::MeasureCpuPercent`), and enforced unconditional
+  `server-stdout.txt` (`SuccessfulConnections > 0`, `ProtocolErrors == 0`,
+  `NetworkErrors == serverExitCode`) + `server-connection.csv` (`10054`-only
+  non-`Succeeded` rows) provenance validation across `serverExitCode == 0` and
+  `> 0` (`UnexpectedServerNetworkOrProtocolErrors`, closing `CAL-1`).
+- **`src\G1bSnapshotQuiescence.ps1` (`F6E0FF98...`) & `Tests\G1bSnapshotQuiescence.Tests.ps1` (`5ED8877C...`):**
+  Pre-indexed `poolTags` once per snapshot into `Dictionary[string, object[]]`
+  in `Get-CtsG1bLeakSeriesAnalysis` (`O(T*S)`, benchmarked `3.772 s` cold for
+  `8,809` metrics across 6 series + 3 noise snapshots vs `~42 min` previously).
+- **Offline verification (`20261225T031857Z`, unelevated `IsAdmin=False`, Pester `6.2.0`):**
+  `pwsh` `7.7.1` **228/228 passed** and `powershell` `5.1.29728.1003` **228/228 passed**
+  (`G1bSeriesOrchestrator` `47/47`, `G1bSnapshotQuiescence` `53/53`,
+  `G1bLiveSeriesAdapter` `29/29`, `EntryScripts` `56/56`, `PilotConnectedLaunch`
+  `32/32`, `TrafficOutput` `11/11`; `0` failed, `0` skipped, `0` offline leftovers).
+
+## 2026-12-24 - Step 3B completion (PreLaunchAborted + Gates 2–3) and Step 4 (G1B Live Series Adapter + Cleanup Rehearsal + Series 1)
+
+**Uncommitted on top of `57f04f1bb385360dcbd281678af4fc896385569a`
+(`docs/windows-networking-reliability-plan`).** `D:` was not accessed;
+`CtsReliability.psm1` (`68` exports) and all throwing live refusals remain unchanged.
+
+**1. `PreLaunchAborted` custody hardening (`PilotHostAdmissionStore.ps1`, `PilotConnectedLaunch.ps1`, `PilotConnectedGuardian.ps1`):**
+- Added `PreLaunchAborted` observation to `src/PilotHostAdmissionStore.ps1`
+  (`B7D9DE4D...`) and deferred `$startIdOut`/`$childPinOut` assignment until
+  after `BindOriginalChild` in `support/PilotConnectedGuardian.ps1` (`C3A1D25B...`)
+  plus strict 6-key `ContainsKey` + `$null` and `ResultHmacSha256` checks in
+  `src/PilotConnectedLaunch.ps1` (`9F6EE03D...`).
+- **Offline verification (`20261224T005629Z`, unelevated `IsAdmin=False`, Pester `6.2.0`, `CTS_PILOT_INTEGRATED_SCRATCH` set):**
+  `pwsh` `7.7.1` **176/176 passed** (`0` failed/skipped) and `powershell`
+  `5.1.29728.1003` **176/176 passed** (`0` failed/skipped) across
+  `PilotConnectedLaunch.Tests.ps1` (`32/32`), `PilotHostAdmissionStore.Tests.ps1`
+  (`54/54`), `PilotHostAdmissionWrapper.Tests.ps1` (`47/47`), and
+  `PilotOfflineIntegrated.Tests.ps1` (`43/43`), with unanimous `PASS`
+  (`security-sdl`, `bug-hunter`, `Vault`).
+
+**2. Live Step 3B completion (`ctsRel-A` `192.168.1.1` / `ctsRel-B` `192.168.1.2`, PowerShell Direct, `2.0.4.0\x64\ctsTraffic.exe` `9AC0F6A1...`):**
+- **Epoch 63 & Gate 1c-ii (`PreLaunchAborted`):** Legitimately reconciled
+  `52c2592c...` (`Epoch 63`, `Sequence=79`) from `ctsRel-B`'s verified HMAC
+  null-child receipt (`4A8925B1...`), and proved live `PreLaunchAborted` +
+  Server closeout recovery (`Epoch 64`, `RunId 19e61af9...`).
+- **Gate 2a (`BinaryNatural`, `RunId 14ec9b5a...`):** `16/16` `Succeeded`, `0`
+  errors, `ChildExitCode=0` on both guests, `0` port `4444` listeners.
+- **Gate 2b (`BinaryCutoff`, `RunId bb20cf00...`):** Active `-TimeLimit` cutoff
+  (`10,000 ms` client / `15,000 ms` server), `32` `Succeeded`, `0` data errors,
+  `0` port `4444` listeners.
+- **Gate 3 (`FinitePilot`, `RunId 02b9a7c7...`, `Epoch 68`):** Fresh snapshot
+  `snap-20261224T013948Z-DESKTOP-3QI97NR` (`Complete=True`), IPv4
+  `Ready`/`Isolated`/`Reachable`, `1000 ms` clock `ReadyWithWarnings`, setup
+  rehearsal (`WorkloadStarted=False`), and finite IPv4 pilot (`-ServerExitLimit:1024`,
+  `-Iterations:128`, `MonitorTimeoutMs=600000`) completed cleanly: `Outcome=Completed`,
+  **`1,024 / 1,024` `Succeeded` (`0` network/data errors)**, `ChildExitCode=0`
+  on both guests, `0` crashes, `0` port `4444` listeners, host store cleanly
+  reconciled (`Sequence=131`) & unregistered, retained lab `Ready`/`Isolated`/`Reachable`.
+
+**3. Step 4 offline implementation (`G1bLiveSeriesAdapter.ps1` + graceful `CTRL_BREAK_EVENT` stdout capture):**
+- Added opt-in `-CreateNewProcessGroup`, `-StdoutPath`, `-StderrPath` to
+  `src/PilotSuspendedLaunch.ps1` (`B1007C8E...`) and `support/PilotConnectedGuardian.ps1`
+  (`1D80B2EF...`), opt-in `-IntervalJitterToleranceMs` (`0` default) to
+  `src/G1bSnapshotQuiescence.ps1` (`D7792320...`) and `src/G1bSeriesOrchestrator.ps1`
+  (`B0BE9F1E...`), and created `src/G1bLiveSeriesAdapter.ps1` (`CB56F2C8...`) +
+  `Tests/G1bLiveSeriesAdapter.Tests.ps1` (`C16C747A...`).
+- **Full 82-file suite (`build-step4`, `20261224T044017Z`, unelevated `IsAdmin=False`, Pester `6.2.0`, `-ExcludeLive`):**
+  - `pwsh` `7.7.1`: **2,530 passed, 0 failed**, `16` skipped, `25` NotRun (`1,748.0 s`, exit `0`).
+  - `powershell` `5.1.29728.1003`: **2,531 passed, 0 failed**, `15` skipped, `25` NotRun (`1,778.7 s`, exit `0`).
+- **Final Step 4 targeted rerun (`20261224T062616Z`, pinned `CB56F2C8...` / `C16C747A...`):**
+  `pwsh` `7.7.1` **168/168 passed** and `powershell` `5.1.29728.1003` **168/168 passed**
+  (`G1bLiveSeriesAdapter` `19/19`, `G1bSeriesOrchestrator` `41/41`,
+  `G1bSnapshotQuiescence` `52/52`, `EntryScripts` `56/56`), with unanimous `PASS`
+  (`security-sdl`, `security-review`, `bug-hunter`, `Vault`) and `0` offline leftovers.
+
+**4. Step 4 live cleanup rehearsal & Characterization Series 1 (`ctsRel-A` / `ctsRel-B`):**
+- **Cleanup Rehearsal (`WarmupAndAbort`, `RunId 486b5e60...`):** `rehearsalPassed=True`,
+  `clientStopped=True`, `serverStopped=True`, `0` surviving processes, `0` port
+  `4444` `Listen` sockets, `blockedRestartDenied=True`, reconciled `Idle`.
+- **Characterization Series 1 (`RunId 9a523d78-e4df-4d44-aade-b933123e1138`, `Epoch 3`, `snap-20261224T063509Z-DESKTOP-3QI97NR`):**
+  - Executed `Noise0..Noise2` + `1` warmup + `5×300 s` measured `ctsTraffic`
+    iterations (`7,163` TCP connections, `~7.72 TB` duplex verified traffic, `0`
+    protocol errors, `0` crashes/reboots, graceful `CTRL_BREAK_EVENT` server
+    stop `serverSummaryStatus=Present`, `serverProcess.privateBytes` `+16,384 B`,
+    `handleCount +0`, Dynamic Memory steady at `4 GiB` with `1.50–1.76 GiB` demand).
+  - Stopped fail-closed with **`seriesOutcome=Failed`**, **`validForCalibration=False`**
+    (`S5NotQuiescent` WMI CPU `0–7%` interrupting `60s <5%` window, `1` post-exit
+    `'Missing'` sample per slot, `clientCumulativeWork=0`, and `serverExitCode=48`
+    from 8×6 client `-TimeLimit` `10054` resets; `Get-CtsG1bLeakSeriesAnalysis`
+    also took ~42 min O(T²)). Store `f0b50e02-2e19-4a2b-8d3e-b242eb449d6e`
+    (`FrozenSequence=20`, `EligibleForReconciliation=true`, `OutstandingLaunches=[]`)
+    and `C:\ctsReliability\runs\baseline-9a523d78-e4df-4d44-aade-b933123e1138`
+    remain preserved (`0` surviving guest processes, `0` port `4444` listeners).
+
+## 2026-12-23 - Slice 3B-2 connected guardian/supervisor & Step 3B live Gate 1 qualification
+
+**Uncommitted on top of `57f04f1bb385360dcbd281678af4fc896385569a`
+(`docs/windows-networking-reliability-plan`).** `D:` was not accessed;
+`CtsReliability.psm1` (`68` exports) and all throwing live refusals remain unchanged.
+
+**1. Slice 3B-2 implementation & offline verification (`support/PilotConnectedGuardian.ps1`, `src/PilotConnectedLaunch.ps1`, `Tests/PilotConnectedLaunch.Tests.ps1`):**
+- `support/PilotConnectedGuardian.ps1` (`3CC2A3A4...`) + `src/PilotConnectedLaunch.ps1`
+  (`76EFF03F...`) + `Tests/PilotConnectedLaunch.Tests.ps1` (`E8BA5FB3...`):
+  wired host-wide singleton enrollment (`HKLM:\SOFTWARE\ctsReliability\HostEnrollment`
+  for `RequireMachineScope=$true`; `HKCU:\Software\ctsReliability-Test\...` for
+  offline tests), pure-CLR `GuardianDeadlineMonitor` / `PilotConnectedDeadlineMonitor`,
+  separate nonce-bound Server/Client probes, independent host monotonic watchdog,
+  `PilotSelfJob.cs` confinement prior to `Enter()`, stage-bound `-Channel Direct`
+  approvals, ancestor-pinned locked-in-memory guest staging, `guardian-secret.bin`
+  zeroing/truncation before child launch, and `ResultHmacSha256`-sealed
+  `guardian-result.json` closeout recovery.
+- **Full 81-file suite (`build-3b2`, `20261223T113152Z`, unelevated `IsAdmin=False`, Pester `6.2.0`, `-ExcludeLive`):**
+  - `pwsh` `7.7.1`: **2,500 passed, 0 failed**, `16` skipped, `25` NotRun (`1,456.8 s`, exit `0`).
+  - `powershell` `5.1.29728.1003`: **2,501 passed, 0 failed**, `15` skipped, `25` NotRun (`1,626.2 s`, exit `0`).
+- **Final Slice 3B-2 targeted rerun (`20261223T211942Z`, pinned `3CC2A3A4...` / `76EFF03F...` / `E8BA5FB3...`):**
+  - `pwsh` `7.7.1`: **28 passed, 0 failed, 0 skipped** (`119.7 s`, exit `0`).
+  - `powershell` `5.1.29728.1003`: **28 passed, 0 failed, 0 skipped** (`146.6 s`, exit `0`).
+  - Independent reviews: unanimous `PASS` (`security-sdl`, `security-review`, `bug-hunter`, `Vault`); `0` offline scratch/CNG/registry leftovers.
+
+**2. Live Step 3B qualification (`ctsRel-A` `192.168.1.1` / `ctsRel-B` `192.168.1.2`, PowerShell Direct, `RequireMachineScope=$true`):**
+- **Phase 0 (Pass):** Hardened `C:\ctsReliability\{runs,tools}` ACLs on host/guests, staged `benign-worker.exe` (`DCBE9963...`, `LinkCount=1`), captured `snap-20261223T192454Z-DESKTOP-3QI97NR` (`Complete=True`), verified IPv4 (`Ready`/`Isolated`/`Reachable`), `1000 ms` clock (`ReadyWithWarnings`, `28.57 ms`), and `Get-CtsPilotLiveBinary` for both binaries.
+- **Gate 1a & 1b & 1c-i (Pass):** Benign clean exit (`RunId 5073df8b...`, `ChildExitCode=0`), bounded stop + cross-process restart denial + signed reconciliation (`RunId f0e9cbe3...`, `ChildExitCode=1`), and guest `GuardianDeadlineMonitor` `LeaseExpired` self-fence (`RunId da40bbf3...`, `3000 ms` lease -> `ChildExitCode=1`).
+- **Gate 1c-ii (Pass on post-launch & mid-setup; Halted fail-closed at `Epoch 63` `Use`-without-`ChildBound`):**
+  - Post-launch `WatchdogLost` (`MonitorTimeoutMs=15000`, `RunId 2e700742...`) & mid-setup (`MonitorTimeoutMs=5500`, `RunId b4818b47...`) both blocked across separate `pwsh` process reopen and reconciled cleanly to `Idle`.
+  - Mid-`SpendAndLaunch` `WatchdogLost` (`MonitorTimeoutMs=6700`, `Epoch 63`, `RunId 87936e59-e19b-4104-86bc-f31aac2b07bb`): Server (`ctsRel-A`, `PID 4504`) recovered cleanly via `ResultHmacSha256` (`ChildBound` + `PositiveExit=1`), while Client (`ctsRel-B`) hit `WatchdogLost` after `Use` (`Start=7a0a2d3a...`) + `Claim` during `ClientProbe` before `SpendAndLaunch` (`ChildProcessId=null`, HMAC `4A8925B1...`). Store `52c2592c-4e78-4706-b3c2-f374904c5042` (`AnchorSequence=77`, `EligibleForReconciliation=false`) and `C:\ctsReliability\runs\pilot-d41d3d9d44284e63846313ac387553b7` remain preserved fail-closed (`0` guest processes, `0` port `4444` listeners); **Gate 2**, **Gate 3**, and **Step 4** were **Not run**.
+
+## 2026-12-23 - Step 3B Dynamic Memory policy and connected primitive hooks
+
+**Uncommitted on top of `57f04f1bb385360dcbd281678af4fc896385569a`
+(`docs/windows-networking-reliability-plan`).** `D:` was not accessed;
+`CtsReliability.psm1` exports and all throwing live refusals remain unchanged.
+
+**1. 4–8 GiB Dynamic Memory policy & provisioning (`TestScripts/Reliability/` & `documents/reliability/`):**
+- `lab.v1.json`, `src/Lab.ps1`, `src/Provision.ps1`, `Tests/Lab.Tests.ps1`
+  (`95` tests), `Tests/Provision.Tests.ps1` (`80` tests),
+  `lab-configuration.md`, `STATUS.md`: added `dynamicMemoryEnabled: true`,
+  `minimumMemoryGB: 4`, `startupMemoryGB: 4`, `memoryGB: 8` max ceiling with
+  StrictMode-safe checks, integral type/bounds validation, 4-field Hyper-V
+  memory drift checks, static compatibility override, and `S-1-5-83-0` /
+  `CREATOR OWNER` ACLs when creating a new `vhdx\vms` directory.
+- **Live lab prep & binary staging (`C:\ctsReliability`):** Restored
+  `ctsRel-A` and `ctsRel-B` to `ctsReliability-clean` (after remediating
+  host `C:\ctsReliability\vhdx\vms` ACLs), configured `4–8 GiB` Dynamic
+  Memory, captured `snap-20261222T232612Z-DESKTOP-3QI97NR` (`Complete = True`),
+  verified IPv4 `Ready` / `Isolated` / `Reachable` and `1000 ms` clock
+  `ReadyWithWarnings` (`-8.26 ms` / `-52.98 ms`), and staged + verified via
+  `Get-CtsPilotLiveBinary` `C:\ctsReliability\tools\ctsTraffic.exe`
+  (`2.0.4.0` x64, `606,208` bytes, SHA-256
+  `9AC0F6A19DA355343133F658C6E5D0DC40919F9A13020F86621194C31CE20B12`).
+
+**2. Connected primitive hooks (`TestScripts/Reliability/`):**
+- `src/PilotHostAdmissionWrapper.ps1` & `Tests/PilotHostAdmissionWrapper.Tests.ps1`
+  (`47` tests): persisted non-exportable `CngKey` authority signers with
+  protected `Security Descr` ACL verification (`New`/`Open`/`Remove-CtsPilotPersistedAuthoritySigner`),
+  DPAPI-persisted `StoreEnrollment` recovery across host restarts
+  (`Open-CtsPilotHostAuthorityBinding`), and exact 11-key
+  `ConvertTo-CtsPilotConnectedHostUseReceipt` projection.
+- `src/PilotGuestReservation.ps1` & `Tests/PilotGuestReservation.Tests.ps1`
+  (`64` tests: `63P/0F/1S`): inert cross-process receipt provisioning
+  (`New-CtsPilotGuestReservationConnected`) and single-attempt
+  `New-CtsPilotGuestReservationGuardConnected` creating an exclusive
+  `reservation.attempt` marker on disk before claim.
+- `src/PilotSuspendedLaunch.ps1` & `Tests/PilotSuspendedLaunch.Tests.ps1`
+  (`46` tests): pure-CLR `ResumeArbitrator` with lock-free 3-state
+  `atomicPhase` (`0=Open`, `1=ResumeCommitted`, `2=WatchdogLost`) single-CAS
+  publication outside `PreResumeGate` (aborting before `ResumeThread` on
+  concurrent timer firing, closing `SEC-3B1-01`) and post-resume
+  `RequestStop` ownership on retained original handles.
+- `src/PilotTransportAuth.ps1` & `Tests/PilotTransportAuth.Tests.ps1`
+  (`39` tests): `New-CtsPilotBridgedRenewalChallenge` synchronizing exact
+  `(RenewalId, CurrentDeadlineTicks, CandidateDeadlineTicks)` across
+  `PeerAuthSession` and `PilotGuestReservationGuard`.
+
+**Offline verification (`Invoke-CtsReliabilityTests.ps1 -ExcludeLive`,
+unelevated `IsAdmin=False`, Pester `6.2.0`, `CTS_ADMISSION_SCRATCH` unset):**
+- **Full 80-file suite (captured prior to the `PilotSuspendedLaunch`
+  `atomicPhase` concurrency fix):**
+  - `pwsh` `7.7.1` (`20261223T080210Z`): **2,484 passed, 0 failed**, `16`
+    skipped, `25` NotRun (`Live`/`Share`), `1,391.4 s`, exit `0`.
+  - `powershell` `5.1.29728.1003` (`20261223T080210Z`): **2,485 passed,
+    0 failed**, `15` skipped, `25` NotRun (`Live`/`Share`), `2,041.6 s`,
+    exit `0`, `0` CLR crashes, `0` custody blocks.
+- **Post-concurrency-fix rerun (`Tests/PilotSuspendedLaunch.Tests.ps1`,
+  current working-tree contents pinned at `4F785087...`):**
+  - `pwsh` `7.7.1` (`20261223T091814Z`): **46 passed, 0 failed, 0 skipped** (`8.9 s`, exit `0`).
+  - `powershell` `5.1.29728.1003` (`20261223T091814Z`): **46 passed, 0 failed, 0 skipped** (`7.9 s`, exit `0`).
+- **Cleanliness:** `0` items under `C:\ctsReliability\cts-pilot-scratch`,
+  `0` test keys under `HKCU:\Software\ctsReliability-Test`, `0` test CNG
+  keys, and `0` surviving child processes.
+
 ## 2026-12-22 - Roadmap Step 3A offline authority, suspended-launch, and transport primitives
 
 **Uncommitted offline implementation on top of `2a578e475ba92440b7e4a28cc2a064333fda3a3b`

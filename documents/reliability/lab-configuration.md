@@ -59,7 +59,7 @@ on an overlap. The Private test switches are not visible to the host.
 | Count | 2 for the first runs (VM-A, VM-B), then 3; up to 5 |
 | Generation | 2 |
 | vCPU | 4 |
-| Memory | 8 GiB, **static** (dynamic memory disabled so memory and pool measurements are not perturbed) |
+| Memory | 4–8 GiB **Dynamic Memory** (`minimumMemoryGB: 4`, `startupMemoryGB: 4`, `memoryGB: 8` maximum ceiling; `memoryGB` acts as the maximum when `dynamicMemoryEnabled` is true and as the static allocation when false or omitted) |
 | Checkpoints | Automatic checkpoints disabled. One clean checkpoint after provisioning, one unconditional guest reboot, and setup verification; revert is manual only, never automatic. The 2026-11-25 clean checkpoints predate the guest time configuration and are to be replaced (separately approved lab step) |
 | Guest time | Hyper-V time provider only, applied and verified by provisioning: `VMICTimeProvider` the only enabled input provider, `NtpClient` disabled, Secure Time Seeding (`UtilizeSslTimeData`) 0, W32Time Automatic and Running. A W32Time policy or provider that provisioning cannot repair blocks provisioning before any change. A guest-side marker blocks clock alignment until the guest has rebooted and verified after the change. The [read-only baseline](deliverables/clock-alignment.md#validation-only-workflow) uses reported offset <=1000 ms without uncertainty; timing unavailability warns, confirmed excess blocks. Healthy external host NTP is not a deployment/management prerequisite |
 | Crash capture | Per [crash capture and triage](crash-capture-and-triage.md) |
@@ -69,9 +69,31 @@ Provisioning usage is in the
 [`TestScripts/Reliability` README](../../TestScripts/Reliability/README.md);
 its tests are in [reliability tooling tests](tooling-tests.md).
 
-Two VMs use 8 of 12 cores and 16 GiB of the host's memory; three use all 12
-cores and 24 GiB. Record host CPU and memory load during every run, and treat
-host saturation as host-side noise per the [README](README.md#planning-guardrails).
+Two VMs use 8 of 12 cores and 8–16 GiB of the host's memory (16 GiB at the
+maximum ceiling); three use all 12 cores and 12–24 GiB. Record host CPU and
+memory load during every run, and treat host saturation as host-side noise per
+the [README](README.md#planning-guardrails).
+
+### Memory policy reversal
+
+- **Decision reversed:** `8 GiB static` -> `4–8 GiB Dynamic Memory`
+  (`dynamicMemoryEnabled: true`, `minimumMemoryGB: 4`, `startupMemoryGB: 4`,
+  `memoryGB: 8` maximum ceiling). Guest page file sizing remains
+  `memoryGB + 1 GiB` (`9 GiB` at the `8 GiB` ceiling) for complete dumps.
+- **Trigger:** Host physical memory contention (`31 GiB` host RAM) prevented
+  booting two `8 GiB` static VMs concurrently (`0x800705AA`).
+- **Cost and limitations:**
+  - Dynamic memory ballooning can perturb Goal 1B (G1B) memory and pool-tag
+    characterization measurements; G1B characterization runs will need memory
+    ballooning evidence or static pinning accounted for before comparing or
+    calibrating runs.
+  - Host Hyper-V inventory (`TestScripts/Reliability/src/Inventory.ps1`)
+    currently records `memoryStartupBytes` and `dynamicMemoryEnabled` (not
+    `MemoryMinimum` / `MemoryMaximum`) in guest snapshots.
+  - When `Invoke-CtsLabProvision -Apply` creates a new `vhdx\vms` directory, it
+    grants Hyper-V `S-1-5-83-0` (`NT VIRTUAL MACHINE\Virtual Machines`,
+    `(CI)(R,WD,AD)`) and `CREATOR OWNER` (`(OI)(CI)(IO)(F)`) ACEs on that
+    directory; existing `Keep` disks are not retroactively altered.
 
 ## Management path
 

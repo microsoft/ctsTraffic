@@ -1,5 +1,27 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 
+<#
+.SYNOPSIS
+    Offline Pester unit and contract tests for G1bSeriesOrchestrator.ps1.
+
+.DESCRIPTION
+    Purpose:
+        Verifies Invoke-CtsG1bOfflineSeries PlanOnly defaults, -Apply approval
+        validation, atomic run directory locking and reparse-point safety,
+        happy-path series execution, abort/watchdog/stop ladders, handle-relative
+        artifact commits, and Series 1 calibration-readiness regressions.
+
+    Preconditions:
+        - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester >= 5.0.
+        - Sibling module ..\CtsReliability.psm1 present.
+        - Scratch path C:\ctsReliability\cts-pilot-scratch writable unelevated.
+
+    Post-conditions:
+        - Removes per-run scratch directories and test junctions under
+          C:\ctsReliability\cts-pilot-scratch in AfterAll.
+        - Performs zero D: drive access, zero HKLM writes, and zero live VM ops.
+#>
+
 BeforeAll {
     Set-StrictMode -Version Latest
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
@@ -1383,6 +1405,135 @@ Describe 'Invoke-CtsG1bOfflineSeries' {
             $res.seriesOutcome | Should -BeExactly 'Failed'
             $res.stopState.watchdogExpired | Should -BeFalse
             $res.stopState.terminal | Should -BeTrue
+        }
+    }
+
+    Context 'Series 1 calibration-readiness regressions' {
+        It 'Fix 1: pops a single Missing sample on the exact tick PollClient returns exited=true and exitCode=0' {
+            $h = New-G1bHarness -ClientPollsPerSlot 7
+            $st = $h.state
+            $h.adapters['SampleIteration'] = {
+                param($idx, $slotName, $atMs)
+                $st.calls.Add("SampleIteration:$slotName")
+                $nextPoll = ([int]$st.slotPolls[$slotName]) + 1
+                if ($slotName -ceq 'iter2' -and $nextPoll -eq 7) {
+                    return @{ elapsedMs = $atMs; status = 'Missing'; error = 'Transient process-exit sample race' }
+                }
+                @{
+                    elapsedMs     = $atMs
+                    clientProcess = @{ privateBytes = 8388608L; handleCount = 45L; threadCount = 6L }
+                }
+            }.GetNewClosure()
+
+            $res = Invoke-CtsG1bOfflineSeries -RunId 's1-fix1-pop' -AttemptId 'att-s1-fix1-pop' -Apply `
+                -Approval (New-G1bApproval -RunId 's1-fix1-pop' -AttemptId 'att-s1-fix1-pop') `
+                -GetElapsedMs $h.getElapsedMs -WaitMs $h.waitMs -Adapters $h.adapters
+
+            $iter2 = @($res.slots | Where-Object slotName -CEQ 'iter2')[0]
+            $iter2.clientExitConfirmed | Should -BeTrue
+            $iter2.clientExitCode | Should -Be 0
+            $iter2.missingSampleCount | Should -Be 0
+            $iter2.samplingComplete | Should -BeTrue
+            $iter2.samples.Count | Should -Be 6
+            @($iter2.samples | Where-Object { ($null -ne $_.PSObject.Properties['status']) -and ($_.status -ceq 'Missing') }).Count | Should -Be 0
+            $res.seriesOutcome | Should -BeExactly 'CompletedCharacterization'
+            $res.offlineContractChecksPassed | Should -BeTrue
+        }
+
+        It 'Fix 1: does not pop Missing sample on <caseName>' -ForEach @(
+            @{ caseName = 'mid-run exited=false'; mode = 'midRun' }
+            @{ caseName = 'non-zero exitCode=7 on exit tick'; mode = 'nonZeroExit' }
+        ) {
+            $h = New-G1bHarness -ClientPollsPerSlot 7
+            $st = $h.state
+            $caseMode = $mode
+            $h.adapters['SampleIteration'] = {
+                param($idx, $slotName, $atMs)
+                $st.calls.Add("SampleIteration:$slotName")
+                $nextPoll = ([int]$st.slotPolls[$slotName]) + 1
+                if ($slotName -ceq 'iter2' -and (($caseMode -ceq 'midRun' -and $nextPoll -eq 3) -or ($caseMode -ceq 'nonZeroExit' -and $nextPoll -eq 7))) {
+                    return @{ elapsedMs = $atMs; status = 'Missing'; error = "Injected missing ($caseMode)" }
+                }
+                @{
+                    elapsedMs     = $atMs
+                    clientProcess = @{ privateBytes = 8388608L; handleCount = 45L; threadCount = 6L }
+                }
+            }.GetNewClosure()
+            if ($caseMode -ceq 'nonZeroExit') {
+                $h.adapters['PollClient'] = {
+                    param($idx, $slotName, $atMs)
+                    $st.calls.Add("PollClient:$slotName")
+                    $st.slotPolls[$slotName] = [int]$st.slotPolls[$slotName] + 1
+                    if ($st.slotPolls[$slotName] -ge 7) {
+                        $ec = if ($slotName -ceq 'iter2') { 7 } else { 0 }
+                        return @{ exited = $true; exitCode = $ec; summary = "Completed $slotName" }
+                    }
+                    return @{ exited = $false }
+                }.GetNewClosure()
+                $h.adapters['ProbeQuiescence'] = {
+                    param($idx, $slotName, $atMs, $deadlineMs)
+                    $ec = if ($slotName -ceq 'iter2') { 7 } else { 0 }
+                    @{ clientsExited = $true; clientExitCode = $ec; residualNonListenerTestPortCount = 0; cpuPercent = 1.5 }
+                }.GetNewClosure()
+            }
+
+            $res = Invoke-CtsG1bOfflineSeries -RunId "s1-fix1-$caseMode" -AttemptId "att-s1-fix1-$caseMode" -Apply `
+                -Approval (New-G1bApproval -RunId "s1-fix1-$caseMode" -AttemptId "att-s1-fix1-$caseMode") `
+                -GetElapsedMs $h.getElapsedMs -WaitMs $h.waitMs -Adapters $h.adapters
+
+            $iter2 = @($res.slots | Where-Object slotName -CEQ 'iter2')[0]
+            $iter2.missingSampleCount | Should -Be 1
+            $iter2.samplingComplete | Should -BeFalse
+            @($iter2.samples | Where-Object { ($null -ne $_.PSObject.Properties['status']) -and ($_.status -ceq 'Missing') }).Count | Should -Be 1
+            $res.offlineContractChecksPassed | Should -BeFalse
+            $res.calibrationDisqualifiers | Should -Contain 'IncompleteMeasuredIterations'
+            if ($caseMode -ceq 'nonZeroExit') {
+                $iter2.clientExitCode | Should -Be 7
+                $res.calibrationDisqualifiers | Should -Contain 'IncompleteOrFailedClientSlots'
+            }
+        }
+
+        It 'Fix 3a: MaxExpectedTimeLimitServerResets handles serverExitCode=<serverExit> with max=<maxResets>' -ForEach @(
+            @{ serverExit = 48; maxResets = $null; expectedPassed = $false; expectedDisq = 'ServerStopNotCleanZero:StoppedClean:48' }
+            @{ serverExit = 48; maxResets = 48; expectedPassed = $true; expectedDisq = $null }
+            @{ serverExit = 49; maxResets = 48; expectedPassed = $false; expectedDisq = 'ServerStopOutOfBounds:StoppedClean:49:max=48' }
+        ) {
+            $h = New-G1bHarness -ClientPollsPerSlot 6
+            $st = $h.state
+            $srvExitVal = $serverExit
+            $h.adapters['PollServerExit'] = {
+                param($atMs)
+                $st.calls.Add('PollServerExit')
+                if ($st.stopRequested) {
+                    $st.serverExited = $true
+                    return @{ exitProven = $true; exitCode = $srvExitVal; summary = "Server exited $srvExitVal" }
+                }
+                return @{ exitProven = $false }
+            }.GetNewClosure()
+
+            $params = @{
+                RunId        = "s1-fix3a-$serverExit-$maxResets"
+                AttemptId    = "att-s1-fix3a-$serverExit-$maxResets"
+                Approval     = (New-G1bApproval -RunId "s1-fix3a-$serverExit-$maxResets" -AttemptId "att-s1-fix3a-$serverExit-$maxResets")
+                GetElapsedMs = $h.getElapsedMs
+                WaitMs       = $h.waitMs
+                Adapters     = $h.adapters
+                Apply        = $true
+            }
+            if ($null -ne $maxResets) {
+                $params['MaxExpectedTimeLimitServerResets'] = [int]$maxResets
+            }
+            $res = Invoke-CtsG1bOfflineSeries @params
+
+            $res.seriesOutcome | Should -BeExactly 'CompletedCharacterization'
+            $res.stopState.stopOutcome | Should -BeExactly 'StoppedClean'
+            $res.stopState.exitCode | Should -Be $serverExit
+            $res.offlineContractChecksPassed | Should -Be $expectedPassed
+            if ($expectedPassed) {
+                @($res.calibrationDisqualifiers | Where-Object { $_ -like 'ServerStop*' }).Count | Should -Be 0
+            } else {
+                $res.calibrationDisqualifiers | Should -Contain $expectedDisq
+            }
         }
     }
 }

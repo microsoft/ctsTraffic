@@ -1,24 +1,30 @@
 #Requires -Version 5.1
 <#
 Purpose:
-    Pester 6.2.0 independent regression tests of the internal offline guest
-    reservation, bounded lease, and local host-dispatch fence contracts.
-    This is a Pester test file, not a standalone runner. Images are inert bytes;
-    no test requests native process creation or infers exit from a model result.
+    Pester 6.2.0 independent regression tests of the internal offline and
+    connected guest reservation, bounded lease, and local host-dispatch fence
+    contracts. This is a Pester test file, not a standalone runner. Images are
+    inert bytes; no test requests native process creation or infers exit from
+    a model result.
 Preconditions:
     Windows PowerShell 5.1 or PowerShell 7+ on Windows, with Pester imported from
     C:\Users\khorton\OneDrive - Microsoft\Documents\PowerShell\Modules\Pester\6.2.0\Pester.psd1.
-    The sibling module must contain the frozen guest, admission, and native
-    custody APIs. The current account must be able to create and protect a fresh
-    C:\cts-step2-guest-<guid> tree. Ordinary cases use RequireAdminOwner false.
-    No elevation, VM, remote session, network, or traffic executable is needed.
-    Runtime execution requires a separate source-ready authorization.
+    The sibling module must contain the frozen offline and connected guest,
+    host admission/authority wrapper, and native custody APIs. The current
+    account must be able to create and protect C:\cts-step2-guest-<guid> and
+    C:\cts-step3b1-guest-scratch\<case> trees as well as HKCU test anchors under
+    HKCU:\Software\ctsReliability-Test\Anchor\<guid32>. Ordinary cases use
+    RequireAdminOwner false. No elevation, VM, remote session, network, or
+    traffic executable is needed. Runtime execution requires a separate
+    source-ready authorization.
 Post-conditions:
-    Pester owns result reporting. Tracked custody objects are disposed before
-    removing only the test-owned tree, including on assertion failure. Cleanup
-    failure blocks later fixtures and is not suppressed. No process, durable
-    machine enrollment, job, live provider, or global configuration is created.
-    Exact clock-boundary equality is an explicit skipped coverage gap.
+    Pester owns result reporting. Tracked custody objects, authority signers,
+    and child test processes are disposed before removing only the test-owned
+    scratch trees and HKCU test anchor keys, including on assertion failure.
+    Cleanup failure blocks later fixtures and is not suppressed. No traffic
+    process, durable machine enrollment, job, live provider, or global
+    configuration is created. Exact clock-boundary equality is an explicit
+    skipped coverage gap.
 #>
 
 Describe 'Offline guest reservation frozen contracts' -Tag 'PilotGuestReservation' {
@@ -802,5 +808,912 @@ namespace CtsGuestReservationTest {
         {
             Invoke-GuestApi 'Request-CtsPilotFiniteGuestOperation' @{ Operation = 'LaunchGuardian' }
         } | Should -Throw -ExceptionType ([NotSupportedException])
+    }
+}
+
+Describe 'Connected guest reservation frozen contracts' -Tag 'PilotGuestReservation' {
+    BeforeAll {
+        $ErrorActionPreference = 'Stop'
+        $pesterManifest = 'C:\Users\khorton\OneDrive - Microsoft\Documents\PowerShell\Modules\Pester\6.2.0\Pester.psd1'
+        $pester = Get-Module Pester
+        if ($null -eq $pester -or $pester.Version -ne [version]'6.2.0' -or
+            -not [string]::Equals($pester.ModuleBase, (Split-Path $pesterManifest),
+                [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Fixture prerequisite: import the pinned absolute Pester 6.2.0 manifest in a fresh runspace.'
+        }
+        if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+            throw 'Fixture prerequisite: Windows native custody is required.'
+        }
+        if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) {
+            throw 'Earlier custody is uncertain; no guest fixture may start.'
+        }
+
+        $modulePath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\CtsReliability.psm1')).Path
+        $product = Get-Module CtsReliability
+        if ($null -eq $product) {
+            $product = Import-Module $modulePath -PassThru
+        }
+        $required = @(
+            'New-CtsPilotGuestReservationConnected',
+            'New-CtsPilotGuestReservationGuardConnected',
+            'New-CtsPilotHostAdmissionStoreOffline',
+            'Start-CtsPilotHostAdmissionAttempt',
+            'New-CtsPilotHostLaunchReservation',
+            'Use-CtsPilotHostLaunchReservation',
+            'New-CtsPilotAuthoritySigner',
+            'New-CtsPilotHostAuthorityBinding',
+            'Invoke-CtsPilotAnchoredAdmission',
+            'ConvertTo-CtsPilotConnectedHostUseReceipt',
+            'Open-CtsPilotVerifiedExecutable'
+        )
+        foreach ($name in $required) {
+            $command = & $product { param($Name) Get-Command $Name -CommandType Function -ErrorAction SilentlyContinue } $name
+            if ($null -eq $command) {
+                throw "Frozen API absent: $name. Source readiness is not a behavioral test pass."
+            }
+        }
+
+        $guardConnectedCmd = & $product { Get-Command New-CtsPilotGuestReservationGuardConnected }
+        $startedType = $guardConnectedCmd.Parameters['OriginalServer'].ParameterType
+        $bindingType = $startedType.GetProperty('Binding').PropertyType
+        $clockFrequency = [Diagnostics.Stopwatch]::Frequency
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $scratchBase = 'C:\cts-step3b1-guest-scratch'
+        $testAnchorRootKey = 'HKCU:\Software\ctsReliability-Test'
+        $testAnchorContainerKey = 'HKCU:\Software\ctsReliability-Test\Anchor'
+        $suite = @{ Blocked = $false }
+
+        $currentExe = if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        } else {
+            (Get-Command -Name 'pwsh.exe' -ErrorAction Stop).Source
+        }
+        if (-not (Test-Path -LiteralPath $currentExe -PathType Leaf)) {
+            throw "Fixture prerequisite missing current edition executable: $currentExe"
+        }
+
+        if (-not ('CtsGuestConnectedTest.Native' -as [type])) {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+namespace CtsGuestConnectedTest {
+    public sealed class Identity { public string VolumeGuid, FileId; }
+    public static class Native {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Id { public ulong Volume, Low, High; }
+        public static Identity Read(string path, bool directory) {
+            using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3,
+                0x00200000U | (directory ? 0x02000000U : 0U), IntPtr.Zero)) {
+                if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                Id id;
+                if (!GetFileInformationByHandleEx(h, 18, out id, 24))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                StringBuilder name = new StringBuilder(32768);
+                uint size = GetFinalPathNameByHandleW(h, name, (uint)name.Capacity, 1);
+                if (size == 0 || size >= name.Capacity) throw new Win32Exception();
+                string final = name.ToString();
+                int end = final.IndexOf("}\\", StringComparison.Ordinal);
+                if (end < 0) throw new InvalidOperationException("No native volume GUID root.");
+                return new Identity {
+                    VolumeGuid = @"\\?\Volume{" + new Guid(final.Substring(11, end - 11)).ToString("D") + @"}\",
+                    FileId = BitConverter.ToString(BitConverter.GetBytes(id.Low)).Replace("-", "") +
+                        BitConverter.ToString(BitConverter.GetBytes(id.High)).Replace("-", "")
+                };
+            }
+        }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
+            IntPtr security, uint creation, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int kind, out Id id, uint size);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandleW(SafeFileHandle h, StringBuilder name, uint size, uint flags);
+    }
+}
+'@
+        }
+
+        function Invoke-ConnectedApi([string]$Name, [hashtable]$Arguments) {
+            & $product { param($Name, $Arguments) & $Name @Arguments } $Name $Arguments
+        }
+
+        function Protect-ConnectedPath([string]$Path, [switch]$File) {
+            $acl = if ($File) { [Security.AccessControl.FileSecurity]::new() }
+                else { [Security.AccessControl.DirectorySecurity]::new() }
+            $acl.SetOwner($sid)
+            $acl.SetAccessRuleProtection($true, $false)
+            foreach ($principal in @($sid,
+                [Security.Principal.SecurityIdentifier]::new('S-1-5-18'),
+                [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))) {
+                $inherit = if ($File) { 'None' } else { 'ContainerInherit, ObjectInherit' }
+                $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                    $principal, 'FullControl', $inherit, 'None', 'Allow'))
+            }
+            Set-Acl -LiteralPath $Path -AclObject $acl
+        }
+
+        function Set-ConnectedHkcuAcl([string]$FullPath, [System.Security.AccessControl.RegistrySecurity]$Acl) {
+            $subKey = $FullPath -replace '^HKCU:\\', ''
+            $rights = [System.Security.AccessControl.RegistryRights]::ReadPermissions -bor
+                [System.Security.AccessControl.RegistryRights]::ChangePermissions
+            $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(
+                $subKey,
+                [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+                $rights)
+            if ($null -ne $k) {
+                try { $k.SetAccessControl($Acl) } finally { $k.Dispose() }
+            }
+        }
+
+        function Get-ConnectedImageReceipt([string]$Path) {
+            $parent = [CtsGuestConnectedTest.Native]::Read([IO.Path]::GetDirectoryName($Path), $true)
+            $leaf = [CtsGuestConnectedTest.Native]::Read($Path, $false)
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $hash = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($Path))).Replace('-', '') }
+            finally { $sha.Dispose() }
+            @{
+                VolumeGuid = $leaf.VolumeGuid; DirectoryFileId = $parent.FileId; FileId = $leaf.FileId
+                ByteLength = [long][IO.FileInfo]::new($Path).Length; Sha256 = $hash
+            }
+        }
+
+        function ConvertFrom-ConnectedJsonToHashtable([object]$Value) {
+            if ($null -eq $Value) { return $null }
+            if ($Value -is [System.Collections.IDictionary]) {
+                $map = @{}
+                foreach ($k in $Value.Keys) { $map[[string]$k] = ConvertFrom-ConnectedJsonToHashtable $Value[$k] }
+                return $map
+            }
+            if ($Value -is [pscustomobject]) {
+                $map = @{}
+                foreach ($p in $Value.PSObject.Properties) {
+                    if ($p.MemberType -eq [System.Management.Automation.PSMemberTypes]::NoteProperty) {
+                        $map[[string]$p.Name] = ConvertFrom-ConnectedJsonToHashtable $p.Value
+                    }
+                }
+                return $map
+            }
+            if ($Value -is [System.Array]) {
+                $arr = @()
+                foreach ($item in $Value) { $arr += ,(ConvertFrom-ConnectedJsonToHashtable $item) }
+                return $arr
+            }
+            return $Value
+        }
+
+        function New-ConnectedHostFixture([string]$Role = 'Server', [switch]$Anchored) {
+            foreach ($leaf in 'guest', 'host', 'images') {
+                $path = Join-Path $case.Root $leaf
+                $null = [IO.Directory]::CreateDirectory($path)
+                Protect-ConnectedPath $path
+                $case[$leaf] = $path
+            }
+            $case.Image = Join-Path $case.images 'inert-image.bin'
+            [IO.File]::WriteAllBytes($case.Image, [byte[]](17, 31, 47, 63, 79, 95))
+            Protect-ConnectedPath $case.Image -File
+            $case.ImageReceipt = Get-ConnectedImageReceipt $case.Image
+            $case.Executable = Invoke-ConnectedApi 'Open-CtsPilotVerifiedExecutable' @{
+                TrustedRoot = $case.images; FilePath = $case.Image; Receipt = $case.ImageReceipt
+                RequireAdminOwner = $false
+            }
+            $case.Handles.Add($case.Executable)
+            $case.Binding = @{
+                HostInstallation = [guid]::NewGuid(); GuestInstallation = [guid]::NewGuid()
+                Run = [guid]::NewGuid(); Attempt = [guid]::NewGuid(); Epoch = [long]1; Role = $Role
+                Vm = [guid]::NewGuid(); Boot = [guid]::NewGuid(); SpecHash = 'A' * 64
+                ExecutableHash = $case.ImageReceipt.Sha256
+                GuardianPin = [guid]::NewGuid(); Reservation = [guid]::NewGuid()
+            }
+            $case.Start = [guid]::NewGuid()
+            $hostCreated = Invoke-ConnectedApi 'New-CtsPilotHostAdmissionStoreOffline' @{
+                TrustedRootPath = $case.host; HostInstallation = $case.Binding.HostInstallation
+                SupervisorPin = [guid]::NewGuid(); RequireAdminOwner = $false
+            }
+            $case.HostEnrollment = $hostCreated.Enrollment
+            $roleBinding = $case.Binding.Clone()
+            foreach ($field in 'HostInstallation', 'Run', 'Attempt', 'Epoch', 'Reservation') { $roleBinding.Remove($field) }
+
+            if ($Anchored) {
+                $signer = Invoke-ConnectedApi 'New-CtsPilotAuthoritySigner' @{}
+                $case.Signers.Add($signer)
+                $storeIdN = ([guid]$case.HostEnrollment.StoreId).ToString('N')
+                $anchorPath = "HKCU:\Software\ctsReliability-Test\Anchor\$storeIdN"
+                $case.RegistryLeaves.Add($anchorPath)
+                $authorityBinding = Invoke-ConnectedApi 'New-CtsPilotHostAuthorityBinding' @{
+                    StoreEnrollment = $case.HostEnrollment
+                    AuthorityPublicKeySha256 = $signer.PublicKeySha256
+                    RegistryAnchorPath = $anchorPath
+                    RequireMachineScope = $false
+                }
+                $started = Invoke-ConnectedApi 'Invoke-CtsPilotAnchoredAdmission' @{
+                    Binding = $authorityBinding; Operation = 'Start'
+                    Data = @{
+                        Run = $case.Binding.Run; Attempt = $case.Binding.Attempt
+                        Epoch = $case.Binding.Epoch; ExpectedRoles = [hashtable[]]@($roleBinding)
+                    }
+                }
+                $case.Session = $started.AttemptSession
+                $null = Invoke-ConnectedApi 'Invoke-CtsPilotAnchoredAdmission' @{
+                    Binding = $authorityBinding; Operation = 'Reserve'
+                    AttemptSession = $case.Session; Data = $case.Binding
+                }
+                $anchoredUse = Invoke-ConnectedApi 'Invoke-CtsPilotAnchoredAdmission' @{
+                    Binding = $authorityBinding; Operation = 'Use'
+                    AttemptSession = $case.Session
+                    Data = @{ Binding = $case.Binding; Start = $case.Start }
+                }
+                $case.AnchoredUse = $anchoredUse
+                $case.HostUse = Invoke-ConnectedApi 'ConvertTo-CtsPilotConnectedHostUseReceipt' @{
+                    UseResult = $anchoredUse
+                }
+            } else {
+                $started = Invoke-ConnectedApi 'Start-CtsPilotHostAdmissionAttempt' @{
+                    Enrollment = $case.HostEnrollment; Run = $case.Binding.Run; Attempt = $case.Binding.Attempt
+                    Epoch = $case.Binding.Epoch; ExpectedRoles = [hashtable[]]@($roleBinding); RequireAdminOwner = $false
+                }
+                $case.Session = $started.AttemptSession
+                $null = Invoke-ConnectedApi 'New-CtsPilotHostLaunchReservation' @{
+                    Enrollment = $case.HostEnrollment; AttemptSession = $case.Session
+                    Binding = $case.Binding; RequireAdminOwner = $false
+                }
+                $case.HostUse = Invoke-ConnectedApi 'Use-CtsPilotHostLaunchReservation' @{
+                    Enrollment = $case.HostEnrollment; AttemptSession = $case.Session
+                    Binding = $case.Binding; Start = $case.Start; RequireAdminOwner = $false
+                }
+            }
+            $case.HostUse.Disposition | Should -BeExactly 'Recorded'
+            $case.HostUse.Kind | Should -BeExactly 'Use'
+        }
+
+        function New-ConnectedStarted([hashtable]$Binding = $case.Binding, [guid]$Start = $case.Start) {
+            $finite = [Activator]::CreateInstance($bindingType)
+            foreach ($name in 'Run', 'Attempt', 'Epoch', 'Vm', 'Boot', 'SpecHash',
+                'ExecutableHash', 'GuardianPin', 'Reservation') { $finite.$name = $Binding[$name] }
+            $finite.Role = [Enum]::Parse($bindingType.GetProperty('Role').PropertyType, $Binding.Role, $false)
+            $started = [Activator]::CreateInstance($startedType)
+            $started.Binding = $finite; $started.Start = $Start
+            $started.ChildPin = [guid]::NewGuid(); $started.Created = [long]1
+            $started
+        }
+
+        function New-ConnectedServer {
+            $binding = $case.Binding.Clone()
+            $binding.Role = 'Server'; $binding.Vm = [guid]::NewGuid()
+            $binding.Reservation = [guid]::NewGuid(); $binding.GuardianPin = [guid]::NewGuid()
+            New-ConnectedStarted $binding ([guid]::NewGuid())
+        }
+
+        function Assert-ConnectedBlocked([scriptblock]$Operation, [string]$ExpectedCode = 'PilotGuestReservation') {
+            $failure = $null
+            $values = @()
+            try { $values = @(& $Operation) } catch { $failure = $_ }
+            $values.Count | Should -Be 0
+            $failure | Should -Not -BeNullOrEmpty
+            $failure.FullyQualifiedErrorId | Should -Match $ExpectedCode
+            $failure
+        }
+
+        function Read-ConnectedSlot([byte[]]$Bytes, [int]$Index) {
+            $offset = $Index * 2048
+            $length = [BitConverter]::ToInt32($Bytes, $offset)
+            $length | Should -BeGreaterThan 0
+            $length | Should -BeLessOrEqual 2012
+            $body = [byte[]]::new($length)
+            [Array]::Copy($Bytes, $offset + 4, $body, 0, $length)
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $digest = $sha.ComputeHash($body) } finally { $sha.Dispose() }
+            [Convert]::ToBase64String($Bytes, $offset + 4 + $length, 32) |
+                Should -BeExactly ([Convert]::ToBase64String($digest))
+            for ($i = $offset + 36 + $length; $i -lt $offset + 2048; ++$i) {
+                if ($Bytes[$i] -ne 0) { throw 'Durable slot contains dirty padding.' }
+            }
+            $memory = [IO.MemoryStream]::new($body, $false)
+            $reader = [IO.BinaryReader]::new($memory, [Text.UTF8Encoding]::new($false, $true))
+            try {
+                $reader.ReadString() | Should -BeExactly 'CtsPilotGuestReservation/V1'
+                $reader.ReadInt32() | Should -Be $Index
+                $count = $reader.ReadInt32()
+                $count | Should -BeGreaterThan 0
+                $count | Should -BeLessOrEqual 32
+                $fields = for ($i = 0; $i -lt $count; ++$i) { $reader.ReadString() }
+                $memory.Position | Should -Be $length
+                return ,@($fields)
+            } finally { $reader.Dispose(); $memory.Dispose() }
+        }
+
+        function Get-ExpectedAttemptFrame([hashtable]$Binding) {
+            "ATTEMPT|$($Binding.Run)|$($Binding.Attempt)|$($Binding.Epoch)|$($Binding.Role)|$($Binding.Reservation)`n"
+        }
+
+        function Invoke-ConnectedChildScript([string]$ScriptText, [string]$ChildName = 'child') {
+            $childDir = Join-Path $case.Root $ChildName
+            if (-not [IO.Directory]::Exists($childDir)) {
+                $null = [IO.Directory]::CreateDirectory($childDir)
+                Protect-ConnectedPath $childDir
+            }
+            $start = [Diagnostics.ProcessStartInfo]::new()
+            $start.FileName = $currentExe
+            $start.Arguments = '-NoLogo -NoProfile -NonInteractive -EncodedCommand ' +
+                [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ScriptText))
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $start.WorkingDirectory = $childDir
+            $start.EnvironmentVariables['TEMP'] = $childDir
+            $start.EnvironmentVariables['TMP'] = $childDir
+            $proc = [Diagnostics.Process]::new()
+            $proc.StartInfo = $start
+            $started = $false
+            try {
+                $started = $proc.Start()
+                if (-not $started) { throw "Failed to start child process: $currentExe" }
+                $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+                $stderrTask = $proc.StandardError.ReadToEndAsync()
+                if (-not $proc.WaitForExit(45000)) {
+                    throw "Child process timed out: $currentExe"
+                }
+                if (-not $stdoutTask.Wait(5000) -or -not $stderrTask.Wait(5000)) {
+                    throw 'Child process output did not settle.'
+                }
+                return [pscustomobject]@{
+                    ExitCode = $proc.ExitCode
+                    StdOut   = $stdoutTask.Result.Trim()
+                    StdErr   = $stderrTask.Result.Trim()
+                }
+            }
+            finally {
+                try {
+                    if ($started -and -not $proc.HasExited) {
+                        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                        $null = $proc.WaitForExit(5000)
+                    }
+                }
+                finally {
+                    $proc.Dispose()
+                }
+            }
+        }
+    }
+
+    BeforeEach {
+        if ($suite.Blocked) { throw 'Fixture blocked: earlier custody cleanup was not confirmed.' }
+        if (-not [IO.Directory]::Exists($scratchBase)) {
+            $null = [IO.Directory]::CreateDirectory($scratchBase)
+        }
+        $case = @{
+            Root           = Join-Path $scratchBase ('case-' + [guid]::NewGuid().ToString('N'))
+            Handles        = [Collections.Generic.List[IDisposable]]::new()
+            Signers        = [Collections.Generic.List[object]]::new()
+            RegistryLeaves = [Collections.Generic.List[string]]::new()
+            Guard          = $null
+            Session        = $null
+        }
+        if ([IO.Directory]::Exists($case.Root) -or [IO.File]::Exists($case.Root)) {
+            throw 'Fixture requires an unused owned path.'
+        }
+        $null = [IO.Directory]::CreateDirectory($case.Root)
+        Protect-ConnectedPath $case.Root
+    }
+
+    AfterEach {
+        try {
+            try {
+                try {
+                    for ($i = $case.Handles.Count - 1; $i -ge 0; --$i) { $case.Handles[$i].Dispose() }
+                } finally {
+                    try {
+                        if ($case.Session -is [IDisposable]) { $case.Session.Dispose() }
+                    } finally {
+                        foreach ($s in $case.Signers) {
+                            try { if ($null -ne $s) { $s.Dispose() } } catch { }
+                        }
+                    }
+                }
+            } finally {
+                try {
+                    foreach ($leaf in $case.RegistryLeaves) {
+                        if ($leaf -cnotmatch '\AHKCU:\\Software\\ctsReliability-Test\\Anchor\\[0-9a-f]{32}\z') {
+                            throw "Refusing registry cleanup outside test anchor grammar: $leaf"
+                        }
+                        if (Test-Path -LiteralPath $leaf) {
+                            try {
+                                $acl = New-Object System.Security.AccessControl.RegistrySecurity
+                                $acl.SetAccessRuleProtection($true, $false)
+                                $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule(
+                                    $sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+                                Set-ConnectedHkcuAcl -FullPath $leaf -Acl $acl
+                            } catch { }
+                            Remove-Item -LiteralPath $leaf -Recurse -Force -ErrorAction Stop
+                        }
+                        (Test-Path -LiteralPath $leaf) | Should -BeFalse
+                    }
+                } finally {
+                    if ([IO.Directory]::Exists($case.Root)) { [IO.Directory]::Delete($case.Root, $true) }
+                    [IO.Directory]::Exists($case.Root) | Should -BeFalse
+                    if ([IO.Directory]::Exists($scratchBase)) {
+                        $remaining = @([IO.Directory]::GetFileSystemEntries($scratchBase))
+                        if ($remaining.Count -eq 0) {
+                            [IO.Directory]::Delete($scratchBase, $false)
+                        }
+                    }
+                }
+            }
+        } catch { $suite.Blocked = $true; throw }
+    }
+
+    AfterAll {
+        try {
+            if (Test-Path -LiteralPath $testAnchorContainerKey) {
+                $remainingLeaves = @(Get-ChildItem -LiteralPath $testAnchorContainerKey -ErrorAction SilentlyContinue)
+                if ($remainingLeaves.Count -eq 0) {
+                    Remove-Item -LiteralPath $testAnchorContainerKey -Force -ErrorAction SilentlyContinue
+                }
+            }
+            if (Test-Path -LiteralPath $testAnchorRootKey) {
+                $remainingChildren = @(Get-ChildItem -LiteralPath $testAnchorRootKey -ErrorAction SilentlyContinue)
+                if ($remainingChildren.Count -eq 0) {
+                    Remove-Item -LiteralPath $testAnchorRootKey -Force -ErrorAction SilentlyContinue
+                }
+            }
+        } finally {
+            if ([IO.Directory]::Exists($scratchBase)) {
+                [IO.Directory]::Delete($scratchBase, $true)
+            }
+            [IO.Directory]::Exists($scratchBase) | Should -BeFalse
+        }
+    }
+
+    It 'returns pure inert connected receipt, creates pristine 8192-byte lock file, and refuses missing or non-empty directories' {
+        New-ConnectedHostFixture
+
+        $missing = Join-Path $case.Root 'missing-guest'
+        $null = Assert-ConnectedBlocked {
+            Invoke-ConnectedApi 'New-CtsPilotGuestReservationConnected' @{
+                TrustedRootPath = $missing; Binding = $case.Binding; RequireAdminOwner = $false
+            }
+        }
+        [IO.Directory]::Exists($missing) | Should -BeFalse
+
+        $nonEmpty = Join-Path $case.Root 'non-empty-guest'
+        $null = [IO.Directory]::CreateDirectory($nonEmpty)
+        Protect-ConnectedPath $nonEmpty
+        $marker = Join-Path $nonEmpty 'existing.txt'
+        [IO.File]::WriteAllText($marker, 'do-not-touch')
+        Protect-ConnectedPath $marker -File
+        $null = Assert-ConnectedBlocked {
+            Invoke-ConnectedApi 'New-CtsPilotGuestReservationConnected' @{
+                TrustedRootPath = $nonEmpty; Binding = $case.Binding; RequireAdminOwner = $false
+            }
+        } 'PilotGuestReservationBlocked'
+        [IO.File]::ReadAllText($marker) | Should -BeExactly 'do-not-touch'
+        [IO.File]::Exists((Join-Path $nonEmpty 'reservation.pilot-lock')) | Should -BeFalse
+
+        $receipt = Invoke-ConnectedApi 'New-CtsPilotGuestReservationConnected' @{
+            TrustedRootPath = $case.guest; Binding = $case.Binding; RequireAdminOwner = $false
+        }
+        $receipt.GetType() | Should -Be ([hashtable])
+        foreach ($key in 'TrustedRootPath', 'FileReceipt', 'DirectoryReceipt', 'Binding',
+            'RequireAdminOwner', 'StrictVolumeRootAcl', 'EnrollmentSha256',
+            'AuthorityModel', 'AntiRollbackBoundary') {
+            $receipt.Keys | Should -Contain $key
+        }
+        $receipt.Count | Should -Be 9
+        foreach ($val in $receipt.Values) {
+            if ($null -ne $val) {
+                $val.GetType().FullName | Should -Not -BeExactly 'CtsReliability.PilotGuestReservation.PilotGuestReservationEnrollment'
+            }
+        }
+        $receipt.AuthorityModel | Should -BeExactly 'ConnectedGuestProvisionedState'
+        $receipt.AntiRollbackBoundary | Should -BeExactly 'LocalCrashAndJournalTruncationOnly'
+        $receipt.EnrollmentSha256 | Should -Match '\A[0-9A-F]{64}\z'
+        $receipt.TrustedRootPath | Should -BeExactly $case.guest
+        $receipt.RequireAdminOwner | Should -BeFalse
+        $receipt.StrictVolumeRootAcl | Should -BeFalse
+        $receipt.FileReceipt.Keys | Should -Contain 'VolumeGuid'
+        $receipt.FileReceipt.Keys | Should -Contain 'DirectoryFileId'
+        $receipt.FileReceipt.Keys | Should -Contain 'FileId'
+        $receipt.DirectoryReceipt.Keys | Should -Contain 'VolumeGuid'
+        $receipt.DirectoryReceipt.Keys | Should -Contain 'DirectoryFileId'
+        $receipt.DirectoryReceipt.VolumeGuid | Should -BeExactly $receipt.FileReceipt.VolumeGuid
+        $receipt.DirectoryReceipt.DirectoryFileId | Should -BeExactly $receipt.FileReceipt.DirectoryFileId
+        $receipt.Binding.Count | Should -Be 12
+
+        $roundtripped = ($receipt | ConvertTo-Json -Depth 6) | ConvertFrom-Json
+        $roundtripped.EnrollmentSha256 | Should -BeExactly $receipt.EnrollmentSha256
+        $roundtripped.FileReceipt.FileId | Should -BeExactly $receipt.FileReceipt.FileId
+
+        $files = @([IO.Directory]::GetFiles($case.guest))
+        $files.Count | Should -Be 1
+        [IO.Path]::GetFileName($files[0]) | Should -BeExactly 'reservation.pilot-lock'
+        $bytes = [IO.File]::ReadAllBytes($files[0])
+        $bytes.Length | Should -Be 8192
+        (Read-ConnectedSlot $bytes 0).Count | Should -Be 20
+        @($bytes[2048..8191] | Where-Object { $_ -ne 0 }).Count | Should -Be 0
+
+        $null = Assert-ConnectedBlocked {
+            Invoke-ConnectedApi 'New-CtsPilotGuestReservationConnected' @{
+                TrustedRootPath = $case.guest; Binding = $case.Binding; RequireAdminOwner = $false
+            }
+        } 'PilotGuestReservationBlocked'
+    }
+
+    It 'requires -ConnectedContract before creating reservation.attempt' {
+        New-ConnectedHostFixture -Anchored
+        $connected = Invoke-ConnectedApi 'New-CtsPilotGuestReservationConnected' @{
+            TrustedRootPath = $case.guest; Binding = $case.Binding; RequireAdminOwner = $false
+        }
+        $attemptPath = Join-Path $case.guest 'reservation.attempt'
+
+        $missingFlag = Assert-ConnectedBlocked {
+            Invoke-ConnectedApi 'New-CtsPilotGuestReservationGuardConnected' @{
+                TrustedRootPath = $case.guest
+                FileReceipt = $connected.FileReceipt
+                Binding = $case.Binding
+                HostUseReceipt = $case.HostUse
+                OriginalServer = $null
+                LeaseDeadlineTimestamp = [long]([Diagnostics.Stopwatch]::GetTimestamp() + 30 * $clockFrequency)
+                MaximumLeaseTicks = [long](60 * $clockFrequency)
+                MaximumListenerAgeTicks = [long](10 * $clockFrequency)
+                RequireAdminOwner = $false
+            }
+        } 'PilotGuestReservationConnectedContractRequired'
+        $missingFlag | Should -Not -BeNullOrEmpty
+        [IO.File]::Exists($attemptPath) | Should -BeFalse
+
+        $falseFlag = Assert-ConnectedBlocked {
+            Invoke-ConnectedApi 'New-CtsPilotGuestReservationGuardConnected' @{
+                TrustedRootPath = $case.guest
+                FileReceipt = $connected.FileReceipt
+                Binding = $case.Binding
+                HostUseReceipt = $case.HostUse
+                OriginalServer = $null
+                LeaseDeadlineTimestamp = [long]([Diagnostics.Stopwatch]::GetTimestamp() + 30 * $clockFrequency)
+                MaximumLeaseTicks = [long](60 * $clockFrequency)
+                MaximumListenerAgeTicks = [long](10 * $clockFrequency)
+                RequireAdminOwner = $false
+                ConnectedContract = $false
+            }
+        } 'PilotGuestReservationConnectedContractRequired'
+        $falseFlag | Should -Not -BeNullOrEmpty
+        [IO.File]::Exists($attemptPath) | Should -BeFalse
+
+        $guard = Invoke-ConnectedApi 'New-CtsPilotGuestReservationGuardConnected' @{
+            TrustedRootPath = $case.guest
+            FileReceipt = $connected.FileReceipt
+            Binding = $case.Binding
+            HostUseReceipt = $case.HostUse
+            OriginalServer = $null
+            LeaseDeadlineTimestamp = [long]([Diagnostics.Stopwatch]::GetTimestamp() + 30 * $clockFrequency)
+            MaximumLeaseTicks = [long](60 * $clockFrequency)
+            MaximumListenerAgeTicks = [long](10 * $clockFrequency)
+            RequireAdminOwner = $false
+            ConnectedContract = $true
+        }
+        $case.Handles.Add($guard)
+        [string]$guard.Tick().State | Should -BeExactly 'Claimed'
+        [IO.File]::Exists($attemptPath) | Should -BeTrue
+    }
+
+    It 'completes full <Role> lifecycle using JSON-roundtripped FileReceipt and 11-field HostUseReceipt' -TestCases @(
+        @{ Role = 'Server' },
+        @{ Role = 'Client' }
+    ) {
+        param($Role)
+        New-ConnectedHostFixture -Role $Role -Anchored
+        $connected = Invoke-ConnectedApi 'New-CtsPilotGuestReservationConnected' @{
+            TrustedRootPath = $case.guest; Binding = $case.Binding; RequireAdminOwner = $false
+        }
+        $connectedJson = $connected | ConvertTo-Json -Depth 6
+        $hostUseJson = $case.HostUse | ConvertTo-Json -Depth 6
+        $parsedConnected = $connectedJson | ConvertFrom-Json
+        $roundtrippedHostUse = ConvertFrom-ConnectedJsonToHashtable ($hostUseJson | ConvertFrom-Json)
+        $roundtrippedHostUse.Count | Should -Be 11
+
+        $server = if ($Role -eq 'Client') { New-ConnectedServer } else { $null }
+        $guard = Invoke-ConnectedApi 'New-CtsPilotGuestReservationGuardConnected' @{
+            TrustedRootPath = $case.guest
+            FileReceipt = $parsedConnected.FileReceipt
+            Binding = $case.Binding
+            HostUseReceipt = $roundtrippedHostUse
+            OriginalServer = $server
+            LeaseDeadlineTimestamp = [long]([Diagnostics.Stopwatch]::GetTimestamp() + 30 * $clockFrequency)
+            MaximumLeaseTicks = [long](60 * $clockFrequency)
+            MaximumListenerAgeTicks = [long](10 * $clockFrequency)
+            RequireAdminOwner = $false
+            ConnectedContract = $true
+        }
+        $case.Handles.Add($guard)
+
+        $attemptPath = Join-Path $case.guest 'reservation.attempt'
+        [IO.File]::Exists($attemptPath) | Should -BeTrue
+        $expectedAttemptBytes = [Text.UTF8Encoding]::new($false, $true).GetBytes((Get-ExpectedAttemptFrame $case.Binding))
+        $actualAttemptBytes = [IO.File]::ReadAllBytes($attemptPath)
+        [Convert]::ToBase64String($actualAttemptBytes) | Should -BeExactly ([Convert]::ToBase64String($expectedAttemptBytes))
+
+        $lockPath = Join-Path $case.guest 'reservation.pilot-lock'
+        {
+            try { $h = [IO.File]::Open($lockPath, 'Open', 'ReadWrite', 'ReadWrite') }
+            catch { throw $_.Exception.GetBaseException() }
+            try { throw 'Exclusive reservation.pilot-lock was unexpectedly accessible.' } finally { $h.Dispose() }
+        } | Should -Throw -ExceptionType ([IO.IOException])
+
+        $tick = $guard.Tick()
+        [string]$tick.State | Should -BeExactly 'Claimed'
+        [string]$tick.Outcome | Should -BeExactly 'LeaseValid'
+
+        $listener = if ($Role -eq 'Client') { $server } else { $null }
+        $observed = if ($Role -eq 'Client') { [Diagnostics.Stopwatch]::GetTimestamp() } else { [long]0 }
+        $intent = $guard.ReserveNativeCreateIntent($case.Binding, $roundtrippedHostUse, $case.Executable, $listener, $observed)
+        [string]$intent.State | Should -BeExactly 'Spent'
+        [string]$intent.Outcome | Should -BeExactly 'NativeCreateIntentRecorded'
+        if ($Role -eq 'Client') {
+            $intent.OriginalServerKey | Should -BeExactly $server.Key()
+        } else {
+            $intent.OriginalServerKey | Should -BeNullOrEmpty
+        }
+
+        $child = New-ConnectedStarted
+        $bound = $guard.BindOriginalChild($child)
+        [string]$bound.State | Should -BeExactly 'Spent'
+        [string]$bound.Outcome | Should -BeExactly 'OriginalChildBound'
+        $bound.OriginalChildKey | Should -BeExactly $child.Key()
+
+        $guard.Dispose()
+        $bytes = [IO.File]::ReadAllBytes($lockPath)
+        $bytes.Length | Should -Be 8192
+        $claimed = Read-ConnectedSlot $bytes 1
+        $intentSlot = Read-ConnectedSlot $bytes 2
+        $disposedSlot = Read-ConnectedSlot $bytes 3
+        ($intentSlot -join '|') | Should -BeExactly ($claimed -join '|')
+        $disposedSlot.Count | Should -Be 20
+        $disposedSlot[19] | Should -BeExactly 'Disposed'
+    }
+
+    It 'denies retry in a fresh child process after CLAIMED and Dispose via reservation.attempt collision' {
+        New-ConnectedHostFixture -Role 'Server' -Anchored
+        $connected = Invoke-ConnectedApi 'New-CtsPilotGuestReservationConnected' @{
+            TrustedRootPath = $case.guest; Binding = $case.Binding; RequireAdminOwner = $false
+        }
+        $connectedJsonPath = Join-Path $case.Root 'connected-receipt.json'
+        $hostUseJsonPath = Join-Path $case.Root 'host-use.json'
+        [IO.File]::WriteAllText($connectedJsonPath, ($connected | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($hostUseJsonPath, ($case.HostUse | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+
+        $child1Script = @"
+`$ErrorActionPreference = 'Stop'
+`$m = Import-Module '$($modulePath -replace "'", "''")' -PassThru -Force -ErrorAction Stop
+function Convert-JsonMap(`$v) {
+    if (`$null -eq `$v) { return `$null }
+    if (`$v -is [pscustomobject]) {
+        `$h = @{}
+        foreach (`$p in `$v.PSObject.Properties) {
+            if (`$p.MemberType -eq [Management.Automation.PSMemberTypes]::NoteProperty) {
+                `$h[[string]`$p.Name] = Convert-JsonMap `$p.Value
+            }
+        }
+        return `$h
+    }
+    return `$v
+}
+`$conn = Get-Content -LiteralPath '$($connectedJsonPath -replace "'", "''")' -Raw | ConvertFrom-Json
+`$useObj = Get-Content -LiteralPath '$($hostUseJsonPath -replace "'", "''")' -Raw | ConvertFrom-Json
+`$binding = Convert-JsonMap `$conn.Binding
+`$useMap = Convert-JsonMap `$useObj
+`$freq = [Diagnostics.Stopwatch]::Frequency
+`$guard = & `$m {
+    param(`$root, `$fr, `$b, `$u, `$dl, `$ml, `$la)
+    New-CtsPilotGuestReservationGuardConnected -TrustedRootPath `$root -FileReceipt `$fr ``
+        -Binding `$b -HostUseReceipt `$u -OriginalServer `$null ``
+        -LeaseDeadlineTimestamp `$dl -MaximumLeaseTicks `$ml -MaximumListenerAgeTicks `$la ``
+        -RequireAdminOwner:`$false -ConnectedContract
+} ([string]`$conn.TrustedRootPath) `$conn.FileReceipt `$binding `$useMap ([long]([Diagnostics.Stopwatch]::GetTimestamp() + 30 * `$freq)) ([long](60 * `$freq)) ([long](10 * `$freq))
+try {
+    `$tick = `$guard.Tick()
+    if ([string]`$tick.State -cne 'Claimed' -or [string]`$tick.Outcome -cne 'LeaseValid') {
+        throw "Unexpected state: `$(`$tick.State)/`$(`$tick.Outcome)"
+    }
+    Write-Output "CLAIMED|`$(`$tick.State)|`$(`$tick.Outcome)"
+} finally {
+    `$guard.Dispose()
+}
+"@
+        $res1 = Invoke-ConnectedChildScript -ScriptText $child1Script -ChildName 'child-claim'
+        $res1.ExitCode | Should -Be 0 -Because "Child1 stderr: $($res1.StdErr)"
+        $res1.StdOut | Should -BeExactly 'CLAIMED|Claimed|LeaseValid'
+
+        $attemptPath = Join-Path $case.guest 'reservation.attempt'
+        $lockPath = Join-Path $case.guest 'reservation.pilot-lock'
+        [IO.File]::Exists($attemptPath) | Should -BeTrue
+        $bytesAfter1 = [IO.File]::ReadAllBytes($lockPath)
+        $claimed1 = Read-ConnectedSlot $bytesAfter1 1
+        $lost1 = Read-ConnectedSlot $bytesAfter1 3
+        $lost1[19] | Should -BeExactly 'Disposed'
+
+        $child2Script = @"
+`$ErrorActionPreference = 'Stop'
+`$m = Import-Module '$($modulePath -replace "'", "''")' -PassThru -Force -ErrorAction Stop
+function Convert-JsonMap(`$v) {
+    if (`$null -eq `$v) { return `$null }
+    if (`$v -is [pscustomobject]) {
+        `$h = @{}
+        foreach (`$p in `$v.PSObject.Properties) {
+            if (`$p.MemberType -eq [Management.Automation.PSMemberTypes]::NoteProperty) {
+                `$h[[string]`$p.Name] = Convert-JsonMap `$p.Value
+            }
+        }
+        return `$h
+    }
+    return `$v
+}
+`$conn = Get-Content -LiteralPath '$($connectedJsonPath -replace "'", "''")' -Raw | ConvertFrom-Json
+`$useObj = Get-Content -LiteralPath '$($hostUseJsonPath -replace "'", "''")' -Raw | ConvertFrom-Json
+`$binding = Convert-JsonMap `$conn.Binding
+`$useMap = Convert-JsonMap `$useObj
+`$freq = [Diagnostics.Stopwatch]::Frequency
+try {
+    `$guard = & `$m {
+        param(`$root, `$fr, `$b, `$u, `$dl, `$ml, `$la)
+        New-CtsPilotGuestReservationGuardConnected -TrustedRootPath `$root -FileReceipt `$fr ``
+            -Binding `$b -HostUseReceipt `$u -OriginalServer `$null ``
+            -LeaseDeadlineTimestamp `$dl -MaximumLeaseTicks `$ml -MaximumListenerAgeTicks `$la ``
+            -RequireAdminOwner:`$false -ConnectedContract
+    } ([string]`$conn.TrustedRootPath) `$conn.FileReceipt `$binding `$useMap ([long]([Diagnostics.Stopwatch]::GetTimestamp() + 30 * `$freq)) ([long](60 * `$freq)) ([long](10 * `$freq))
+    if (`$null -ne `$guard) { `$guard.Dispose() }
+    throw 'UNEXPECTED_SUCCESS'
+} catch {
+    Write-Output "DENIED|`$(`$_.FullyQualifiedErrorId)"
+}
+"@
+        $res2 = Invoke-ConnectedChildScript -ScriptText $child2Script -ChildName 'child-retry'
+        $res2.ExitCode | Should -Be 0 -Because "Child2 stderr: $($res2.StdErr)"
+        $res2.StdOut | Should -Match '^DENIED\|PilotGuestReservationBlocked'
+
+        $bytesAfter2 = [IO.File]::ReadAllBytes($lockPath)
+        [Convert]::ToBase64String($bytesAfter2) | Should -BeExactly ([Convert]::ToBase64String($bytesAfter1))
+        ((Read-ConnectedSlot $bytesAfter2 1) -join '|') | Should -BeExactly ($claimed1 -join '|')
+    }
+
+    It 'permanently burns directory on pre-claim failure (<Fault>) so retry with valid inputs throws PilotGuestReservationBlocked' -TestCases @(
+        @{ Fault = 'BadHostUseReceipt'; ExpectedCode = 'PilotGuestReservationInvalidInput'; Role = 'Server' },
+        @{ Fault = 'BadFileReceipt'; ExpectedCode = 'PilotGuestReservationCustodyMismatch'; Role = 'Server' },
+        @{ Fault = 'WrongOriginalServer'; ExpectedCode = 'PilotGuestReservationInvalidInput'; Role = 'Client' }
+    ) {
+        param($Fault, $ExpectedCode, $Role)
+        New-ConnectedHostFixture -Role $Role -Anchored
+        $connected = Invoke-ConnectedApi 'New-CtsPilotGuestReservationConnected' @{
+            TrustedRootPath = $case.guest; Binding = $case.Binding; RequireAdminOwner = $false
+        }
+
+        $badFileReceipt = $connected.FileReceipt
+        $badHostUse = $case.HostUse
+        $badServer = if ($Role -eq 'Client') { New-ConnectedServer } else { $null }
+
+        switch ($Fault) {
+            'BadHostUseReceipt' {
+                $badHostUse = ConvertFrom-ConnectedJsonToHashtable (($case.HostUse | ConvertTo-Json -Depth 6) | ConvertFrom-Json)
+                $badHostUse.Kind = 'Reserve'
+            }
+            'BadFileReceipt' {
+                $badFileReceipt = $connected.FileReceipt.Clone()
+                $origId = [string]$badFileReceipt.FileId
+                $flipped = if ($origId[0] -eq '0') { '1' } else { '0' }
+                $badFileReceipt.FileId = $flipped + $origId.Substring(1)
+            }
+            'WrongOriginalServer' {
+                $badServer = $null
+            }
+        }
+
+        $null = Assert-ConnectedBlocked {
+            Invoke-ConnectedApi 'New-CtsPilotGuestReservationGuardConnected' @{
+                TrustedRootPath = $case.guest
+                FileReceipt = $badFileReceipt
+                Binding = $case.Binding
+                HostUseReceipt = $badHostUse
+                OriginalServer = $badServer
+                LeaseDeadlineTimestamp = [long]([Diagnostics.Stopwatch]::GetTimestamp() + 30 * $clockFrequency)
+                MaximumLeaseTicks = [long](60 * $clockFrequency)
+                MaximumListenerAgeTicks = [long](10 * $clockFrequency)
+                RequireAdminOwner = $false
+                ConnectedContract = $true
+            }
+        } $ExpectedCode
+
+        $attemptPath = Join-Path $case.guest 'reservation.attempt'
+        [IO.File]::Exists($attemptPath) | Should -BeTrue
+        $expectedAttemptBytes = [Text.UTF8Encoding]::new($false, $true).GetBytes((Get-ExpectedAttemptFrame $case.Binding))
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($attemptPath)) |
+            Should -BeExactly ([Convert]::ToBase64String($expectedAttemptBytes))
+
+        $lockPath = Join-Path $case.guest 'reservation.pilot-lock'
+        $bytesAfterFail = [IO.File]::ReadAllBytes($lockPath)
+        $bytesAfterFail.Length | Should -Be 8192
+        @($bytesAfterFail[2048..8191] | Where-Object { $_ -ne 0 }).Count | Should -Be 0
+
+        $validServer = if ($Role -eq 'Client') { New-ConnectedServer } else { $null }
+        $null = Assert-ConnectedBlocked {
+            Invoke-ConnectedApi 'New-CtsPilotGuestReservationGuardConnected' @{
+                TrustedRootPath = $case.guest
+                FileReceipt = $connected.FileReceipt
+                Binding = $case.Binding
+                HostUseReceipt = $case.HostUse
+                OriginalServer = $validServer
+                LeaseDeadlineTimestamp = [long]([Diagnostics.Stopwatch]::GetTimestamp() + 30 * $clockFrequency)
+                MaximumLeaseTicks = [long](60 * $clockFrequency)
+                MaximumListenerAgeTicks = [long](10 * $clockFrequency)
+                RequireAdminOwner = $false
+                ConnectedContract = $true
+            }
+        } 'PilotGuestReservationBlocked'
+
+        $bytesAfterRetry = [IO.File]::ReadAllBytes($lockPath)
+        @($bytesAfterRetry[2048..8191] | Where-Object { $_ -ne 0 }).Count | Should -Be 0
+    }
+
+    It 'rejects raw 14-key anchored Use receipt directly while accepting 11-key ConvertTo-CtsPilotConnectedHostUseReceipt projection' {
+        New-ConnectedHostFixture -Role 'Server' -Anchored
+        $case.AnchoredUse.Count | Should -Be 14
+        foreach ($extraKey in 'RegistryAnchorPath', 'AuthorityAnchorSequence', 'AuthorityAnchorTailHash') {
+            $case.AnchoredUse.Keys | Should -Contain $extraKey
+        }
+        $case.HostUse.Count | Should -Be 11
+        foreach ($extraKey in 'RegistryAnchorPath', 'AuthorityAnchorSequence', 'AuthorityAnchorTailHash') {
+            $case.HostUse.Keys | Should -Not -Contain $extraKey
+        }
+
+        $rawDir = Join-Path $case.Root 'guest-raw-14'
+        $null = [IO.Directory]::CreateDirectory($rawDir)
+        Protect-ConnectedPath $rawDir
+        $connectedRaw = Invoke-ConnectedApi 'New-CtsPilotGuestReservationConnected' @{
+            TrustedRootPath = $rawDir; Binding = $case.Binding; RequireAdminOwner = $false
+        }
+        $null = Assert-ConnectedBlocked {
+            Invoke-ConnectedApi 'New-CtsPilotGuestReservationGuardConnected' @{
+                TrustedRootPath = $rawDir
+                FileReceipt = $connectedRaw.FileReceipt
+                Binding = $case.Binding
+                HostUseReceipt = $case.AnchoredUse
+                OriginalServer = $null
+                LeaseDeadlineTimestamp = [long]([Diagnostics.Stopwatch]::GetTimestamp() + 30 * $clockFrequency)
+                MaximumLeaseTicks = [long](60 * $clockFrequency)
+                MaximumListenerAgeTicks = [long](10 * $clockFrequency)
+                RequireAdminOwner = $false
+                ConnectedContract = $true
+            }
+        } 'PilotGuestReservationInvalidInput'
+        [IO.File]::Exists((Join-Path $rawDir 'reservation.attempt')) | Should -BeTrue
+        $rawLockBytes = [IO.File]::ReadAllBytes((Join-Path $rawDir 'reservation.pilot-lock'))
+        @($rawLockBytes[2048..8191] | Where-Object { $_ -ne 0 }).Count | Should -Be 0
+
+        $connectedProjected = Invoke-ConnectedApi 'New-CtsPilotGuestReservationConnected' @{
+            TrustedRootPath = $case.guest; Binding = $case.Binding; RequireAdminOwner = $false
+        }
+        $guard = Invoke-ConnectedApi 'New-CtsPilotGuestReservationGuardConnected' @{
+            TrustedRootPath = $case.guest
+            FileReceipt = $connectedProjected.FileReceipt
+            Binding = $case.Binding
+            HostUseReceipt = $case.HostUse
+            OriginalServer = $null
+            LeaseDeadlineTimestamp = [long]([Diagnostics.Stopwatch]::GetTimestamp() + 30 * $clockFrequency)
+            MaximumLeaseTicks = [long](60 * $clockFrequency)
+            MaximumListenerAgeTicks = [long](10 * $clockFrequency)
+            RequireAdminOwner = $false
+            ConnectedContract = $true
+        }
+        $case.Handles.Add($guard)
+        [string]$guard.Tick().State | Should -BeExactly 'Claimed'
+        $intent = $guard.ReserveNativeCreateIntent($case.Binding, $case.HostUse, $case.Executable, $null, [long]0)
+        [string]$intent.State | Should -BeExactly 'Spent'
+        [string]$intent.Outcome | Should -BeExactly 'NativeCreateIntentRecorded'
+        $guard.Dispose()
+    }
+
+    It 'does not export connected guest reservation functions from CtsReliability.psm1' {
+        $product.ExportedFunctions.Keys | Should -Not -Contain 'New-CtsPilotGuestReservationConnected'
+        $product.ExportedFunctions.Keys | Should -Not -Contain 'New-CtsPilotGuestReservationGuardConnected'
     }
 }

@@ -1,5 +1,25 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 
+<#
+.SYNOPSIS
+    Offline Pester unit and contract tests for G1bSnapshotQuiescence.ps1.
+
+.DESCRIPTION
+    Purpose:
+        Verifies New-CtsG1bSnapshotBundle, Invoke-CtsG1bIdleNoiseSchedule,
+        Test-CtsG1bQuiescence, and Get-CtsG1bLeakSeriesAnalysis (including
+        pool-tag dictionary indexing, delta/perGiB/noiseSpread math,
+        firstSeenCapturePoint tracking, and threshold classification).
+
+    Preconditions:
+        - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester >= 5.0.
+        - Sibling module ..\CtsReliability.psm1 present.
+
+    Post-conditions:
+        - Pure in-memory test execution; writes no persistent files, registry
+          keys, or background processes.
+#>
+
 BeforeAll {
     Set-StrictMode -Version Latest
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
@@ -1083,5 +1103,128 @@ Describe 'Get-CtsG1bLeakSeriesAnalysis' {
         ($null -eq $lower.values[0]) | Should -BeTrue
         ($null -eq $lower.values[1]) | Should -BeTrue
         $lower.values[2] | Should -Be 1024.0
+    }
+
+    It 'Fix 4: indexes pool tags across snapshots and noise in O(N) with exact deltas, perGiB, noiseSpread, and firstSeenCapturePoint' {
+        $thresholds = New-ApprovedThresholds -NoiseMultiple 3.0 -BytesAbs 1048576.0 -BytesRel 0.05 -CountsAbs 50.0 -CountsRel 0.05
+
+        # Case 1: Full tag coverage across Noise0..Noise2 and S0..S5 (including PSCustomObject rows on S1).
+        $mkBundle = {
+            param([string]$cp, [long]$el, [object[]]$tags, [int]$wIdx = 0)
+            $p = New-CompleteTestBundleParams -CapturePoint $cp -DeviceId 'srv-01' -Role 'server' `
+                -ElapsedMs $el -BootId 'boot-srv-1' -ServerPid 4242 `
+                -CompletedConnections (1000L + $wIdx * 1000L) `
+                -BytesSent (0L + $wIdx * 536870912L) `
+                -BytesRecv (0L + $wIdx * 536870912L) `
+                -PoolTags $tags
+            New-CtsG1bSnapshotBundle @p
+        }
+        $fullNoise = @(
+            (& $mkBundle 'Noise0' 0L @((New-TestPoolTagRow -Tag 'TcpE' -PagedUsed 4096 -NonPagedUsed 8192 -PagedDiff 10 -NonPagedDiff 20)))
+            (& $mkBundle 'Noise1' 60000L @((New-TestPoolTagRow -Tag 'TcpE' -PagedUsed 4608 -NonPagedUsed 9216 -PagedDiff 14 -NonPagedDiff 26)))
+            (& $mkBundle 'Noise2' 120000L @((New-TestPoolTagRow -Tag 'TcpE' -PagedUsed 4352 -NonPagedUsed 8704 -PagedDiff 12 -NonPagedDiff 23)))
+        )
+        $fullSeries = @(for ($i = 0; $i -lt 6; $i++) {
+            $row = New-TestPoolTagRow -Tag 'TcpE' -PagedUsed (4096L + $i * 1024L) -NonPagedUsed (8192L + $i * 2048L) `
+                -PagedDiff (10L + $i * 2L) -NonPagedDiff (20L + $i * 3L)
+            if ($i -eq 1) { $row = [pscustomobject]$row }
+            & $mkBundle "S$i" (200000L + $i * 400000L) @($row) $i
+        })
+
+        $fullRes = Get-CtsG1bLeakSeriesAnalysis -Snapshots $fullSeries -NoiseSnapshots $fullNoise `
+            -NoiseScheduleValid $true -Thresholds $thresholds
+        $fullRes.outcome | Should -BeExactly 'NoLeakDetected'
+        $fullRes.acceptanceEligible | Should -BeTrue
+        $fullRes.bytesTransferredDelta | Should -Be 5368709120L
+
+        $tcpPaged = @($fullRes.metrics | Where-Object name -CEQ 'poolTag.TcpE.pagedUsed')[0]
+        $tcpNonPaged = @($fullRes.metrics | Where-Object name -CEQ 'poolTag.TcpE.nonPagedUsed')[0]
+        $tcpPagedDiff = @($fullRes.metrics | Where-Object name -CEQ 'poolTag.TcpE.pagedDiff')[0]
+        $tcpNonPagedDiff = @($fullRes.metrics | Where-Object name -CEQ 'poolTag.TcpE.nonPagedDiff')[0]
+
+        $tcpPaged.firstSeenCapturePoint | Should -BeExactly 'S0'
+        $tcpPaged.values | Should -Be @(4096.0, 5120.0, 6144.0, 7168.0, 8192.0, 9216.0)
+        $tcpPaged.deltas | Should -Be @(1024.0, 1024.0, 1024.0, 1024.0, 1024.0)
+        $tcpPaged.totalGrowth | Should -Be 5120.0
+        [Math]::Abs($tcpPaged.perGiB - 1024.0) | Should -BeLessThan 0.001
+        $tcpPaged.noiseSpread | Should -Be 512.0
+
+        $tcpNonPaged.totalGrowth | Should -Be 10240.0
+        [Math]::Abs($tcpNonPaged.perGiB - 2048.0) | Should -BeLessThan 0.001
+        $tcpNonPaged.noiseSpread | Should -Be 1024.0
+
+        $tcpPagedDiff.totalGrowth | Should -Be 10.0
+        [Math]::Abs($tcpPagedDiff.perGiB - 2.0) | Should -BeLessThan 0.001
+        $tcpPagedDiff.noiseSpread | Should -Be 4.0
+
+        $tcpNonPagedDiff.totalGrowth | Should -Be 15.0
+        [Math]::Abs($tcpNonPagedDiff.perGiB - 3.0) | Should -BeLessThan 0.001
+        $tcpNonPagedDiff.noiseSpread | Should -Be 6.0
+
+        # Case 2: Mixed coverage - missing in one Noise snapshot ('Part'), missing in early S* ('Late'), and single S4 ('OnlyS4').
+        $mixedNoise = @(
+            (& $mkBundle 'Noise0' 0L @(
+                (New-TestPoolTagRow -Tag 'TcpE' -PagedUsed 4096 -NonPagedUsed 8192 -PagedDiff 10 -NonPagedDiff 20)
+                (New-TestPoolTagRow -Tag 'Part' -PagedUsed 1000 -NonPagedUsed 2000 -PagedDiff 1 -NonPagedDiff 2)
+            ))
+            (& $mkBundle 'Noise1' 60000L @(
+                (New-TestPoolTagRow -Tag 'TcpE' -PagedUsed 4608 -NonPagedUsed 9216 -PagedDiff 14 -NonPagedDiff 26)
+                (New-TestPoolTagRow -Tag 'Part' -PagedUsed 1250 -NonPagedUsed 2500 -PagedDiff 3 -NonPagedDiff 5)
+            ))
+            (& $mkBundle 'Noise2' 120000L @(
+                (New-TestPoolTagRow -Tag 'TcpE' -PagedUsed 4352 -NonPagedUsed 8704 -PagedDiff 12 -NonPagedDiff 23)
+            ))
+        )
+        $mixedSeries = @(for ($i = 0; $i -lt 6; $i++) {
+            $rows = @(
+                (New-TestPoolTagRow -Tag 'TcpE' -PagedUsed (4096L + $i * 1024L) -NonPagedUsed (8192L + $i * 2048L) -PagedDiff (10L + $i * 2L) -NonPagedDiff (20L + $i * 3L))
+                (New-TestPoolTagRow -Tag 'Part' -PagedUsed (1000L + $i * 500L) -NonPagedUsed (2000L + $i * 1000L) -PagedDiff (1L + $i) -NonPagedDiff (2L + $i))
+            )
+            if ($i -ge 2) {
+                $rows += (New-TestPoolTagRow -Tag 'Late' -PagedUsed ($i * 512L) -NonPagedUsed ($i * 1024L) -PagedDiff ($i * 2L) -NonPagedDiff ($i * 4L))
+            }
+            if ($i -eq 4) {
+                $rows += [pscustomobject](New-TestPoolTagRow -Tag 'OnlyS4' -PagedUsed 777L -NonPagedUsed 888L -PagedDiff 7L -NonPagedDiff 8L)
+            }
+            & $mkBundle "S$i" (200000L + $i * 400000L) $rows $i
+        })
+
+        $mixRes = Get-CtsG1bLeakSeriesAnalysis -Snapshots $mixedSeries -NoiseSnapshots $mixedNoise `
+            -NoiseScheduleValid $true -Thresholds $thresholds
+        $mixRes.outcome | Should -BeExactly 'Inconclusive'
+        $mixRes.inconclusiveReasons | Should -Contain 'MissingNoiseFloor'
+        $mixRes.inconclusiveReasons | Should -Contain 'MissingMetricData'
+
+        $mPart = @($mixRes.metrics | Where-Object name -CEQ 'poolTag.Part.pagedUsed')[0]
+        $mPart.firstSeenCapturePoint | Should -BeExactly 'S0'
+        $mPart.complete | Should -BeTrue
+        $mPart.missingCount | Should -Be 0
+        $mPart.totalGrowth | Should -Be 2500.0
+        [Math]::Abs($mPart.perGiB - 500.0) | Should -BeLessThan 0.001
+        ($null -eq $mPart.noiseSpread) | Should -BeTrue
+        $mPart.flagState | Should -BeExactly 'Inconclusive'
+
+        $mLate = @($mixRes.metrics | Where-Object name -CEQ 'poolTag.Late.nonPagedUsed')[0]
+        $mLate.firstSeenCapturePoint | Should -BeExactly 'S2'
+        $mLate.complete | Should -BeFalse
+        $mLate.missingCount | Should -Be 2
+        ($null -eq $mLate.values[0]) | Should -BeTrue
+        ($null -eq $mLate.values[1]) | Should -BeTrue
+        $mLate.values[2] | Should -Be 2048.0
+        $mLate.values[5] | Should -Be 5120.0
+        ($null -eq $mLate.totalGrowth) | Should -BeTrue
+        ($null -eq $mLate.perGiB) | Should -BeTrue
+        ($null -eq $mLate.noiseSpread) | Should -BeTrue
+
+        $mOnlyS4 = @($mixRes.metrics | Where-Object name -CEQ 'poolTag.OnlyS4.pagedUsed')[0]
+        $mOnlyS4.firstSeenCapturePoint | Should -BeExactly 'S4'
+        $mOnlyS4.complete | Should -BeFalse
+        $mOnlyS4.missingCount | Should -Be 5
+        $mOnlyS4.values[4] | Should -Be 777.0
+        ($null -eq $mOnlyS4.values[0]) | Should -BeTrue
+        ($null -eq $mOnlyS4.values[5]) | Should -BeTrue
+        ($null -eq $mOnlyS4.totalGrowth) | Should -BeTrue
+        ($null -eq $mOnlyS4.perGiB) | Should -BeTrue
+        ($null -eq $mOnlyS4.noiseSpread) | Should -BeTrue
     }
 }
