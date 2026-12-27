@@ -16,6 +16,11 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsIOPattern.h"
 #include "ctsIOPatternBufferPolicy.hpp"
 // cpp headers
+#include <algorithm>
+#include <cstring>
+#include <memory>
+#include <span>
+#include <tuple>
 #include <vector>
 // ctl headers
 #include <ctFailfast.hpp>
@@ -34,19 +39,33 @@ namespace ctsTraffic
 	using namespace ctl;
 	using namespace std;
 
-	constexpr uint32_t c_bufferPatternSize = 0xffff + 0x1; // fill from 0x0000 to 0xffff
+	constexpr uint32_t c_bufferPatternSize = 0xffff + 0x1; // fill from 0x0000 to 0xffff (64 KiB)
 	static_assert(c_bufferPatternSize == ctsIoPatternSharedBuffers::c_patternOffsetLimit);
-	static unsigned char g_bufferPattern[c_bufferPatternSize * 2]; // * 2 as unsigned short values are twice as large as unsigned char
 
-	// SharedBuffer is a larger buffer with many copies of BufferPattern in it. This is what the various IO patterns
-	// will be memcmp'ing against for validity checks.
-	//
-	// The buffers' sizes will be the constant "BufferPatternSize + ctsConfig::GetMaxBufferSize()", but we
-	// need to wait for input parsing before we can set that.
+    namespace
+    {
+        // SharedBuffer is a larger buffer with many copies of the 64 KiB wire pattern in it.
+        // This is what the various IO patterns memcmp against for validity checks.
+        //
+        // The buffers' sizes are "c_bufferPatternSize + ctsConfig::GetMaxBufferSize()", explicitly
+        // initialized per epoch after ctsConfig::Startup() and freed after all sockets/patterns drain.
+        struct VirtualBufferDeleter
+        {
+            void operator()(char* ptr) const noexcept
+            {
+                if (ptr != nullptr)
+                {
+                    std::ignore = VirtualFree(ptr, 0, MEM_RELEASE);
+                }
+            }
+        };
+    }
 
-	static INIT_ONCE g_ctsIoPatternInitializer = INIT_ONCE_STATIC_INIT;
-	static char* g_receiverSharedBuffer = nullptr;
-	static char* g_senderSharedBuffer = nullptr;
+	using UniqueVirtualBuffer = std::unique_ptr<char, VirtualBufferDeleter>;
+
+	static wil::srwlock g_sharedBuffersLock;
+	static UniqueVirtualBuffer g_receiverSharedBuffer;
+	static UniqueVirtualBuffer g_senderSharedBuffer;
 	static uint32_t g_maximumBufferSize = 0;
 
 	static uint32_t RioSendPoolSize() noexcept
@@ -62,43 +81,78 @@ namespace ctsTraffic
 		return maxSupportedBytesInFlight / ctsConfig::GetMinBufferSize() + 1;
 	}
 
-	static BOOL CALLBACK InitOnceIoPatternCallback(PINIT_ONCE, PVOID, PVOID*) noexcept // NOLINT(bugprone-exception-escape)
+	void InitializeIoPatternSharedBuffers()
 	{
-		// first create the buffer pattern
-		for (size_t fillSlot = 0; fillSlot < c_bufferPatternSize; ++fillSlot)
+		const uint32_t maxBufferSize = ctsConfig::GetMaxBufferSize();
+		const uint32_t sharedBufferSize = ctsIoPatternSharedBufferSize(maxBufferSize);
+		THROW_WIN32_IF_MSG(
+			ERROR_ARITHMETIC_OVERFLOW,
+			sharedBufferSize < maxBufferSize,
+			"Shared buffer size overflow (maxBufferSize=%u)", maxBufferSize);
+
+		// Transactional allocation: if any step fails, UniqueVirtualBuffer frees earlier pages before throwing.
+		UniqueVirtualBuffer receiverBuffer(static_cast<char*>(
+			VirtualAlloc(nullptr, sharedBufferSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
+		THROW_LAST_ERROR_IF_NULL_MSG(receiverBuffer.get(), "VirtualAlloc(receiverSharedBuffer, %u) failed", sharedBufferSize);
+
+		UniqueVirtualBuffer senderBuffer(static_cast<char*>(
+			VirtualAlloc(nullptr, sharedBufferSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
+		THROW_LAST_ERROR_IF_NULL_MSG(senderBuffer.get(), "VirtualAlloc(senderSharedBuffer, %u) failed", sharedBufferSize);
+
+		// Fill the first c_bufferPatternSize (64 KiB) with little-endian uint16_t values 0x0000..0x7fff
+		// (exact wire-compatible pattern), then tile that 64 KiB block across the remainder of senderBuffer.
+		const std::span<char> senderSpan(senderBuffer.get(), sharedBufferSize);
+		constexpr uint16_t c_patternSlots = c_bufferPatternSize / sizeof(uint16_t);
+		for (uint16_t slot = 0; slot < c_patternSlots; ++slot)
 		{
-			*reinterpret_cast<unsigned short*>(&g_bufferPattern[fillSlot * 2]) = static_cast<unsigned short>(fillSlot);
+			const size_t slotIndex = slot;
+			const size_t offset = slotIndex * sizeof(uint16_t);
+			memcpy(senderSpan.subspan(offset, sizeof(uint16_t)).data(), &slot, sizeof(uint16_t));
 		}
 
-		g_maximumBufferSize = ctsIoPatternSharedBufferSize(ctsConfig::GetMaxBufferSize());
-
-		g_receiverSharedBuffer = static_cast<char*>(VirtualAlloc(nullptr, g_maximumBufferSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-		CTS_FAIL_FAST_IF_MSG(!g_receiverSharedBuffer, "VirtualAlloc alloc failed: %lu", GetLastError());
-
-		g_senderSharedBuffer = static_cast<char*>(VirtualAlloc(nullptr, g_maximumBufferSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-		CTS_FAIL_FAST_IF_MSG(!g_senderSharedBuffer, "VirtualAlloc alloc failed: %lu", GetLastError());
-
-		// fill in this allocated buffer while we can write to it
-		auto* protectedDestination = g_senderSharedBuffer;
-		auto writeSizeRemaining = g_maximumBufferSize;
-		while (writeSizeRemaining > 0)
+		size_t destinationOffset = c_bufferPatternSize;
+		uint32_t remaining = sharedBufferSize - c_bufferPatternSize;
+		while (remaining > 0)
 		{
-			const auto bytesToWrite = writeSizeRemaining > c_bufferPatternSize ? c_bufferPatternSize : writeSizeRemaining;
-			const auto memError = memcpy_s(protectedDestination, writeSizeRemaining, g_bufferPattern, bytesToWrite);
-			FAIL_FAST_IF(memError != 0);
-
-			protectedDestination += bytesToWrite;
-			writeSizeRemaining -= bytesToWrite;
+			const uint32_t bytesToWrite = (std::min)(remaining, c_bufferPatternSize);
+			memcpy(senderSpan.subspan(destinationOffset, bytesToWrite).data(), senderSpan.data(), bytesToWrite);
+			destinationOffset += bytesToWrite;
+			remaining -= bytesToWrite;
 		}
 
-		// guarantee no one will write to our g_ProtectedSharedBuffer - but not if using RIO (can't register read-only buffers)
+		// Protect senderBuffer as read-only for the current epoch unless using RIO (which requires writable pages).
 		if (WI_IsFlagClear(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO))
 		{
-			DWORD oldSetting;
-			CTS_FAIL_FAST_IF_MSG(!VirtualProtect(g_senderSharedBuffer, g_maximumBufferSize, PAGE_READONLY, &oldSetting), "VirtualProtect failed: %lu", GetLastError());
+			DWORD oldSetting = 0;
+			THROW_LAST_ERROR_IF_MSG(
+				!VirtualProtect(senderBuffer.get(), sharedBufferSize, PAGE_READONLY, &oldSetting),
+				"VirtualProtect(senderSharedBuffer, PAGE_READONLY) failed");
 		}
 
-		return TRUE;
+		UniqueVirtualBuffer oldReceiver;
+		UniqueVirtualBuffer oldSender;
+		{
+			const auto lock = g_sharedBuffersLock.lock_exclusive();
+			oldReceiver = std::move(g_receiverSharedBuffer);
+			oldSender = std::move(g_senderSharedBuffer);
+			g_receiverSharedBuffer = std::move(receiverBuffer);
+			g_senderSharedBuffer = std::move(senderBuffer);
+			g_maximumBufferSize = sharedBufferSize;
+		}
+		// Any superseded buffers from an earlier epoch are freed outside g_sharedBuffersLock.
+	}
+
+	void ShutdownIoPatternSharedBuffers() noexcept
+	{
+		UniqueVirtualBuffer oldReceiver;
+		UniqueVirtualBuffer oldSender;
+		{
+			const auto lock = g_sharedBuffersLock.lock_exclusive();
+			oldReceiver = std::move(g_receiverSharedBuffer);
+			oldSender = std::move(g_senderSharedBuffer);
+			g_maximumBufferSize = 0;
+		}
+		// Freed outside g_sharedBuffersLock via ~UniqueVirtualBuffer(); idempotent when already uninitialized.
 	}
 
 	//
@@ -137,18 +191,22 @@ namespace ctsTraffic
 
 	char* ctsIoPattern::AccessSharedBuffer() noexcept
 	{
-		// this init-once call is no-fail
-		InitOnceExecuteOnce(&g_ctsIoPatternInitializer, InitOnceIoPatternCallback, nullptr, nullptr);
-		return g_senderSharedBuffer;
+		const auto lock = g_sharedBuffersLock.lock_shared();
+		CTS_FAIL_FAST_IF_MSG(
+			!g_senderSharedBuffer || g_maximumBufferSize < c_bufferPatternSize,
+			"ctsIoPattern::AccessSharedBuffer called before InitializeIoPatternSharedBuffers()");
+		return g_senderSharedBuffer.get();
 	}
 
 	ctsIoPatternSharedBuffers ctsIoPatternAccessSharedBuffers() noexcept
 	{
-		// this init-once call is no-fail
-		InitOnceExecuteOnce(&g_ctsIoPatternInitializer, InitOnceIoPatternCallback, nullptr, nullptr);
+		const auto lock = g_sharedBuffersLock.lock_shared();
+		CTS_FAIL_FAST_IF_MSG(
+			!g_senderSharedBuffer || !g_receiverSharedBuffer || g_maximumBufferSize < c_bufferPatternSize,
+			"ctsIoPatternAccessSharedBuffers called before InitializeIoPatternSharedBuffers()");
 		ctsIoPatternSharedBuffers shared;
-		shared.m_sendBuffer = g_senderSharedBuffer;
-		shared.m_receiveBuffer = g_receiverSharedBuffer;
+		shared.m_sendBuffer = g_senderSharedBuffer.get();
+		shared.m_receiveBuffer = g_receiverSharedBuffer.get();
 		shared.m_sharedBufferSize = g_maximumBufferSize;
 		shared.m_maxBufferSize = g_maximumBufferSize - c_bufferPatternSize; // GetMaxBufferSize() sampled at initialization
 		shared.m_rioSendIdCount = RioSendPoolSize();
@@ -163,12 +221,15 @@ namespace ctsTraffic
 			// recv will only use the same shared buffer when the user specified to do so on the cmdline
 			if (g_configSettings->UseSharedBuffer)
 			{
+				CTS_FAIL_FAST_IF_MSG(
+					!g_receiverSharedBuffer || g_maximumBufferSize < c_bufferPatternSize,
+					"ctsIoPattern::CreateRecvBuffers called without initialized shared buffers");
 				for (auto bufferCount = 0ul; bufferCount < recvCount; ++bufferCount)
 				{
-					m_recvBufferFreeList[bufferCount] = g_receiverSharedBuffer;
+					m_recvBufferFreeList[bufferCount] = g_receiverSharedBuffer.get();
 					if (WI_IsFlagSet(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO))
 					{
-						m_receivingRioBufferIds[bufferCount].m_bufferId = g_configSettings->rioFunctions->RIORegisterBuffer(g_receiverSharedBuffer, g_maximumBufferSize);
+						m_receivingRioBufferIds[bufferCount].m_bufferId = g_configSettings->rioFunctions->RIORegisterBuffer(g_receiverSharedBuffer.get(), g_maximumBufferSize);
 						if (m_receivingRioBufferIds[bufferCount].m_bufferId == RIO_INVALID_BUFFERID)
 						{
 							THROW_WIN32_MSG(WSAGetLastError(), "RIORegisterBuffer");
@@ -225,10 +286,13 @@ namespace ctsTraffic
 		// if using RIO, we must have a unique RIO_BUFFERID for each concurrent RIOSend
 		if (WI_IsFlagSet(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO))
 		{
+			CTS_FAIL_FAST_IF_MSG(
+				!g_senderSharedBuffer || g_maximumBufferSize < c_bufferPatternSize,
+				"ctsIoPattern::CreateSendBuffers called without initialized shared buffers");
 			m_sendingRioBufferIds.resize(RioSendPoolSize());
 			for (auto& sendingBuffer : m_sendingRioBufferIds)
 			{
-				sendingBuffer.m_bufferId = g_configSettings->rioFunctions->RIORegisterBuffer(g_senderSharedBuffer, g_maximumBufferSize);
+				sendingBuffer.m_bufferId = g_configSettings->rioFunctions->RIORegisterBuffer(g_senderSharedBuffer.get(), g_maximumBufferSize);
 				if (sendingBuffer.m_bufferId == RIO_INVALID_BUFFERID)
 				{
 					THROW_WIN32_MSG(WSAGetLastError(), "RIORegisterBuffer");
@@ -252,8 +316,12 @@ namespace ctsTraffic
 			ctsConfig::g_configSettings->UseSharedBuffer && ctsConfig::g_configSettings->ShouldVerifyBuffers,
 			"Cannot use a shared buffer across connections and still verify buffers");
 
-		// this init-once call is no-fail
-		InitOnceExecuteOnce(&g_ctsIoPatternInitializer, InitOnceIoPatternCallback, nullptr, nullptr);
+		{
+			const auto lock = g_sharedBuffersLock.lock_shared();
+			CTS_FAIL_FAST_IF_MSG(
+				!g_senderSharedBuffer || !g_receiverSharedBuffer || g_maximumBufferSize < c_bufferPatternSize,
+				"ctsIoPattern constructed before InitializeIoPatternSharedBuffers()");
+		}
 
 		// we can't fully initialize the send and recv buffers as we need to access ctsIoPatternStatistics
 		// but that is instantiated after ctsIoPattern is instantiated
@@ -714,7 +782,7 @@ namespace ctsTraffic
 			returnTask.m_bufferLength = verifiedNewBufferSize;
 			returnTask.m_bufferOffset = m_sendPatternOffset;
 			returnTask.m_expectedPatternOffset = 0;
-			returnTask.m_buffer = g_senderSharedBuffer;
+			returnTask.m_buffer = g_senderSharedBuffer.get();
 
 			// every RIOSend must have unique RIO buffer IDs - it can't reuse buffers ID's like WSASend can use the same m_buffer
 			if (WI_IsFlagSet(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO))
@@ -794,7 +862,7 @@ namespace ctsTraffic
 		// We're using RtlCompareMemory instead of memcmp because it returns the first offset at which the buffers differ,
 		// which is more useful than memcmp's "sign of the difference between the first two differing elements"
 		//
-		const auto* const patternBuffer = g_senderSharedBuffer + originalTask.m_expectedPatternOffset;
+		const auto* const patternBuffer = g_senderSharedBuffer.get() + originalTask.m_expectedPatternOffset;
 		const size_t lengthMatched = RtlCompareMemory(
 			patternBuffer,
 			originalTask.m_buffer + originalTask.m_bufferOffset,

@@ -66,6 +66,11 @@ public:
         m_startTimer->CancelAndWait();
     }
 
+    [[nodiscard]] bool NeedsTimerDrain() const noexcept override
+    {
+        return true;
+    }
+
     // legacy: the timers are cancelled and drained, so no callback can reach this engine afterwards (Q20)
     ~ctsIoPatternUdpClient() noexcept override
     {
@@ -174,7 +179,7 @@ private:
         }
 
         std::optional<ctsTask> pendingTask;
-        std::function<void(const ctsTask&)> callback;
+        std::shared_ptr<const ctsIoPatternCallback_t> callback;
         {
             const auto lock = AcquireIoPatternLock();
             if (!lock || m_media.Stopped())
@@ -189,9 +194,9 @@ private:
             }
         }
 
-        if (callback && pendingTask)
+        if (callback && *callback && pendingTask)
         {
-            callback(*pendingTask);
+            (*callback)(*pendingTask);
         }
     }
 
@@ -207,7 +212,7 @@ private:
 
             bool done = false;
             std::optional<ctsTask> pendingTask;
-            std::function<void(const ctsTask&)> callback;
+            std::shared_ptr<const ctsIoPatternCallback_t> callback;
             {
                 const auto lock = AcquireIoPatternLock();
                 if (!lock || m_media.Stopped())
@@ -222,9 +227,9 @@ private:
                 }
             }
 
-            if (callback && pendingTask)
+            if (callback && *callback && pendingTask)
             {
-                callback(*pendingTask);
+                (*callback)(*pendingTask);
             }
             if (done)
             {
@@ -285,7 +290,7 @@ private:
     }
 
     // the payload after the header must equal the send pattern from offset 0 (Q22 aside, legacy compared the same bytes)
-    bool VerifyPayload(std::span<const char> datagram) noexcept
+    bool VerifyPayload(std::span<const char> datagram) const noexcept
     {
         const auto payloadBytes = datagram.size() - details::pattern::c_udpFramingDataHeaderBytes;
         if (payloadBytes <= m_sendPatternBytes &&

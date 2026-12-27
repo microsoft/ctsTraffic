@@ -12,15 +12,17 @@ loss/jitter. It is deliberately built to demonstrate Winsock best-practice,
 scalable IO models. It supports **TCP** and a custom **UDP media-stream**
 protocol, and can act as either **client** (connect out) or **server** (listen).
 
-## 2. Design philosophy: a pluggable, function-pointer-driven engine
+## 2. Design philosophy: a pluggable, functor-driven engine
 
 The core of ctsTraffic is a small, generic engine that is completely decoupled
 from the concrete networking APIs it drives. Behavior is selected at startup by
-populating five `std::function<void(std::weak_ptr<ctsSocket>)>` function
-pointers on the global settings object (`ctsConfig::ctsConfigSettings`,
-`ctsConfig.h:391-395`):
+populating five `ctsSocketFunction` (`using ctsSocketFunction = ctsSocketFunctor;`)
+slots, each wrapping a `noexcept` `ctsSocketFunctor::InvokeFn`
+(`std::move_only_function<void(std::weak_ptr<ctsSocket>) const noexcept>`)
+plus optional `Initialize`/`Shutdown` lifecycle hooks on the global settings
+object (`ctsConfig::ctsConfigSettings`, `ctsConfig.h`):
 
-| Function pointer   | Stage           | Example implementations |
+| Functor slot       | Stage           | Example implementations |
 | ------------------ | --------------- | ----------------------- |
 | `CreateFunction`   | create socket   | `ctsWSASocket` |
 | `ConnectFunction`  | client connect  | `ctsConnectEx`, `ctsSimpleConnect`, `ctsConnectByName`, `ctsMediaStreamClientConnect` |
@@ -28,10 +30,14 @@ pointers on the global settings object (`ctsConfig::ctsConfigSettings`,
 | `IoFunction`       | data transfer   | `ctsSendRecvIocp`, `ctsReadWriteIocp`, `ctsRioIocp`, `ctsMediaStreamClient`, `ctsMediaStreamServerIo` |
 | `ClosingFunction`  | teardown (opt.) | `ctsMediaStreamServerClose` |
 
-These are wired up in `ctsConfig.cpp` (~lines 545-759) based on parsed command
-line options. On the server the create stage reuses the accept function
-(`ctsConfig.cpp:3404-3405`). Because the engine only calls through these
-pointers, the same state machine drives every IO model.
+These are wired up in `ctsConfig.cpp` based on parsed command-line options and
+initialized/torn down transactionally via `InitializeFunctors()` /
+`ShutdownFunctors()`. Stateful functors (`ctsAcceptEx`, `ctsSimpleAccept`,
+`ctsRioIocp`, `ctsMediaStreamServer`) follow an explicit per-epoch state machine
+(`Inactive -> [Initializing ->] Running -> ShuttingDown -> Inactive`) with
+off-lock drain before returning to `Inactive`. On the server the create stage
+reuses the accept functor. Because the engine only calls through these slots,
+the same state machine drives every IO model.
 
 ## 3. Component layers
 
@@ -54,26 +60,40 @@ pointers, the same state machine drives every IO model.
 ```
 
 ### 3.1 Entry point — `ctsTraffic.cpp`
-`wmain` performs `WSAStartup`, calls `ctsConfig::Startup` (parses args, wires
-function pointers), installs a Ctrl-Break handler, prints and flushes
-settings/legend, creates a single `ctsSocketBroker`, starts it, optionally arms
-a one-shot `RudeExit` threadpool timer (calling `TerminateProcess` with
+`wmain` performs `WSAStartup`, arms an outermost `wil::scope_exit` calling
+`ctsConfig::Cleanup()`, calls `ctsConfig::Startup` (parses args, wires
+functors), installs the console control handler via
+`ctsConfig::RegisterConsoleCtrlHandler()`, prints and flushes settings/legend,
+initializes per-epoch shared IO buffers via `ctsIoPatternSharedBuffersGuard`,
+creates a single `ctsSocketBroker` (with a `scope_exit` running
+`broker->Shutdown()` followed by `ShutdownFunctors()`), runs
+`InitializeFunctors()`, starts the broker, optionally arms a one-shot
+`RudeExit` threadpool timer (calling `TerminateProcess` with
 `ERROR_PROCESS_ABORTED`), and waits on the broker (optionally bounded by
 `TimeLimit`, which accepts a single duration or `[low,high]` range). Once
-`broker->Wait` returns, `RudeExit` is disarmed before `PauseAtEnd` and broker
-shutdown; on completion `wmain` prints historic connection/byte/frame statistics
-and returns the aggregate error count as the process exit code.
+`broker->Wait` returns, `RudeExit` is disarmed before `PauseAtEnd`; at the end
+of the `try` block, `broker->Shutdown()` → `ShutdownFunctors()` →
+`~ctsIoPatternSharedBuffersGuard()` unwind in reverse order, after which `wmain`
+prints the final status line, calls signal-only `ctsConfig::Shutdown(Normal)`,
+prints historic statistics, unwinds the outermost `ctsConfig::Cleanup()`, and
+returns the aggregate error count as the process exit code.
 
 ### 3.2 Configuration & services — `ctsConfig.{h,cpp}`
-The central singleton. Owns the global `g_configSettings` pointer and:
-- Parses all command-line options and validates combinations.
-- Selects/assigns the five function pointers (the "plug-in" selection).
-- Holds the disjoint threadpool environments created via
-  `ctsConfig::CreateThreadpoolEnvironment()` (`pTpEnvironment` for non-blocking
-  IOCP completions and timers, and `pSocketStateTpEnvironment` for
-  `ctsSocketState` lifecycle transitions that synchronously drain callbacks),
-  addresses (Listen/Target/Bind), limits (Iterations, ConnectionLimit,
-  AcceptLimit, ConnectionThrottleLimit, ServerExitLimit), buffer/protocol/pattern
+The central configuration module. Owns the global `g_configSettings` pointer and:
+- Parses all command-line options and validates combinations, resetting prior-epoch
+  QoS handles and all three `g_*Low`/`g_*High` range pairs (`Buffer`, `Transfer`,
+  `RateLimit`) across repeated `Startup()`/`Cleanup()` epochs and single-value parses.
+- Selects/assigns the five `ctsSocketFunctor` slots and coordinates transactional
+  `InitializeFunctors()` / `ShutdownFunctors()`.
+- Separates signal-only `Shutdown()` (safe from `CtrlRoutineHandler`, never closes
+  handles) from idempotent `Cleanup()` (unregisters `CtrlRoutineHandler`, drains
+  `g_ctrlHandlerRundown` strictly outside `g_shutdownLock`, and releases RAII
+  `g_ctrlCEvent` and `g_qosHandle`).
+- Holds the non-movable threadpool environment created via
+  `ctsConfig::CreateThreadpoolEnvironment()` (`pTpEnvironment`, shared across
+  non-blocking IOCP completions, timers, and asynchronous `ctsSocketState`
+  lifecycle transitions), serializes shared `g_randomTwister` under `g_randomLock`
+  (`SampleUniformInt()`), and holds addresses, limits, buffer/protocol/pattern
   settings, and UDP receive-sharding config.
 - Provides shared services: socket creation helpers (`CreateSocket`,
   `SetPreBindOptions`, `SetPostConnectOptions`), statistics aggregation
@@ -112,51 +132,82 @@ InitiatingIo → InitiatedIo → Closing → Closed`. Key points:
   jumps straight to `Closing`.
 - The `Closing` stage updates historic statistics (success / protocol-error /
   connection-error), closes the socket, prints per-connection results, invokes
-  the optional `ClosingFunction`, sets state `Closed`, and notifies the broker.
-- Careful lifetime rules: closing runs on a separate TP thread so the socket is
-  never destroyed while holding a lock / on its own callback thread.
+  the optional `ClosingFunction`, and starts asynchronous teardown via
+  `ctsSocket::ShutdownAsync` (which drains in-flight `ctThreadIocp` callbacks
+  through `ctThreadIocp::close_async` / `ctRundownCounter::CloseAsync` without
+  blocking a threadpool worker). When teardown drains, `FinishClosing` sets
+  state `Closed` and notifies the broker.
+- Careful lifetime rules: closing runs asynchronously on `pTpEnvironment` so no
+  threadpool worker ever blocks waiting on another worker, and synchronous
+  `ctThreadIocp::drain()` / `ctsSocket::Shutdown()` (used from non-callback
+  teardown paths such as `main()`) carries a header-only `State`-owned
+  SRW-locked intrusive doubly-linked active-callback list
+  (`ActiveCallbackNode` / `ScopedActiveCallback` /
+  `IsCurrentThreadInCallback()`) fail-fast guard in `ctl\ctThreadIocp.hpp`
+  (no TLS, no `.cpp`) against self-deadlock.
 
 ### 3.5 Safe socket container — `ctsSocket.{h,cpp}`
 Wraps one `SOCKET` with the locking, lifetime and IO-accounting needed by the
 async engine.
 - `AcquireSocketLock()` returns a `SocketReference` RAII object exposing the
-  `SOCKET` and a locked `shared_ptr<ctsIoPattern>` — the only sanctioned way to
-  touch the socket + pattern together.
-- Owns the `ctsIoPattern` (`SetIoPattern()` creates it), the per-socket IOCP
-  threadpool binding (`ctThreadIocp`, lazily created via `GetIocpThreadpool`),
-  local/remote `ctSockaddr`, and one pending timer task (`SetTimer`): run
-  once under the socket lock when due; a second pending task is rejected
-  (the IO pattern delays at most one Send at a time); `Shutdown` runs a
-  still-pending task so it is returned.
+  `SOCKET` and a locked `shared_ptr<ctsIoPatternInterface>` — the only sanctioned
+  way to touch the socket + pattern together.
+- Owns the `ctsIoPatternInterface` (`SetIoPattern()` creates it), the per-socket
+  IOCP threadpool binding (`ctThreadIocp`, lazily created via `GetIocpThreadpool`),
+  local/remote `wil::network::socket_address`, and one pending timer task
+  (`SetTimer`): run once under the socket lock when due; a second pending task
+  is rejected (the IO pattern delays at most one Send at a time); `Shutdown` /
+  `ShutdownAsync` drains still-pending timers.
+- **Shutdown state machine (`ShutdownState`: `Open -> Draining -> Drained`) &
+  non-blocking `ShutdownAsync()`:** `SetTimer()` and `SetIoPattern()` (when
+  `pattern->NeedsTimerDrain()` is true) lazily pre-allocate a default-process-TP
+  (`nullptr` environment) `wil::unique_threadpool_work` (`m_asyncDrainWork`) on
+  throwing setup paths so `ShutdownAsync()` is allocation-free, `noexcept`, and
+  never blocks a bounded `pTpEnvironment` worker: when timer drain is needed,
+  `m_asyncDrainWork` runs off `pTpEnvironment`, calls
+  `DisassociateCurrentThreadFromCallback`, drains timers/patterns, and chains
+  `ctThreadIocp::close_async`; otherwise `ShutdownAsync()` runs inline.
+  Synchronous `Shutdown()` waits on `m_shutdownCv` until `Drained`.
 - `IncrementIo()/DecrementIo()` reference-count outstanding IO so the connection
   is only completed when the last IO finishes.
 - `CompleteState(error)` forwards to the parent `ctsSocketState`.
 - `CloseSocket()` is the only allowed way to close; direct `closesocket()` by
-  callers is forbidden (would desync container state). During `Shutdown()`,
-  sockets close with `NO_ERROR` by default, or with `WSAECONNABORTED`
-  (`SO_LINGER {1,0}` / TCP RST) on RIO TCP sockets when the opt-in
-  `-Workaround:AfdRioCloseHang` flag is enabled.
+  callers is forbidden (would desync container state). During `Shutdown()` /
+  `ShutdownAsync()`, sockets close with `NO_ERROR` by default, or with
+  `WSAECONNABORTED` (`SO_LINGER {1,0}` / TCP RST) on RIO TCP sockets when the
+  opt-in `-Workaround:AfdRioCloseHang` flag is enabled.
 
-### 3.6 The IO pattern engine — `ctsIOPattern.{h,cpp}` (+ policies)
-`ctsIoPattern` decides **what** IO to perform and validates results; it is
-independent of **how** the bytes move (that's the IO functors). Contract:
+### 3.6 The IO pattern engine — `ctsIOPatternInterface.h` & `ctsIOPattern*.{h,cpp}` (+ policies)
+`ctsIoPatternInterface` (`ctsIOPatternInterface.h`) is the pure-virtual (`= 0`)
+runtime boundary deciding **what** IO to perform and validating results,
+independent of **how** bytes move (the IO functors). All lifecycle and callback
+hooks (`RegisterCallback`, `ClearCallback`, `SetParent`, `StopUnderLock`,
+`DrainShutdown`, `NeedsTimerDrain`, plus `ctsIoPatternUdpTimer::Disarm`) are
+pure virtual (`= 0`) so every engine and test fake implements them explicitly:
 - `InitiateIo()` returns the next `ctsTask` (buffer + action + offsets).
 - `CompleteIo(task, bytesTransferred, statusCode)` reports a completion and
   returns `ctsIoStatus` (`ContinueIo` / `CompletedIo` / `FailedIo`).
 - Callers may pipeline: call `InitiateIo()` multiple times before completions.
-- All public methods are lock-protected.
+- Two-phase teardown: `StopUnderLock()` runs under the parent socket lock and
+  never blocks; `DrainShutdown()` runs strictly outside the socket lock to wait
+  for in-flight timer/pattern callbacks.
+- Shared send/recv buffers use explicit per-epoch lifecycle management
+  (`InitializeIoPatternSharedBuffers()` / `ShutdownIoPatternSharedBuffers()` /
+  `ctsIoPatternSharedBuffersGuard`): transactional `VirtualAlloc` (RIO writable
+  `PAGE_READWRITE` vs. non-RIO `PAGE_READONLY`), `VirtualFree` strictly after
+  `broker->Shutdown()` and `ShutdownFunctors()`, and fail-fast if accessed
+  uninitialized.
 
 Structure:
-- Abstract base `ctsIoPattern` implements the buffer management, RIO buffer-id
-  bookkeeping, rate limiting (bytes-per-quantum), the shared send/recv buffers,
-  and error/last-error tracking.
-- `ctsIoPatternStatistics<S>` templated layer binds a statistics type
-  (`ctsTcpStatistics` or `ctsUdpStatistics`) and connection-id handling.
-- Concrete patterns (in `ctsIOPattern.h`): `ctsIoPatternPull`,
-  `ctsIoPatternPush`, `ctsIoPatternPushPull`, `ctsIoPatternDuplex` (all TCP),
-  and `ctsIoPatternMediaStreamServer` / `ctsIoPatternMediaStreamClient` (UDP).
-- `MakeIoPattern()` is the factory (`ctsIOPattern.cpp:98`) selecting the pattern
-  from `IoPattern` + listening role.
+- Legacy abstract base `ctsIoPattern` (`ctsIOPattern.{h,cpp}`) and concrete
+  patterns (`ctsIoPatternPull`, `ctsIoPatternPush`, `ctsIoPatternPushPull`,
+  `ctsIoPatternDuplex`, `ctsIoPatternMediaStreamServer`,
+  `ctsIoPatternMediaStreamClient`).
+- Template engines: `ctsIoPatternTcp` (`ctsIOPatternTcp.h`) and
+  `ctsIoPatternUdpClient` / `ctsIoPatternUdpServer` (`ctsIOPatternUdp*.h`,
+  `ctsIOPatternUdpServices.{h,cpp}`).
+- `ctsIoPatternInterface::MakeIoPattern()` (`ctsIOPatternFactory.cpp`) selects
+  the legacy or template pattern from `PatternEngine`, `IoPattern`, and role.
 
 The **protocol state machine** lives in the policy headers, driving the framing
 around raw data transfer:
@@ -219,7 +270,12 @@ for declarations.
   (`WSAConnectByNameW`).
 - **TCP accept** — `ctsAcceptEx.cpp` (async `AcceptEx`, pre-posts ~100 accepts
   per listener, decouples accepted sockets from waiting `ctsSocket`s via internal
-  queues), `ctsSimpleAccept.cpp` (blocking `accept` on a TP thread).
+  queues; preserves accept slots across transient synchronous `AcceptEx` errors,
+  skips expired waiters before queuing, bounds queued accepted sockets and
+  consecutive inline accept iterations via a single-slot-per-invocation
+  `pTpEnvironment` refill work item, and uses two-phase listener startup with
+  fenced off-pool rollback on partial initialization failure),
+  `ctsSimpleAccept.cpp` (blocking `accept` on a TP thread).
 - **TCP data** — `ctsSendRecvIocp.cpp` (`WSASend`/`WSARecv` + IOCP),
   `ctsReadWriteIocp.cpp` (`ReadFile`/`WriteFile` + IOCP), `ctsRioIocp.cpp`
   (Registered IO with a dedicated RIO completion queue bridged to IOCP).
@@ -256,11 +312,14 @@ A custom UDP protocol for measuring frame loss/jitter (see also
   timer and a renderer timer that processes frames after a buffering window.
 - **Server** — `ctsMediaStreamServer.{h,cpp}` (`ctsMediaStreamServerImpl`),
   `ctsMediaStreamServerListeningSocket.*`, `ctsMediaStreamServerConnectedSocket.*`
-  + pattern `ctsIoPatternMediaStreamServer`: one or more listening UDP sockets
-  demultiplex clients by source endpoint. A `START` matches a waiting `ctsSocket`
-  (or is parked in `g_awaitingEndpoints`). Each client session is a
+  + pattern `ctsIoPatternMediaStreamServer`: per-epoch `ServerState` holds one
+  or more listening UDP sockets demultiplexing clients by source endpoint. A
+  `START` matches a waiting `ctsSocket` in `m_acceptingSockets` (or is parked in
+  `m_awaitingEndpoints`, bounded by `c_maxAwaitingEndpoints = 4096` with
+  rate-limited drop logging). Each client session is a
   `ctsMediaStreamServerConnectedSocket` that reuses the listener socket and owns
-  a per-client TP timer which paces frame transmission at the configured rate.
+  a per-client TP timer (default process TP) which paces frame transmission at
+  the configured rate.
 - **Sharding** (`EnableRecvSharding`): multiple listener sockets, one per shard,
   optionally pinned to CPUs via `SIO_CPU_AFFINITY`, each with its own IOCP shard.
 
@@ -287,22 +346,40 @@ A custom UDP protocol for measuring frame loss/jitter (see also
 - **Lifetime:** `shared_ptr`/`weak_ptr` throughout —
   `enable_shared_from_this` on broker, state, socket, and pattern; timers and
   callbacks hold `weak_ptr` so scheduled work never keeps an object alive.
+- **`ctl` concurrency & lifecycle primitives:**
+  - `ctl\ctThreadIocp.hpp`: 100% header-only, zero TLS; `State`-owned
+    SRW-locked intrusive `ActiveCallbackNode` / `ScopedActiveCallback` /
+    `IsCurrentThreadInCallback()` guards same-thread `drain()`/destructor
+    deadlock, calling `DisassociateCurrentThreadFromCallback` strictly before
+    `m_rundown.Decrement()`.
+  - `ctl\ctThreadIocp_shard.hpp`: pre-allocates per-worker `OVERLAPPED_ENTRY`
+    buffers before thread start, exposes idempotent `shutdown()` using bounded
+    `GetQueuedCompletionStatusEx` timeouts + PQCS retry fallback, and resets
+    `m_iocp` strictly post-join.
+  - `ctl\ctThreadpoolQueue.hpp`: `Flat` mode swaps in-place without allocating
+    under `m_lock` and aborts displaced waitables strictly outside `m_lock`.
+  - `ctl\ctTimer.{hpp,cpp}`: single-TU QPF `INIT_ONCE` defined in `ctTimer.cpp`.
+  - `ctl\ctEtwReader.hpp` & `ctl\ctPerformanceCounter.hpp`: non-movable RAII
+    (raw `this` registered with ETW/WMI callbacks; owned via `std::unique_ptr`).
 
 ## 8. Key files quick reference
 
 | File | Responsibility |
 | ---- | -------------- |
-| `ctsTraffic.cpp` | Process entry point / lifecycle |
-| `ctsConfig.{h,cpp}` | Settings, option parsing, function-pointer wiring, printing, stats aggregation |
+| `ctsTraffic.cpp` | Process entry point / explicit per-epoch lifecycle |
+| `ctsConfig.{h,cpp}` | Settings, option parsing, functor wiring, console handler + RAII cleanup, printing, stats |
 | `ctsSocketBroker.{h,cpp}` | Connection pool, throttling, completion signaling |
 | `ctsSocketState.{h,cpp}` | Per-connection state machine on the threadpool |
-| `ctsSocket.{h,cpp}` | Safe SOCKET container, locking, IO accounting, timers |
-| `ctsIOPattern.{h,cpp}` | IO pattern engine (what to send/recv) + factory |
-| `ctsIOPatternState.hpp`, `ctsIOPattern*Policy.hpp` | Protocol/rate/buffer state machines |
+| `ctsSocket.{h,cpp}` | Safe SOCKET container, locking, IO accounting, `ShutdownState` & off-pool `ShutdownAsync` |
+| `ctsIOPatternInterface.h`, `ctsIOPatternFactory.cpp` | Pure-virtual `= 0` pattern interface + legacy/template factory |
+| `ctsIOPattern.{h,cpp}` | Legacy IO pattern engine + per-epoch shared IO buffers (`ctsIoPatternSharedBuffersGuard`) |
+| `ctsIOPatternTcp.h`, `ctsIOPatternUdp*.h`, `ctsIOPatternUdpServices.{h,cpp}` | Template TCP & UDP engines and production UDP timer/services |
+| `ctsIOPatternState.hpp`, `ctsIOPattern*Policy.hpp` | Protocol/rate/buffer/verification state machines |
 | `ctsIOTask.hpp` | Unit of IO work |
 | `ctsWSASocket / ctsConnectEx / ctsSimpleConnect / ctsConnectByName` | Create + connect functors |
-| `ctsAcceptEx / ctsSimpleAccept` | Accept functors |
+| `ctsAcceptEx / ctsSimpleAccept` | Accept functors (`Inactive -> [Initializing ->] Running -> ShuttingDown -> Inactive`) |
 | `ctsSendRecvIocp / ctsReadWriteIocp / ctsRioIocp` | TCP data functors |
 | `ctsWinsockLayer.{h,cpp}` | Low-level winsock wrappers, inline-IOCP handling |
-| `ctsMediaStream*` | UDP media-stream client/server + protocol |
+| `ctsMediaStream*` | UDP media-stream client/server + protocol (`c_maxAwaitingEndpoints = 4096`) |
+| `ctl\ctTimer.{hpp,cpp}`, `ctl\ctThreadIocp*.hpp`, `ctl\ctThreadpoolQueue.hpp`, `ctl\ctRundownCounter.hpp` | Core `ctl` timer, IOCP, queue, and rundown primitives |
 | `ctsStatistics.hpp`, `ctsLogger.hpp`, `ctsPrintStatus.hpp` | Metrics + output |

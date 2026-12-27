@@ -35,6 +35,7 @@
     </ProjectConfiguration>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\ctl\ctTimer.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsIOPattern.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsIOPatternMediaStream.cpp" />
     <ClCompile Include="ctsIOPatternTcpUnitTest.cpp" />

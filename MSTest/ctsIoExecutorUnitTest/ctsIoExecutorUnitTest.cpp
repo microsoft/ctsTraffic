@@ -51,7 +51,7 @@ inline std::wstring ToString<ctsTraffic::ctsTaskAction>(const ctsTraffic::ctsTas
 
 namespace ctsTraffic
 {
-using TimerCallback = std::function<void(std::weak_ptr<ctsSocket>, const ctsTask&)>;
+using TimerCallback = ctsSocket::TimerCallbackFn;
 
 // what the fakes return and record; reset per test
 struct ExecutorScript
@@ -130,7 +130,7 @@ BOOL PASCAL RecordRioReceive(RIO_RQ queue, PRIO_BUF buffer, ULONG count, DWORD f
         const auto lock = std::scoped_lock(g_script->m_lock);
         if (count == 1)
         {
-            g_script->m_rioReceives.push_back({*buffer, flags});
+            g_script->m_rioReceives.push_back({.m_buffer = *buffer, .m_flags = flags});
             if (g_script->m_failSecondRioReceive && g_script->m_rioReceives.size() == 2)
             {
                 WSASetLastError(WSAEINVAL);
@@ -334,7 +334,7 @@ uint32_t ctsSocket::GetPendedIoCount() const noexcept
     return m_ioCount;
 }
 
-void ctsSocket::SetTimer(const ctsTask& task, std::function<void(std::weak_ptr<ctsSocket>, const ctsTask&)>&& func)
+void ctsSocket::SetTimer(const ctsTask& task, TimerCallbackFn func)
 {
     const auto lock = std::scoped_lock(g_script->m_lock);
     const bool extraTimer = g_script->m_acceptSingleTimer && ++g_script->m_timerAttempts > 1;
@@ -640,6 +640,40 @@ public:
         AssertFixedSizeReceiveWaits(connection, FixedSizeReceive(buffer), ctsSendRecvIocp);
     }
 
+    // Placed as the first RIO test so g_lifecycleState starts Uninitialized in full-suite runs.
+    TEST_METHOD(RioIocp_UninitializedAndStoppedFailFastWithConnAborted)
+    {
+        const auto stopRio = wil::scope_exit([]() noexcept { ctsTraffic::ShutdownRioIocp(); });
+
+        // Before InitializeRioIocp(): ctsRioIocp must fail immediately with WSAECONNABORTED without running pattern IO.
+        {
+            Connection connection(WSA_FLAG_REGISTERED_IO);
+            ctsRioIocp(connection.m_socket);
+            AssertCompleteStateOnce();
+            Assert::AreEqual(static_cast<DWORD>(WSAECONNABORTED), g_script->m_completeStateError,
+                L"ctsRioIocp before InitializeRioIocp must immediately complete with WSAECONNABORTED");
+            Assert::AreEqual(0u, InitiateCount(),
+                L"ctsRioIocp before InitializeRioIocp must not call InitiateIo");
+        }
+
+        // Transition Running -> Stopped via explicit InitializeRioIocp / ShutdownRioIocp.
+        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), ctsTraffic::InitializeRioIocp());
+        ctsTraffic::ShutdownRioIocp();
+
+        // After ShutdownRioIocp(): ctsRioIocp must again fail immediately with WSAECONNABORTED without resurrecting.
+        delete g_script;
+        g_script = new ExecutorScript;
+        {
+            Connection connection(WSA_FLAG_REGISTERED_IO);
+            ctsRioIocp(connection.m_socket);
+            AssertCompleteStateOnce();
+            Assert::AreEqual(static_cast<DWORD>(WSAECONNABORTED), g_script->m_completeStateError,
+                L"ctsRioIocp after ShutdownRioIocp must immediately complete with WSAECONNABORTED");
+            Assert::AreEqual(0u, InitiateCount(),
+                L"ctsRioIocp after ShutdownRioIocp must not call InitiateIo");
+        }
+    }
+
     TEST_METHOD(RioWaitsForFixedSizeReceiveWithGlobalWaitAllOff)
     {
         char buffer[4] = {'A'};
@@ -673,12 +707,17 @@ public:
             table->RIOCloseCompletionQueue = g_closeCompletionQueue;
         });
 
+        Assert::AreEqual(static_cast<DWORD>(WSAEINVAL), ctsTraffic::InitializeRioIocp(),
+            L"InitializeRioIocp must return the injected RIONotify error directly");
+        Assert::AreEqual(1u, g_script->m_rioCompletionQueueCloses, L"close the failed queue only once");
+
+        // After failed InitializeRioIocp(), ctsRioIocp must immediately fail with WSAECONNABORTED without retrying init.
         {
             Connection connection(WSA_FLAG_REGISTERED_IO);
             ctsRioIocp(connection.m_socket);
             AssertCompleteStateOnce();
-            Assert::AreEqual(static_cast<DWORD>(WSAEINVAL), g_script->m_completeStateError);
-            Assert::AreEqual(1u, g_script->m_rioCompletionQueueCloses, L"close the failed queue only once");
+            Assert::AreEqual(static_cast<DWORD>(WSAECONNABORTED), g_script->m_completeStateError);
+            Assert::AreEqual(1u, g_script->m_rioCompletionQueueCloses, L"ctsRioIocp must not attempt lazy re-init");
             Assert::AreEqual(0u, InitiateCount(), L"no socket I/O before initialization succeeds");
         }
 
@@ -766,6 +805,7 @@ public:
             auto delayed = DelayedSend(connection);
             delayed.m_buffer = buffer;
             delayed.m_rioBufferid = id;
+            std::atomic<bool> rejectedTimerRan{false};
             Assert::ExpectException<std::bad_alloc>([&]() {
                 WithDelayedSendTimer(connection, delayed, [&]() {
                     ctsRioIocp(connection.m_socket);
@@ -773,11 +813,12 @@ public:
                     Assert::AreEqual(size_t{1}, TimerCount());
                     Assert::AreEqual(1u, connection.m_socket->GetPendedIoCount());
                     Assert::AreEqual(size_t{0}, CompletionCount());
-                    connection.m_socket->SetTimer(delayed, [](std::weak_ptr<ctsSocket>, const ctsTask&) {
-                        Assert::Fail(L"the rejected timer callback must not run");
+                    connection.m_socket->SetTimer(delayed, [&rejectedTimerRan](std::weak_ptr<ctsSocket>, const ctsTask&) noexcept {
+                        rejectedTimerRan.store(true, std::memory_order_release);
                     });
                 });
             });
+            Assert::IsFalse(rejectedTimerRan.load(std::memory_order_acquire), L"the rejected timer callback must not run");
             Assert::AreEqual(size_t{2}, TimerAttemptCount());
             Assert::AreEqual(size_t{0}, TimerCount());
             AssertClosedDelayedSend(connection, delayed);
@@ -787,6 +828,7 @@ public:
     TEST_METHOD(RioWithNoOutstandingIoCompletesImmediately)
     {
         const auto stopRio = wil::scope_exit([]() noexcept { ctsTraffic::ShutdownRioIocp(); });
+        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), ctsTraffic::InitializeRioIocp());
         Connection connection(WSA_FLAG_REGISTERED_IO);
 
         ctsRioIocp(connection.m_socket);
@@ -894,6 +936,8 @@ public:
 
         // Declared before Connection instances so any failure unwinds sockets before ShutdownRioIocp().
         const auto stopRio = wil::scope_exit([]() noexcept { ctsTraffic::ShutdownRioIocp(); });
+        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), ctsTraffic::InitializeRioIocp());
+        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), ctsTraffic::InitializeRioIocp()); // idempotent while Running
         {
             Connection conn1(WSA_FLAG_REGISTERED_IO);
             Connection conn2(WSA_FLAG_REGISTERED_IO);
@@ -932,9 +976,20 @@ public:
             }
         }
 
-        // Follow with repeated sequential shutdowns after returning to Uninitialized.
+        // Follow with repeated sequential shutdowns after returning to Stopped, and verify ctsRioIocp fails fast.
         ctsTraffic::ShutdownRioIocp();
         ctsTraffic::ShutdownRioIocp();
+
+        delete g_script;
+        g_script = new ExecutorScript;
+        {
+            Connection postShutdown(WSA_FLAG_REGISTERED_IO);
+            ctsRioIocp(postShutdown.m_socket);
+            AssertCompleteStateOnce();
+            Assert::AreEqual(static_cast<DWORD>(WSAECONNABORTED), g_script->m_completeStateError,
+                L"ctsRioIocp after ShutdownRioIocp must immediately complete with WSAECONNABORTED");
+            Assert::AreEqual(0u, InitiateCount());
+        }
     }
 
     TEST_METHOD(RioShutdown_DrainsAbortedPendingReceivesAndAllowsCleanReinitialization)
@@ -954,6 +1009,7 @@ public:
 
         // Declared before Connection instances so any failure unwinds sockets before ShutdownRioIocp().
         const auto stopRio = wil::scope_exit([]() noexcept { ctsTraffic::ShutdownRioIocp(); });
+        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), ctsTraffic::InitializeRioIocp());
         {
             Connection conn1(WSA_FLAG_REGISTERED_IO);
             Connection conn2(WSA_FLAG_REGISTERED_IO);
@@ -995,7 +1051,19 @@ public:
             }
         }
 
-        // Subsequent ctsRioIocp() in the same process must cleanly re-initialize and complete a real RIO transfer.
+        // Calling ctsRioIocp() while Stopped must immediately fail with WSAECONNABORTED without resurrecting.
+        delete g_script;
+        g_script = new ExecutorScript;
+        {
+            Connection stoppedConn(WSA_FLAG_REGISTERED_IO);
+            ctsRioIocp(stoppedConn.m_socket);
+            AssertCompleteStateOnce();
+            Assert::AreEqual(static_cast<DWORD>(WSAECONNABORTED), g_script->m_completeStateError,
+                L"ctsRioIocp after ShutdownRioIocp must complete immediately with WSAECONNABORTED");
+            Assert::AreEqual(0u, InitiateCount());
+        }
+
+        // Subsequent explicit InitializeRioIocp() + ctsRioIocp() in the same process must cleanly re-initialize and complete a real RIO transfer.
         delete g_script;
         g_script = new ExecutorScript;
         char retryBuffer[4] = {'A'};
@@ -1042,6 +1110,7 @@ public:
             delete g_script;
             g_script = new ExecutorScript;
 
+            Assert::AreEqual(static_cast<DWORD>(NO_ERROR), ctsTraffic::InitializeRioIocp());
             {
                 Connection activeConn1(WSA_FLAG_REGISTERED_IO);
                 Connection activeConn2(WSA_FLAG_REGISTERED_IO);
@@ -1143,7 +1212,7 @@ public:
                     thread.join();
                 }
 
-                // Clean up in case any racing entrant arrived after the first ShutdownRioIocp() returned to Uninitialized.
+                // Clean up idempotently after the race completes.
                 ctsTraffic::ShutdownRioIocp();
 
                 Assert::AreEqual(0u, activeConn1.m_socket->GetPendedIoCount());
@@ -1202,7 +1271,7 @@ public:
                     const DWORD err = findUniqueRecord(openSock).m_error;
                     Assert::IsTrue(
                         static_cast<DWORD>(NO_ERROR) == err || static_cast<DWORD>(WSAECONNABORTED) == err,
-                        L"open no-IO racing entrant must complete with NO_ERROR (Running/Uninitialized) or WSAECONNABORTED (ShuttingDown)");
+                        L"open no-IO racing entrant must complete with NO_ERROR (Running) or WSAECONNABORTED (ShuttingDown/Stopped)");
                 }
             }
         }
@@ -1707,8 +1776,9 @@ private:
         auto* const table = const_cast<RIO_EXTENSION_FUNCTION_TABLE*>(rio.operator->());
         g_receive = table->RIOReceive;
         table->RIOReceive = RecordRioReceive;
-        const auto restoreReceive = wil::scope_exit([&]() { table->RIOReceive = g_receive; });
+        const auto restoreReceive = wil::scope_exit([table]() noexcept { table->RIOReceive = g_receive; });
         const auto stopRio = wil::scope_exit([]() noexcept { ctsTraffic::ShutdownRioIocp(); });
+        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), ctsTraffic::InitializeRioIocp());
         Connection connection(WSA_FLAG_REGISTERED_IO);
         test(connection, id);
     }
@@ -1888,7 +1958,7 @@ private:
         ExecutorScript::Timer timer;
         {
             const auto lock = std::scoped_lock(g_script->m_lock);
-            timer = g_script->m_timers.at(index);
+            timer = std::move(g_script->m_timers.at(index));
         }
         timer.m_callback(socket, timer.m_task);
     }

@@ -35,12 +35,15 @@
     </ProjectConfiguration>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\ctl\ctTimer.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsAcceptEx.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsConfig.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsConnectByName.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsConnectEx.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsIOPattern.cpp" />
-    <ClCompile Include="..\..\ctsTraffic\ctsIOPatternFactory.cpp" />
+    <ClCompile Include="..\..\ctsTraffic\ctsIOPatternFactory.cpp">
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
     <ClCompile Include="..\..\ctsTraffic\ctsIOPatternMediaStream.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsIOPatternUdpServices.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsMediaStreamClient.cpp" />
@@ -57,6 +60,7 @@
     <ClCompile Include="..\..\ctsTraffic\ctsMediaStreamServerConnectedSocket.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsWinsockLayer.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsWSASocket.cpp" />
+    <ClCompile Include="ctTimerCrossTuProbe.cpp" />
     <ClCompile Include="ctsConfigPatternEngineUnitTest.cpp" />
   </ItemGroup>
   <ItemGroup>

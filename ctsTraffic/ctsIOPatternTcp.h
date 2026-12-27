@@ -93,7 +93,27 @@ public:
     // PP3 decision: size_t is kept; it is a count used to size a std::vector in the RIO executor
     [[nodiscard]] size_t GetRioBufferIdCount() const noexcept override;
 
-    // PP1/PP2: this engine neither locks nor calls back, so it keeps the interface's no-op SetParent and RegisterCallback
+    // PP1/PP2: this engine neither locks nor uses timer callbacks; explicit no-op overrides satisfy the pure-virtual interface
+    [[nodiscard]] DWORD RegisterCallback(ctsIoPatternCallback_t) noexcept override
+    {
+        return ERROR_SUCCESS;
+    }
+    void ClearCallback() noexcept override
+    {
+    }
+    void SetParent(const std::shared_ptr<ctsSocket>&) noexcept override
+    {
+    }
+    void StopUnderLock() noexcept override
+    {
+    }
+    void DrainShutdown() noexcept override
+    {
+    }
+    [[nodiscard]] bool NeedsTimerDrain() const noexcept override
+    {
+        return false;
+    }
 
     // a zero-byte completion is recorded as a failure when the success would be recorded (Q24), so this prints the status as it is
     void PrintStatistics(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr) noexcept override;

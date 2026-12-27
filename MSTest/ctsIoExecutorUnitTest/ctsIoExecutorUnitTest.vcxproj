@@ -362,6 +362,7 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\ctl\ctTimer.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsReadWriteIocp.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsRioIocp.cpp">
       <PreprocessorDefinitions>CTSTRAFFIC_UNIT_TESTS;%(PreprocessorDefinitions)</PreprocessorDefinitions>

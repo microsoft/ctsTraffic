@@ -30,7 +30,7 @@ namespace ctsTraffic::details::pattern
 class ctsIoPatternUdpThreadpoolTimer final : public ctsIoPatternUdpTimer
 {
 public:
-    explicit ctsIoPatternUdpThreadpoolTimer(std::function<void()> timerCallback, _In_opt_ PTP_CALLBACK_ENVIRON tpEnvironment = nullptr);
+    explicit ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpTimerCallback_t timerCallback, _In_opt_ PTP_CALLBACK_ENVIRON tpEnvironment = nullptr);
     ~ctsIoPatternUdpThreadpoolTimer() noexcept override;
 
     ctsIoPatternUdpThreadpoolTimer(const ctsIoPatternUdpThreadpoolTimer&) = delete;
@@ -46,7 +46,7 @@ private:
     static void NTAPI TimerCallback(PTP_CALLBACK_INSTANCE, PVOID context, PTP_TIMER) noexcept;
 
     wil::critical_section m_lock;
-    std::function<void()> m_timerCallback;
+    ctsIoPatternUdpTimerCallback_t m_timerCallback;
     // Immutable handle value after construction; destroyed after CancelAndWait drains callbacks.
     wil::unique_threadpool_timer m_timer;
     _Guarded_by_(m_lock) bool m_canceled{ false };
@@ -61,7 +61,7 @@ public:
     void PrintJitter(const ctsIoPatternUdpFrameEntry& current, const ctsIoPatternUdpFrameEntry& previous) noexcept override;
     void PrintError(_In_opt_z_ const wchar_t* text) noexcept override;
 
-    [[nodiscard]] std::unique_ptr<ctsIoPatternUdpTimer> CreateTimer(std::function<void()> timerCallback) override;
+    [[nodiscard]] std::unique_ptr<ctsIoPatternUdpTimer> CreateTimer(ctsIoPatternUdpTimerCallback_t timerCallback) override;
     [[nodiscard]] ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept override;
     void PrintConnectionResults(
         const wil::network::socket_address& localAddr,

@@ -10,29 +10,36 @@
 ```
 wmain(argc, argv)
  ├─ WSAStartup(WINSOCK_VERSION)
- ├─ ctsConfig::Startup(argc, argv)          // parse args → wire function pointers
+ ├─ cleanupConfig = scope_exit(ctsConfig::Cleanup)       // outermost unwind guard
+ ├─ ctsConfig::Startup(argc, argv)                       // parse args → wire functors
  │     └─ (on failure) print help, return ERROR_INVALID_DATA
- ├─ SetConsoleCtrlHandler(CtrlBreakHandlerRoutine)   // Ctrl-Break → Shutdown(Rude)
+ ├─ ctsConfig::RegisterConsoleCtrlHandler()              // CtrlRoutineHandler → Shutdown(Rude)
  ├─ ctsConfig::PrintSettings(); PrintLegend(); fflush(stdout)
+ ├─ ctsIoPatternSharedBuffersGuard::Initialize()         // per-epoch VirtualAlloc shared IO buffers
  ├─ g_configSettings->StartTimeMilliseconds = snap_qpc_as_msec()
- ├─ broker = make_shared<ctsSocketBroker>()  // computes total/pending limits
- ├─ broker->Start()                          // seed the connection pool
+ ├─ broker = make_shared<ctsSocketBroker>()              // computes total/pending limits
+ ├─ shutdownBroker = scope_exit(broker->Shutdown() → ShutdownFunctors())
+ ├─ g_configSettings->InitializeFunctors()               // transactional functor init
+ ├─ broker->Start()                                      // seed the connection pool
  ├─ (optional) arm RudeExit TP timer → TerminateProcess(ERROR_PROCESS_ABORTED)
  ├─ create status TP timer → ctsConfig::PrintStatusUpdate() every N ms
- ├─ broker->Wait(TimeLimit ? TimeLimit : INFINITE)   // block until done/ctrl-c
+ ├─ broker->Wait(TimeLimit ? TimeLimit : INFINITE)       // block until done/ctrl-c
  ├─ disarm RudeExit TP timer
  ├─ (optional) PauseAtEnd
- ├─ ctsConfig::PrintStatusUpdate()           // final status line
- ├─ ctsConfig::Shutdown(Normal)
+ ├─ end of try block: shutdownBroker unwinds (broker->Shutdown() → ShutdownFunctors())
+ ├─ end of try block: ~ctsIoPatternSharedBuffersGuard (VirtualFree shared IO buffers)
+ ├─ ctsConfig::PrintStatusUpdate()                       // final status line
+ ├─ ctsConfig::Shutdown(Normal)                          // signal-only
  ├─ print historic connection + byte/frame summary
+ ├─ cleanupConfig unwinds (ctsConfig::Cleanup: unregister ctrl handler + drain rundown + release RAII handles)
  └─ return aggregate (connection + protocol) error count as exit code
 ```
 
 `ctsConfig::Startup` is where the "which IO model" decision is made: it assigns
 `CreateFunction`, `ConnectFunction`/`AcceptFunction`, `IoFunction`, and
-(optionally) `ClosingFunction` (`ctsConfig.cpp:545-759`). The server also copies
-`AcceptFunction` into `CreateFunction` and nulls `ConnectFunction`
-(`ctsConfig.cpp:3404-3405`).
+(optionally) `ClosingFunction` (`ctsSocketFunction` / `ctsSocketFunctor` hooks).
+The server also copies `AcceptFunction` into `CreateFunction` and nulls
+`ConnectFunction`.
 
 ## 2. Broker: populating and refilling the pool (`ctsSocketBroker.cpp`)
 
@@ -91,7 +98,7 @@ Connecting:
 
 InitiatingIo:
    broker->InitiatingIo()            // pending → active
-   m_socket->SetIoPattern()          // create ctsIoPattern via MakeIoPattern()
+   m_socket->SetIoPattern()          // create ctsIoPatternInterface via MakeIoPattern()
    state = InitiatedIo
    IoFunction(m_socket)              // e.g. ctsSendRecvIocp / MediaStream
 
@@ -100,8 +107,10 @@ Closing:
    m_socket->CloseSocket(lastError)
    m_socket->PrintPatternResults(lastError)
    ClosingFunction(m_socket)         // if set
-   state = Closed
-   broker->Closing(initiatedIo)
+   m_socket->ShutdownAsync(          // non-blocking on pTpEnvironment:
+       // offloads timer drain to pre-allocated default-TP (nullptr) m_asyncDrainWork
+       // (calling DisassociateCurrentThreadFromCallback) + ctThreadIocp::close_async
+       [self] { FinishClosing(); })  // FinishClosing: state = Closed; broker->Closing(initiatedIo)
 ```
 
 ### CompleteState(error) — the re-entry point (called by functors)
@@ -170,7 +179,7 @@ forwards the setup error, not the pattern's running sentinel.
 
 ## 5. The pattern engine: InitiateIo / CompleteIo (`ctsIOPattern.cpp`)
 
-`InitiateIo()` (`ctsIOPattern.cpp:252`) consults the protocol state machine
+`InitiateIo()` (`ctsIOPattern.cpp:341`) consults the protocol state machine
 (`m_patternState.GetNextPatternType()`) and returns the right task:
 
 ```
@@ -186,7 +195,7 @@ NoIo              → empty task
 → m_patternState.NotifyNextTask(task)
 ```
 
-`CompleteIo(task, bytes, status)` (`ctsIOPattern.cpp:365`):
+`CompleteIo(task, bytes, status)` (`ctsIOPattern.cpp:454`):
 - Recycles dynamic recv buffers and RIO buffer-ids back to their free lists.
 - On error: sets last-error (unless it's an extra recv canceled after completion).
 - On success: `m_patternState.CompletedTask()` advances the protocol machine,
@@ -234,19 +243,21 @@ IoFunction = ctsMediaStreamClient
 ### Server (`ctsMediaStreamServer.cpp` + `ctsIoPatternMediaStreamServer`)
 ```
 AcceptFunction = ctsMediaStreamServerListener
- └─ ctsMediaStreamServerImpl::InitOnceImpl() creates listening UDP socket(s)
-    (one per shard if EnableRecvSharding, optional SIO_CPU_AFFINITY)
+ └─ InitializeFunctors() → ctsMediaStreamServerImpl::Initialize() transitions
+    Inactive → Initializing → Running and creates per-epoch ServerState + listening
+    UDP socket(s) (one per shard if EnableRecvSharding, optional SIO_CPU_AFFINITY);
     each listener posts WSARecvFrom
 
 On "START" arrival (RecvCompletion):
  └─ Start(socket, localAddr, remoteAddr):
-       match a waiting ctsSocket in g_acceptingSockets  → accept it
-       else park remote endpoint in g_awaitingEndpoints
+       match a waiting ctsSocket in ServerState::m_acceptingSockets → accept it
+       else park remote endpoint in ServerState::m_awaitingEndpoints
+       (bounded by c_maxAwaitingEndpoints = 4096; excess drops rate-limit logged)
     (demux is purely by source endpoint equality)
 
 IoFunction = ctsMediaStreamServerIo
  └─ per client: ctsMediaStreamServerConnectedSocket (reuses listener socket)
-    ScheduleTask(): <2ms → send now, else arm per-client TP timer
+    ScheduleTask(): <2ms → send now, else arm per-client TP timer (default process TP)
     MediaStreamTimerCallback():
        send DATA frame (ctsWSASendTo)
        pattern->CompleteIo(...); pattern->InitiateIo() for next frame
@@ -261,17 +272,24 @@ loss/dupes/jitter. UDP counters live in `g_configSettings->UdpStatusDetails`.
 
 ## 8. Shutdown / Ctrl-C
 
-- `CtrlBreakHandlerRoutine` (`ctsTraffic.cpp`) calls
-  `ctsConfig::Shutdown(Rude)`, which signals the Ctrl-C handle that
-  `ctsSocketBroker::Wait` also waits on, causing `wmain` to unwind.
+- `CtrlRoutineHandler` (`ctsConfig.cpp`, admitted through `g_ctrlHandlerRundown`)
+  calls `ctsConfig::Shutdown(Rude)`, which is **signal-only** (sets the exit
+  status and signals `g_ctrlCEvent` that `ctsSocketBroker::Wait` waits on,
+  never closing handles) so `wmain` unwinds cleanly.
+- `ctsConfig::Cleanup()` (outermost `scope_exit` in `wmain`) unregisters
+  `CtrlRoutineHandler`, drains `g_ctrlHandlerRundown` strictly outside
+  `g_shutdownLock`, resets range/QoS/timer epoch state, and releases RAII
+  handles (`g_ctrlCEvent`, `g_qosHandle`).
 - On normal completion the broker's `RefreshSockets` sets the done-event once
   all connections are drained.
-- `~ctsSocketState` calls `ctsSocket::Shutdown()` (closes the socket and drains
-  its TP callbacks) before canceling its own TP work — the ordering that
-  prevents socket-extension races and self-deadlock described in the source
-  comments. When `-Workaround:AfdRioCloseHang` is enabled, `ctsSocket::Shutdown()`
-  closes open RIO TCP sockets with `WSAECONNABORTED` (`SO_LINGER {1,0}`) instead
-  of `NO_ERROR` to avoid the `afd.sys` RIO graceful-close deadlock.
+- Normal `Closing` uses `ctsSocket::ShutdownAsync()` so bounded `pTpEnvironment`
+  workers never block; synchronous `ctsSocket::Shutdown()` is used on
+  non-callback teardown paths (`~ctsSocketState` / `broker->Shutdown()`),
+  closing the socket and draining TP callbacks before canceling `ctsSocketState`'s
+  own TP work. When `-Workaround:AfdRioCloseHang` is enabled, `ctsSocket::Shutdown()`
+  / `ShutdownAsync()` closes open RIO TCP sockets with `WSAECONNABORTED`
+  (`SO_LINGER {1,0}`) instead of `NO_ERROR` to avoid the `afd.sys` RIO
+  graceful-close deadlock.
 
 ## 9. End-to-end summary (TCP client, happy path)
 

@@ -74,11 +74,12 @@ namespace
     }
 } // namespace
 
-ctsIoPatternUdpThreadpoolTimer::ctsIoPatternUdpThreadpoolTimer(std::function<void()> timerCallback, _In_opt_ PTP_CALLBACK_ENVIRON tpEnvironment) :
+ctsIoPatternUdpThreadpoolTimer::ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpTimerCallback_t timerCallback, _In_opt_ PTP_CALLBACK_ENVIRON tpEnvironment) :
     m_lock(ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock),
-    m_timerCallback(std::move(timerCallback)),
-    m_timer(CreateThreadpoolTimer(TimerCallback, this, tpEnvironment))
+    m_timerCallback(std::move(timerCallback))
 {
+    THROW_WIN32_IF(ERROR_INVALID_PARAMETER, !m_timerCallback);
+    m_timer.reset(CreateThreadpoolTimer(TimerCallback, this, tpEnvironment));
     THROW_LAST_ERROR_IF(!m_timer);
 }
 
@@ -154,14 +155,7 @@ void NTAPI ctsIoPatternUdpThreadpoolTimer::TimerCallback(PTP_CALLBACK_INSTANCE, 
 #ifdef _DEBUG
         const CallbackDepthGuard guard;
 #endif
-        try
-        {
-            self->m_timerCallback();
-        }
-        catch (...)
-        {
-            std::terminate();
-        }
+        self->m_timerCallback();
     }
 }
 
@@ -223,8 +217,9 @@ void ctsIoPatternUdpProductionServices::PrintError(_In_opt_z_ const wchar_t* tex
     ctsConfig::PrintErrorInfo(L"%ws", text ? text : L"");
 }
 
-std::unique_ptr<ctsIoPatternUdpTimer> ctsIoPatternUdpProductionServices::CreateTimer(std::function<void()> timerCallback)
+std::unique_ptr<ctsIoPatternUdpTimer> ctsIoPatternUdpProductionServices::CreateTimer(ctsIoPatternUdpTimerCallback_t timerCallback)
 {
+    THROW_WIN32_IF(ERROR_INVALID_PARAMETER, !timerCallback);
     const auto tpEnvironment = ctsConfig::g_configSettings ? ctsConfig::g_configSettings->pTpEnvironment : nullptr;
     return std::make_unique<ctsIoPatternUdpThreadpoolTimer>(std::move(timerCallback), tpEnvironment);
 }

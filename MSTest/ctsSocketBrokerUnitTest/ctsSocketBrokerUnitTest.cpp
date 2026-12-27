@@ -178,7 +178,7 @@ public:
     }
 
     // waits for in-flight add callbacks without clearing pool state
-    void wait_for_pending_adds() noexcept
+    void wait_for_pending_adds() const noexcept
     {
         WaitForThreadpoolWorkCallbacks(m_work.m_tpWork.get(), FALSE);
     }

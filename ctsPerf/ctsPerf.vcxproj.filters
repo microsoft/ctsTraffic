@@ -16,9 +16,6 @@
     <ClInclude Include="..\ctl\ctThreadIocp.hpp">
       <Filter>ctl</Filter>
     </ClInclude>
-    <ClInclude Include="..\ctl\ctThreadPoolTimer.hpp">
-      <Filter>ctl</Filter>
-    </ClInclude>
     <ClInclude Include="..\ctl\ctTimer.hpp">
       <Filter>ctl</Filter>
     </ClInclude>

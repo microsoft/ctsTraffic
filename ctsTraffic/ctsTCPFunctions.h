@@ -22,6 +22,30 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctsTraffic
 {
+//
+// Common contract for every per-socket functor below (ctsXxx(weak_ptr<ctsSocket>)):
+// - Invoked by ctsSocketState from its threadpool worker for exactly one stage
+//   (Create / Connect / Accept / Io).
+// - Must eventually call ctsSocket::CompleteState() exactly once for that stage, either inline
+//   or from a later completion. Extra calls after the socket starts Closing are ignored, but
+//   are a contract violation for the functor.
+// - Must tolerate weakSocket.lock() == nullptr and INVALID_SOCKET (the socket may be shutting
+//   down); in that case complete with an error (typically WSAECONNABORTED) if a reference was obtained.
+// - Every pended IO must be bracketed by ctsSocket::IncrementIo()/DecrementIo() and every
+//   ctThreadIocp::new_request() balanced by exactly one completion callback or cancel_request().
+//
+// Blocking connectors (ctsSimpleConnect, ctsConnectByName) hold the ctsSocket lock across the
+// blocking connect call, so ctsSocket::Shutdown() for that socket blocks until connect returns
+// (bounded only by the OS connect timeout).
+//
+// Init/Shutdown pairs (InitializeXxx / ShutdownXxx) are driven only via
+// ctsConfigSettings::InitializeFunctors()/ShutdownFunctors():
+// - InitializeXxx: call after ctsIoPatternSharedBuffersGuard::Initialize() and before broker->Start().
+// - ShutdownXxx: call only after broker->Shutdown() has returned (all ctsSocket instances drained).
+//   ShutdownRioIocp() in particular cancels nothing: it waits for every RIO socket context to be
+//   released and will hang if any ctsSocket using RIO is still alive.
+//
+
 // ReSharper disable once CppInconsistentNaming
 void ctsWSASocket(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 
@@ -32,6 +56,9 @@ void ctsSimpleConnect(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ctsSimpleAccept(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ShutdownSimpleAccept() noexcept;
 
+// Must be invoked off g_configSettings->pTpEnvironment (for example, from wmain via
+// InitializeFunctors()), because Phase-2 initialization rollback synchronously drains
+// ctThreadIocp on failure.
 [[nodiscard]] DWORD InitializeAcceptEx() noexcept;
 void ctsAcceptEx(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ShutdownAcceptEx() noexcept;

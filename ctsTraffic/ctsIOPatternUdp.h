@@ -88,9 +88,7 @@ public:
 
     // arm to fire once after delayMs (a negative delay fires at once)
     virtual void Arm(int64_t delayMs) noexcept = 0;
-    virtual void Disarm() noexcept
-    {
-    }
+    virtual void Disarm() noexcept = 0;
     virtual void CancelAndWait() noexcept = 0;
 };
 
@@ -144,13 +142,15 @@ public:
     virtual void PrintError(_In_opt_z_ const wchar_t* text) noexcept = 0;
 };
 
+using ctsIoPatternUdpTimerCallback_t = std::move_only_function<void() const noexcept>;
+
 // Everything the UDP engines take from their process: the frame observer, timers, the parent socket's lock and the
 // connection results printer. The hookup phase implements it over ctsConfig and the threadpool.
 class ctsIoPatternUdpServices : public ctsIoPatternUdpFrameObserver
 {
 public:
     // creates a one-shot timer that calls timerCallback (on a threadpool thread) each time it fires
-    [[nodiscard]] virtual std::unique_ptr<ctsIoPatternUdpTimer> CreateTimer(std::function<void()> timerCallback) = 0;
+    [[nodiscard]] virtual std::unique_ptr<ctsIoPatternUdpTimer> CreateTimer(ctsIoPatternUdpTimerCallback_t timerCallback) = 0;
     // takes the socket lock while keeping ctsSocket alive (the empty guard when the socket has already gone)
     [[nodiscard]] virtual ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept = 0;
     virtual void PrintConnectionResults(

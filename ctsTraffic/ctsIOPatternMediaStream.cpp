@@ -71,7 +71,7 @@ ctsIoPatternMediaStreamClient::ctsIoPatternMediaStreamClient() :
             "BufferDepth & FrameSize don't allow for enough buffered stream");
     }
 
-    PRINT_DEBUG_INFO(L"\t\tctsIOPatternMediaStreamClient - queue size for this new connection is %ld\n", queueSize);
+    PRINT_DEBUG_INFO(L"\t\tctsIOPatternMediaStreamClient - queue size for this new connection is %lu\n", queueSize);
     PRINT_DEBUG_INFO(L"\t\tctsIOPatternMediaStreamClient - frame rate in milliseconds per frame : %f\n", m_frameRateMsPerFrame);
 
     m_frameEntries.resize(queueSize);
@@ -103,14 +103,52 @@ ctsIoPatternMediaStreamClient::ctsIoPatternMediaStreamClient() :
 
 ctsIoPatternMediaStreamClient::~ctsIoPatternMediaStreamClient() noexcept
 {
-    // stop both timers
-    SetThreadpoolTimer(m_startTimer, nullptr, 0, 0);
-    WaitForThreadpoolTimerCallbacks(m_startTimer, FALSE);
-    CloseThreadpoolTimer(m_startTimer);
+    DrainShutdown();
+}
 
-    SetThreadpoolTimer(m_rendererTimer, nullptr, 0, 0);
-    WaitForThreadpoolTimerCallbacks(m_rendererTimer, FALSE);
-    CloseThreadpoolTimer(m_rendererTimer);
+void ctsIoPatternMediaStreamClient::StopUnderLock() noexcept
+{
+    const auto lock = AcquireIoPatternLock();
+    m_stopped.store(true, std::memory_order_release);
+    if (m_startTimer != nullptr)
+    {
+        SetThreadpoolTimer(m_startTimer, nullptr, 0, 0);
+    }
+    if (m_rendererTimer != nullptr)
+    {
+        SetThreadpoolTimer(m_rendererTimer, nullptr, 0, 0);
+    }
+}
+
+void ctsIoPatternMediaStreamClient::DrainShutdown() noexcept
+{
+    PTP_TIMER startTimer = nullptr;
+    PTP_TIMER rendererTimer = nullptr;
+    {
+        const auto lock = AcquireIoPatternLock();
+        m_stopped.store(true, std::memory_order_release);
+        startTimer = std::exchange(m_startTimer, nullptr);
+        rendererTimer = std::exchange(m_rendererTimer, nullptr);
+        if (startTimer != nullptr)
+        {
+            SetThreadpoolTimer(startTimer, nullptr, 0, 0);
+        }
+        if (rendererTimer != nullptr)
+        {
+            SetThreadpoolTimer(rendererTimer, nullptr, 0, 0);
+        }
+    }
+
+    if (startTimer != nullptr)
+    {
+        WaitForThreadpoolTimerCallbacks(startTimer, TRUE);
+        CloseThreadpoolTimer(startTimer);
+    }
+    if (rendererTimer != nullptr)
+    {
+        WaitForThreadpoolTimerCallbacks(rendererTimer, TRUE);
+        CloseThreadpoolTimer(rendererTimer);
+    }
 }
 
 ctsTask ctsIoPatternMediaStreamClient::GetNextTaskFromPattern() noexcept
@@ -256,10 +294,10 @@ ctsIoPatternError ctsIoPatternMediaStreamClient::CompleteTaskBackToPattern(const
                 else
                 {
                     PRINT_DEBUG_INFO(
-                        L"\t\tctsIOPatternMediaStreamClient received **a future** seq number (%lld) - head of queue (%lld) tail of queue (%llu)\n",
+                        L"\t\tctsIOPatternMediaStreamClient received **a future** seq number (%lld) - head of queue (%lld) tail of queue (%lld)\n",
                         receivedSequenceNumber,
                         m_headEntry->m_sequenceNumber,
-                        m_headEntry->m_sequenceNumber + m_frameEntries.size() - 1);
+                        m_headEntry->m_sequenceNumber + static_cast<int64_t>(m_frameEntries.size()) - 1);
                 }
             }
         }
@@ -333,8 +371,8 @@ bool ctsIoPatternMediaStreamClient::SetNextTimer(bool initialTimer) const noexce
         timerOffset += static_cast<int64_t>(static_cast<double>(m_timerWheelOffsetFrames) * m_frameRateMsPerFrame);
         // subtract out the current time to get the delta # of milliseconds
         timerOffset -= ctl::ctTimer::snap_qpc_as_msec();
-        // only set the timer if we have time to wait
-        if (initialTimer || timerOffset > 2)
+        // only set the timer if we have time to wait and have not stopped
+        if (!m_stopped.load(std::memory_order_acquire) && (initialTimer || timerOffset > 2))
         {
             // convert to filetime from milliseconds
             // - make a 'relative' for SetThreadpoolTimer
@@ -351,7 +389,7 @@ bool ctsIoPatternMediaStreamClient::SetNextTimer(bool initialTimer) const noexce
 // _Requires_lock_held_(m_lock)
 void ctsIoPatternMediaStreamClient::SetNextStartTimer() const noexcept
 {
-    if (m_startTimer != nullptr)
+    if (!m_stopped.load(std::memory_order_acquire) && m_startTimer != nullptr)
     {
         // convert to filetime from milliseconds
         // - make a 'relative' for SetThreadpoolTimer
@@ -446,7 +484,7 @@ VOID CALLBACK ctsIoPatternMediaStreamClient::StartCallback(PTP_CALLBACK_INSTANCE
     // take the base lock before touching any internal members
     const auto lock = thisPtr->AcquireIoPatternLock();
 
-    if (thisPtr->m_finishedStream)
+    if (!lock || thisPtr->m_stopped.load(std::memory_order_acquire) || thisPtr->m_finishedStream)
     {
         return;
     }
@@ -482,7 +520,7 @@ VOID CALLBACK ctsIoPatternMediaStreamClient::TimerCallback(PTP_CALLBACK_INSTANCE
         // take the base lock before touching any internal members
         const auto lock = thisPtr->AcquireIoPatternLock();
 
-        if (thisPtr->m_finishedStream)
+        if (!lock || thisPtr->m_stopped.load(std::memory_order_acquire) || thisPtr->m_finishedStream)
         {
             return;
         }

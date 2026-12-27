@@ -376,6 +376,7 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\ctl\ctTimer.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsSocketBroker.cpp" />
     <ClCompile Include="ctsSocketBrokerUnitTest.cpp" />
   </ItemGroup>

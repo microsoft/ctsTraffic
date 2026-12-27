@@ -84,84 +84,100 @@ namespace ctsTraffic
 
             // always register our ctsIOPattern callback since it's necessary for this IO Pattern
             // this callback can be invoked out-of-band directly from the IO Pattern class
-            lockedPattern->RegisterCallback(
-                [weakSocket](const ctsTask& task) noexcept
-                {
-                    // attempt to get a reference to the socket
-                    const auto lambdaSharedSocket(weakSocket.lock());
-                    if (!lambdaSharedSocket)
+            try
+            {
+                ctsIoPatternCallback_t callback(
+                    [weakSocket](const ctsTask& task) noexcept
                     {
-                        return;
-                    }
-
-                    std::optional<DWORD> lambdaCompletionError;
-                    {
-                        // hold a reference on the socket
-                        const auto lambdaLockedSocket = lambdaSharedSocket->AcquireSocketLock();
-                        const auto lambdaLockedPattern = lambdaLockedSocket.GetPattern();
-                        if (!lambdaLockedPattern || lambdaLockedSocket.GetSocket() == INVALID_SOCKET)
+                        // attempt to get a reference to the socket
+                        const auto lambdaSharedSocket(weakSocket.lock());
+                        if (!lambdaSharedSocket)
                         {
                             return;
                         }
 
-                        //
-                        // the below check with increment_io avoids a possible race-condition: 
-                        // - if increment_io() returns 1, it means our IO count in the main loop
-                        //   hit an io_count of 0 : which means that main thread will be completing this socket
-                        // - if this OOB callback ever returns 1, we cannot use this socket, since this socket
-                        //   will either be completed soon, or will have already been completed
-                        //
-                        // this special scenario exists because the callback doesn't hold a ref-count
-                        // - so this callback could be invoked after the mainline completed
-                        // this is still 'safe' due to the above socket locks
-                        //
-
-                        // increment IO count while issuing this Impl, so we hold a ref-count during this out of band callback
-                        if (lambdaSharedSocket->IncrementIo() > 1)
+                        std::optional<DWORD> lambdaCompletionError;
                         {
-                            // only running this one task in the OOB callback
-                            const IoImplStatus status = ctsMediaStreamClientIoImpl(
-                                lambdaSharedSocket, lambdaLockedSocket.GetSocket(), lambdaLockedPattern, task);
-                            // decrement the IO count that we added before calling the Impl
-                            // - complete_state if this happened to be the final IO ref-count
-                            if (lambdaSharedSocket->DecrementIo() == 0)
+                            // hold a reference on the socket
+                            const auto lambdaLockedSocket = lambdaSharedSocket->AcquireSocketLock();
+                            const auto lambdaLockedPattern = lambdaLockedSocket.GetPattern();
+                            if (!lambdaLockedPattern || lambdaLockedSocket.GetSocket() == INVALID_SOCKET)
                             {
-                                lambdaCompletionError = static_cast<DWORD>(status.m_errorCode);
+                                return;
+                            }
+
+                            //
+                            // the below check with increment_io avoids a possible race-condition: 
+                            // - if increment_io() returns 1, it means our IO count in the main loop
+                            //   hit an io_count of 0 : which means that main thread will be completing this socket
+                            // - if this OOB callback ever returns 1, we cannot use this socket, since this socket
+                            //   will either be completed soon, or will have already been completed
+                            //
+                            // this special scenario exists because the callback doesn't hold a ref-count
+                            // - so this callback could be invoked after the mainline completed
+                            // this is still 'safe' due to the above socket locks
+                            //
+
+                            // increment IO count while issuing this Impl, so we hold a ref-count during this out of band callback
+                            if (lambdaSharedSocket->IncrementIo() > 1)
+                            {
+                                // only running this one task in the OOB callback
+                                const IoImplStatus status = ctsMediaStreamClientIoImpl(
+                                    lambdaSharedSocket, lambdaLockedSocket.GetSocket(), lambdaLockedPattern, task);
+                                // decrement the IO count that we added before calling the Impl
+                                // - complete_state if this happened to be the final IO ref-count
+                                if (lambdaSharedSocket->DecrementIo() == 0)
+                                {
+                                    lambdaCompletionError = static_cast<DWORD>(status.m_errorCode);
+                                }
+                            }
+                            else
+                            {
+                                // in this case, the io_count in the ctsSocket was zero, so no IO was in flight to interrupt
+                                // just decrement the IO count that we added before calling the Impl (no IO attempted)
+                                lambdaSharedSocket->DecrementIo();
                             }
                         }
-                        else
+
+                        if (lambdaCompletionError)
                         {
-                            // in this case, the io_count in the ctsSocket was zero, so no IO was in flight to interrupt
-                            // just decrement the IO count that we added before calling the Impl (no IO attempted)
-                            lambdaSharedSocket->DecrementIo();
+                            lambdaSharedSocket->CompleteState(*lambdaCompletionError);
                         }
-                    }
+                    });
 
-                    if (lambdaCompletionError)
-                    {
-                        lambdaSharedSocket->CompleteState(*lambdaCompletionError);
-                    }
-                });
-
-            // increment IO count while issuing this Impl, so we hold a ref-count during this out of band callback
-            sharedSocket->IncrementIo();
-            IoImplStatus status = ctsMediaStreamClientIoImpl(
-                sharedSocket,
-                lockedSocket.GetSocket(),
-                lockedPattern,
-                lockedPattern->InitiateIo());
-            while (status.m_continueIo)
+                const DWORD registerError = lockedPattern->RegisterCallback(std::move(callback));
+                if (registerError != ERROR_SUCCESS)
+                {
+                    completionError = registerError;
+                }
+            }
+            catch (...)
             {
-                // invoke the new IO call while holding a ref-count to the prior IO in a tight loop
-                status = ctsMediaStreamClientIoImpl(
+                completionError = ctsConfig::PrintThrownException();
+            }
+
+            if (!completionError)
+            {
+                // increment IO count while issuing this Impl, so we hold a ref-count during this out of band callback
+                sharedSocket->IncrementIo();
+                IoImplStatus status = ctsMediaStreamClientIoImpl(
                     sharedSocket,
                     lockedSocket.GetSocket(),
                     lockedPattern,
                     lockedPattern->InitiateIo());
-            }
-            if (0 == sharedSocket->DecrementIo())
-            {
-                completionError = static_cast<DWORD>(status.m_errorCode);
+                while (status.m_continueIo)
+                {
+                    // invoke the new IO call while holding a ref-count to the prior IO in a tight loop
+                    status = ctsMediaStreamClientIoImpl(
+                        sharedSocket,
+                        lockedSocket.GetSocket(),
+                        lockedPattern,
+                        lockedPattern->InitiateIo());
+                }
+                if (0 == sharedSocket->DecrementIo())
+                {
+                    completionError = static_cast<DWORD>(status.m_errorCode);
+                }
             }
         }
 
@@ -197,14 +213,22 @@ namespace ctsTraffic
                 const ctsTask startTask = ctsMediaStreamMessage::Construct(MediaStreamAction::START);
 
                 // Not add-ref'ing the IO on the socket since this is a single send() simulating connect()
-                const auto response = ctsWSASendTo(
-                    sharedSocket,
-                    lockedSocket.GetSocket(),
-                    startTask,
-                    [weakSocket, targetAddress](OVERLAPPED* ov) noexcept
-                    {
-                        ctsMediaStreamClientConnectionCompletionCallback(ov, weakSocket, targetAddress);
-                    });
+                wsIOResult response;
+                try
+                {
+                    response = ctsWSASendTo(
+                        sharedSocket,
+                        lockedSocket.GetSocket(),
+                        startTask,
+                        [weakSocket, targetAddress](OVERLAPPED* ov) noexcept
+                        {
+                            ctsMediaStreamClientConnectionCompletionCallback(ov, weakSocket, targetAddress);
+                        });
+                }
+                catch (...)
+                {
+                    response.m_errorCode = ctsConfig::PrintThrownException();
+                }
 
                 if (NO_ERROR == response.m_errorCode)
                 {
@@ -256,27 +280,42 @@ namespace ctsTraffic
             {
                 // add-ref the IO about to start
                 sharedSocket->IncrementIo();
-                auto callback = [weak_reference = std::weak_ptr(sharedSocket), task](OVERLAPPED* ov) noexcept
-                {
-                    ctsMediaStreamClientIoCompletionCallback(ov, weak_reference, task);
-                };
 
                 PCSTR functionName{};
                 wsIOResult result;
                 if (ctsTaskAction::Send == task.m_ioAction)
                 {
                     functionName = "WSASendTo";
-                    result = ctsWSASendTo(sharedSocket, socket, task, std::move(callback));
                 }
                 else if (ctsTaskAction::Recv == task.m_ioAction)
                 {
                     functionName = "WSARecvFrom";
-                    result = ctsWSARecvFrom(sharedSocket, socket, task, std::move(callback));
                 }
                 else
                 {
                     FAIL_FAST_MSG(
                         "ctsMediaStreamClientIoImpl: received an unexpected IOStatus in the ctsIOTask (%p)", &task);
+                }
+
+                try
+                {
+                    auto callback = [weak_reference = std::weak_ptr(sharedSocket), task](OVERLAPPED* ov) noexcept
+                    {
+                        ctsMediaStreamClientIoCompletionCallback(ov, weak_reference, task);
+                    };
+
+                    if (ctsTaskAction::Send == task.m_ioAction)
+                    {
+                        result = ctsWSASendTo(sharedSocket, socket, task, std::move(callback));
+                    }
+                    else
+                    {
+                        result = ctsWSARecvFrom(sharedSocket, socket, task, std::move(callback));
+                    }
+                }
+                catch (...)
+                {
+                    result.m_errorCode = ctsConfig::PrintThrownException();
                 }
 
                 if (WSA_IO_PENDING == result.m_errorCode)

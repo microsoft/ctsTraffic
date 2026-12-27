@@ -106,16 +106,28 @@ class ctEtwRecord
     explicit ctEtwRecord(_In_ const EVENT_RECORD* event_record);
     ~ctEtwRecord() noexcept = default;
 
-    ctEtwRecord(const ctEtwRecord&) noexcept = default;
+    ctEtwRecord(const ctEtwRecord&) = delete;
     ctEtwRecord&
-    operator=(_In_ const ctEtwRecord&) noexcept = default;
+    operator=(_In_ const ctEtwRecord&) = delete;
 
     ctEtwRecord&
     operator=(_In_ const EVENT_RECORD* event_record);
 
-    ctEtwRecord(ctEtwRecord&&) noexcept = default;
+    ctEtwRecord(ctEtwRecord&& rhs) noexcept
+    {
+        swap(rhs);
+    }
+
     ctEtwRecord&
-    operator=(ctEtwRecord&&) noexcept = default;
+    operator=(ctEtwRecord&& rhs) noexcept
+    {
+        if (this != &rhs) {
+            ctEtwRecord empty;
+            swap(empty);
+            swap(rhs);
+        }
+        return *this;
+    }
 
     bool
     operator==(_In_ const ctEtwRecord& rhs) const noexcept;
@@ -292,6 +304,13 @@ class ctEtwRecord
     /** @} */
 
   private:
+    void
+    RefreshTraceEventInfoPtr() noexcept
+    {
+        m_traceEventInfoPtr =
+            m_traceEventInfoBuffer.empty() ? nullptr : reinterpret_cast<TRACE_EVENT_INFO*>(m_traceEventInfoBuffer.data());
+    }
+
     /** @brief Private method to build a formatted string from the specified property offset */
     [[nodiscard]] std::wstring
     BuildEventPropertyString(ULONG property_index) const;
@@ -351,7 +370,7 @@ inline ctEtwRecord::ctEtwRecord(_In_ const EVENT_RECORD* event_record)
     if (m_eventHeader.Flags & EVENT_HEADER_FLAG_STRING_ONLY) {
         const BYTE* pUserData = static_cast<const BYTE*>(event_record->UserData);
         m_traceEventInfoBuffer.assign(pUserData, pUserData + event_record->UserDataLength);
-        m_traceEventInfoPtr = reinterpret_cast<TRACE_EVENT_INFO*>(m_traceEventInfoBuffer.data());
+        RefreshTraceEventInfoPtr();
     } else {
         ULONG trace_event_size = 0;
         ULONG tdhError =
@@ -364,7 +383,7 @@ inline ctEtwRecord::ctEtwRecord(_In_ const EVENT_RECORD* event_record)
                 nullptr,
                 reinterpret_cast<PTRACE_EVENT_INFO>(m_traceEventInfoBuffer.data()),
                 &trace_event_size));
-            m_traceEventInfoPtr = reinterpret_cast<TRACE_EVENT_INFO*>(m_traceEventInfoBuffer.data());
+            RefreshTraceEventInfoPtr();
         } else if (ERROR_SUCCESS == tdhError) {
             // should never happen since we passed in a null buffer with 0 size
             details::FailFastOnFalseIfBeingDebugged(false);
@@ -536,7 +555,6 @@ ctEtwRecord::operator=(_In_ const EVENT_RECORD* event_record)
 {
     ctEtwRecord temp(event_record);
     swap(temp);
-    m_initialized = true; // explicitly flag to true
     return *this;
 }
 
@@ -550,40 +568,12 @@ ctEtwRecord::swap(ctEtwRecord& rhs) noexcept
     swap(m_traceProperties, rhs.m_traceProperties);
     swap(m_traceMapping, rhs.m_traceMapping);
     swap(m_initialized, rhs.m_initialized);
-    // manually swap these structures
-    EVENT_HEADER tempHeader;
-    memcpy_s(
-        &tempHeader, // this to temp
-        sizeof(EVENT_HEADER),
-        &m_eventHeader,
-        sizeof(EVENT_HEADER));
-    memcpy_s(
-        &m_eventHeader, // in_event to this
-        sizeof(EVENT_HEADER),
-        &rhs.m_eventHeader,
-        sizeof(EVENT_HEADER));
-    memcpy_s(
-        &rhs.m_eventHeader, // temp to in_event
-        sizeof(EVENT_HEADER),
-        &tempHeader,
-        sizeof(EVENT_HEADER));
-
-    ETW_BUFFER_CONTEXT tempBuffContext;
-    memcpy_s(
-        &tempBuffContext, // this to temp
-        sizeof(ETW_BUFFER_CONTEXT),
-        &m_etwBufferContext,
-        sizeof(ETW_BUFFER_CONTEXT));
-    memcpy_s(
-        &m_etwBufferContext, // in_event to this
-        sizeof(ETW_BUFFER_CONTEXT),
-        &rhs.m_etwBufferContext,
-        sizeof(ETW_BUFFER_CONTEXT));
-    memcpy_s(
-        &rhs.m_etwBufferContext, // temp to in_event
-        sizeof(ETW_BUFFER_CONTEXT),
-        &tempBuffContext,
-        sizeof(ETW_BUFFER_CONTEXT));
+    swap(m_eventHeader, rhs.m_eventHeader);
+    swap(m_etwBufferContext, rhs.m_etwBufferContext);
+    // Recompute m_traceEventInfoPtr from each object's own m_traceEventInfoBuffer
+    // so it never dangles into the swapped/moved-from buffer.
+    RefreshTraceEventInfoPtr();
+    rhs.RefreshTraceEventInfoPtr();
 }
 
 /**

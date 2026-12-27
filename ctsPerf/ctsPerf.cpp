@@ -79,15 +79,15 @@ constexpr PCWSTR c_usageStatement =
 // 0 is a possible process ID
 constexpr DWORD c_uninitializedProcessId = 0xffffffff;
 
-static ctPerformanceCounter InstantiateProcessorCounters();
-static ctPerformanceCounter InstantiateMemoryCounters();
-static ctPerformanceCounter InstantiateNetworkAdapterCounters(const std::wstring& trackInterfaceDescription);
-static ctPerformanceCounter InstantiateNetworkInterfaceCounters(const std::wstring& trackInterfaceDescription);
-static ctPerformanceCounter InstantiateIPCounters();
-static ctPerformanceCounter InstantiateTCPCounters();
-static ctPerformanceCounter InstantiateUDPCounters();
-static ctPerformanceCounter InstantiatePerProcessByNameCounters(const std::wstring& trackProcess);
-static ctPerformanceCounter InstantiatePerProcessByPIDCounters(DWORD processId);
+static std::unique_ptr<ctPerformanceCounter> InstantiateProcessorCounters();
+static std::unique_ptr<ctPerformanceCounter> InstantiateMemoryCounters();
+static std::unique_ptr<ctPerformanceCounter> InstantiateNetworkAdapterCounters(const std::wstring& trackInterfaceDescription);
+static std::unique_ptr<ctPerformanceCounter> InstantiateNetworkInterfaceCounters(const std::wstring& trackInterfaceDescription);
+static std::unique_ptr<ctPerformanceCounter> InstantiateIPCounters();
+static std::unique_ptr<ctPerformanceCounter> InstantiateTCPCounters();
+static std::unique_ptr<ctPerformanceCounter> InstantiateUDPCounters();
+static std::unique_ptr<ctPerformanceCounter> InstantiatePerProcessByNameCounters(const std::wstring& trackProcess);
+static std::unique_ptr<ctPerformanceCounter> InstantiatePerProcessByPIDCounters(DWORD processId);
 
 static void DeleteProcessorCounters() noexcept;
 static void DeleteMemoryCounters() noexcept;
@@ -292,8 +292,8 @@ int __cdecl wmain(_In_ int argc, _In_reads_z_(argc) const wchar_t** argv)
 
         wprintf(L".");
 
-        // create a perf counter objects to maintain these counters
-        std::vector<ctPerformanceCounter> performanceVector;
+        // create perf counter objects to maintain these counters
+        std::vector<std::unique_ptr<ctPerformanceCounter>> performanceVector;
 
         performanceVector.emplace_back(InstantiateProcessorCounters());
         performanceVector.emplace_back(InstantiateMemoryCounters());
@@ -319,7 +319,7 @@ int __cdecl wmain(_In_ int argc, _In_reads_z_(argc) const wchar_t** argv)
         wprintf(L"\nStarting counters : will run for %lu seconds\n (hit ctrl-c to exit early) ...\n\n", timeToRunMs / 1000UL);
         for (auto& perfObject : performanceVector)
         {
-            perfObject.start_all_counters(1000);
+            perfObject->start_all_counters(1000);
         }
 
         WaitForSingleObject(g_break, timeToRunMs);
@@ -327,7 +327,7 @@ int __cdecl wmain(_In_ int argc, _In_reads_z_(argc) const wchar_t** argv)
         wprintf(L"Stopping counters ....\n\n");
         for (auto& perfObject : performanceVector)
         {
-            perfObject.stop_all_counters();
+            perfObject->stop_all_counters();
         }
 
         ProcessProcessorCounters(cpuWriter);
@@ -374,9 +374,9 @@ static shared_ptr<ctPerformanceCounterCounter<ULONG>> g_processorDpcsQueuedPerSe
 static shared_ptr<ctPerformanceCounterCounter<ULONGLONG>> g_processorPercentPrivilegedTime;
 static shared_ptr<ctPerformanceCounterCounter<ULONGLONG>> g_processorPercentUserTime;
 
-ctPerformanceCounter InstantiateProcessorCounters()
+std::unique_ptr<ctPerformanceCounter> InstantiateProcessorCounters()
 {
-    ctPerformanceCounter performanceCounter(*g_wmi);
+    auto performanceCounter = std::make_unique<ctPerformanceCounter>(*g_wmi);
 
     // create objects for system counters we care about
     g_processorTime = ctCreatePerfCounter<ULONGLONG>(
@@ -384,7 +384,7 @@ ctPerformanceCounter InstantiateProcessorCounters()
         ctWmiEnumClassName::Processor,
         L"PercentProcessorTime",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_processorTime);
+    performanceCounter->add_counter(g_processorTime);
     wprintf(L".");
 
     g_processorPercentOfMax = ctCreatePerfCounter<ULONG>(
@@ -392,7 +392,7 @@ ctPerformanceCounter InstantiateProcessorCounters()
         ctWmiEnumClassName::Processor,
         L"PercentofMaximumFrequency",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_processorPercentOfMax);
+    performanceCounter->add_counter(g_processorPercentOfMax);
     wprintf(L".");
 
     g_processorPercentDpcTime = ctCreatePerfCounter<ULONGLONG>(
@@ -400,7 +400,7 @@ ctPerformanceCounter InstantiateProcessorCounters()
         ctWmiEnumClassName::Processor,
         L"PercentDPCTime",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_processorPercentDpcTime);
+    performanceCounter->add_counter(g_processorPercentDpcTime);
     wprintf(L".");
 
     g_processorDpcsQueuedPerSecond = ctCreatePerfCounter<ULONG>(
@@ -408,7 +408,7 @@ ctPerformanceCounter InstantiateProcessorCounters()
         ctWmiEnumClassName::Processor,
         L"DPCsQueuedPersec",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_processorDpcsQueuedPerSecond);
+    performanceCounter->add_counter(g_processorDpcsQueuedPerSecond);
     wprintf(L".");
 
     g_processorPercentPrivilegedTime = ctCreatePerfCounter<ULONGLONG>(
@@ -416,7 +416,7 @@ ctPerformanceCounter InstantiateProcessorCounters()
         ctWmiEnumClassName::Processor,
         L"PercentPrivilegedTime",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_processorPercentPrivilegedTime);
+    performanceCounter->add_counter(g_processorPercentPrivilegedTime);
     wprintf(L".");
 
     g_processorPercentUserTime = ctCreatePerfCounter<ULONGLONG>(
@@ -424,7 +424,7 @@ ctPerformanceCounter InstantiateProcessorCounters()
         ctWmiEnumClassName::Processor,
         L"PercentUserTime",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_processorPercentUserTime);
+    performanceCounter->add_counter(g_processorPercentUserTime);
     wprintf(L".");
 
     return performanceCounter;
@@ -476,22 +476,25 @@ void ProcessProcessorCounters(ctsPerf::ctsWriteDetails& writer)
 
         if (g_meanOnly)
         {
-            auto normalizedProcessorTimeVector(processorTimeVector);
-
-            // convert to a percentage
-            auto calculatedProcessorTime = static_cast<double>(processorTimeVector[3]) / 100.0;
-            calculatedProcessorTime *= processorPercentVector[3] / 100.0;
-            normalizedProcessorTimeVector[3] = static_cast<ULONGLONG>(calculatedProcessorTime * 100UL);
-
             writer.WriteMean(
                 L"Processor",
                 L"Raw CPU Usage",
                 processorTimeVector);
 
-            writer.WriteMean(
-                L"Processor",
-                L"Normalized CPU Usage (Raw * PercentofMaximumFrequency)",
-                normalizedProcessorTimeVector);
+            if (processorTimeVector.size() >= 4 && processorPercentVector.size() >= 4)
+            {
+                auto normalizedProcessorTimeVector(processorTimeVector);
+
+                // convert to a percentage
+                auto calculatedProcessorTime = static_cast<double>(processorTimeVector[3]) / 100.0;
+                calculatedProcessorTime *= processorPercentVector[3] / 100.0;
+                normalizedProcessorTimeVector[3] = static_cast<ULONGLONG>(calculatedProcessorTime * 100UL);
+
+                writer.WriteMean(
+                    L"Processor",
+                    L"Normalized CPU Usage (Raw * PercentofMaximumFrequency)",
+                    normalizedProcessorTimeVector);
+            }
 
             ullData.assign(percent_dpc_time_range.first, percent_dpc_time_range.second);
             writer.WriteMean(
@@ -524,6 +527,10 @@ void ProcessProcessorCounters(ctsPerf::ctsWriteDetails& writer)
             auto percentageIterator(processorPercentVector.begin());
             for (const auto& processorData : processorTimeVector)
             {
+                if (percentageIterator == processorPercentVector.end())
+                {
+                    break;
+                }
                 // convert to a percentage
                 auto calculatedProcessorTime = static_cast<double>(processorData) / 100.0;
                 calculatedProcessorTime *= *percentageIterator / 100.0;
@@ -577,15 +584,15 @@ void ProcessProcessorCounters(ctsPerf::ctsWriteDetails& writer)
 static shared_ptr<ctPerformanceCounterCounter<ULONGLONG>> g_pagedPoolBytes;
 static shared_ptr<ctPerformanceCounterCounter<ULONGLONG>> g_nonPagedPoolBytes;
 
-ctPerformanceCounter InstantiateMemoryCounters()
+std::unique_ptr<ctPerformanceCounter> InstantiateMemoryCounters()
 {
-    ctPerformanceCounter performanceCounter(*g_wmi);
+    auto performanceCounter = std::make_unique<ctPerformanceCounter>(*g_wmi);
     g_pagedPoolBytes = ctCreatePerfCounter<ULONGLONG>(
         *g_wmi,
         ctWmiEnumClassName::Memory,
         L"PoolPagedBytes",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_pagedPoolBytes);
+    performanceCounter->add_counter(g_pagedPoolBytes);
     wprintf(L".");
 
     g_nonPagedPoolBytes = ctCreatePerfCounter<ULONGLONG>(
@@ -593,7 +600,7 @@ ctPerformanceCounter InstantiateMemoryCounters()
         ctWmiEnumClassName::Memory,
         L"PoolNonpagedBytes",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_nonPagedPoolBytes);
+    performanceCounter->add_counter(g_nonPagedPoolBytes);
     wprintf(L".");
 
     return performanceCounter;
@@ -653,9 +660,9 @@ static shared_ptr<ctPerformanceCounterCounter<ULONGLONG>> g_networkAdapterPacket
 static shared_ptr<ctPerformanceCounterCounter<ULONGLONG>> g_networkAdapterPacketsPerSecond;
 static shared_ptr<ctPerformanceCounterCounter<ULONGLONG>> g_networkAdapterActiveRscConnections;
 
-ctPerformanceCounter InstantiateNetworkAdapterCounters(const std::wstring& trackInterfaceDescription)
+std::unique_ptr<ctPerformanceCounter> InstantiateNetworkAdapterCounters(const std::wstring& trackInterfaceDescription)
 {
-    ctPerformanceCounter performanceCounter(*g_wmi);
+    auto performanceCounter = std::make_unique<ctPerformanceCounter>(*g_wmi);
 
     g_networkAdapterTotalBytes = ctCreatePerfCounter<ULONGLONG>(
         *g_wmi,
@@ -666,7 +673,7 @@ ctPerformanceCounter InstantiateNetworkAdapterCounters(const std::wstring& track
     {
         g_networkAdapterTotalBytes->add_filter(L"Name", trackInterfaceDescription.c_str());
     }
-    performanceCounter.add_counter(g_networkAdapterTotalBytes);
+    performanceCounter->add_counter(g_networkAdapterTotalBytes);
     wprintf(L".");
 
     g_networkAdapterOffloadedConnections = ctCreatePerfCounter<ULONGLONG>(
@@ -678,7 +685,7 @@ ctPerformanceCounter InstantiateNetworkAdapterCounters(const std::wstring& track
     {
         g_networkAdapterOffloadedConnections->add_filter(L"Name", trackInterfaceDescription.c_str());
     }
-    performanceCounter.add_counter(g_networkAdapterOffloadedConnections);
+    performanceCounter->add_counter(g_networkAdapterOffloadedConnections);
     wprintf(L".");
 
     g_networkAdapterPacketsOutboundDiscarded = ctCreatePerfCounter<ULONGLONG>(
@@ -690,7 +697,7 @@ ctPerformanceCounter InstantiateNetworkAdapterCounters(const std::wstring& track
     {
         g_networkAdapterPacketsOutboundDiscarded->add_filter(L"Name", trackInterfaceDescription.c_str());
     }
-    performanceCounter.add_counter(g_networkAdapterPacketsOutboundDiscarded);
+    performanceCounter->add_counter(g_networkAdapterPacketsOutboundDiscarded);
     wprintf(L".");
 
     g_networkAdapterPacketsOutboundErrors = ctCreatePerfCounter<ULONGLONG>(
@@ -702,7 +709,7 @@ ctPerformanceCounter InstantiateNetworkAdapterCounters(const std::wstring& track
     {
         g_networkAdapterPacketsOutboundErrors->add_filter(L"Name", trackInterfaceDescription.c_str());
     }
-    performanceCounter.add_counter(g_networkAdapterPacketsOutboundErrors);
+    performanceCounter->add_counter(g_networkAdapterPacketsOutboundErrors);
     wprintf(L".");
 
     g_networkAdapterPacketsReceivedDiscarded = ctCreatePerfCounter<ULONGLONG>(
@@ -714,7 +721,7 @@ ctPerformanceCounter InstantiateNetworkAdapterCounters(const std::wstring& track
     {
         g_networkAdapterPacketsReceivedDiscarded->add_filter(L"Name", trackInterfaceDescription.c_str());
     }
-    performanceCounter.add_counter(g_networkAdapterPacketsReceivedDiscarded);
+    performanceCounter->add_counter(g_networkAdapterPacketsReceivedDiscarded);
     wprintf(L".");
 
     g_networkAdapterPacketsReceivedErrors = ctCreatePerfCounter<ULONGLONG>(
@@ -726,7 +733,7 @@ ctPerformanceCounter InstantiateNetworkAdapterCounters(const std::wstring& track
     {
         g_networkAdapterPacketsReceivedErrors->add_filter(L"Name", trackInterfaceDescription.c_str());
     }
-    performanceCounter.add_counter(g_networkAdapterPacketsReceivedErrors);
+    performanceCounter->add_counter(g_networkAdapterPacketsReceivedErrors);
     wprintf(L".");
 
     g_networkAdapterPacketsPerSecond = ctCreatePerfCounter<ULONGLONG>(
@@ -738,7 +745,7 @@ ctPerformanceCounter InstantiateNetworkAdapterCounters(const std::wstring& track
     {
         g_networkAdapterPacketsPerSecond->add_filter(L"Name", trackInterfaceDescription.c_str());
     }
-    performanceCounter.add_counter(g_networkAdapterPacketsPerSecond);
+    performanceCounter->add_counter(g_networkAdapterPacketsPerSecond);
     wprintf(L".");
 
     g_networkAdapterActiveRscConnections = ctCreatePerfCounter<ULONGLONG>(
@@ -750,7 +757,7 @@ ctPerformanceCounter InstantiateNetworkAdapterCounters(const std::wstring& track
     {
         g_networkAdapterActiveRscConnections->add_filter(L"Name", trackInterfaceDescription.c_str());
     }
-    performanceCounter.add_counter(g_networkAdapterActiveRscConnections);
+    performanceCounter->add_counter(g_networkAdapterActiveRscConnections);
     wprintf(L".");
 
     return performanceCounter;
@@ -897,9 +904,9 @@ static shared_ptr<ctPerformanceCounterCounter<ULONGLONG>> g_networkInterfacePack
 static shared_ptr<ctPerformanceCounterCounter<ULONGLONG>> g_networkInterfacePacketsReceivedErrors;
 static shared_ptr<ctPerformanceCounterCounter<ULONGLONG>> g_networkInterfacePacketsReceivedUnknown;
 
-ctPerformanceCounter InstantiateNetworkInterfaceCounters(const std::wstring& trackInterfaceDescription)
+std::unique_ptr<ctPerformanceCounter> InstantiateNetworkInterfaceCounters(const std::wstring& trackInterfaceDescription)
 {
-    ctPerformanceCounter performanceCounter(*g_wmi);
+    auto performanceCounter = std::make_unique<ctPerformanceCounter>(*g_wmi);
 
     g_networkInterfaceTotalBytes = ctCreatePerfCounter<ULONGLONG>(
         *g_wmi,
@@ -910,7 +917,7 @@ ctPerformanceCounter InstantiateNetworkInterfaceCounters(const std::wstring& tra
     {
         g_networkInterfaceTotalBytes->add_filter(L"Name", trackInterfaceDescription.c_str());
     }
-    performanceCounter.add_counter(g_networkInterfaceTotalBytes);
+    performanceCounter->add_counter(g_networkInterfaceTotalBytes);
     wprintf(L".");
 
     g_networkInterfacePacketsOutboundDiscarded = ctCreatePerfCounter<ULONGLONG>(
@@ -922,7 +929,7 @@ ctPerformanceCounter InstantiateNetworkInterfaceCounters(const std::wstring& tra
     {
         g_networkInterfacePacketsOutboundDiscarded->add_filter(L"Name", trackInterfaceDescription.c_str());
     }
-    performanceCounter.add_counter(g_networkInterfacePacketsOutboundDiscarded);
+    performanceCounter->add_counter(g_networkInterfacePacketsOutboundDiscarded);
     wprintf(L".");
 
     g_networkInterfacePacketsOutboundErrors = ctCreatePerfCounter<ULONGLONG>(
@@ -934,7 +941,7 @@ ctPerformanceCounter InstantiateNetworkInterfaceCounters(const std::wstring& tra
     {
         g_networkInterfacePacketsOutboundErrors->add_filter(L"Name", trackInterfaceDescription.c_str());
     }
-    performanceCounter.add_counter(g_networkInterfacePacketsOutboundErrors);
+    performanceCounter->add_counter(g_networkInterfacePacketsOutboundErrors);
     wprintf(L".");
 
     g_networkInterfacePacketsReceivedDiscarded = ctCreatePerfCounter<ULONGLONG>(
@@ -946,7 +953,7 @@ ctPerformanceCounter InstantiateNetworkInterfaceCounters(const std::wstring& tra
     {
         g_networkInterfacePacketsReceivedDiscarded->add_filter(L"Name", trackInterfaceDescription.c_str());
     }
-    performanceCounter.add_counter(g_networkInterfacePacketsReceivedDiscarded);
+    performanceCounter->add_counter(g_networkInterfacePacketsReceivedDiscarded);
     wprintf(L".");
 
     g_networkInterfacePacketsReceivedErrors = ctCreatePerfCounter<ULONGLONG>(
@@ -958,7 +965,7 @@ ctPerformanceCounter InstantiateNetworkInterfaceCounters(const std::wstring& tra
     {
         g_networkInterfacePacketsReceivedErrors->add_filter(L"Name", trackInterfaceDescription.c_str());
     }
-    performanceCounter.add_counter(g_networkInterfacePacketsReceivedErrors);
+    performanceCounter->add_counter(g_networkInterfacePacketsReceivedErrors);
     wprintf(L".");
 
     g_networkInterfacePacketsReceivedUnknown = ctCreatePerfCounter<ULONGLONG>(
@@ -970,7 +977,7 @@ ctPerformanceCounter InstantiateNetworkInterfaceCounters(const std::wstring& tra
     {
         g_networkInterfacePacketsReceivedUnknown->add_filter(L"Name", trackInterfaceDescription.c_str());
     }
-    performanceCounter.add_counter(g_networkInterfacePacketsReceivedUnknown);
+    performanceCounter->add_counter(g_networkInterfacePacketsReceivedUnknown);
     wprintf(L".");
 
     return performanceCounter;
@@ -1098,16 +1105,16 @@ static shared_ptr<ctPerformanceCounterCounter<ULONG>> g_tcpipIpv6ReceivedUnknown
 static shared_ptr<ctPerformanceCounterCounter<ULONG>> g_tcpipIpv6FragmentReassemblyFailures;
 static shared_ptr<ctPerformanceCounterCounter<ULONG>> g_tcpipIpv6FragmentationFailures;
 
-ctPerformanceCounter InstantiateIPCounters()
+std::unique_ptr<ctPerformanceCounter> InstantiateIPCounters()
 {
-    ctPerformanceCounter performanceCounter(*g_wmi);
+    auto performanceCounter = std::make_unique<ctPerformanceCounter>(*g_wmi);
 
     g_tcpipIpv4OutboundDiscarded = ctCreatePerfCounter<ULONG>(
         *g_wmi,
         ctWmiEnumClassName::TcpipIpv4,
         L"DatagramsOutboundDiscarded",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv4OutboundDiscarded);
+    performanceCounter->add_counter(g_tcpipIpv4OutboundDiscarded);
     wprintf(L".");
 
     g_tcpipIpv4OutboundNoRoute = ctCreatePerfCounter<ULONG>(
@@ -1115,7 +1122,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv4,
         L"DatagramsOutboundNoRoute",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv4OutboundNoRoute);
+    performanceCounter->add_counter(g_tcpipIpv4OutboundNoRoute);
     wprintf(L".");
 
     g_tcpipIpv4ReceivedAddressErrors = ctCreatePerfCounter<ULONG>(
@@ -1123,7 +1130,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv4,
         L"DatagramsReceivedAddressErrors",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv4ReceivedAddressErrors);
+    performanceCounter->add_counter(g_tcpipIpv4ReceivedAddressErrors);
     wprintf(L".");
 
     g_tcpipIpv4ReceivedDiscarded = ctCreatePerfCounter<ULONG>(
@@ -1131,7 +1138,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv4,
         L"DatagramsReceivedDiscarded",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv4ReceivedDiscarded);
+    performanceCounter->add_counter(g_tcpipIpv4ReceivedDiscarded);
     wprintf(L".");
 
     g_tcpipIpv4ReceivedHeaderErrors = ctCreatePerfCounter<ULONG>(
@@ -1139,7 +1146,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv4,
         L"DatagramsReceivedHeaderErrors",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv4ReceivedHeaderErrors);
+    performanceCounter->add_counter(g_tcpipIpv4ReceivedHeaderErrors);
     wprintf(L".");
 
     g_tcpipIpv4ReceivedUnknownProtocol = ctCreatePerfCounter<ULONG>(
@@ -1147,7 +1154,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv4,
         L"DatagramsReceivedUnknownProtocol",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv4ReceivedUnknownProtocol);
+    performanceCounter->add_counter(g_tcpipIpv4ReceivedUnknownProtocol);
     wprintf(L".");
 
     g_tcpipIpv4FragmentReassemblyFailures = ctCreatePerfCounter<ULONG>(
@@ -1155,7 +1162,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv4,
         L"FragmentReassemblyFailures",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv4FragmentReassemblyFailures);
+    performanceCounter->add_counter(g_tcpipIpv4FragmentReassemblyFailures);
     wprintf(L".");
 
     g_tcpipIpv4FragmentationFailures = ctCreatePerfCounter<ULONG>(
@@ -1163,7 +1170,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv4,
         L"FragmentationFailures",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv4FragmentationFailures);
+    performanceCounter->add_counter(g_tcpipIpv4FragmentationFailures);
     wprintf(L".");
 
     g_tcpipIpv6OutboundDiscarded = ctCreatePerfCounter<ULONG>(
@@ -1171,7 +1178,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv6,
         L"DatagramsOutboundDiscarded",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv6OutboundDiscarded);
+    performanceCounter->add_counter(g_tcpipIpv6OutboundDiscarded);
     wprintf(L".");
 
     g_tcpipIpv6OutboundNoRoute = ctCreatePerfCounter<ULONG>(
@@ -1179,7 +1186,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv6,
         L"DatagramsOutboundNoRoute",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv6OutboundNoRoute);
+    performanceCounter->add_counter(g_tcpipIpv6OutboundNoRoute);
     wprintf(L".");
 
     g_tcpipIpv6ReceivedAddressErrors = ctCreatePerfCounter<ULONG>(
@@ -1187,7 +1194,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv6,
         L"DatagramsReceivedAddressErrors",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv6ReceivedAddressErrors);
+    performanceCounter->add_counter(g_tcpipIpv6ReceivedAddressErrors);
     wprintf(L".");
 
     g_tcpipIpv6ReceivedDiscarded = ctCreatePerfCounter<ULONG>(
@@ -1195,7 +1202,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv6,
         L"DatagramsReceivedDiscarded",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv6ReceivedDiscarded);
+    performanceCounter->add_counter(g_tcpipIpv6ReceivedDiscarded);
     wprintf(L".");
 
     g_tcpipIpv6ReceivedHeaderErrors = ctCreatePerfCounter<ULONG>(
@@ -1203,7 +1210,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv6,
         L"DatagramsReceivedHeaderErrors",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv6ReceivedHeaderErrors);
+    performanceCounter->add_counter(g_tcpipIpv6ReceivedHeaderErrors);
     wprintf(L".");
 
     g_tcpipIpv6ReceivedUnknownProtocol = ctCreatePerfCounter<ULONG>(
@@ -1211,7 +1218,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv6,
         L"DatagramsReceivedUnknownProtocol",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv6ReceivedUnknownProtocol);
+    performanceCounter->add_counter(g_tcpipIpv6ReceivedUnknownProtocol);
     wprintf(L".");
 
     g_tcpipIpv6FragmentReassemblyFailures = ctCreatePerfCounter<ULONG>(
@@ -1219,7 +1226,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv6,
         L"FragmentReassemblyFailures",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv6FragmentReassemblyFailures);
+    performanceCounter->add_counter(g_tcpipIpv6FragmentReassemblyFailures);
     wprintf(L".");
 
     g_tcpipIpv6FragmentationFailures = ctCreatePerfCounter<ULONG>(
@@ -1227,7 +1234,7 @@ ctPerformanceCounter InstantiateIPCounters()
         ctWmiEnumClassName::TcpipIpv6,
         L"FragmentationFailures",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipIpv6FragmentationFailures);
+    performanceCounter->add_counter(g_tcpipIpv6FragmentationFailures);
     wprintf(L".");
 
     return performanceCounter;
@@ -1389,16 +1396,16 @@ static shared_ptr<ctPerformanceCounterCounter<ULONG>> g_tcpipTcpv6ConnectionsRes
 static shared_ptr<ctPerformanceCounterCounter<ULONG>> g_winsockBspRejectedConnections;
 static shared_ptr<ctPerformanceCounterCounter<ULONG>> g_winsockBspRejectedConnectionsPerSec;
 
-ctPerformanceCounter InstantiateTCPCounters()
+std::unique_ptr<ctPerformanceCounter> InstantiateTCPCounters()
 {
-    ctPerformanceCounter performanceCounter(*g_wmi);
+    auto performanceCounter = std::make_unique<ctPerformanceCounter>(*g_wmi);
 
     g_tcpipTcpv4ConnectionsEstablished = ctCreatePerfCounter<ULONG>(
         *g_wmi,
         ctWmiEnumClassName::TcpipTcpv4,
         L"ConnectionsEstablished",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_tcpipTcpv4ConnectionsEstablished);
+    performanceCounter->add_counter(g_tcpipTcpv4ConnectionsEstablished);
     wprintf(L".");
 
     g_tcpipTcpv6ConnectionsEstablished = ctCreatePerfCounter<ULONG>(
@@ -1406,7 +1413,7 @@ ctPerformanceCounter InstantiateTCPCounters()
         ctWmiEnumClassName::TcpipTcpv6,
         L"ConnectionsEstablished",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_tcpipTcpv6ConnectionsEstablished);
+    performanceCounter->add_counter(g_tcpipTcpv6ConnectionsEstablished);
     wprintf(L".");
 
     g_tcpipTcpv4ConnectionFailures = ctCreatePerfCounter<ULONG>(
@@ -1414,7 +1421,7 @@ ctPerformanceCounter InstantiateTCPCounters()
         ctWmiEnumClassName::TcpipTcpv4,
         L"ConnectionFailures",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipTcpv4ConnectionFailures);
+    performanceCounter->add_counter(g_tcpipTcpv4ConnectionFailures);
     wprintf(L".");
 
     g_tcpipTcpv6ConnectionFailures = ctCreatePerfCounter<ULONG>(
@@ -1422,7 +1429,7 @@ ctPerformanceCounter InstantiateTCPCounters()
         ctWmiEnumClassName::TcpipTcpv6,
         L"ConnectionFailures",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipTcpv6ConnectionFailures);
+    performanceCounter->add_counter(g_tcpipTcpv6ConnectionFailures);
     wprintf(L".");
 
     g_tcpipTcpv4ConnectionsReset = ctCreatePerfCounter<ULONG>(
@@ -1430,7 +1437,7 @@ ctPerformanceCounter InstantiateTCPCounters()
         ctWmiEnumClassName::TcpipTcpv4,
         L"ConnectionsReset",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipTcpv4ConnectionsReset);
+    performanceCounter->add_counter(g_tcpipTcpv4ConnectionsReset);
     wprintf(L".");
 
     g_tcpipTcpv6ConnectionsReset = ctCreatePerfCounter<ULONG>(
@@ -1438,7 +1445,7 @@ ctPerformanceCounter InstantiateTCPCounters()
         ctWmiEnumClassName::TcpipTcpv6,
         L"ConnectionsReset",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipTcpv6ConnectionsReset);
+    performanceCounter->add_counter(g_tcpipTcpv6ConnectionsReset);
     wprintf(L".");
 
     g_winsockBspRejectedConnections = ctCreatePerfCounter<ULONG>(
@@ -1446,7 +1453,7 @@ ctPerformanceCounter InstantiateTCPCounters()
         ctWmiEnumClassName::WinsockBsp,
         L"RejectedConnections",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_winsockBspRejectedConnections);
+    performanceCounter->add_counter(g_winsockBspRejectedConnections);
     wprintf(L".");
 
     g_winsockBspRejectedConnectionsPerSec = ctCreatePerfCounter<ULONG>(
@@ -1454,7 +1461,7 @@ ctPerformanceCounter InstantiateTCPCounters()
         ctWmiEnumClassName::WinsockBsp,
         L"RejectedConnectionsPersec",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_winsockBspRejectedConnectionsPerSec);
+    performanceCounter->add_counter(g_winsockBspRejectedConnectionsPerSec);
     wprintf(L".");
 
     return performanceCounter;
@@ -1580,16 +1587,16 @@ static shared_ptr<ctPerformanceCounterCounter<ULONG>> g_tcpipUdpv6DatagramsPerSe
 static shared_ptr<ctPerformanceCounterCounter<ULONG>> g_winsockBspDroppedDatagrams;
 static shared_ptr<ctPerformanceCounterCounter<ULONG>> g_winsockBspDroppedDatagramsPerSecond;
 
-ctPerformanceCounter InstantiateUDPCounters()
+std::unique_ptr<ctPerformanceCounter> InstantiateUDPCounters()
 {
-    ctPerformanceCounter performanceCounter(*g_wmi);
+    auto performanceCounter = std::make_unique<ctPerformanceCounter>(*g_wmi);
 
     g_tcpipUdpv4NoportPerSec = ctCreatePerfCounter<ULONG>(
         *g_wmi,
         ctWmiEnumClassName::TcpipUdpv4,
         L"DatagramsNoPortPersec",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_tcpipUdpv4NoportPerSec);
+    performanceCounter->add_counter(g_tcpipUdpv4NoportPerSec);
     wprintf(L".");
 
     g_tcpipUdpv4ReceivedErrors = ctCreatePerfCounter<ULONG>(
@@ -1597,7 +1604,7 @@ ctPerformanceCounter InstantiateUDPCounters()
         ctWmiEnumClassName::TcpipUdpv4,
         L"DatagramsReceivedErrors",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipUdpv4ReceivedErrors);
+    performanceCounter->add_counter(g_tcpipUdpv4ReceivedErrors);
     wprintf(L".");
 
     g_tcpipUdpv4DatagramsPerSec = ctCreatePerfCounter<ULONG>(
@@ -1605,7 +1612,7 @@ ctPerformanceCounter InstantiateUDPCounters()
         ctWmiEnumClassName::TcpipUdpv4,
         L"DatagramsPersec",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_tcpipUdpv4DatagramsPerSec);
+    performanceCounter->add_counter(g_tcpipUdpv4DatagramsPerSec);
     wprintf(L".");
 
     g_tcpipUdpv6NoportPerSec = ctCreatePerfCounter<ULONG>(
@@ -1613,7 +1620,7 @@ ctPerformanceCounter InstantiateUDPCounters()
         ctWmiEnumClassName::TcpipUdpv6,
         L"DatagramsNoPortPersec",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_tcpipUdpv6NoportPerSec);
+    performanceCounter->add_counter(g_tcpipUdpv6NoportPerSec);
     wprintf(L".");
 
     g_tcpipUdpv6ReceivedErrors = ctCreatePerfCounter<ULONG>(
@@ -1621,7 +1628,7 @@ ctPerformanceCounter InstantiateUDPCounters()
         ctWmiEnumClassName::TcpipUdpv6,
         L"DatagramsReceivedErrors",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_tcpipUdpv6ReceivedErrors);
+    performanceCounter->add_counter(g_tcpipUdpv6ReceivedErrors);
     wprintf(L".");
 
     g_tcpipUdpv6DatagramsPerSec = ctCreatePerfCounter<ULONG>(
@@ -1629,7 +1636,7 @@ ctPerformanceCounter InstantiateUDPCounters()
         ctWmiEnumClassName::TcpipUdpv6,
         L"DatagramsPersec",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_tcpipUdpv6DatagramsPerSec);
+    performanceCounter->add_counter(g_tcpipUdpv6DatagramsPerSec);
     wprintf(L".");
 
     g_winsockBspDroppedDatagrams = ctCreatePerfCounter<ULONG>(
@@ -1637,7 +1644,7 @@ ctPerformanceCounter InstantiateUDPCounters()
         ctWmiEnumClassName::WinsockBsp,
         L"DroppedDatagrams",
         ctPerformanceCounterCollectionType::FirstLast);
-    performanceCounter.add_counter(g_winsockBspDroppedDatagrams);
+    performanceCounter->add_counter(g_winsockBspDroppedDatagrams);
     wprintf(L".");
 
     g_winsockBspDroppedDatagramsPerSecond = ctCreatePerfCounter<ULONG>(
@@ -1645,7 +1652,7 @@ ctPerformanceCounter InstantiateUDPCounters()
         ctWmiEnumClassName::WinsockBsp,
         L"DroppedDatagramsPersec",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
-    performanceCounter.add_counter(g_winsockBspDroppedDatagramsPerSecond);
+    performanceCounter->add_counter(g_winsockBspDroppedDatagramsPerSecond);
     wprintf(L".");
 
     return performanceCounter;
@@ -1792,9 +1799,9 @@ static shared_ptr<ctPerformanceCounterCounter<ULONGLONG>> g_perProcessPrivateByt
 static shared_ptr<ctPerformanceCounterCounter<ULONGLONG>> g_perProcessVirtualBytes;
 static shared_ptr<ctPerformanceCounterCounter<ULONGLONG>> g_perProcessWorkingSet;
 
-ctPerformanceCounter InstantiatePerProcessByNameCounters(const std::wstring& trackProcess)
+std::unique_ptr<ctPerformanceCounter> InstantiatePerProcessByNameCounters(const std::wstring& trackProcess)
 {
-    ctPerformanceCounter performanceCounter(*g_wmi);
+    auto performanceCounter = std::make_unique<ctPerformanceCounter>(*g_wmi);
 
     // PercentPrivilegedTime, PercentProcessorTime, PercentUserTime, PrivateBytes, VirtualBytes, WorkingSet
     g_perProcessPrivilegedTime = ctCreatePerfCounter<ULONGLONG>(
@@ -1803,7 +1810,7 @@ ctPerformanceCounter InstantiatePerProcessByNameCounters(const std::wstring& tra
         L"PercentPrivilegedTime",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
     g_perProcessPrivilegedTime->add_filter(L"Name", trackProcess.c_str());
-    performanceCounter.add_counter(g_perProcessPrivilegedTime);
+    performanceCounter->add_counter(g_perProcessPrivilegedTime);
     wprintf(L".");
 
     g_perProcessProcessorTime = ctCreatePerfCounter<ULONGLONG>(
@@ -1812,7 +1819,7 @@ ctPerformanceCounter InstantiatePerProcessByNameCounters(const std::wstring& tra
         L"PercentProcessorTime",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
     g_perProcessProcessorTime->add_filter(L"Name", trackProcess.c_str());
-    performanceCounter.add_counter(g_perProcessProcessorTime);
+    performanceCounter->add_counter(g_perProcessProcessorTime);
     wprintf(L".");
 
     g_perProcessUserTime = ctCreatePerfCounter<ULONGLONG>(
@@ -1821,7 +1828,7 @@ ctPerformanceCounter InstantiatePerProcessByNameCounters(const std::wstring& tra
         L"PercentUserTime",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
     g_perProcessUserTime->add_filter(L"Name", trackProcess.c_str());
-    performanceCounter.add_counter(g_perProcessUserTime);
+    performanceCounter->add_counter(g_perProcessUserTime);
     wprintf(L".");
 
     g_perProcessPrivateBytes = ctCreatePerfCounter<ULONGLONG>(
@@ -1830,7 +1837,7 @@ ctPerformanceCounter InstantiatePerProcessByNameCounters(const std::wstring& tra
         L"PrivateBytes",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
     g_perProcessPrivateBytes->add_filter(L"Name", trackProcess.c_str());
-    performanceCounter.add_counter(g_perProcessPrivateBytes);
+    performanceCounter->add_counter(g_perProcessPrivateBytes);
     wprintf(L".");
 
     g_perProcessVirtualBytes = ctCreatePerfCounter<ULONGLONG>(
@@ -1839,7 +1846,7 @@ ctPerformanceCounter InstantiatePerProcessByNameCounters(const std::wstring& tra
         L"VirtualBytes",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
     g_perProcessVirtualBytes->add_filter(L"Name", trackProcess.c_str());
-    performanceCounter.add_counter(g_perProcessVirtualBytes);
+    performanceCounter->add_counter(g_perProcessVirtualBytes);
     wprintf(L".");
 
     g_perProcessWorkingSet = ctCreatePerfCounter<ULONGLONG>(
@@ -1848,15 +1855,15 @@ ctPerformanceCounter InstantiatePerProcessByNameCounters(const std::wstring& tra
         L"WorkingSet",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
     g_perProcessWorkingSet->add_filter(L"Name", trackProcess.c_str());
-    performanceCounter.add_counter(g_perProcessWorkingSet);
+    performanceCounter->add_counter(g_perProcessWorkingSet);
     wprintf(L".");
 
     return performanceCounter;
 }
 
-ctPerformanceCounter InstantiatePerProcessByPIDCounters(const DWORD processId)
+std::unique_ptr<ctPerformanceCounter> InstantiatePerProcessByPIDCounters(const DWORD processId)
 {
-    ctPerformanceCounter performanceCounter(*g_wmi);
+    auto performanceCounter = std::make_unique<ctPerformanceCounter>(*g_wmi);
 
     // PercentPrivilegedTime, PercentProcessorTime, PercentUserTime, PrivateBytes, VirtualBytes, WorkingSet
     g_perProcessPrivilegedTime = ctCreatePerfCounter<ULONGLONG>(
@@ -1865,7 +1872,7 @@ ctPerformanceCounter InstantiatePerProcessByPIDCounters(const DWORD processId)
         L"PercentPrivilegedTime",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
     g_perProcessPrivilegedTime->add_filter(L"IDProcess", processId);
-    performanceCounter.add_counter(g_perProcessPrivilegedTime);
+    performanceCounter->add_counter(g_perProcessPrivilegedTime);
     wprintf(L".");
 
     g_perProcessProcessorTime = ctCreatePerfCounter<ULONGLONG>(
@@ -1874,7 +1881,7 @@ ctPerformanceCounter InstantiatePerProcessByPIDCounters(const DWORD processId)
         L"PercentProcessorTime",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
     g_perProcessProcessorTime->add_filter(L"IDProcess", processId);
-    performanceCounter.add_counter(g_perProcessProcessorTime);
+    performanceCounter->add_counter(g_perProcessProcessorTime);
     wprintf(L".");
 
     g_perProcessUserTime = ctCreatePerfCounter<ULONGLONG>(
@@ -1883,7 +1890,7 @@ ctPerformanceCounter InstantiatePerProcessByPIDCounters(const DWORD processId)
         L"PercentUserTime",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
     g_perProcessUserTime->add_filter(L"IDProcess", processId);
-    performanceCounter.add_counter(g_perProcessUserTime);
+    performanceCounter->add_counter(g_perProcessUserTime);
     wprintf(L".");
 
     g_perProcessPrivateBytes = ctCreatePerfCounter<ULONGLONG>(
@@ -1892,7 +1899,7 @@ ctPerformanceCounter InstantiatePerProcessByPIDCounters(const DWORD processId)
         L"PrivateBytes",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
     g_perProcessPrivateBytes->add_filter(L"IDProcess", processId);
-    performanceCounter.add_counter(g_perProcessPrivateBytes);
+    performanceCounter->add_counter(g_perProcessPrivateBytes);
     wprintf(L".");
 
     g_perProcessVirtualBytes = ctCreatePerfCounter<ULONGLONG>(
@@ -1901,7 +1908,7 @@ ctPerformanceCounter InstantiatePerProcessByPIDCounters(const DWORD processId)
         L"VirtualBytes",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
     g_perProcessVirtualBytes->add_filter(L"IDProcess", processId);
-    performanceCounter.add_counter(g_perProcessVirtualBytes);
+    performanceCounter->add_counter(g_perProcessVirtualBytes);
     wprintf(L".");
 
     g_perProcessWorkingSet = ctCreatePerfCounter<ULONGLONG>(
@@ -1910,7 +1917,7 @@ ctPerformanceCounter InstantiatePerProcessByPIDCounters(const DWORD processId)
         L"WorkingSet",
         g_meanOnly ? ctPerformanceCounterCollectionType::MeanOnly : ctPerformanceCounterCollectionType::Detailed);
     g_perProcessWorkingSet->add_filter(L"IDProcess", processId);
-    performanceCounter.add_counter(g_perProcessWorkingSet);
+    performanceCounter->add_counter(g_perProcessWorkingSet);
     wprintf(L".");
 
     return performanceCounter;

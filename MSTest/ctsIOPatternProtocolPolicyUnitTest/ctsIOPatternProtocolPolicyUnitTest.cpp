@@ -268,8 +268,15 @@ static void ResetProtocolTestState()
     ctl::ctTimer::g_unitTestQpcTimeMs = c_testBaseTimeMs;
 }
 
+TEST_MODULE_INITIALIZE(ProtocolPolicyModuleInitialize)
+{
+    ResetProtocolTestState();
+    InitializeIoPatternSharedBuffers();
+}
+
 TEST_MODULE_CLEANUP(ProtocolPolicyModuleCleanup)
 {
+    ShutdownIoPatternSharedBuffers();
     delete ctsConfig::g_configSettings;
     ctsConfig::g_configSettings = nullptr;
 }
@@ -2350,13 +2357,13 @@ public:
             uint32_t ackResult;
             const wchar_t* step;
         } cases[] = {
-            {ctsIoPatternType::SendCompletion, false, WSAECONNRESET, WSAECONNRESET, WSAECONNRESET, L"DONE not posted: reset"},
-            {ctsIoPatternType::SendCompletion, true, WSAETIMEDOUT, WSAETIMEDOUT, WSAETIMEDOUT, L"DONE posted: timeout"},
-            {ctsIoPatternType::SendCompletion, true, WSAENETRESET, WSAENETRESET, WSAENETRESET, L"DONE posted: network reset"},
-            {ctsIoPatternType::RequestFin, false, WSAECONNRESET, NO_ERROR, NO_ERROR, L"FIN not posted: reset"},
-            {ctsIoPatternType::RequestFin, false, WSAECONNABORTED, NO_ERROR, WSAECONNABORTED, L"FIN not posted: abort"},
-            {ctsIoPatternType::RequestFin, false, WSAETIMEDOUT, NO_ERROR, WSAETIMEDOUT, L"FIN not posted: timeout"},
-            {ctsIoPatternType::RequestFin, false, WSAENETRESET, WSAENETRESET, WSAENETRESET, L"FIN not posted: network reset"},
+            {.phase = ctsIoPatternType::SendCompletion, .posted = false, .status = WSAECONNRESET, .compatResult = WSAECONNRESET, .ackResult = WSAECONNRESET, .step = L"DONE not posted: reset"},
+            {.phase = ctsIoPatternType::SendCompletion, .posted = true, .status = WSAETIMEDOUT, .compatResult = WSAETIMEDOUT, .ackResult = WSAETIMEDOUT, .step = L"DONE posted: timeout"},
+            {.phase = ctsIoPatternType::SendCompletion, .posted = true, .status = WSAENETRESET, .compatResult = WSAENETRESET, .ackResult = WSAENETRESET, .step = L"DONE posted: network reset"},
+            {.phase = ctsIoPatternType::RequestFin, .posted = false, .status = WSAECONNRESET, .compatResult = NO_ERROR, .ackResult = NO_ERROR, .step = L"FIN not posted: reset"},
+            {.phase = ctsIoPatternType::RequestFin, .posted = false, .status = WSAECONNABORTED, .compatResult = NO_ERROR, .ackResult = WSAECONNABORTED, .step = L"FIN not posted: abort"},
+            {.phase = ctsIoPatternType::RequestFin, .posted = false, .status = WSAETIMEDOUT, .compatResult = NO_ERROR, .ackResult = WSAETIMEDOUT, .step = L"FIN not posted: timeout"},
+            {.phase = ctsIoPatternType::RequestFin, .posted = false, .status = WSAENETRESET, .compatResult = WSAENETRESET, .ackResult = WSAENETRESET, .step = L"FIN not posted: network reset"},
         };
         for (const auto& test : cases)
         {
@@ -2388,13 +2395,13 @@ public:
             uint32_t expected;
             const wchar_t* step;
         } cases[] = {
-            {ctsIoPatternType::RecvCompletionAck, false, WSAECONNRESET, WSAECONNRESET, L"ACK! receive not posted: reset"},
-            {ctsIoPatternType::RecvCompletionAck, true, WSAECONNRESET, WSAECONNRESET, L"ACK! receive posted: reset"},
-            {ctsIoPatternType::SendAckConfirmation, false, WSAECONNRESET, WSAECONNRESET, L"ACK! send not posted: reset"},
-            {ctsIoPatternType::SendAckConfirmation, true, WSAECONNRESET, NO_ERROR, L"ACK! send posted: reset"},
-            {ctsIoPatternType::SendAckConfirmation, true, WSAECONNABORTED, WSAECONNABORTED, L"ACK! send posted: abort"},
-            {ctsIoPatternType::SendAckConfirmation, true, WSAETIMEDOUT, WSAETIMEDOUT, L"ACK! send posted: timeout"},
-            {ctsIoPatternType::SendAckConfirmation, true, WSAENETRESET, WSAENETRESET, L"ACK! send posted: network reset"},
+            {.phase = ctsIoPatternType::RecvCompletionAck, .posted = false, .status = WSAECONNRESET, .expected = WSAECONNRESET, .step = L"ACK! receive not posted: reset"},
+            {.phase = ctsIoPatternType::RecvCompletionAck, .posted = true, .status = WSAECONNRESET, .expected = WSAECONNRESET, .step = L"ACK! receive posted: reset"},
+            {.phase = ctsIoPatternType::SendAckConfirmation, .posted = false, .status = WSAECONNRESET, .expected = WSAECONNRESET, .step = L"ACK! send not posted: reset"},
+            {.phase = ctsIoPatternType::SendAckConfirmation, .posted = true, .status = WSAECONNRESET, .expected = NO_ERROR, .step = L"ACK! send posted: reset"},
+            {.phase = ctsIoPatternType::SendAckConfirmation, .posted = true, .status = WSAECONNABORTED, .expected = WSAECONNABORTED, .step = L"ACK! send posted: abort"},
+            {.phase = ctsIoPatternType::SendAckConfirmation, .posted = true, .status = WSAETIMEDOUT, .expected = WSAETIMEDOUT, .step = L"ACK! send posted: timeout"},
+            {.phase = ctsIoPatternType::SendAckConfirmation, .posted = true, .status = WSAENETRESET, .expected = WSAENETRESET, .step = L"ACK! send posted: network reset"},
         };
         for (const auto& test : cases)
         {

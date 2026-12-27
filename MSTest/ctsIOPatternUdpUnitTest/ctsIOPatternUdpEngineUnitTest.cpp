@@ -31,6 +31,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <string>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include "ctsIOPattern.h"
@@ -38,6 +39,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsIOPatternUdpLegacyTestShims.h"
 #include "ctsIOPatternUdpServer.h"
 #include "ctsIOPatternUdpServices.h"
+#include "ctsSocket.h"
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/resource.h>
@@ -155,6 +157,17 @@ void PrintJitterUpdate(const JitterFrameEntry& current, const JitterFrameEntry& 
 }
 }
 
+namespace ctsTraffic
+{
+ctsSocket::ctsSocket(std::weak_ptr<ctsSocketState> parent) noexcept :
+    m_lock(ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock),
+    m_parent(std::move(parent))
+{
+}
+
+_No_competing_thread_ ctsSocket::~ctsSocket() noexcept = default;
+}
+
 namespace ctsTraffic::udpLegacyTest
 {
 PTP_TIMER WINAPI CreateTimer(PTP_TIMER_CALLBACK callback, PVOID context, PTP_CALLBACK_ENVIRON environment) noexcept
@@ -189,7 +202,7 @@ void WINAPI SetTimer(_Inout_ PTP_TIMER handle, _In_opt_ const FILETIME* dueTime,
 void WINAPI DrainTimer(_Inout_ PTP_TIMER handle, BOOL cancelPendingCallbacks) noexcept
 {
     auto& timer = *reinterpret_cast<LegacyTimer*>(handle);
-    CTS_FAIL_FAST_IF_MSG(timer.m_closed || !timer.m_disarmed || cancelPendingCallbacks, "Expected a disarmed legacy UDP timer");
+    CTS_FAIL_FAST_IF_MSG(timer.m_closed || !timer.m_disarmed || !cancelPendingCallbacks, "Expected a disarmed legacy UDP timer drained with cancelPendingCallbacks=TRUE");
     timer.m_drained = true;
 }
 
@@ -239,28 +252,100 @@ struct FakeTimestampClock
 static_assert(ctsIoPatternUdpTimestampClock<FakeTimestampClock>);
 static_assert(ctsIoPatternUdpTimestampClock<ctsIoPatternUdpQpcClock>);
 
+struct NoexceptTaskLog
+{
+    static constexpr size_t c_capacity = 16;
+    std::array<ctsTask, c_capacity> m_tasks{};
+    size_t m_count{0};
+    bool m_overflow{false};
+
+    void Push(const ctsTask& task) noexcept
+    {
+        if (m_count < c_capacity)
+        {
+            m_tasks[m_count++] = task;
+        }
+        else
+        {
+            m_overflow = true;
+        }
+    }
+
+    [[nodiscard]] size_t size() const noexcept
+    {
+        return m_count;
+    }
+
+    [[nodiscard]] bool empty() const noexcept
+    {
+        return m_count == 0;
+    }
+
+    [[nodiscard]] const ctsTask& operator[](size_t index) const noexcept
+    {
+        return m_tasks[index];
+    }
+};
+
 class FakeTimer final : public ctsIoPatternUdpTimer
 {
 public:
     void Arm(int64_t delayMs) noexcept override
     {
+        if (m_canceled)
+        {
+            return;
+        }
         m_armed.push_back(delayMs);
         m_pendingDelay = delayMs;
     }
 
+    void Disarm() noexcept override
+    {
+        m_canceled = true;
+        m_pendingDelay.reset();
+        if (m_disarmCounter != nullptr)
+        {
+            ++*m_disarmCounter;
+        }
+    }
+
     void CancelAndWait() noexcept override
     {
-        m_pendingDelay.reset();
+        Disarm();
         if (m_cancelCounter != nullptr)
         {
             ++*m_cancelCounter;
         }
     }
 
+    void Fire() noexcept
+    {
+        if (m_canceled || !m_pendingDelay.has_value())
+        {
+            return;
+        }
+        m_pendingDelay.reset();
+        if (m_timerCallback)
+        {
+            m_timerCallback();
+        }
+    }
+
+    void SimulateInFlightCallback() noexcept
+    {
+        if (m_timerCallback)
+        {
+            m_timerCallback();
+        }
+    }
+
     std::vector<int64_t> m_armed;
     std::optional<int64_t> m_pendingDelay;
-    std::function<void()> m_timerCallback;
+    ctsIoPatternUdpTimerCallback_t m_timerCallback;
     int* m_cancelCounter{nullptr};
+    int* m_disarmCounter{nullptr};
+    bool m_canceled{false};
 };
 
 class FakeSink final : public ctsIoPatternUdpCallbackSink
@@ -374,7 +459,7 @@ public:
         m_observer.PrintError(text);
     }
 
-    std::unique_ptr<ctsIoPatternUdpTimer> CreateTimer(std::function<void()> timerCallback) override
+    std::unique_ptr<ctsIoPatternUdpTimer> CreateTimer(ctsIoPatternUdpTimerCallback_t timerCallback) override
     {
         auto timer = std::make_unique<FakeTimer>();
         timer->m_timerCallback = std::move(timerCallback);
@@ -416,7 +501,7 @@ struct SharedBuffers
         }
     }
 
-    [[nodiscard]] ctsIoPatternSharedBuffers Get() noexcept
+    [[nodiscard]] ctsIoPatternSharedBuffers Get() const noexcept
     {
         ctsIoPatternSharedBuffers shared;
         shared.m_sendBuffer = m_send.data();
@@ -447,7 +532,7 @@ ctsIoPatternUdpClientSettings MakeSettings()
 std::vector<char> MakeFrameDatagram(const std::vector<char>& pattern, size_t bytes, int64_t sequence, int64_t senderQpc, int64_t senderQpf)
 {
     std::vector<char> datagram(bytes);
-    ctsIoPatternUdpFraming::EncodeDataHeader(datagram, {sequence, senderQpc, senderQpf});
+    ctsIoPatternUdpFraming::EncodeDataHeader(datagram, {.m_sequenceNumber = sequence, .m_qpc = senderQpc, .m_qpf = senderQpf});
     memcpy(datagram.data() + c_udpFramingDataHeaderBytes, pattern.data(), bytes - c_udpFramingDataHeaderBytes);
     return datagram;
 }
@@ -470,7 +555,7 @@ constexpr uint32_t c_running = static_cast<uint32_t>(ctsTraffic::c_statusIoRunni
 struct LockstepState
 {
     LockstepState(bool listening, uint32_t seconds) :
-        m_legacy{listening}
+        m_legacy{.m_listening = listening}
     {
         SetTime(10000);
         g_legacyUdp = &m_legacy;
@@ -488,6 +573,7 @@ struct LockstepState
         m_legacy.m_media.StreamLengthSeconds = seconds;
         m_legacy.m_media.DatagramMaxSize = c_maxBuffer;
         m_legacy.m_transferSize = m_legacy.m_media.CalculateTransferSize();
+        InitializeIoPatternSharedBuffers();
         restoreOnError.release();
     }
 
@@ -501,8 +587,9 @@ struct LockstepState
         ctl::ctTimer::g_unitTestQpcTimeMs = ms;
     }
 
-    void Restore() noexcept
+    void Restore() const noexcept
     {
+        ShutdownIoPatternSharedBuffers();
         g_legacyUdp = m_previousCapture;
         ctsConfig::g_configSettings = m_previousConfig;
         ctl::ctTimer::g_unitTestQpcTimeMs = m_previousTime;
@@ -551,7 +638,7 @@ void CheckTasks(const LockstepTasks& pair, ctsTaskAction action, const wchar_t* 
 
 LockstepTasks PostBoth(ctsIoPatternInterface& legacy, ctsIoPatternInterface& engine, ctsTaskAction action, const wchar_t* step)
 {
-    const LockstepTasks pair{legacy.InitiateIo(), engine.InitiateIo()};
+    const LockstepTasks pair{.m_legacy = legacy.InitiateIo(), .m_template = engine.InitiateIo()};
     CheckTasks(pair, action, step);
     return pair;
 }
@@ -708,20 +795,24 @@ struct ClientLockstep
 {
     explicit ClientLockstep(LockstepState& state) :
         m_state(state),
+        m_parentSocket(std::make_shared<ctsSocket>(std::weak_ptr<ctsSocketState>{})),
         m_legacy(ctsIoPattern::MakeIoPattern()),
-        m_engine(m_services, ctsIoPatternAccessSharedBuffers(), {1, c_clientTestFrames, 2, c_frameBytes, c_maxBuffer, 2},
+        m_engine(m_services, ctsIoPatternAccessSharedBuffers(), {.m_framesPerSecond = 1, .m_finalFrame = c_clientTestFrames, .m_bufferedFrames = 2, .m_frameSizeBytes = c_frameBytes, .m_maxDatagramBytes = c_maxBuffer, .m_receivesToPost = 2},
             true, FakeTimestampClock{&state.m_time})
     {
+        m_legacy->SetParent(m_parentSocket);
         state.m_time.m_qpf = ctl::ctTimer::snap_qpf();
         Assert::IsTrue(state.m_time.m_qpf > 0, L"receiver QPF");
         Assert::AreEqual(size_t{2}, state.m_legacy.m_timerCount);
         Assert::AreEqual(size_t{2}, m_services.m_timers.size());
         // Each rendered frame contributes at most one jitter pair to each collector.
         m_services.m_observer.ReserveJitter(c_clientTestFrames);
-        m_legacyCallbacks.reserve(2);
-        m_templateCallbacks.reserve(2);
-        m_legacy->RegisterCallback([tasks = &m_legacyCallbacks](const ctsTask& task) { tasks->push_back(task); });
-        m_engine.RegisterCallback([tasks = &m_templateCallbacks](const ctsTask& task) { tasks->push_back(task); });
+        Assert::AreEqual(
+            static_cast<DWORD>(ERROR_SUCCESS),
+            m_legacy->RegisterCallback([tasks = &m_legacyCallbacks](const ctsTask& task) noexcept { tasks->Push(task); }));
+        Assert::AreEqual(
+            static_cast<DWORD>(ERROR_SUCCESS),
+            m_engine.RegisterCallback([tasks = &m_templateCallbacks](const ctsTask& task) noexcept { tasks->Push(task); }));
     }
 
     LockstepTasks Receive(const wchar_t* step)
@@ -747,7 +838,7 @@ struct ClientLockstep
         CompleteBoth(*m_legacy, m_engine, tasks, static_cast<uint32_t>(datagram.size()), NO_ERROR, ctsIoStatus::ContinueIo, c_running, step);
     }
 
-    void Fire(size_t index, int64_t armedAt, int64_t deadline, int64_t now)
+    void Fire(size_t index, int64_t armedAt, int64_t deadline, int64_t now) const
     {
         auto& legacy = m_state.m_legacy.m_timers[index];
         auto& engine = *m_services.m_timers[index];
@@ -761,11 +852,13 @@ struct ClientLockstep
         engine.m_timerCallback();
     }
 
-    LockstepTasks Callback(size_t index, ctsTaskAction action, const wchar_t* step)
+    LockstepTasks Callback(size_t index, ctsTaskAction action, const wchar_t* step) const
     {
+        Assert::IsFalse(m_legacyCallbacks.m_overflow, L"legacy callback log overflowed");
+        Assert::IsFalse(m_templateCallbacks.m_overflow, L"template callback log overflowed");
         Assert::AreEqual(index + 1, m_legacyCallbacks.size(), L"legacy callback count");
         Assert::AreEqual(index + 1, m_templateCallbacks.size(), L"template callback count");
-        const LockstepTasks tasks{m_legacyCallbacks[index], m_templateCallbacks[index]};
+        const LockstepTasks tasks{.m_legacy = m_legacyCallbacks[index], .m_template = m_templateCallbacks[index]};
         CheckTasks(tasks, action, step);
         return tasks;
     }
@@ -784,8 +877,9 @@ struct ClientLockstep
 
     LockstepState& m_state;
     FakeServices m_services;
-    std::vector<ctsTask> m_legacyCallbacks;
-    std::vector<ctsTask> m_templateCallbacks;
+    NoexceptTaskLog m_legacyCallbacks;
+    NoexceptTaskLog m_templateCallbacks;
+    std::shared_ptr<ctsSocket> m_parentSocket;
     std::shared_ptr<ctsIoPattern> m_legacy;
     ctsIoPatternUdpClient<FakeTimestampClock> m_engine;
 };
@@ -1401,8 +1495,10 @@ public:
         TestTime time;
         time.m_qpf = 1000;
         ctsIoPatternUdpClient<FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
-        std::vector<ctsTask> callbackTasks;
-        client.RegisterCallback([&callbackTasks](const ctsTask& task) { callbackTasks.push_back(task); });
+        NoexceptTaskLog callbackTasks;
+        Assert::AreEqual(
+            static_cast<DWORD>(ERROR_SUCCESS),
+            client.RegisterCallback([&callbackTasks](const ctsTask& task) noexcept { callbackTasks.Push(task); }));
 
         const std::array<int64_t, c_clientTestFrames> senderQpfs{1000, 0, -1, c_minInt64};
         for (uint32_t index = 0; index < c_clientTestFrames; ++index)
@@ -1418,6 +1514,7 @@ public:
         time.m_nowMs = 100000;
         services.m_timers[0]->m_timerCallback();
 
+        Assert::IsFalse(callbackTasks.m_overflow);
         Assert::AreEqual(static_cast<size_t>(c_clientTestFrames), services.m_observer.m_jitter.size());
         for (const auto& entry : services.m_observer.m_jitter)
         {
@@ -1433,8 +1530,10 @@ public:
         SharedBuffers buffers;
         TestTime time;
         ctsIoPatternUdpClient<FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
-        std::vector<ctsTask> callbackTasks;
-        client.RegisterCallback([&callbackTasks](const ctsTask& task) { callbackTasks.push_back(task); });
+        NoexceptTaskLog callbackTasks;
+        Assert::AreEqual(
+            static_cast<DWORD>(ERROR_SUCCESS),
+            client.RegisterCallback([&callbackTasks](const ctsTask& task) noexcept { callbackTasks.Push(task); }));
 
         for (int64_t sequence = 1; sequence <= 4; ++sequence)
         {
@@ -1447,6 +1546,7 @@ public:
 
         time.m_nowMs = 100000;
         services.m_timers[0]->m_timerCallback();
+        Assert::IsFalse(callbackTasks.m_overflow);
         Assert::IsTrue(4 == services.m_observer.m_successful);
         Assert::IsTrue(4 == client.Statistics().m_successfulFrames.GetValue());
         Assert::IsTrue(callbackTasks.size() == 1 && ctsTaskAction::Abort == callbackTasks[0].m_ioAction);
@@ -1465,7 +1565,7 @@ public:
         TestTime time;
         ctsIoPatternUdpClient<FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
         client.SetParent(std::shared_ptr<ctsSocket>{});
-        client.RegisterCallback([](const ctsTask&) {});
+        Assert::AreEqual(static_cast<DWORD>(ERROR_SUCCESS), client.RegisterCallback([](const ctsTask&) noexcept {}));
         std::ignore = client.InitiateIo();
 
         const auto before = services.m_lockCount;
@@ -1483,12 +1583,15 @@ public:
         SharedBuffers buffers;
         TestTime time;
         ctsIoPatternUdpClient<FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
-        std::vector<ctsTask> callbackTasks;
-        client.RegisterCallback([&callbackTasks](const ctsTask& task) { callbackTasks.push_back(task); });
+        NoexceptTaskLog callbackTasks;
+        Assert::AreEqual(
+            static_cast<DWORD>(ERROR_SUCCESS),
+            client.RegisterCallback([&callbackTasks](const ctsTask& task) noexcept { callbackTasks.Push(task); }));
 
         std::ignore = client.InitiateIo();
         services.m_timers[1]->m_timerCallback();
 
+        Assert::IsFalse(callbackTasks.m_overflow);
         Assert::IsTrue(1 == callbackTasks.size());
         const auto& start = callbackTasks[0];
         Assert::IsTrue(ctsTaskAction::Send == start.m_ioAction);
@@ -1506,13 +1609,16 @@ public:
         SharedBuffers buffers;
         TestTime time;
         ctsIoPatternUdpClient<FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
-        std::vector<ctsTask> callbackTasks;
-        client.RegisterCallback([&callbackTasks](const ctsTask& task) { callbackTasks.push_back(task); });
+        NoexceptTaskLog callbackTasks;
+        Assert::AreEqual(
+            static_cast<DWORD>(ERROR_SUCCESS),
+            client.RegisterCallback([&callbackTasks](const ctsTask& task) noexcept { callbackTasks.Push(task); }));
 
         std::ignore = client.InitiateIo();
         time.m_nowMs = 300;
         services.m_timers[0]->m_timerCallback();
 
+        Assert::IsFalse(callbackTasks.m_overflow);
         Assert::IsTrue(callbackTasks.size() == 1 && ctsTaskAction::FatalAbort == callbackTasks[0].m_ioAction);
         Assert::IsTrue(4LL == services.m_observer.m_droppedBulk);
         Assert::IsTrue(ctsIoStatus::FailedIo == client.CompleteIo(callbackTasks[0], 0, NO_ERROR));
@@ -2045,6 +2151,296 @@ public:
         const std::weak_ptr<ctsSocket> expired;
         const auto guard = services.AcquireSocketLock(expired);
         Assert::IsFalse(static_cast<bool>(guard), L"AcquireSocketLock must return a falsy guard for an expired weak_ptr");
+    }
+
+    TEST_METHOD(LegacyUdpClient_StopUnderLockDisarmsTimersAndBlocksRearmAndCallbacks)
+    {
+        LockstepState state(false, c_clientTestFrames);
+        auto parentSocket = std::make_shared<ctsSocket>(std::weak_ptr<ctsSocketState>{});
+        auto legacy = ctsIoPattern::MakeIoPattern();
+        legacy->SetParent(parentSocket);
+        Assert::AreEqual(size_t{2}, state.m_legacy.m_timerCount);
+
+        NoexceptTaskLog callbackTasks;
+        Assert::AreEqual(
+            static_cast<DWORD>(ERROR_SUCCESS),
+            legacy->RegisterCallback([&callbackTasks](const ctsTask& task) noexcept {
+                callbackTasks.Push(task);
+            }));
+
+        // First InitiateIo arms both the renderer timer and the START retry timer.
+        const auto firstRecv = legacy->InitiateIo();
+        Assert::IsTrue(ctsTaskAction::Recv == firstRecv.m_ioAction);
+        Assert::IsTrue(state.m_legacy.m_timers[0].m_deadline.has_value(), L"timer 0 must be armed after first Recv");
+        Assert::IsTrue(state.m_legacy.m_timers[1].m_deadline.has_value(), L"timer 1 must be armed after first Recv");
+        Assert::IsFalse(state.m_legacy.m_timers[0].m_disarmed);
+        Assert::IsFalse(state.m_legacy.m_timers[1].m_disarmed);
+
+        // StopUnderLock disarms both timers immediately without closing them yet.
+        legacy->StopUnderLock();
+        for (size_t i = 0; i < 2; ++i)
+        {
+            Assert::IsTrue(state.m_legacy.m_timers[i].m_disarmed, L"StopUnderLock must disarm both timers");
+            Assert::IsFalse(state.m_legacy.m_timers[i].m_deadline.has_value(), L"disarmed timer must have no deadline");
+            Assert::IsFalse(state.m_legacy.m_timers[i].m_closed, L"StopUnderLock must not close timers before DrainShutdown");
+        }
+
+        // Simulated in-flight timer callbacks racing StopUnderLock must be no-ops and must NOT rearm either timer.
+        state.SetTime(100'000);
+        for (size_t i = 0; i < 2; ++i)
+        {
+            auto& t = state.m_legacy.m_timers[i];
+            t.m_callback(nullptr, t.m_context, reinterpret_cast<PTP_TIMER>(&t));
+        }
+        Assert::IsTrue(callbackTasks.empty(), L"stopped legacy UDP client must not emit START or Abort callbacks");
+        for (size_t i = 0; i < 2; ++i)
+        {
+            Assert::IsTrue(state.m_legacy.m_timers[i].m_disarmed, L"timer must stay disarmed after callback race");
+            Assert::IsFalse(state.m_legacy.m_timers[i].m_deadline.has_value(), L"timer must not rearm after StopUnderLock");
+        }
+
+        // Subsequent InitiateIo must also not rearm either timer.
+        (void)legacy->InitiateIo();
+        for (size_t i = 0; i < 2; ++i)
+        {
+            Assert::IsTrue(state.m_legacy.m_timers[i].m_disarmed, L"InitiateIo must not rearm timers after StopUnderLock");
+            Assert::IsFalse(state.m_legacy.m_timers[i].m_deadline.has_value());
+        }
+    }
+
+    TEST_METHOD(LegacyUdpClient_TimerCallbacksNoOpWhenParentSocketExpired)
+    {
+        LockstepState state(false, c_clientTestFrames);
+        auto callbackTasks = std::make_shared<NoexceptTaskLog>();
+        auto parentSocket = std::make_shared<ctsSocket>(std::weak_ptr<ctsSocketState>{});
+        auto legacy = ctsIoPattern::MakeIoPattern();
+        legacy->SetParent(parentSocket);
+        Assert::AreEqual(size_t{2}, state.m_legacy.m_timerCount);
+
+        Assert::AreEqual(
+            static_cast<DWORD>(ERROR_SUCCESS),
+            legacy->RegisterCallback([callbackTasks](const ctsTask& task) noexcept {
+                callbackTasks->Push(task);
+            }));
+
+        // First InitiateIo arms both the renderer timer and the START retry timer.
+        const auto firstRecv = legacy->InitiateIo();
+        Assert::IsTrue(ctsTaskAction::Recv == firstRecv.m_ioAction);
+        Assert::IsTrue(state.m_legacy.m_timers[c_rendererTimerIndex].m_deadline.has_value(),
+            L"renderer timer must be armed after first Recv");
+        Assert::IsTrue(state.m_legacy.m_timers[c_startTimerIndex].m_deadline.has_value(),
+            L"START timer must be armed after first Recv");
+
+        // Drop the parent socket so m_parentSocket expires while the legacy UDP client is still active.
+        const std::weak_ptr<ctsSocket> weakParent = parentSocket;
+        parentSocket.reset();
+        Assert::IsTrue(weakParent.expired(), L"parent ctsSocket must be expired before invoking timer callbacks");
+
+        // Clear simulated pending deadlines as the threadpool does upon dispatch, then invoke both callbacks.
+        state.SetTime(100'000);
+        auto& startTimer = state.m_legacy.m_timers[c_startTimerIndex];
+        auto& rendererTimer = state.m_legacy.m_timers[c_rendererTimerIndex];
+        startTimer.m_deadline.reset();
+        rendererTimer.m_deadline.reset();
+
+        startTimer.m_callback(nullptr, startTimer.m_context, reinterpret_cast<PTP_TIMER>(&startTimer));
+        rendererTimer.m_callback(nullptr, rendererTimer.m_context, reinterpret_cast<PTP_TIMER>(&rendererTimer));
+
+        Assert::IsTrue(callbackTasks->empty(),
+            L"expired parent socket must suppress START and renderer timer callbacks");
+        Assert::IsFalse(startTimer.m_deadline.has_value(),
+            L"START timer must not rearm when parent socket is expired");
+        Assert::IsFalse(rendererTimer.m_deadline.has_value(),
+            L"renderer timer must not rearm when parent socket is expired");
+        Assert::AreEqual(0, state.m_legacy.m_errorPrints,
+            L"expired parent socket must not emit FatalAbort error output");
+    }
+
+    TEST_METHOD(LegacyUdpClient_DrainShutdownAndDestructorAreIdempotent)
+    {
+        // Case A: StopUnderLock -> DrainShutdown -> repeated DrainShutdown -> destructor.
+        {
+            LockstepState state(false, c_clientTestFrames);
+            auto parentSocket = std::make_shared<ctsSocket>(std::weak_ptr<ctsSocketState>{});
+            auto legacy = ctsIoPattern::MakeIoPattern();
+            legacy->SetParent(parentSocket);
+            (void)legacy->InitiateIo();
+
+            legacy->StopUnderLock();
+            legacy->DrainShutdown();
+            for (size_t i = 0; i < 2; ++i)
+            {
+                Assert::IsTrue(state.m_legacy.m_timers[i].m_disarmed);
+                Assert::IsTrue(state.m_legacy.m_timers[i].m_drained);
+                Assert::IsTrue(state.m_legacy.m_timers[i].m_closed);
+            }
+
+            // Second DrainShutdown and destructor must both be clean no-ops (CloseTimer fail-fasts on double-close).
+            legacy->DrainShutdown();
+            legacy.reset();
+        }
+
+        // Case B: Direct DrainShutdown without prior StopUnderLock -> disarms, drains, closes; destructor is a no-op.
+        {
+            LockstepState state(false, c_clientTestFrames);
+            auto parentSocket = std::make_shared<ctsSocket>(std::weak_ptr<ctsSocketState>{});
+            auto legacy = ctsIoPattern::MakeIoPattern();
+            legacy->SetParent(parentSocket);
+            (void)legacy->InitiateIo();
+
+            legacy->DrainShutdown();
+            for (size_t i = 0; i < 2; ++i)
+            {
+                Assert::IsTrue(state.m_legacy.m_timers[i].m_disarmed);
+                Assert::IsTrue(state.m_legacy.m_timers[i].m_drained);
+                Assert::IsTrue(state.m_legacy.m_timers[i].m_closed);
+            }
+
+            legacy.reset();
+        }
+    }
+
+    TEST_METHOD(NoexceptCallbackContracts_RejectThrowingCallables)
+    {
+        auto throwingPatternCb = [](const ctsTask&) {};
+        auto noexceptPatternCb = [](const ctsTask&) noexcept {};
+        static_assert(!std::is_constructible_v<ctsIoPatternCallback_t, decltype(throwingPatternCb)>);
+        static_assert(std::is_constructible_v<ctsIoPatternCallback_t, decltype(noexceptPatternCb)>);
+
+        auto throwingTimerCb = []() {};
+        auto noexceptTimerCb = []() noexcept {};
+        static_assert(!std::is_constructible_v<ctsIoPatternUdpTimerCallback_t, decltype(throwingTimerCb)>);
+        static_assert(std::is_constructible_v<ctsIoPatternUdpTimerCallback_t, decltype(noexceptTimerCb)>);
+
+        static_assert(noexcept(std::declval<ctsIoPatternInterface&>().ClearCallback()));
+        static_assert(noexcept(std::declval<ctsIoPattern&>().ClearCallback()));
+        static_assert(noexcept(std::declval<ctsIoPatternUdpClient<FakeTimestampClock>&>().ClearCallback()));
+    }
+
+    TEST_METHOD(ProductionServices_CreateTimerRejectsEmptyCallback)
+    {
+        ctsIoPatternUdpProductionServices services;
+        for (const bool passNullptr : {true, false})
+        {
+            bool threwInvalidParam = false;
+            try
+            {
+                auto timer = services.CreateTimer(
+                    passNullptr ? ctsIoPatternUdpTimerCallback_t{nullptr} : ctsIoPatternUdpTimerCallback_t{});
+                (void)timer;
+            }
+            catch (const wil::ResultException& ex)
+            {
+                threwInvalidParam = (ex.GetErrorCode() == HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER));
+            }
+            Assert::IsTrue(threwInvalidParam, L"CreateTimer with empty callback must throw ERROR_INVALID_PARAMETER");
+        }
+    }
+
+    TEST_METHOD(ClearCallback_DropsCallbackWithoutAllocatingAndSuppressesSubsequentEvents)
+    {
+        // Template UDP client engine: RegisterCallback -> fire -> ClearCallback -> subsequent timer events do not invoke callback.
+        {
+            FakeServices services;
+            SharedBuffers buffers;
+            TestTime time;
+            ctsIoPatternUdpClient<FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+
+            // Idempotent no-op before any callback is registered.
+            client.ClearCallback();
+
+            uint32_t callCount = 0;
+            Assert::AreEqual(
+                static_cast<DWORD>(ERROR_SUCCESS),
+                client.RegisterCallback([&callCount](const ctsTask&) noexcept { ++callCount; }));
+            std::ignore = client.InitiateIo();
+
+            services.m_timers[1]->m_timerCallback();
+            Assert::AreEqual(1u, callCount, L"registered callback must run before ClearCallback");
+
+            static_assert(noexcept(client.ClearCallback()));
+            client.ClearCallback();
+            // Second ClearCallback is an idempotent no-op.
+            client.ClearCallback();
+
+            services.m_timers[1]->m_timerCallback();
+            time.m_nowMs = 300;
+            services.m_timers[0]->m_timerCallback();
+            Assert::AreEqual(1u, callCount, L"cleared template UDP callback must not run on subsequent timer events");
+        }
+
+        // Legacy UDP client engine: RegisterCallback -> fire -> ClearCallback -> subsequent timer events do not invoke callback.
+        {
+            LockstepState state(false, c_clientTestFrames);
+            auto parentSocket = std::make_shared<ctsSocket>(std::weak_ptr<ctsSocketState>{});
+            auto legacy = ctsIoPattern::MakeIoPattern();
+            legacy->SetParent(parentSocket);
+            Assert::AreEqual(size_t{2}, state.m_legacy.m_timerCount);
+
+            uint32_t callCount = 0;
+            Assert::AreEqual(
+                static_cast<DWORD>(ERROR_SUCCESS),
+                legacy->RegisterCallback([&callCount](const ctsTask&) noexcept { ++callCount; }));
+            (void)legacy->InitiateIo();
+
+            state.SetTime(11500);
+            auto& startTimer = state.m_legacy.m_timers[c_startTimerIndex];
+            startTimer.m_callback(nullptr, startTimer.m_context, reinterpret_cast<PTP_TIMER>(&startTimer));
+            Assert::AreEqual(1u, callCount, L"registered legacy callback must run before ClearCallback");
+
+            static_assert(noexcept(legacy->ClearCallback()));
+            legacy->ClearCallback();
+            legacy->ClearCallback();
+
+            state.SetTime(100'000);
+            startTimer.m_callback(nullptr, startTimer.m_context, reinterpret_cast<PTP_TIMER>(&startTimer));
+            auto& rendererTimer = state.m_legacy.m_timers[0];
+            rendererTimer.m_callback(nullptr, rendererTimer.m_context, reinterpret_cast<PTP_TIMER>(&rendererTimer));
+            Assert::AreEqual(1u, callCount, L"cleared legacy UDP callback must not run on subsequent timer events");
+        }
+    }
+
+    TEST_METHOD(RegisterCallback_NoexceptContractAndNullReset)
+    {
+        static_assert(noexcept(std::declval<ctsIoPatternInterface&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
+        static_assert(std::is_same_v<DWORD, decltype(std::declval<ctsIoPatternInterface&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>()))>);
+        static_assert(noexcept(std::declval<ctsIoPatternUdpClient<FakeTimestampClock>&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
+        static_assert(std::is_same_v<DWORD, decltype(std::declval<ctsIoPatternUdpClient<FakeTimestampClock>&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>()))>);
+        static_assert(noexcept(std::declval<ctsIoPattern&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
+        static_assert(std::is_same_v<DWORD, decltype(std::declval<ctsIoPattern&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>()))>);
+
+        FakeServices services;
+        SharedBuffers buffers;
+        TestTime time;
+        ctsIoPatternUdpClient<FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+
+        uint32_t firstCalls = 0;
+        Assert::AreEqual(
+            static_cast<DWORD>(ERROR_SUCCESS),
+            client.RegisterCallback([&firstCalls](const ctsTask&) noexcept { ++firstCalls; }),
+            L"RegisterCallback with a valid callback must return ERROR_SUCCESS");
+
+        std::ignore = client.InitiateIo();
+        services.m_timers[1]->m_timerCallback();
+        Assert::AreEqual(1u, firstCalls, L"valid callback must be invoked on timer event");
+
+        // Resetting with nullptr must return ERROR_SUCCESS and suppress subsequent dispatches without allocating.
+        Assert::AreEqual(
+            static_cast<DWORD>(ERROR_SUCCESS),
+            client.RegisterCallback(nullptr),
+            L"RegisterCallback(nullptr) must return ERROR_SUCCESS");
+        services.m_timers[1]->m_timerCallback();
+        Assert::AreEqual(1u, firstCalls, L"nullptr reset must suppress subsequent timer callbacks");
+
+        // Re-registering a valid callback after nullptr reset must succeed and receive subsequent events.
+        uint32_t secondCalls = 0;
+        Assert::AreEqual(
+            static_cast<DWORD>(ERROR_SUCCESS),
+            client.RegisterCallback([&secondCalls](const ctsTask&) noexcept { ++secondCalls; }),
+            L"RegisterCallback after nullptr reset must return ERROR_SUCCESS");
+        services.m_timers[1]->m_timerCallback();
+        Assert::AreEqual(1u, firstCalls, L"replaced callback must not run again");
+        Assert::AreEqual(1u, secondCalls, L"re-registered callback must run on subsequent timer events");
     }
 };
 } // namespace ctsUnitTest

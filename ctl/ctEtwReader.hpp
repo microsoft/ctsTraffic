@@ -72,9 +72,9 @@ class ctEtwReader
     ctEtwReader&
     operator=(const ctEtwReader&) = delete;
 
-    ctEtwReader(ctEtwReader&&) noexcept = default;
+    ctEtwReader(ctEtwReader&&) = delete;
     ctEtwReader&
-    operator=(ctEtwReader&&) noexcept = default;
+    operator=(ctEtwReader&&) = delete;
 
     /**
      * @brief Creates and starts a trace session with the specified name.
@@ -209,7 +209,7 @@ class ctEtwReader
     void
     OpenTraceImpl(EVENT_TRACE_LOGFILE& eventLogfile);
 
-    std::function<void(const EVENT_RECORD* pRecord)> m_eventFilter{};
+    std::move_only_function<void(const EVENT_RECORD* pRecord) const noexcept> m_eventFilter{};
     TRACEHANDLE m_sessionHandle{NULL};
     TRACEHANDLE m_traceHandle{INVALID_PROCESSTRACE_HANDLE};
     HANDLE m_threadHandle{nullptr};
@@ -583,7 +583,7 @@ try {
         }
     }
 
-    if (process) {
+    if (process && pEventReader->m_eventFilter) {
         pEventReader->m_eventFilter(pEventRecord);
     }
 } catch (...) {

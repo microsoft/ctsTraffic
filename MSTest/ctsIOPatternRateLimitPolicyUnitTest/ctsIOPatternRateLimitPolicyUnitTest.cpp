@@ -222,10 +222,12 @@ static void ResetRateLimitTestState()
 TEST_MODULE_INITIALIZE(RateLimitModuleSetup)
 {
     ResetRateLimitTestState();
+    InitializeIoPatternSharedBuffers();
 }
 
 TEST_MODULE_CLEANUP(RateLimitModuleCleanup)
 {
+    ShutdownIoPatternSharedBuffers();
     delete ctsConfig::g_configSettings;
     ctsConfig::g_configSettings = nullptr;
 }

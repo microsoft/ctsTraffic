@@ -280,11 +280,12 @@ static void ResetTestState()
 TEST_MODULE_INITIALIZE(FactoryModuleInitialize)
 {
     ResetTestState();
-    (void)ctsIoPatternAccessSharedBuffers();
+    InitializeIoPatternSharedBuffers();
 }
 
 TEST_MODULE_CLEANUP(FactoryModuleCleanup)
 {
+    ShutdownIoPatternSharedBuffers();
     delete ctsConfig::g_configSettings;
     ctsConfig::g_configSettings = nullptr;
 }
@@ -351,6 +352,11 @@ public:
         static_assert(std::is_base_of_v<ctsIoPatternInterface, ctsIoPattern>);
         static_assert(std::is_base_of_v<ctsIoPatternInterface, Engine<Client, Push>>);
         static_assert(std::is_same_v<ctsIoStatus, decltype(std::declval<ctsIoPatternInterface&>().CompleteIo(ctsTask{}, 0, 0))>);
+        static_assert(noexcept(std::declval<ctsIoPatternInterface&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
+        static_assert(std::is_same_v<DWORD, decltype(std::declval<ctsIoPatternInterface&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>()))>);
+        static_assert(noexcept(std::declval<ctsIoPattern&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
+        static_assert(noexcept(std::declval<Engine<Client, Push>&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
+        static_assert(noexcept(std::declval<ctsIoPatternUdpClient<>&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
     }
 
     ///
@@ -363,7 +369,7 @@ public:
 
         pattern->SetParent(nullptr);
         pattern->SetIdealSendBacklog(1024);
-        pattern->RegisterCallback([](const ctsTask&) noexcept {});
+        Assert::AreEqual(static_cast<DWORD>(ERROR_SUCCESS), pattern->RegisterCallback([](const ctsTask&) noexcept {}), label);
 
         // PrintTcpInfo reports the TCP details exactly once and does not print the connection results
         g_tcpDetailsCount = 0;

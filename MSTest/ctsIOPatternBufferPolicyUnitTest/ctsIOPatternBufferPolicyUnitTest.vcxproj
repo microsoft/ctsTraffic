@@ -35,6 +35,7 @@
     </ProjectConfiguration>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\ctl\ctTimer.cpp" />
     <ClCompile Include="ctsIOPatternBufferPolicyUnitTest.cpp" />
   </ItemGroup>
   <ItemGroup>

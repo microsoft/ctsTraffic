@@ -52,7 +52,7 @@ constexpr uint32_t c_udpDatagramQpcLength = 8; // 64-bit value
 constexpr uint32_t c_udpDatagramQpfLength = 8; // 64-bit value
 constexpr uint32_t c_udpDatagramDataHeaderLength = c_udpDatagramProtocolHeaderFlagLength + c_udpDatagramSequenceNumberLength + c_udpDatagramQpcLength + c_udpDatagramQpfLength;
 
-static auto* g_udpDatagramStartString = "START";
+inline constexpr char g_udpDatagramStartString[] = "START";
 constexpr uint32_t c_udpDatagramStartStringLength = 5;
 
 enum class MediaStreamAction : char

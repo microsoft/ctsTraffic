@@ -274,7 +274,7 @@
       <StringPooling>true</StringPooling>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <CallingConvention>StdCall</CallingConvention>
-      <EnablePREfast>true</EnablePREfast>
+      <EnablePREfast>false</EnablePREfast>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
       <OmitFramePointers>true</OmitFramePointers>
       <BrowseInformation>false</BrowseInformation>
@@ -413,12 +413,15 @@
     </Bscmake>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="..\ctl\ctTimer.cpp" />
     <ClCompile Include="ctsAcceptEx.cpp" />
     <ClCompile Include="ctsConfig.cpp" />
     <ClCompile Include="ctsConnectByName.cpp" />
     <ClCompile Include="ctsConnectEx.cpp" />
     <ClCompile Include="ctsIOPattern.cpp" />
-    <ClCompile Include="ctsIOPatternFactory.cpp" />
+    <ClCompile Include="ctsIOPatternFactory.cpp">
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
     <ClCompile Include="ctsIOPatternMediaStream.cpp" />
     <ClCompile Include="ctsIOPatternUdpServices.cpp" />
     <ClCompile Include="ctsMediaStreamClient.cpp" />

@@ -36,6 +36,9 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\ctl\ctTimer.cpp">
+      <Filter>ctl</Filter>
+    </ClCompile>
     <ClCompile Include="ctsConfig.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

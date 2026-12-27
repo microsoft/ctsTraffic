@@ -59,7 +59,7 @@ std::vector<char> MakeDataDatagram(size_t bytes, int64_t sequenceNumber = 1)
     std::vector<char> datagram(bytes, static_cast<char>(0xAB));
     if (bytes >= c_udpFramingDataHeaderBytes)
     {
-        ctsIoPatternUdpFraming::EncodeDataHeader(datagram, {sequenceNumber, 100, 200});
+        ctsIoPatternUdpFraming::EncodeDataHeader(datagram, {.m_sequenceNumber = sequenceNumber, .m_qpc = 100, .m_qpf = 200});
     }
     return datagram;
 }
@@ -118,7 +118,7 @@ public:
     TEST_METHOD(DataHeaderLayoutAndRoundTrip)
     {
         std::vector<char> datagram(c_udpFramingDataHeaderBytes + 3, 0x55);
-        const ctsIoPatternUdpDataHeader header{0x0102030405060708LL, 0x1112131415161718LL, 0x2122232425262728LL};
+        const ctsIoPatternUdpDataHeader header{.m_sequenceNumber = 0x0102030405060708LL, .m_qpc = 0x1112131415161718LL, .m_qpf = 0x2122232425262728LL};
         ctsIoPatternUdpFraming::EncodeDataHeader(datagram, header);
 
         // flag 0x0000 | sequence number at 2 | QPC at 10 | QPF at 18, payload untouched

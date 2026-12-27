@@ -14,9 +14,10 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #pragma once
 
 // cpp headers
-#include <array>
-#include <memory>
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <memory>
 // os headers
 #include <Windows.h>
 // project headers
@@ -35,12 +36,63 @@ namespace ctsTraffic
 // cannot include its header in this header as there will be a circular reference
 class ctsSocket;
 
+// Explicit per-epoch lifecycle for the process-wide shared IO pattern send/receive VirtualAlloc buffers.
+//
+// InitializeIoPatternSharedBuffers():
+// - Preconditions: MUST be called strictly AFTER ctsConfig::Startup() succeeds and BEFORE any
+//   socket, pattern, broker, or functor work begins (calling AccessSharedBuffer(),
+//   ctsIoPatternAccessSharedBuffers(), or CreateRecvBuffers()/CreateSendBuffers() for shared buffers
+//   while uninitialized fails fast).
+// - Postconditions: transactionally allocates receiver and sender buffers of size
+//   c_bufferPatternSize + ctsConfig::GetMaxBufferSize(), tiles the 64 KiB wire pattern into sender,
+//   protects sender as PAGE_READONLY for non-RIO epochs (leaves PAGE_READWRITE when
+//   WSA_FLAG_REGISTERED_IO is set, as RIO registration requires writable pages), swaps under
+//   g_sharedBuffersLock, and frees any superseded prior-epoch buffers outside the lock.
+//
+// ShutdownIoPatternSharedBuffers():
+// - Preconditions: MUST be called strictly AFTER ctsSocketBroker, all sockets/patterns, and all
+//   functors have completely drained so no live I/O or RIO registration references these pages.
+// - Postconditions: idempotently clears globals under g_sharedBuffersLock and releases pages outside it.
+void InitializeIoPatternSharedBuffers();
+void ShutdownIoPatternSharedBuffers() noexcept;
+
+// Non-copyable/non-movable RAII epoch guard: Initialize() calls InitializeIoPatternSharedBuffers(),
+// and ~ctsIoPatternSharedBuffersGuard() calls ShutdownIoPatternSharedBuffers().
+// Must outlive ctsSocketBroker and all active sockets/patterns/functors for the epoch.
+class ctsIoPatternSharedBuffersGuard final
+{
+public:
+    [[nodiscard]] static ctsIoPatternSharedBuffersGuard Initialize()
+    {
+        InitializeIoPatternSharedBuffers();
+        return ctsIoPatternSharedBuffersGuard{ 0 };
+    }
+
+    ~ctsIoPatternSharedBuffersGuard() noexcept
+    {
+        ShutdownIoPatternSharedBuffers();
+    }
+
+    ctsIoPatternSharedBuffersGuard(const ctsIoPatternSharedBuffersGuard&) = delete;
+    ctsIoPatternSharedBuffersGuard& operator=(const ctsIoPatternSharedBuffersGuard&) = delete;
+    ctsIoPatternSharedBuffersGuard(ctsIoPatternSharedBuffersGuard&&) = delete;
+    ctsIoPatternSharedBuffersGuard& operator=(ctsIoPatternSharedBuffersGuard&&) = delete;
+
+private:
+    explicit ctsIoPatternSharedBuffersGuard(int) noexcept
+    {
+    }
+};
+
 class ctsIoPattern : public ctsIoPatternInterface
 {
 public:
     // Helper factory to build the known legacy patterns
     static std::shared_ptr<ctsIoPattern> MakeIoPattern();
-    // Making available the shared buffer used for sends and recvs
+    // Preconditions: InitializeIoPatternSharedBuffers() must have succeeded for the current epoch
+    // (fails fast under shared g_sharedBuffersLock if uninitialized).
+    // Postconditions: returns pointer to the active epoch's shared sender buffer (PAGE_READONLY
+    // unless WSA_FLAG_REGISTERED_IO is set, in which case PAGE_READWRITE).
     static char* AccessSharedBuffer() noexcept;
     // destructor must be virtual as this is a base pure virtual class
     ~ctsIoPattern() noexcept override = default;
@@ -53,9 +105,15 @@ public:
     // These are public functions exposed to ctsSocket and the derived types
     // it's required they have already acquired the socket or pattern lock
     //
-    void RegisterCallback(std::function<void(const ctsTask&)> callback) noexcept override
+    [[nodiscard]] DWORD RegisterCallback(ctsIoPatternCallback_t callback) noexcept override
     {
         m_callback = std::move(callback);
+        return ERROR_SUCCESS;
+    }
+
+    void ClearCallback() noexcept override
+    {
+        m_callback = nullptr;
     }
 
     [[nodiscard]] uint32_t GetLastPatternError() const noexcept override
@@ -66,6 +124,19 @@ public:
     void SetParent(const std::shared_ptr<ctsSocket>& parentSocket) noexcept override
     {
         m_parentSocket = parentSocket;
+    }
+
+    void StopUnderLock() noexcept override
+    {
+    }
+
+    void DrainShutdown() noexcept override
+    {
+    }
+
+    [[nodiscard]] bool NeedsTimerDrain() const noexcept override
+    {
+        return false;
     }
 
     void SetIdealSendBacklog(uint32_t newIsb) noexcept override
@@ -156,7 +227,7 @@ private:
     ctsIoPatternState m_patternState;
 
     // optional callback for protocols which need to communicate OOB to the IO function
-    std::function<void(const ctsTask&)> m_callback;
+    ctsIoPatternCallback_t m_callback;
 
     // need to track the current offset into the buffer pattern
     // these are separate as we could have both sends and receive operations on the same connection
@@ -630,6 +701,12 @@ public:
     // required virtual functions
     ctsTask GetNextTaskFromPattern() noexcept override;
     ctsIoPatternError CompleteTaskBackToPattern(const ctsTask& task, uint32_t completedBytes) noexcept override;
+    void StopUnderLock() noexcept override;
+    void DrainShutdown() noexcept override;
+    [[nodiscard]] bool NeedsTimerDrain() const noexcept override
+    {
+        return true;
+    }
 
 private:
     // private member variables
@@ -658,6 +735,7 @@ private:
     ctsConfig::JitterFrameEntry m_previousFrame;
 
     bool m_finishedStream = false;
+    std::atomic<bool> m_stopped{ false };
 
     // member functions - all require the base lock
     std::vector<ctsConfig::JitterFrameEntry>::iterator FindSequenceNumber(int64_t sequenceNumber) noexcept;

@@ -381,6 +381,7 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\ctl\ctTimer.cpp" />
     <ClCompile Include="ctsMediaStreamProtocolUnitTest.cpp" />
   </ItemGroup>
   <ItemGroup>

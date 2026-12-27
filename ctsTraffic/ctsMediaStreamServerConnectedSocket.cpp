@@ -28,8 +28,6 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wil/stl.h>
 #include <wil/network.h>
 
-using ctsTraffic::ctsConfig::g_configSettings;
-
 namespace ctsTraffic
 {
 ctsMediaStreamServerConnectedSocket::ctsMediaStreamServerConnectedSocket(
@@ -43,7 +41,11 @@ ctsMediaStreamServerConnectedSocket::ctsMediaStreamServerConnectedSocket(
     m_remoteAddr(remoteAddr),
     m_connectTime(ctl::ctTimer::snap_qpc_as_msec())
 {
-    m_taskTimer.reset(CreateThreadpoolTimer(MediaStreamTimerCallback, this, g_configSettings->pTpEnvironment));
+    THROW_WIN32_IF(ERROR_INVALID_PARAMETER, !m_ioFunctor);
+    // Use the default process threadpool (nullptr) rather than bounded pTpEnvironment so
+    // ~ctsMediaStreamServerConnectedSocket() -> m_taskTimer.reset() invoked from RemoveSocket
+    // on a pTpEnvironment worker can never deadlock waiting on its own pool.
+    m_taskTimer.reset(CreateThreadpoolTimer(MediaStreamTimerCallback, this, nullptr));
     THROW_LAST_ERROR_IF(!m_taskTimer);
 }
 

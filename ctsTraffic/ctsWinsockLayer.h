@@ -147,13 +147,13 @@ wsIOResult ctsWSARecvFrom(
     const std::shared_ptr<ctsSocket>& sharedSocket,
     SOCKET socket,
     const ctsTask& task,
-    std::function<void(OVERLAPPED*)>&& callback) noexcept;
+    ctl::ctThreadIocpCallback_t callback) noexcept;
 
 wsIOResult ctsWSASendTo(
     const std::shared_ptr<ctsSocket>& sharedSocket,
     SOCKET socket,
     const ctsTask& task,
-    std::function<void(OVERLAPPED*)>&& callback) noexcept;
+    ctl::ctThreadIocpCallback_t callback) noexcept;
 
 // Set LINGER options to force an RST when the socket is closed
 wsIOResult ctsSetLingerToResetSocket(SOCKET socket) noexcept;

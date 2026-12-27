@@ -412,7 +412,10 @@ namespace ctl
 		{
 			for (IWbemObjectAccess* object : m_accessorObjects)
 			{
-				object->Release();
+				if (object)
+				{
+					object->Release();
+				}
 			}
 			m_accessorObjects.clear();
 			m_currentIterator = m_accessorObjects.end();
@@ -428,6 +431,7 @@ namespace ctl
 		inline void ctPerformanceCounterDataAccessor<IWbemHiPerfEnum, IWbemObjectAccess>::refresh()
 		{
 			clear();
+			THROW_HR_IF_NULL(E_POINTER, m_enumerationObject);
 
 			ULONG objectsReturned = 0;
 			auto hr = m_enumerationObject->GetObjects(
@@ -445,7 +449,11 @@ namespace ctl
 					m_accessorObjects.data(),
 					&objectsReturned);
 			}
-			THROW_IF_FAILED(hr);
+			if (FAILED(hr))
+			{
+				clear();
+				THROW_HR(hr);
+			}
 
 			m_accessorObjects.resize(objectsReturned);
 			m_currentIterator = m_accessorObjects.begin();
@@ -550,7 +558,9 @@ namespace ctl
 			{
 				const auto lock = m_guardData.lock();
 				// when accessing data, calculate the mean
-				if (ctPerformanceCounterCollectionType::MeanOnly == m_collectionType)
+				if (ctPerformanceCounterCollectionType::MeanOnly == m_collectionType &&
+					m_counterData.size() >= 4 &&
+					m_counterData[0] != 0)
 				{
 					m_counterData[3] = static_cast<T>(m_counterSum / m_counterData[0]);
 				}
@@ -690,7 +700,7 @@ namespace ctl
 			Clear
 		};
 
-		using ctPerformanceCounterCallback = std::function<void(CallbackAction)>;
+		using ctPerformanceCounterCallback = std::move_only_function<void(CallbackAction) const noexcept>;
 	} // unnamed namespace
 
 	// forward-declaration to reference ctPerformanceCounter
@@ -993,7 +1003,10 @@ namespace ctl
 							const auto lock = m_guardCounterData.lock();
 							for (auto& counterData : m_counterData)
 							{
-								counterData->clear();
+								if (counterData)
+								{
+									counterData->clear();
+								}
 							}
 							break;
 						}
@@ -1147,8 +1160,11 @@ namespace ctl
 			// - of the specified hi-performance counter
 			for (const auto& instance : m_accessor)
 			{
-				// must qualify this name lookup to access add_instance since it's in the base class
-				this->add_instance(instance);
+				if (instance)
+				{
+					// must qualify this name lookup to access add_instance since it's in the base class
+					this->add_instance(instance);
+				}
 			}
 		}
 	};
@@ -1167,7 +1183,6 @@ namespace ctl
 		explicit ctPerformanceCounter(ctWmiService wmiService) :
 			m_wmiService(std::move(wmiService))
 		{
-			m_lockedData = std::make_unique<LockedData>();
 			m_refresher = wil::CoCreateInstance<WbemRefresher, IWbemRefresher>();
 			m_configRefresher = m_refresher.query<IWbemConfigureRefresher>();
 		}
@@ -1176,10 +1191,9 @@ namespace ctl
 		{
 			// when being destroyed, don't invoke callbacks
 			// the counters might be destroyed, and we don't hold a ref on them
-			if (m_lockedData)
 			{
-				auto lock = m_lockedData->m_lock.lock();
-				m_lockedData->m_countersStarted = false;
+				auto lock = m_lock.lock();
+				m_countersStarted = false;
 			}
 			m_timer.reset();
 		}
@@ -1187,6 +1201,8 @@ namespace ctl
 		template <typename T>
 		void add_counter(const std::shared_ptr<ctPerformanceCounterCounter<T>>& perfCounterObject)
 		{
+			THROW_HR_IF_NULL(E_INVALIDARG, perfCounterObject);
+
 			m_callbacks.push_back(perfCounterObject->register_callback());
 			auto revertCallback = wil::scope_exit([&]() noexcept
 				{
@@ -1212,8 +1228,8 @@ namespace ctl
 			}
 
 			{
-				auto lock = m_lockedData->m_lock.lock();
-				m_lockedData->m_countersStarted = true;
+				auto lock = m_lock.lock();
+				m_countersStarted = true;
 				m_timerIntervalMs = interval;
 				FILETIME relativeTimeout = wil::filetime::from_int64(
 					-1 * wil::filetime_duration::one_millisecond * m_timerIntervalMs);
@@ -1225,8 +1241,8 @@ namespace ctl
 		void stop_all_counters() noexcept
 		{
 			{
-				auto lock = m_lockedData->m_lock.lock();
-				m_lockedData->m_countersStarted = false;
+				auto lock = m_lock.lock();
+				m_countersStarted = false;
 			}
 
 			m_timer.reset();
@@ -1255,13 +1271,11 @@ namespace ctl
 			m_configRefresher = m_refresher.query<IWbemConfigureRefresher>();
 		}
 
-		// non-copyable
+		// non-copyable and non-movable (TimerCallback passes `this` as threadpool callback context)
 		ctPerformanceCounter(const ctPerformanceCounter&) = delete;
 		ctPerformanceCounter& operator=(const ctPerformanceCounter&) = delete;
-		ctPerformanceCounter& operator=(ctPerformanceCounter&& rhs) noexcept = delete;
-
-		// movable
-		ctPerformanceCounter(ctPerformanceCounter&& rhs) noexcept = default;
+		ctPerformanceCounter(ctPerformanceCounter&&) = delete;
+		ctPerformanceCounter& operator=(ctPerformanceCounter&&) = delete;
 
 	private:
 		ctWmiService m_wmiService;
@@ -1270,28 +1284,23 @@ namespace ctl
 		// for each interval, callback each of the registered aggregators
 		std::vector<details::ctPerformanceCounterCallback> m_callbacks;
 		uint32_t m_timerIntervalMs{};
+		wil::critical_section m_lock{ 500 };
+		bool m_countersStarted = false;
 		// timer to fire to indicate when to Refresh the data
-		// declare last to guarantee will be destroyed first
+		// declare last to guarantee it is destroyed first
 		wil::unique_threadpool_timer m_timer;
-
-		// must dynamically allocate this as the critical_section isn't movable
-		// and the ctPerformanceCounter objects must be movable
-		struct LockedData
-		{
-			wil::critical_section m_lock{ 500 };
-			bool m_countersStarted = false;
-		};
-
-		std::unique_ptr<LockedData> m_lockedData;
 
 		static void NTAPI TimerCallback(PTP_CALLBACK_INSTANCE, PVOID pContext, PTP_TIMER) noexcept
 		{
-			const auto* pThis = static_cast<ctPerformanceCounter*>(pContext);
+			auto* pThis = static_cast<ctPerformanceCounter*>(pContext);
 			try
 			{
 				// must guarantee COM is initialized on this thread
 				const auto com = wil::CoInitializeEx();
-				pThis->m_refresher->Refresh(0);
+				if (pThis->m_refresher)
+				{
+					pThis->m_refresher->Refresh(0);
+				}
 				for (const auto& callback : pThis->m_callbacks)
 				{
 					callback(details::CallbackAction::Update);
@@ -1302,8 +1311,8 @@ namespace ctl
 				// best-effort to update the caller with the data from this time-slice
 			}
 
-			auto lock = pThis->m_lockedData->m_lock.lock();
-			if (pThis->m_lockedData->m_countersStarted)
+			auto lock = pThis->m_lock.lock();
+			if (pThis->m_countersStarted)
 			{
 				FILETIME relativeTimeout = wil::filetime::from_int64(
 					-1 * wil::filetime_duration::one_millisecond * pThis->m_timerIntervalMs);

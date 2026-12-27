@@ -271,10 +271,14 @@ public:
         ctsConfig::g_configSettings->PrePostRecvs = 1;
         ctsConfig::g_configSettings->PrePostSends = 1;
         ctsConfig::g_configSettings->ConnectionLimit = 8;
+
+        g_MaxBufferSize = g_TestRecvBufferLength * 2;
+        InitializeIoPatternSharedBuffers();
     }
 
     TEST_CLASS_CLEANUP(Cleanup)
     {
+        ShutdownIoPatternSharedBuffers();
         delete ctsConfig::g_configSettings;
     }
 

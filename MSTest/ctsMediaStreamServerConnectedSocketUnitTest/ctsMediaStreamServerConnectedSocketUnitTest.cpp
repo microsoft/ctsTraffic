@@ -15,6 +15,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "CppUnitTest.h"
 
 #include <memory>
+#include <type_traits>
 #include <vector>
 #include <atomic>
 
@@ -314,6 +315,13 @@ public:
         delete ctsConfig::g_configSettings;
     }
 
+    struct IoObservation
+    {
+        std::atomic<uint32_t> m_callbackInvoked{0};
+        std::atomic<bool> m_remoteAddressMismatch{false};
+        std::atomic<bool> m_socketMismatch{false};
+    };
+
     TEST_METHOD(SingleIO)
     {
         g_IOCount = 1;
@@ -330,20 +338,27 @@ public:
         const auto test_socket(std::make_shared<ctsSocket>(socket_state));
         test_socket->SetSocket(INVALID_SOCKET);
 
-        uint32_t callback_invoked = 0;
+        const auto obs = std::make_shared<IoObservation>();
+        const auto expected_addr = test_addr[0];
         ctsMediaStreamServerConnectedSocket test_connected_socket(
             std::weak_ptr(test_socket),
             INVALID_SOCKET,
-            test_addr[0],
-            [&](ctsMediaStreamServerConnectedSocket* _socket_object) -> wsIOResult {
-                ++callback_invoked;
+            expected_addr,
+            [obs, test_socket, expected_addr](ctsMediaStreamServerConnectedSocket* _socket_object) noexcept -> wsIOResult {
+                obs->m_callbackInvoked.fetch_add(1, std::memory_order_acq_rel);
 
                 const auto socket_guard(test_socket->AcquireSocketLock());
                 const SOCKET cts_socket = socket_guard.GetSocket();
                 const SOCKET connected_socket = _socket_object->GetSendingSocket();
 
-                Assert::AreEqual(test_addr[0], _socket_object->GetRemoteAddress());
-                Assert::AreEqual(cts_socket, connected_socket);
+                if (!(expected_addr == _socket_object->GetRemoteAddress()))
+                {
+                    obs->m_remoteAddressMismatch.store(true, std::memory_order_release);
+                }
+                if (cts_socket != connected_socket)
+                {
+                    obs->m_socketMismatch.store(true, std::memory_order_release);
+                }
 
                 g_IOStatusCode = WSAENOBUFS;
                 return wsIOResult(WSAENOBUFS);
@@ -356,8 +371,10 @@ public:
         test_connected_socket.ScheduleTask(test_task);
         // not 'done' yet, just stopped sending for the time-being
         Assert::AreEqual(static_cast<DWORD>(WAIT_TIMEOUT), WaitForSingleObject(g_RemovedSocketEvent, 0));
+        Assert::IsFalse(obs->m_remoteAddressMismatch.load(std::memory_order_acquire), L"remote address mismatch in IO functor");
+        Assert::IsFalse(obs->m_socketMismatch.load(std::memory_order_acquire), L"sending socket mismatch in IO functor");
         constexpr uint32_t ExpectedCallbacks = 1;
-        Assert::AreEqual(ExpectedCallbacks, callback_invoked);
+        Assert::AreEqual(ExpectedCallbacks, obs->m_callbackInvoked.load(std::memory_order_acquire));
     }
 
     TEST_METHOD(MultipleIO)
@@ -376,20 +393,27 @@ public:
         const auto test_socket(std::make_shared<ctsSocket>(socket_state));
         test_socket->SetSocket(INVALID_SOCKET);
 
-        uint32_t callback_invoked = 0;
+        const auto obs = std::make_shared<IoObservation>();
+        const auto expected_addr = test_addr[0];
         ctsMediaStreamServerConnectedSocket test_connected_socket(
             std::weak_ptr(test_socket),
             INVALID_SOCKET,
-            test_addr[0],
-            [&](ctsMediaStreamServerConnectedSocket* _socket_object) -> wsIOResult {
-                ++callback_invoked;
+            expected_addr,
+            [obs, test_socket, expected_addr](ctsMediaStreamServerConnectedSocket* _socket_object) noexcept -> wsIOResult {
+                obs->m_callbackInvoked.fetch_add(1, std::memory_order_acq_rel);
 
                 const auto socket_guard(test_socket->AcquireSocketLock());
                 const SOCKET cts_socket = socket_guard.GetSocket();
                 const SOCKET connected_socket = _socket_object->GetSendingSocket();
 
-                Assert::AreEqual(test_addr[0], _socket_object->GetRemoteAddress());
-                Assert::AreEqual(cts_socket, connected_socket);
+                if (!(expected_addr == _socket_object->GetRemoteAddress()))
+                {
+                    obs->m_remoteAddressMismatch.store(true, std::memory_order_release);
+                }
+                if (cts_socket != connected_socket)
+                {
+                    obs->m_socketMismatch.store(true, std::memory_order_release);
+                }
 
                 g_IOStatusCode = WSAENOBUFS;
                 return wsIOResult(WSAENOBUFS);
@@ -402,8 +426,10 @@ public:
         test_connected_socket.ScheduleTask(test_task);
         // not 'done' yet, just stopped sending for the time-being
         Assert::AreEqual(static_cast<DWORD>(WAIT_TIMEOUT), WaitForSingleObject(g_RemovedSocketEvent, 0));
+        Assert::IsFalse(obs->m_remoteAddressMismatch.load(std::memory_order_acquire), L"remote address mismatch in IO functor");
+        Assert::IsFalse(obs->m_socketMismatch.load(std::memory_order_acquire), L"sending socket mismatch in IO functor");
         constexpr uint32_t ExpectedCallbacks = 10;
-        Assert::AreEqual(ExpectedCallbacks, callback_invoked);
+        Assert::AreEqual(ExpectedCallbacks, obs->m_callbackInvoked.load(std::memory_order_acquire));
     }
 
     TEST_METHOD(MultipleScheduledIO)
@@ -422,22 +448,29 @@ public:
         const auto test_socket(std::make_shared<ctsSocket>(socket_state));
         test_socket->SetSocket(INVALID_SOCKET);
 
-        uint32_t callback_invoked = 0;
+        const auto obs = std::make_shared<IoObservation>();
+        const auto expected_addr = test_addr[0];
         ctsMediaStreamServerConnectedSocket test_connected_socket(
             std::weak_ptr(test_socket),
             INVALID_SOCKET,
-            test_addr[0],
-            [&](ctsMediaStreamServerConnectedSocket* _socket_object) -> wsIOResult {
-                ++callback_invoked;
+            expected_addr,
+            [obs, test_socket, expected_addr](ctsMediaStreamServerConnectedSocket* _socket_object) noexcept -> wsIOResult {
+                const uint32_t count = obs->m_callbackInvoked.fetch_add(1, std::memory_order_acq_rel) + 1;
 
                 const auto socket_guard(test_socket->AcquireSocketLock());
                 const SOCKET cts_socket = socket_guard.GetSocket();
                 const SOCKET connected_socket = _socket_object->GetSendingSocket();
 
-                Assert::AreEqual(test_addr[0], _socket_object->GetRemoteAddress());
-                Assert::AreEqual(cts_socket, connected_socket);
+                if (!(expected_addr == _socket_object->GetRemoteAddress()))
+                {
+                    obs->m_remoteAddressMismatch.store(true, std::memory_order_release);
+                }
+                if (cts_socket != connected_socket)
+                {
+                    obs->m_socketMismatch.store(true, std::memory_order_release);
+                }
 
-                if (callback_invoked == 10)
+                if (count == 10)
                 {
                     g_IOStatus = ctsIoStatus::CompletedIo;
                 }
@@ -452,8 +485,10 @@ public:
         test_connected_socket.ScheduleTask(test_task);
         // should complete within 1 second (a few ms after 900ms)
         Assert::AreEqual(WAIT_OBJECT_0, WaitForSingleObject(g_RemovedSocketEvent, 1250));
+        Assert::IsFalse(obs->m_remoteAddressMismatch.load(std::memory_order_acquire), L"remote address mismatch in IO functor");
+        Assert::IsFalse(obs->m_socketMismatch.load(std::memory_order_acquire), L"sending socket mismatch in IO functor");
         constexpr uint32_t ExpectedCallbacks = 10;
-        Assert::AreEqual(ExpectedCallbacks, callback_invoked);
+        Assert::AreEqual(ExpectedCallbacks, obs->m_callbackInvoked.load(std::memory_order_acquire));
     }
 
     TEST_METHOD(FailSingleIO)
@@ -472,20 +507,27 @@ public:
         const auto test_socket(std::make_shared<ctsSocket>(socket_state));
         test_socket->SetSocket(INVALID_SOCKET);
 
-        uint32_t callback_invoked = 0;
+        const auto obs = std::make_shared<IoObservation>();
+        const auto expected_addr = test_addr[0];
         ctsMediaStreamServerConnectedSocket test_connected_socket(
             std::weak_ptr(test_socket),
             INVALID_SOCKET,
-            test_addr[0],
-            [&](ctsMediaStreamServerConnectedSocket* _socket_object) -> wsIOResult {
-                ++callback_invoked;
+            expected_addr,
+            [obs, test_socket, expected_addr](ctsMediaStreamServerConnectedSocket* _socket_object) noexcept -> wsIOResult {
+                obs->m_callbackInvoked.fetch_add(1, std::memory_order_acq_rel);
 
                 const auto socket_guard(test_socket->AcquireSocketLock());
                 const SOCKET cts_socket = socket_guard.GetSocket();
                 const SOCKET connected_socket = _socket_object->GetSendingSocket();
 
-                Assert::AreEqual(test_addr[0], _socket_object->GetRemoteAddress());
-                Assert::AreEqual(cts_socket, connected_socket);
+                if (!(expected_addr == _socket_object->GetRemoteAddress()))
+                {
+                    obs->m_remoteAddressMismatch.store(true, std::memory_order_release);
+                }
+                if (cts_socket != connected_socket)
+                {
+                    obs->m_socketMismatch.store(true, std::memory_order_release);
+                }
 
                 g_IOStatusCode = WSAENOBUFS;
                 return wsIOResult(WSAENOBUFS);
@@ -498,8 +540,10 @@ public:
         test_connected_socket.ScheduleTask(test_task);
         // 'done' since it failed
         Assert::AreEqual(WAIT_OBJECT_0, WaitForSingleObject(g_RemovedSocketEvent, 0));
+        Assert::IsFalse(obs->m_remoteAddressMismatch.load(std::memory_order_acquire), L"remote address mismatch in IO functor");
+        Assert::IsFalse(obs->m_socketMismatch.load(std::memory_order_acquire), L"sending socket mismatch in IO functor");
         constexpr uint32_t ExpectedCallbacks = 1;
-        Assert::AreEqual(ExpectedCallbacks, callback_invoked);
+        Assert::AreEqual(ExpectedCallbacks, obs->m_callbackInvoked.load(std::memory_order_acquire));
     }
 
     TEST_METHOD(FailAfterMultipleIO)
@@ -519,22 +563,29 @@ public:
         const auto test_socket(std::make_shared<ctsSocket>(socket_state));
         test_socket->SetSocket(INVALID_SOCKET);
 
-        uint32_t callback_invoked = 0;
+        const auto obs = std::make_shared<IoObservation>();
+        const auto expected_addr = test_addr[0];
         ctsMediaStreamServerConnectedSocket test_connected_socket(
             std::weak_ptr(test_socket),
             INVALID_SOCKET,
-            test_addr[0],
-            [&](ctsMediaStreamServerConnectedSocket* _socket_object) -> wsIOResult {
-                ++callback_invoked;
+            expected_addr,
+            [obs, test_socket, expected_addr](ctsMediaStreamServerConnectedSocket* _socket_object) noexcept -> wsIOResult {
+                const uint32_t count = obs->m_callbackInvoked.fetch_add(1, std::memory_order_acq_rel) + 1;
 
                 const auto socket_guard(test_socket->AcquireSocketLock());
                 const SOCKET cts_socket = socket_guard.GetSocket();
                 const SOCKET connected_socket = _socket_object->GetSendingSocket();
 
-                Assert::AreEqual(test_addr[0], _socket_object->GetRemoteAddress());
-                Assert::AreEqual(cts_socket, connected_socket);
+                if (!(expected_addr == _socket_object->GetRemoteAddress()))
+                {
+                    obs->m_remoteAddressMismatch.store(true, std::memory_order_release);
+                }
+                if (cts_socket != connected_socket)
+                {
+                    obs->m_socketMismatch.store(true, std::memory_order_release);
+                }
 
-                if (callback_invoked == 5)
+                if (count == 5)
                 {
                     g_IOStatus = ctsIoStatus::FailedIo;
                 }
@@ -549,8 +600,47 @@ public:
         test_connected_socket.ScheduleTask(test_task);
         // should complete within 500ms - failing after 5 IO
         Assert::AreEqual(WAIT_OBJECT_0, WaitForSingleObject(g_RemovedSocketEvent, 500));
+        Assert::IsFalse(obs->m_remoteAddressMismatch.load(std::memory_order_acquire), L"remote address mismatch in IO functor");
+        Assert::IsFalse(obs->m_socketMismatch.load(std::memory_order_acquire), L"sending socket mismatch in IO functor");
         constexpr uint32_t ExpectedCallbacks = 5;
-        Assert::AreEqual(ExpectedCallbacks, callback_invoked);
+        Assert::AreEqual(ExpectedCallbacks, obs->m_callbackInvoked.load(std::memory_order_acquire));
+    }
+
+    TEST_METHOD(NoexceptIoFunctorContract_RejectsThrowingCallables)
+    {
+        auto throwingFunctor = [](ctsMediaStreamServerConnectedSocket*) -> wsIOResult { return wsIOResult{}; };
+        auto noexceptFunctor = [](ctsMediaStreamServerConnectedSocket*) noexcept -> wsIOResult { return wsIOResult{}; };
+        static_assert(!std::is_constructible_v<ctsMediaStreamConnectedSocketIoFunctor, decltype(throwingFunctor)>);
+        static_assert(std::is_constructible_v<ctsMediaStreamConnectedSocketIoFunctor, decltype(noexceptFunctor)>);
+    }
+
+    TEST_METHOD(Constructor_RejectsEmptyIoFunctorWithInvalidParameter)
+    {
+        const std::vector test_addr(ResolveTestAddresses(L"1.1.1.1"));
+        Assert::AreEqual(static_cast<size_t>(1), test_addr.size());
+
+        auto socket_state(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>()));
+        const auto test_socket(std::make_shared<ctsSocket>(socket_state));
+        test_socket->SetSocket(INVALID_SOCKET);
+
+        for (const bool passNullptr : {true, false})
+        {
+            bool threwInvalidParam = false;
+            try
+            {
+                ctsMediaStreamServerConnectedSocket connected_socket(
+                    std::weak_ptr(test_socket),
+                    INVALID_SOCKET,
+                    test_addr[0],
+                    passNullptr ? ctsMediaStreamConnectedSocketIoFunctor{nullptr} : ctsMediaStreamConnectedSocketIoFunctor{});
+                (void)connected_socket;
+            }
+            catch (const wil::ResultException& ex)
+            {
+                threwInvalidParam = (ex.GetErrorCode() == HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER));
+            }
+            Assert::IsTrue(threwInvalidParam, L"empty IO functor must throw ERROR_INVALID_PARAMETER");
+        }
     }
 };
 }

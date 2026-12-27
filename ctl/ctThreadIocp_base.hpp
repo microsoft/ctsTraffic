@@ -22,6 +22,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctl
 {
+using ctThreadIocpCallback_t = std::move_only_function<void(OVERLAPPED*) noexcept>;
+
 // Abstract base exposing the minimal contract used by callers.
 class ctThreadIocp_base
 {
@@ -33,13 +35,20 @@ public:
     // be deleted by the caller. The caller must call `cancel_request`
     // if the API call fails synchronously with an error other than
     // ERROR_IO_PENDING.
-    virtual OVERLAPPED* new_request(std::function<void(OVERLAPPED*)> _callback) const = 0;
+    virtual OVERLAPPED* new_request(ctThreadIocpCallback_t _callback) const = 0;
 
     // Notify the implementation that the OVERLAPPED* returned from
     // `new_request` will not be used because the Win32 API failed
     // synchronously (error != ERROR_IO_PENDING). This does not cancel
     // any in-flight IO; it simply lets the implementation free any
     // resources associated with the OVERLAPPED*.
+    //
+    // Also required on the synchronous-SUCCESS path when the handle has
+    // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS set (inline completions): no IOCP
+    // packet will be queued, so the request must be released here.
+    // Exactly one of {IOCP callback, cancel_request} must happen per new_request;
+    // never both, never neither (either leaks the request or double-frees it and
+    // leaves the implementation's rundown count unbalanced, hanging drain()).
     virtual void cancel_request(const OVERLAPPED* pOverlapped) const noexcept = 0;
 };
 

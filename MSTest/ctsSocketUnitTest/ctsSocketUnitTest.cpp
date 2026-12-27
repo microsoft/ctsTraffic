@@ -22,6 +22,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <mutex>
 #include <span>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <ctString.hpp>
@@ -31,6 +32,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsIOPattern.h"
 #include "ctsIOPatternUdpClient.h"
 #include "ctsIOPatternUdpServices.h"
+#include "ctsMediaStreamClient.h"
 #include "ctsWinsockLayer.h"
 // wil headers always included last
 #include <wil/stl.h>
@@ -77,7 +79,13 @@ public:
         g_printedPatternStatistics = true;
     }
     void PrintTcpInfo(const wil::network::socket_address&, const wil::network::socket_address&, SOCKET) noexcept override {}
+    [[nodiscard]] DWORD RegisterCallback(ctsIoPatternCallback_t) noexcept override { return ERROR_SUCCESS; }
+    void ClearCallback() noexcept override {}
     uint32_t GetLastPatternError() const noexcept override { return m_error; }
+    void SetParent(const std::shared_ptr<ctsSocket>&) noexcept override {}
+    void StopUnderLock() noexcept override {}
+    void DrainShutdown() noexcept override {}
+    [[nodiscard]] bool NeedsTimerDrain() const noexcept override { return false; }
     void SetIdealSendBacklog(uint32_t) noexcept override {}
     size_t GetRioBufferIdCount() const noexcept override { return 0; }
     ctsTask InitiateIo() noexcept override { return {}; }
@@ -92,11 +100,16 @@ class TrackingPattern final : public ctsIoPatternInterface
 public:
     void PrintStatistics(const wil::network::socket_address&, const wil::network::socket_address&) noexcept override {}
     void PrintTcpInfo(const wil::network::socket_address&, const wil::network::socket_address&, SOCKET) noexcept override {}
+    [[nodiscard]] DWORD RegisterCallback(ctsIoPatternCallback_t) noexcept override { return ERROR_SUCCESS; }
+    void ClearCallback() noexcept override {}
     uint32_t GetLastPatternError() const noexcept override { return NO_ERROR; }
     void SetParent(const std::shared_ptr<ctsSocket>&) noexcept override
     {
         m_setParentCalls.fetch_add(1, std::memory_order_acq_rel);
     }
+    void StopUnderLock() noexcept override {}
+    void DrainShutdown() noexcept override {}
+    [[nodiscard]] bool NeedsTimerDrain() const noexcept override { return false; }
     void SetIdealSendBacklog(uint32_t) noexcept override {}
     size_t GetRioBufferIdCount() const noexcept override { return 0; }
     ctsTask InitiateIo() noexcept override { return {}; }
@@ -110,7 +123,13 @@ class IsbTrackingPattern final : public ctsIoPatternInterface
 public:
     void PrintStatistics(const wil::network::socket_address&, const wil::network::socket_address&) noexcept override {}
     void PrintTcpInfo(const wil::network::socket_address&, const wil::network::socket_address&, SOCKET) noexcept override {}
+    [[nodiscard]] DWORD RegisterCallback(ctsIoPatternCallback_t) noexcept override { return ERROR_SUCCESS; }
+    void ClearCallback() noexcept override {}
     uint32_t GetLastPatternError() const noexcept override { return NO_ERROR; }
+    void SetParent(const std::shared_ptr<ctsSocket>&) noexcept override {}
+    void StopUnderLock() noexcept override {}
+    void DrainShutdown() noexcept override {}
+    [[nodiscard]] bool NeedsTimerDrain() const noexcept override { return false; }
     void SetIdealSendBacklog(uint32_t isb) noexcept override
     {
         m_isbCalls.fetch_add(1, std::memory_order_acq_rel);
@@ -127,6 +146,7 @@ public:
 static shared_ptr<ctsIoPatternInterface> g_socketPattern;
 static std::function<void()> g_onMakeIoPattern;
 static DWORD g_socketStateError = NO_ERROR;
+static uint32_t g_socketStateCompleteCalls = 0;
 
 shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern(bool)
 {
@@ -147,12 +167,15 @@ shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern(bool)
 void ctsSocketState::CompleteState(DWORD error) noexcept
 {
     g_socketStateError = error;
+    ++g_socketStateCompleteCalls;
     Logger::WriteMessage(L"ctsSocketState::complete_state\n");
 }
 
-// ctsSocket::Shutdown is private (friend ctsSocketState); these fakes let the timer tests
-// reach it the same way the product does: ctsSocketState calling into its ctsSocket
-ctsSocket* g_shutdownTarget = nullptr;
+// ctsSocket::Shutdown and ctsSocket::ShutdownAsync are private (friend ctsSocketState); these
+// thread-local fakes let tests drive them concurrently the same way ctsSocketState does.
+thread_local ctsSocket* t_shutdownTarget = nullptr;
+thread_local ctsSocket::ShutdownCallbackFn t_shutdownAsyncCallback;
+thread_local bool t_useAsyncShutdown = false;
 
 ctsSocketState::ctsSocketState(std::weak_ptr<ctsSocketBroker> pBroker) :
     m_broker(std::move(pBroker))
@@ -163,7 +186,16 @@ ctsSocketState::~ctsSocketState() noexcept = default;
 
 void ctsSocketState::Start() noexcept
 {
-    g_shutdownTarget->Shutdown();
+    if (t_useAsyncShutdown)
+    {
+        auto cb = std::move(t_shutdownAsyncCallback);
+        t_useAsyncShutdown = false;
+        t_shutdownTarget->ShutdownAsync(std::move(cb));
+    }
+    else
+    {
+        t_shutdownTarget->Shutdown();
+    }
 }
 
 static std::atomic<uint32_t> g_lingerResetCount{0};
@@ -173,6 +205,24 @@ wsIOResult ctsSetLingerToResetSocket(SOCKET socket) noexcept
 {
     g_lingerResetCount.fetch_add(1, std::memory_order_acq_rel);
     g_lastLingerResetSocket.store(socket, std::memory_order_release);
+    return wsIOResult();
+}
+
+wsIOResult ctsWSARecvFrom(
+    const std::shared_ptr<ctsSocket>&,
+    SOCKET,
+    const ctsTask&,
+    ctl::ctThreadIocpCallback_t) noexcept
+{
+    return wsIOResult();
+}
+
+wsIOResult ctsWSASendTo(
+    const std::shared_ptr<ctsSocket>&,
+    SOCKET,
+    const ctsTask&,
+    ctl::ctThreadIocpCallback_t) noexcept
+{
     return wsIOResult();
 }
 
@@ -258,6 +308,15 @@ namespace ctsConfig
         }
     }
 
+    void PrintNewConnection(const wil::network::socket_address&, const wil::network::socket_address&) noexcept
+    {
+    }
+
+    int32_t SetPostConnectOptions(SOCKET, const wil::network::socket_address&) noexcept
+    {
+        return 0;
+    }
+
     bool ShutdownCalled() noexcept
     {
         return false;
@@ -310,11 +369,11 @@ public:
             DWORD expected;
             bool printPatternStatistics;
         } cases[] = {
-            {c_statusIoRunning, WSAEINVAL, WSAEINVAL, false},
-            {WSAECONNRESET, WSAEINVAL, WSAECONNRESET, true},
-            {NO_ERROR, WSAEINVAL, NO_ERROR, true},
-            {c_statusIoRunning, NO_ERROR, c_statusIoRunning, true},
-            {c_statusIoRunning, c_statusIoRunning, c_statusIoRunning, true},
+            {.patternError = c_statusIoRunning, .executorError = WSAEINVAL, .expected = WSAEINVAL, .printPatternStatistics = false},
+            {.patternError = WSAECONNRESET, .executorError = WSAEINVAL, .expected = WSAECONNRESET, .printPatternStatistics = true},
+            {.patternError = NO_ERROR, .executorError = WSAEINVAL, .expected = NO_ERROR, .printPatternStatistics = true},
+            {.patternError = c_statusIoRunning, .executorError = NO_ERROR, .expected = c_statusIoRunning, .printPatternStatistics = true},
+            {.patternError = c_statusIoRunning, .executorError = c_statusIoRunning, .expected = c_statusIoRunning, .printPatternStatistics = true},
         };
         for (const auto& test : cases)
         {
@@ -715,26 +774,35 @@ public:
     {
         const auto socket = MakeTimerSocket();
         const auto recorder = std::make_shared<TimerRecorder>();
+        const auto reentrantFailed = std::make_shared<std::atomic<bool>>(false);
 
         ctsTask first{};
         first.m_bufferLength = 0;
         first.m_timeOffsetMilliseconds = 30;
         recorder->MarkScheduled(0, 30);
-        socket->SetTimer(first, [recorder](std::weak_ptr<ctsSocket> weakSocket, const ctsTask& task) {
+        socket->SetTimer(first, [recorder, reentrantFailed](std::weak_ptr<ctsSocket> weakSocket, const ctsTask& task) noexcept {
             recorder->Record(task.m_bufferLength);
             if (const auto shared = weakSocket.lock())
             {
                 ctsTask second{};
                 second.m_bufferLength = 1;
                 second.m_timeOffsetMilliseconds = 20;
-                recorder->MarkScheduled(1, 20);
-                shared->SetTimer(second, [recorder](std::weak_ptr<ctsSocket>, const ctsTask& innerTask) {
-                    recorder->Record(innerTask.m_bufferLength);
-                });
+                try
+                {
+                    recorder->MarkScheduled(1, 20);
+                    shared->SetTimer(second, [recorder](std::weak_ptr<ctsSocket>, const ctsTask& innerTask) noexcept {
+                        recorder->Record(innerTask.m_bufferLength);
+                    });
+                }
+                catch (...)
+                {
+                    reentrantFailed->store(true, std::memory_order_release);
+                }
             }
         });
 
         recorder->WaitForCount(2);
+        Assert::IsFalse(reentrantFailed->load(std::memory_order_acquire), L"reentrant SetTimer threw unexpectedly");
         recorder->AssertEachTagOnce(2);
         recorder->AssertNoneEarly();
     }
@@ -1064,54 +1132,60 @@ public:
                 std::atomic<uint32_t> m_runs{0};
                 std::atomic<uint32_t> m_runsAfterShutdown{0};
                 std::atomic<DWORD> m_unexpectedError{NO_ERROR};
+                std::atomic<bool> m_unexpectedException{false};
                 std::atomic<bool> m_shutdownReturned{false};
                 wil::unique_event m_firstEntered{wil::EventOptions::ManualReset};
-                std::function<void(std::weak_ptr<ctsSocket>, const ctsTask&)> m_callback;
+
+                static ctsSocket::TimerCallbackFn MakeCallback(std::weak_ptr<ChainState> weakState)
+                {
+                    return [weakState = std::move(weakState)](std::weak_ptr<ctsSocket> weakSocket, const ctsTask&) noexcept {
+                        const auto sharedState = weakState.lock();
+                        if (!sharedState)
+                        {
+                            return;
+                        }
+                        if (sharedState->m_shutdownReturned.load(std::memory_order_acquire))
+                        {
+                            sharedState->m_runsAfterShutdown.fetch_add(1, std::memory_order_acq_rel);
+                        }
+                        const uint32_t runIndex = sharedState->m_runs.fetch_add(1, std::memory_order_acq_rel) + 1;
+                        if (runIndex == 1)
+                        {
+                            sharedState->m_firstEntered.SetEvent();
+                        }
+                        if (runIndex >= maxChainLength)
+                        {
+                            return;
+                        }
+
+                        if (const auto lockedSocket = weakSocket.lock())
+                        {
+                            ctsTask nextTask{};
+                            nextTask.m_ioAction = ctsTaskAction::Send;
+                            nextTask.m_bufferLength = runIndex;
+                            nextTask.m_timeOffsetMilliseconds = 1;
+                            try
+                            {
+                                lockedSocket->SetTimer(nextTask, MakeCallback(sharedState));
+                            }
+                            catch (const wil::ResultException& e)
+                            {
+                                const DWORD err = ctsConfig::Win32FromHresult(e.GetErrorCode());
+                                if (err != WSAECONNABORTED)
+                                {
+                                    sharedState->m_unexpectedError.store(err, std::memory_order_release);
+                                }
+                            }
+                            catch (...)
+                            {
+                                sharedState->m_unexpectedException.store(true, std::memory_order_release);
+                            }
+                        }
+                    };
+                }
             };
 
             auto state = std::make_shared<ChainState>();
-            auto weakState = std::weak_ptr<ChainState>(state);
-            state->m_callback = [weakState](std::weak_ptr<ctsSocket> weakSocket, const ctsTask&) {
-                const auto sharedState = weakState.lock();
-                if (!sharedState)
-                {
-                    return;
-                }
-                if (sharedState->m_shutdownReturned.load(std::memory_order_acquire))
-                {
-                    sharedState->m_runsAfterShutdown.fetch_add(1, std::memory_order_acq_rel);
-                }
-                const uint32_t runIndex = sharedState->m_runs.fetch_add(1, std::memory_order_acq_rel) + 1;
-                if (runIndex == 1)
-                {
-                    sharedState->m_firstEntered.SetEvent();
-                }
-                if (runIndex >= maxChainLength)
-                {
-                    return;
-                }
-
-                if (const auto lockedSocket = weakSocket.lock())
-                {
-                    ctsTask nextTask{};
-                    nextTask.m_ioAction = ctsTaskAction::Send;
-                    nextTask.m_bufferLength = runIndex;
-                    nextTask.m_timeOffsetMilliseconds = 1;
-                    try
-                    {
-                        auto cbCopy = sharedState->m_callback;
-                        lockedSocket->SetTimer(nextTask, std::move(cbCopy));
-                    }
-                    catch (const wil::ResultException& e)
-                    {
-                        const DWORD err = ctsConfig::Win32FromHresult(e.GetErrorCode());
-                        if (err != WSAECONNABORTED)
-                        {
-                            sharedState->m_unexpectedError.store(err, std::memory_order_release);
-                        }
-                    }
-                }
-            };
 
             auto socket = MakeTimerSocket();
             socket->SetSocket(this->create_socket());
@@ -1120,10 +1194,7 @@ public:
             initialTask.m_ioAction = ctsTaskAction::Send;
             initialTask.m_bufferLength = 0;
             initialTask.m_timeOffsetMilliseconds = 1;
-            {
-                auto cbCopy = state->m_callback;
-                socket->SetTimer(initialTask, std::move(cbCopy));
-            }
+            socket->SetTimer(initialTask, ChainState::MakeCallback(state));
 
             // Racing thread waits for the first callback to enter, then shuts down and drops its reference.
             std::thread shutdownThread([sock = socket, state]() mutable {
@@ -1144,13 +1215,12 @@ public:
             socket.reset();
             shutdownThread.join();
 
-            // Break the self-reference cycle in ChainState after Shutdown has drained all callbacks.
-            state->m_callback = nullptr;
-
             Assert::IsTrue(state->m_runs.load(std::memory_order_acquire) >= 1u,
                 wil::str_printf<std::wstring>(L"round %u: initial callback never ran", round).c_str());
             Assert::AreEqual(static_cast<DWORD>(NO_ERROR), state->m_unexpectedError.load(std::memory_order_acquire),
                 wil::str_printf<std::wstring>(L"round %u: reentrant SetTimer returned unexpected error", round).c_str());
+            Assert::IsFalse(state->m_unexpectedException.load(std::memory_order_acquire),
+                wil::str_printf<std::wstring>(L"round %u: reentrant SetTimer threw non-ResultException", round).c_str());
             Assert::AreEqual(0u, state->m_runsAfterShutdown.load(std::memory_order_acquire),
                 wil::str_printf<std::wstring>(L"round %u: callback ran after Shutdown returned", round).c_str());
         }
@@ -1214,7 +1284,7 @@ public:
                 m_inner.PrintJitter(current, previous);
             }
             void PrintError(const wchar_t* text) noexcept override { m_inner.PrintError(text); }
-            std::unique_ptr<details::pattern::ctsIoPatternUdpTimer> CreateTimer(std::function<void()> timerCallback) override
+            std::unique_ptr<details::pattern::ctsIoPatternUdpTimer> CreateTimer(details::pattern::ctsIoPatternUdpTimerCallback_t timerCallback) override
             {
                 return m_inner.CreateTimer(std::move(timerCallback));
             }
@@ -1256,13 +1326,15 @@ public:
                 sharedBuffers,
                 settings,
                 false);
-            client->RegisterCallback([state](const ctsTask&) noexcept {
-                if (state->m_shutdownReturned.load(std::memory_order_acquire))
-                {
-                    state->m_activityAfterShutdown.fetch_add(1, std::memory_order_acq_rel);
-                    state->m_lateActivity.SetEvent();
-                }
-            });
+            Assert::AreEqual(
+                static_cast<DWORD>(ERROR_SUCCESS),
+                client->RegisterCallback([state](const ctsTask&) noexcept {
+                    if (state->m_shutdownReturned.load(std::memory_order_acquire))
+                    {
+                        state->m_activityAfterShutdown.fetch_add(1, std::memory_order_acq_rel);
+                        state->m_lateActivity.SetEvent();
+                    }
+                }));
 
             g_socketPattern = client;
             auto sock = MakeTimerSocket();
@@ -1346,44 +1418,44 @@ public:
             uint32_t expectedLingerResetCalls;
         } cases[] = {
             {
-                L"TCP + RIO + AfdRioCloseHang triggers SO_LINGER reset on Shutdown",
-                ctsConfig::ProtocolType::TCP,
-                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
-                ctsConfig::WorkaroundType::AfdRioCloseHang,
-                SOCK_STREAM,
-                IPPROTO_TCP,
-                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
-                1u
+                .label = L"TCP + RIO + AfdRioCloseHang triggers SO_LINGER reset on Shutdown",
+                .protocol = ctsConfig::ProtocolType::TCP,
+                .socketFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
+                .workarounds = ctsConfig::WorkaroundType::AfdRioCloseHang,
+                .winsockType = SOCK_STREAM,
+                .winsockProto = IPPROTO_TCP,
+                .winsockFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
+                .expectedLingerResetCalls = 1u
             },
             {
-                L"TCP + RIO + NoWorkaroundSet preserves default graceful Shutdown (no reset)",
-                ctsConfig::ProtocolType::TCP,
-                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
-                ctsConfig::WorkaroundType::NoWorkaroundSet,
-                SOCK_STREAM,
-                IPPROTO_TCP,
-                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
-                0u
+                .label = L"TCP + RIO + NoWorkaroundSet preserves default graceful Shutdown (no reset)",
+                .protocol = ctsConfig::ProtocolType::TCP,
+                .socketFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
+                .workarounds = ctsConfig::WorkaroundType::NoWorkaroundSet,
+                .winsockType = SOCK_STREAM,
+                .winsockProto = IPPROTO_TCP,
+                .winsockFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
+                .expectedLingerResetCalls = 0u
             },
             {
-                L"TCP + non-RIO + AfdRioCloseHang does not reset non-RIO sockets",
-                ctsConfig::ProtocolType::TCP,
-                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
-                ctsConfig::WorkaroundType::AfdRioCloseHang,
-                SOCK_STREAM,
-                IPPROTO_TCP,
-                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
-                0u
+                .label = L"TCP + non-RIO + AfdRioCloseHang does not reset non-RIO sockets",
+                .protocol = ctsConfig::ProtocolType::TCP,
+                .socketFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+                .workarounds = ctsConfig::WorkaroundType::AfdRioCloseHang,
+                .winsockType = SOCK_STREAM,
+                .winsockProto = IPPROTO_TCP,
+                .winsockFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+                .expectedLingerResetCalls = 0u
             },
             {
-                L"UDP + RIO flag + AfdRioCloseHang does not reset UDP sockets",
-                ctsConfig::ProtocolType::UDP,
-                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
-                ctsConfig::WorkaroundType::AfdRioCloseHang,
-                SOCK_DGRAM,
-                IPPROTO_UDP,
-                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
-                0u
+                .label = L"UDP + RIO flag + AfdRioCloseHang does not reset UDP sockets",
+                .protocol = ctsConfig::ProtocolType::UDP,
+                .socketFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
+                .workarounds = ctsConfig::WorkaroundType::AfdRioCloseHang,
+                .winsockType = SOCK_DGRAM,
+                .winsockProto = IPPROTO_UDP,
+                .winsockFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+                .expectedLingerResetCalls = 0u
             },
         };
 
@@ -1615,6 +1687,541 @@ public:
         }
     }
 
+    TEST_METHOD(ShutdownVsShutdownAsync_AsyncWinsFirstSyncWaitsForCompletion)
+    {
+        struct RaceState
+        {
+            char m_buf[32]{};
+            WSABUF m_wsaBuf{};
+            sockaddr_in m_from{};
+            int m_fromLen = sizeof(sockaddr_in);
+            DWORD m_flags = 0;
+            wil::unique_event m_ioCallbackEntered{wil::EventOptions::ManualReset};
+            wil::unique_event m_allowIoCallbackExit{wil::EventOptions::ManualReset};
+            wil::unique_event m_asyncCallbackFired{wil::EventOptions::ManualReset};
+            wil::unique_event m_syncShutdownReturned{wil::EventOptions::ManualReset};
+            std::atomic<uint32_t> m_asyncCallbackCount{0};
+            std::atomic<bool> m_syncFinishedBeforeIoRelease{false};
+        };
+
+        auto state = std::make_shared<RaceState>();
+        const auto sock = MakeTimerSocket();
+        const SOCKET rawSock = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_OVERLAPPED);
+        Assert::AreNotEqual(INVALID_SOCKET, rawSock);
+        sockaddr_in bindAddr{};
+        bindAddr.sin_family = AF_INET;
+        bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bindAddr.sin_port = 0;
+        Assert::AreEqual(0, ::bind(rawSock, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)));
+        sock->SetSocket(rawSock);
+
+        const auto iocp = sock->GetIocpThreadpool();
+        Assert::IsNotNull(iocp.get());
+
+        state->m_wsaBuf.buf = state->m_buf;
+        state->m_wsaBuf.len = sizeof(state->m_buf);
+        OVERLAPPED* const ov = iocp->new_request([state](OVERLAPPED*) noexcept {
+            state->m_ioCallbackEntered.SetEvent();
+            (void)state->m_allowIoCallbackExit.wait(5000);
+        });
+        DWORD bytes = 0;
+        const int rc = WSARecvFrom(
+            rawSock, &state->m_wsaBuf, 1, &bytes, &state->m_flags,
+            reinterpret_cast<sockaddr*>(&state->m_from), &state->m_fromLen, ov, nullptr);
+        Assert::AreEqual(SOCKET_ERROR, rc);
+        Assert::AreEqual<int>(WSA_IO_PENDING, WSAGetLastError());
+
+        const auto releaseOnExit = wil::scope_exit([&state]() noexcept {
+            state->m_allowIoCallbackExit.SetEvent();
+        });
+
+        // Async ShutdownAsync wins first: closes socket (triggering IoCompletionCallback) and returns
+        // immediately without blocking while IoCompletionCallback is paused on m_allowIoCallbackExit.
+        const auto asyncStart = std::chrono::steady_clock::now();
+        ShutdownSocketAsync(sock, [state]() noexcept {
+            state->m_asyncCallbackCount.fetch_add(1, std::memory_order_acq_rel);
+            state->m_asyncCallbackFired.SetEvent();
+        });
+        const auto asyncReturnMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - asyncStart).count();
+        Assert::IsTrue(asyncReturnMs < 500, L"ShutdownAsync must return promptly without waiting for IOCP drain");
+        Assert::IsTrue(state->m_ioCallbackEntered.wait(5000), L"in-flight IOCP callback did not enter");
+        Assert::AreEqual(0u, state->m_asyncCallbackCount.load(std::memory_order_acquire));
+
+        // Now synchronous Shutdown() races in while async shutdown is still draining -> must wait on m_shutdownPending.
+        std::thread syncThread([sock, state]() noexcept {
+            ShutdownSocket(sock);
+            if (!state->m_allowIoCallbackExit.is_signaled())
+            {
+                state->m_syncFinishedBeforeIoRelease.store(true, std::memory_order_release);
+            }
+            state->m_syncShutdownReturned.SetEvent();
+        });
+        const auto joinSync = wil::scope_exit([&syncThread, &state]() noexcept {
+            state->m_allowIoCallbackExit.SetEvent();
+            if (syncThread.joinable())
+            {
+                syncThread.join();
+            }
+        });
+
+        Assert::IsFalse(state->m_syncShutdownReturned.wait(50),
+            L"synchronous Shutdown must wait for in-flight ShutdownAsync to finish");
+
+        // Release IOCP callback -> async finalizes, fires onDrained, and wakes synchronous Shutdown.
+        state->m_allowIoCallbackExit.SetEvent();
+
+        Assert::IsTrue(state->m_asyncCallbackFired.wait(5000), L"ShutdownAsync callback never fired");
+        Assert::IsTrue(state->m_syncShutdownReturned.wait(5000), L"synchronous Shutdown did not wake after ShutdownAsync finished");
+        syncThread.join();
+
+        Assert::IsFalse(state->m_syncFinishedBeforeIoRelease.load(std::memory_order_acquire));
+        Assert::AreEqual(1u, state->m_asyncCallbackCount.load(std::memory_order_acquire));
+        Assert::IsTrue(sock->IsShutdown());
+        Assert::AreEqual(shared_ptr<ctl::ctThreadIocp>(nullptr), sock->GetIocpThreadpool());
+    }
+
+    TEST_METHOD(ShutdownVsShutdownAsync_SyncWinsFirstAsyncRegistersNonBlockinglyAndPostCompletionRunsInline)
+    {
+        // Case 1: Sync Shutdown() wins first and is actively draining an in-flight IOCP callback;
+        // ShutdownAsync(cb) must register cb and return non-blockingly, and cb must fire once sync finishes.
+        {
+            struct SyncFirstState
+            {
+                char m_buf[32]{};
+                WSABUF m_wsaBuf{};
+                sockaddr_in m_from{};
+                int m_fromLen = sizeof(sockaddr_in);
+                DWORD m_flags = 0;
+                wil::unique_event m_ioCallbackEntered{wil::EventOptions::ManualReset};
+                wil::unique_event m_allowIoCallbackExit{wil::EventOptions::ManualReset};
+                wil::unique_event m_syncShutdownReturned{wil::EventOptions::ManualReset};
+                wil::unique_event m_asyncCallbackFired{wil::EventOptions::ManualReset};
+                std::atomic<uint32_t> m_asyncCallbackCount{0};
+            };
+
+            auto state = std::make_shared<SyncFirstState>();
+            const auto sock = MakeTimerSocket();
+            const SOCKET rawSock = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_OVERLAPPED);
+            Assert::AreNotEqual(INVALID_SOCKET, rawSock);
+            sockaddr_in bindAddr{};
+            bindAddr.sin_family = AF_INET;
+            bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            bindAddr.sin_port = 0;
+            Assert::AreEqual(0, ::bind(rawSock, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)));
+            sock->SetSocket(rawSock);
+
+            const auto iocp = sock->GetIocpThreadpool();
+            Assert::IsNotNull(iocp.get());
+
+            state->m_wsaBuf.buf = state->m_buf;
+            state->m_wsaBuf.len = sizeof(state->m_buf);
+            OVERLAPPED* const ov = iocp->new_request([state](OVERLAPPED*) noexcept {
+                state->m_ioCallbackEntered.SetEvent();
+                (void)state->m_allowIoCallbackExit.wait(5000);
+            });
+            DWORD bytes = 0;
+            const int rc = WSARecvFrom(
+                rawSock, &state->m_wsaBuf, 1, &bytes, &state->m_flags,
+                reinterpret_cast<sockaddr*>(&state->m_from), &state->m_fromLen, ov, nullptr);
+            Assert::AreEqual(SOCKET_ERROR, rc);
+            Assert::AreEqual<int>(WSA_IO_PENDING, WSAGetLastError());
+
+            std::thread syncThread([sock, state]() noexcept {
+                ShutdownSocket(sock);
+                state->m_syncShutdownReturned.SetEvent();
+            });
+            const auto joinSync = wil::scope_exit([&syncThread, &state]() noexcept {
+                state->m_allowIoCallbackExit.SetEvent();
+                if (syncThread.joinable())
+                {
+                    syncThread.join();
+                }
+            });
+
+            // Wait until sync Shutdown has closed the socket and entered IOCP drain.
+            Assert::IsTrue(state->m_ioCallbackEntered.wait(5000), L"sync Shutdown did not trigger IOCP callback");
+            Assert::IsFalse(state->m_syncShutdownReturned.wait(25), L"sync Shutdown returned while IOCP callback still active");
+
+            // Call ShutdownAsync while sync Shutdown is in progress -> must NOT block!
+            const auto asyncStart = std::chrono::steady_clock::now();
+            ShutdownSocketAsync(sock, [state]() noexcept {
+                state->m_asyncCallbackCount.fetch_add(1, std::memory_order_acq_rel);
+                state->m_asyncCallbackFired.SetEvent();
+            });
+            const auto asyncReturnMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - asyncStart).count();
+            Assert::IsTrue(asyncReturnMs < 500, L"ShutdownAsync blocked while sync Shutdown was in progress");
+            Assert::AreEqual(0u, state->m_asyncCallbackCount.load(std::memory_order_acquire),
+                L"ShutdownAsync callback must not fire before sync Shutdown completes");
+
+            // Release IOCP callback -> sync Shutdown finishes and fires the registered ShutdownAsync callback.
+            state->m_allowIoCallbackExit.SetEvent();
+
+            Assert::IsTrue(state->m_asyncCallbackFired.wait(5000), L"registered ShutdownAsync callback never fired");
+            Assert::IsTrue(state->m_syncShutdownReturned.wait(5000), L"sync Shutdown never returned");
+            syncThread.join();
+            Assert::AreEqual(1u, state->m_asyncCallbackCount.load(std::memory_order_acquire));
+        }
+
+        // Case 2: Sync Shutdown() already completed -> ShutdownAsync(cb) fires cb inline immediately.
+        {
+            const auto sock = MakeTimerSocket();
+            sock->SetSocket(this->create_socket());
+            ShutdownSocket(sock);
+            Assert::IsTrue(sock->IsShutdown());
+
+            std::atomic<uint32_t> inlineCalls{0};
+            ShutdownSocketAsync(sock, [&inlineCalls]() noexcept {
+                inlineCalls.fetch_add(1, std::memory_order_acq_rel);
+            });
+            Assert::AreEqual(1u, inlineCalls.load(std::memory_order_acquire),
+                L"ShutdownAsync after completed sync Shutdown must invoke callback inline immediately");
+        }
+    }
+
+    TEST_METHOD(NoexceptCallbackContracts_RejectThrowingCallables)
+    {
+        auto throwingTimerCb = [](std::weak_ptr<ctsSocket>, const ctsTask&) {};
+        auto noexceptTimerCb = [](std::weak_ptr<ctsSocket>, const ctsTask&) noexcept {};
+        static_assert(!std::is_constructible_v<ctsSocket::TimerCallbackFn, decltype(throwingTimerCb)>);
+        static_assert(std::is_constructible_v<ctsSocket::TimerCallbackFn, decltype(noexceptTimerCb)>);
+
+        auto throwingShutdownCb = []() {};
+        auto noexceptShutdownCb = []() noexcept {};
+        static_assert(!std::is_constructible_v<ctsSocket::ShutdownCallbackFn, decltype(throwingShutdownCb)>);
+        static_assert(std::is_constructible_v<ctsSocket::ShutdownCallbackFn, decltype(noexceptShutdownCb)>);
+    }
+
+    TEST_METHOD(SetTimer_EmptyCallbackThrowsWsaEinvalWithoutLeakingTimerState)
+    {
+        const auto socket = MakeTimerSocket();
+        socket->SetSocket(this->create_socket());
+
+        ctsTask task{};
+        task.m_ioAction = ctsTaskAction::Send;
+        task.m_bufferLength = 0;
+        task.m_timeOffsetMilliseconds = 20;
+
+        for (const bool passNullptr : {true, false})
+        {
+            DWORD caughtError = NO_ERROR;
+            try
+            {
+                socket->SetTimer(task, passNullptr ? ctsSocket::TimerCallbackFn{nullptr} : ctsSocket::TimerCallbackFn{});
+            }
+            catch (const wil::ResultException& ex)
+            {
+                caughtError = ctsConfig::Win32FromHresult(ex.GetErrorCode());
+            }
+            Assert::AreEqual(static_cast<DWORD>(WSAEINVAL), caughtError,
+                L"SetTimer with an empty callback must throw WSAEINVAL");
+        }
+
+        // Rejected empty callbacks must not occupy the single timer slot or leak timer state:
+        // a valid SetTimer must succeed immediately and run exactly once.
+        const auto recorder = std::make_shared<TimerRecorder>();
+        Schedule(socket, recorder, 0, 20);
+        recorder->WaitForCount(1);
+        recorder->AssertEachTagOnce(1);
+        recorder->AssertNoneEarly();
+    }
+
+    TEST_METHOD(ShutdownAsync_WithActiveSocketTimerDrainsOffPoolWithoutBlockingCaller)
+    {
+        struct TimerDrainState
+        {
+            wil::unique_event m_timerEntered{wil::EventOptions::ManualReset};
+            wil::unique_event m_releaseTimer{wil::EventOptions::ManualReset};
+            wil::unique_event m_asyncDrained{wil::EventOptions::ManualReset};
+            wil::unique_event m_syncShutdownReturned{wil::EventOptions::ManualReset};
+            std::atomic<DWORD> m_timerThreadId{0};
+            std::atomic<uint32_t> m_timerRuns{0};
+            std::atomic<uint32_t> m_asyncCallbackCount{0};
+            std::atomic<bool> m_onDrainedObservedTimerDone{false};
+        };
+
+        auto state = std::make_shared<TimerDrainState>();
+        const auto releaseOnExit = wil::scope_exit([state]() noexcept {
+            state->m_releaseTimer.SetEvent();
+        });
+
+        const auto sock = MakeTimerSocket();
+        sock->SetSocket(this->create_socket());
+
+        // Arm a pending socket timer far enough in the future that m_tpTimer is active when
+        // ShutdownAsync begins. ShutdownAsync hands m_tpTimer teardown off to AsyncDrainWorkCallback
+        // on the default process threadpool, which drains m_tpTimer off-pool and then executes the
+        // pending timer task once during CompleteShutdown() on that off-pool worker thread.
+        ctsTask task{};
+        task.m_ioAction = ctsTaskAction::Send;
+        task.m_timeOffsetMilliseconds = 10000;
+        sock->SetTimer(task, [state](std::weak_ptr<ctsSocket>, const ctsTask&) noexcept {
+            state->m_timerThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+            state->m_timerEntered.SetEvent();
+            (void)state->m_releaseTimer.wait(5000);
+            state->m_timerRuns.fetch_add(1, std::memory_order_acq_rel);
+        });
+
+        const DWORD callerThreadId = GetCurrentThreadId();
+        const auto asyncStart = std::chrono::steady_clock::now();
+        ShutdownSocketAsync(sock, [state]() noexcept {
+            state->m_onDrainedObservedTimerDone.store(
+                state->m_timerRuns.load(std::memory_order_acquire) == 1u,
+                std::memory_order_release);
+            state->m_asyncCallbackCount.fetch_add(1, std::memory_order_acq_rel);
+            state->m_asyncDrained.SetEvent();
+        });
+        const auto asyncReturnMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - asyncStart).count();
+        Assert::IsTrue(asyncReturnMs < 500,
+            L"ShutdownAsync with an active socket timer must return promptly without blocking");
+
+        Assert::IsTrue(state->m_timerEntered.wait(5000),
+            L"Pending socket timer task did not execute during off-pool async drain");
+        Assert::AreNotEqual(callerThreadId, state->m_timerThreadId.load(std::memory_order_acquire),
+            L"Off-pool timer drain and CompleteShutdown() must execute off the ShutdownAsync caller thread");
+        Assert::AreEqual(0u, state->m_asyncCallbackCount.load(std::memory_order_acquire),
+            L"onDrained must not fire before the drained timer task completes");
+
+        // Concurrent synchronous Shutdown() while async drain is finishing must wait until Drained.
+        std::thread syncWaiter([sock, state]() noexcept {
+            ShutdownSocket(sock);
+            state->m_syncShutdownReturned.SetEvent();
+        });
+        const auto joinSync = wil::scope_exit([&syncWaiter, state]() noexcept {
+            state->m_releaseTimer.SetEvent();
+            if (syncWaiter.joinable())
+            {
+                syncWaiter.join();
+            }
+        });
+
+        Assert::IsFalse(state->m_syncShutdownReturned.wait(50),
+            L"Synchronous Shutdown() must wait until async timer drain reaches Drained");
+
+        // Release timer callback -> off-pool drain completes, fires onDrained, and wakes sync Shutdown.
+        state->m_releaseTimer.SetEvent();
+
+        Assert::IsTrue(state->m_asyncDrained.wait(5000), L"ShutdownAsync onDrained never fired after timer release");
+        Assert::IsTrue(state->m_syncShutdownReturned.wait(5000), L"Synchronous Shutdown() never woke on Drained");
+        syncWaiter.join();
+
+        Assert::IsTrue(state->m_onDrainedObservedTimerDone.load(std::memory_order_acquire),
+            L"Pending timer task must have run exactly once before onDrained");
+        Assert::AreEqual(1u, state->m_timerRuns.load(std::memory_order_acquire));
+        Assert::AreEqual(1u, state->m_asyncCallbackCount.load(std::memory_order_acquire));
+        Assert::IsTrue(sock->IsShutdown());
+
+        // ShutdownAsync called after ShutdownState::Drained must invoke onDrained immediately inline.
+        std::atomic<uint32_t> postDrainedCalls{0};
+        ShutdownSocketAsync(sock, [&postDrainedCalls]() noexcept {
+            postDrainedCalls.fetch_add(1, std::memory_order_acq_rel);
+        });
+        Assert::AreEqual(1u, postDrainedCalls.load(std::memory_order_acquire),
+            L"ShutdownAsync after Drained must invoke onDrained immediately");
+    }
+
+    TEST_METHOD(ShutdownAsync_PatternNeedingTimerDrainRunsDrainShutdownOffPoolWithoutBlockingCaller)
+    {
+        struct PatternDrainState
+        {
+            wil::unique_event m_drainEntered{wil::EventOptions::ManualReset};
+            wil::unique_event m_releaseDrain{wil::EventOptions::ManualReset};
+            wil::unique_event m_asyncDrained{wil::EventOptions::ManualReset};
+            std::atomic<uint32_t> m_stopCalls{0};
+            std::atomic<uint32_t> m_drainStarted{0};
+            std::atomic<uint32_t> m_drainFinished{0};
+            std::atomic<DWORD> m_drainThreadId{0};
+            std::atomic<uint32_t> m_onDrainedCalls{0};
+            std::atomic<bool> m_stopBeforeDrain{false};
+            std::atomic<bool> m_drainBeforeOnDrained{false};
+        };
+
+        struct BlockingTimerDrainPattern final : ctsIoPatternInterface
+        {
+            explicit BlockingTimerDrainPattern(std::shared_ptr<PatternDrainState> state) noexcept :
+                m_state(std::move(state))
+            {
+            }
+
+            void PrintStatistics(const wil::network::socket_address&, const wil::network::socket_address&) noexcept override {}
+            void PrintTcpInfo(const wil::network::socket_address&, const wil::network::socket_address&, SOCKET) noexcept override {}
+            [[nodiscard]] DWORD RegisterCallback(ctsIoPatternCallback_t) noexcept override { return ERROR_SUCCESS; }
+            void ClearCallback() noexcept override {}
+            uint32_t GetLastPatternError() const noexcept override { return NO_ERROR; }
+            void SetParent(const std::shared_ptr<ctsSocket>&) noexcept override {}
+            void StopUnderLock() noexcept override
+            {
+                m_state->m_stopCalls.fetch_add(1, std::memory_order_acq_rel);
+            }
+            void DrainShutdown() noexcept override
+            {
+                m_state->m_stopBeforeDrain.store(
+                    m_state->m_stopCalls.load(std::memory_order_acquire) >= 1u,
+                    std::memory_order_release);
+                m_state->m_drainThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+                m_state->m_drainStarted.fetch_add(1, std::memory_order_acq_rel);
+                m_state->m_drainEntered.SetEvent();
+                (void)m_state->m_releaseDrain.wait(5000);
+                m_state->m_drainFinished.fetch_add(1, std::memory_order_acq_rel);
+            }
+            [[nodiscard]] bool NeedsTimerDrain() const noexcept override { return true; }
+            void SetIdealSendBacklog(uint32_t) noexcept override {}
+            size_t GetRioBufferIdCount() const noexcept override { return 0; }
+            ctsTask InitiateIo() noexcept override { return {}; }
+            ctsIoStatus CompleteIo(const ctsTask&, uint32_t, uint32_t) noexcept override { return ctsIoStatus::CompletedIo; }
+
+            std::shared_ptr<PatternDrainState> m_state;
+        };
+
+        auto state = std::make_shared<PatternDrainState>();
+        const auto releaseOnExit = wil::scope_exit([state]() noexcept {
+            state->m_releaseDrain.SetEvent();
+        });
+
+        const auto sock = MakeTimerSocket();
+        sock->SetSocket(this->create_socket());
+        g_socketPattern = std::make_shared<BlockingTimerDrainPattern>(state);
+        sock->SetIoPattern();
+
+        const DWORD callerThreadId = GetCurrentThreadId();
+        const auto asyncStart = std::chrono::steady_clock::now();
+        ShutdownSocketAsync(sock, [state]() noexcept {
+            state->m_drainBeforeOnDrained.store(
+                state->m_drainFinished.load(std::memory_order_acquire) == 1u,
+                std::memory_order_release);
+            state->m_onDrainedCalls.fetch_add(1, std::memory_order_acq_rel);
+            state->m_asyncDrained.SetEvent();
+        });
+        const auto asyncReturnMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - asyncStart).count();
+
+        Assert::IsTrue(asyncReturnMs < 500,
+            L"ShutdownAsync must return promptly while pattern DrainShutdown() blocks off-pool");
+        Assert::IsTrue(state->m_drainEntered.wait(5000),
+            L"Pattern DrainShutdown() did not execute on the default threadpool work item");
+        Assert::AreNotEqual(callerThreadId, state->m_drainThreadId.load(std::memory_order_acquire),
+            L"Pattern DrainShutdown() must execute off the ShutdownAsync caller thread");
+        Assert::AreEqual(0u, state->m_onDrainedCalls.load(std::memory_order_acquire),
+            L"onDrained must not fire before pattern DrainShutdown() completes");
+
+        // Concurrent synchronous Shutdown() while DrainShutdown() runs outside m_lock must wait on m_shutdownCv.
+        wil::unique_event syncShutdownReturned{wil::EventOptions::ManualReset};
+        std::thread syncWaiter([sock, &syncShutdownReturned]() noexcept {
+            ShutdownSocket(sock);
+            syncShutdownReturned.SetEvent();
+        });
+        const auto joinSync = wil::scope_exit([&syncWaiter, state]() noexcept {
+            state->m_releaseDrain.SetEvent();
+            if (syncWaiter.joinable())
+            {
+                syncWaiter.join();
+            }
+        });
+        Assert::IsFalse(syncShutdownReturned.wait(50),
+            L"Synchronous Shutdown() must block on ShutdownState::Draining until off-pool DrainShutdown finishes");
+
+        state->m_releaseDrain.SetEvent();
+        Assert::IsTrue(state->m_asyncDrained.wait(5000),
+            L"onDrained did not fire after pattern DrainShutdown() completed");
+        Assert::IsTrue(syncShutdownReturned.wait(5000),
+            L"Synchronous Shutdown() did not wake when off-pool DrainShutdown transitioned to Drained");
+        syncWaiter.join();
+
+        Assert::IsTrue(state->m_stopBeforeDrain.load(std::memory_order_acquire),
+            L"StopUnderLock() must run before DrainShutdown()");
+        Assert::IsTrue(state->m_drainBeforeOnDrained.load(std::memory_order_acquire),
+            L"DrainShutdown() must complete before onDrained runs");
+        Assert::AreEqual(1u, state->m_drainStarted.load(std::memory_order_acquire));
+        Assert::AreEqual(1u, state->m_drainFinished.load(std::memory_order_acquire));
+        Assert::AreEqual(1u, state->m_onDrainedCalls.load(std::memory_order_acquire));
+        Assert::IsTrue(sock->IsShutdown());
+    }
+
+    TEST_METHOD(MediaStreamClient_PropagatesRegisterCallbackErrorWithoutInitiatingIo)
+    {
+        static_assert(noexcept(std::declval<ctsIoPatternInterface&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
+        static_assert(std::is_same_v<DWORD, decltype(std::declval<ctsIoPatternInterface&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>()))>);
+
+        struct RegisterCallbackErrorPattern final : ctsIoPatternInterface
+        {
+            explicit RegisterCallbackErrorPattern(DWORD errorToReturn) noexcept :
+                m_errorToReturn(errorToReturn)
+            {
+            }
+
+            void PrintStatistics(const wil::network::socket_address&, const wil::network::socket_address&) noexcept override {}
+            void PrintTcpInfo(const wil::network::socket_address&, const wil::network::socket_address&, SOCKET) noexcept override {}
+            [[nodiscard]] DWORD RegisterCallback(ctsIoPatternCallback_t) noexcept override
+            {
+                m_registerCalls.fetch_add(1, std::memory_order_acq_rel);
+                return m_errorToReturn;
+            }
+            void ClearCallback() noexcept override
+            {
+                m_clearCalls.fetch_add(1, std::memory_order_acq_rel);
+            }
+            uint32_t GetLastPatternError() const noexcept override { return static_cast<uint32_t>(c_statusIoRunning); }
+            void SetParent(const std::shared_ptr<ctsSocket>&) noexcept override {}
+            void StopUnderLock() noexcept override {}
+            void DrainShutdown() noexcept override {}
+            [[nodiscard]] bool NeedsTimerDrain() const noexcept override { return false; }
+            void SetIdealSendBacklog(uint32_t) noexcept override {}
+            size_t GetRioBufferIdCount() const noexcept override { return 0; }
+            ctsTask InitiateIo() noexcept override
+            {
+                m_initiateCalls.fetch_add(1, std::memory_order_acq_rel);
+                return {};
+            }
+            ctsIoStatus CompleteIo(const ctsTask&, uint32_t, uint32_t) noexcept override { return ctsIoStatus::CompletedIo; }
+
+            DWORD m_errorToReturn;
+            std::atomic<uint32_t> m_registerCalls{0};
+            std::atomic<uint32_t> m_clearCalls{0};
+            std::atomic<uint32_t> m_initiateCalls{0};
+        };
+
+        const auto savedSends = ctsConfig::g_configSettings->PrePostSends;
+        const auto restoreSends = wil::scope_exit([savedSends]() noexcept {
+            ctsConfig::g_configSettings->PrePostSends = savedSends;
+            g_socketPattern.reset();
+        });
+        ctsConfig::g_configSettings->PrePostSends = 1;
+
+        const auto parent = make_shared<ctsSocketState>(weak_ptr<ctsSocketBroker>{});
+        const auto sock = make_shared<ctsSocket>(parent);
+        const SOCKET rawUdpSocket = ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_OVERLAPPED);
+        Assert::AreNotEqual(INVALID_SOCKET, rawUdpSocket, L"fixture: UDP socket creation failed");
+        sock->SetSocket(rawUdpSocket);
+
+        const auto pattern = make_shared<RegisterCallbackErrorPattern>(ERROR_OUTOFMEMORY);
+        g_socketPattern = pattern;
+        sock->SetIoPattern();
+
+        g_socketStateError = NO_ERROR;
+        g_socketStateCompleteCalls = 0;
+
+        ctsMediaStreamClient(sock);
+
+        Assert::AreEqual(1u, pattern->m_registerCalls.load(std::memory_order_acquire),
+            L"ctsMediaStreamClient must invoke RegisterCallback exactly once");
+        Assert::AreEqual(0u, pattern->m_initiateCalls.load(std::memory_order_acquire),
+            L"ctsMediaStreamClient must not call InitiateIo when RegisterCallback fails");
+        Assert::AreEqual(1u, pattern->m_clearCalls.load(std::memory_order_acquire),
+            L"CompleteState must clear callbacks when completing the socket on RegisterCallback failure");
+        Assert::AreEqual(1u, g_socketStateCompleteCalls,
+            L"ctsMediaStreamClient must complete socket state exactly once on RegisterCallback failure");
+        Assert::AreEqual(static_cast<DWORD>(ERROR_OUTOFMEMORY), g_socketStateError,
+            L"ctsMediaStreamClient must propagate ERROR_OUTOFMEMORY from RegisterCallback to CompleteState");
+
+        {
+            const auto locked = sock->AcquireSocketLock();
+            Assert::AreEqual(0u, sock->GetPendedIoCount(),
+                L"RegisterCallback failure path must not leak a pended IO refcount");
+        }
+    }
+
 private:
     static std::pair<wil::unique_socket, wil::unique_socket> CreateConnectedLoopbackPair(bool enableInlineIocp)
     {
@@ -1670,14 +2277,22 @@ private:
             m_scheduled[tag] = {NowMs(), delayMs};
         }
 
-        void Record(uint32_t tag)
+        void Record(uint32_t tag) noexcept
         {
-            const auto lock = std::scoped_lock(m_lock);
-            m_fired.push_back({.m_tag = tag, .m_firedMs = NowMs()});
+            try
+            {
+                const auto lock = std::scoped_lock(m_lock);
+                m_fired.push_back({.m_tag = tag, .m_firedMs = NowMs()});
+            }
+            catch (...)
+            {
+                m_recordFailed.store(true, std::memory_order_release);
+            }
         }
 
         std::vector<FiredRecord> Snapshot()
         {
+            Assert::IsFalse(m_recordFailed.load(std::memory_order_acquire), L"TimerRecorder::Record failed inside noexcept timer callback");
             const auto lock = std::scoped_lock(m_lock);
             return m_fired;
         }
@@ -1742,6 +2357,7 @@ private:
         std::mutex m_lock;
         std::vector<FiredRecord> m_fired;
         std::map<uint32_t, std::pair<int64_t, int64_t>> m_scheduled;
+        std::atomic<bool> m_recordFailed{false};
     };
 
     static std::shared_ptr<ctsSocket> MakeTimerSocket()
@@ -1757,7 +2373,7 @@ private:
         task.m_bufferLength = tag;
         task.m_timeOffsetMilliseconds = delayMs;
         recorder->MarkScheduled(tag, delayMs);
-        socket->SetTimer(task, [recorder](std::weak_ptr<ctsSocket>, const ctsTask& firedTask) {
+        socket->SetTimer(task, [recorder](std::weak_ptr<ctsSocket>, const ctsTask& firedTask) noexcept {
             recorder->Record(firedTask.m_bufferLength);
         });
     }
@@ -1796,10 +2412,23 @@ private:
 
     static void ShutdownSocket(const std::shared_ptr<ctsSocket>& socket)
     {
-        g_shutdownTarget = socket.get();
+        t_shutdownTarget = socket.get();
+        t_useAsyncShutdown = false;
         const auto state = std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{});
         state->Start();
-        g_shutdownTarget = nullptr;
+        t_shutdownTarget = nullptr;
+    }
+
+    static void ShutdownSocketAsync(const std::shared_ptr<ctsSocket>& socket, ctsSocket::ShutdownCallbackFn onDrained)
+    {
+        t_shutdownTarget = socket.get();
+        t_shutdownAsyncCallback = std::move(onDrained);
+        t_useAsyncShutdown = true;
+        const auto state = std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{});
+        state->Start();
+        t_shutdownTarget = nullptr;
+        t_shutdownAsyncCallback = nullptr;
+        t_useAsyncShutdown = false;
     }
 
     [[nodiscard]] SOCKET create_socket() const

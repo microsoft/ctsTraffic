@@ -40,12 +40,14 @@ namespace details
 {
     namespace
     {
+        // Functor lifecycle state machine (guarded by g_simpleAcceptLock; waiters sleep on g_simpleAcceptCv):
+        //   Inactive -> Running (InitializeSimpleAccept; remains Inactive if construction throws)
+        //   Running  -> ShuttingDown -> Inactive (ShutdownSimpleAccept; full rundown completes before re-init)
         enum class LifecycleState : uint8_t
         {
-            Uninitialized,
+            Inactive,
             Running,
-            ShuttingDown,
-            Stopped
+            ShuttingDown
         };
 
         struct ThreadpoolEnvironmentGuard
@@ -422,11 +424,15 @@ namespace details
     // ListenerInfo::m_acceptLock is a standalone leaf lock (never nested with g_simpleAcceptLock or m_acceptingCs).
     static SRWLOCK g_simpleAcceptLock = SRWLOCK_INIT;
     static CONDITION_VARIABLE g_simpleAcceptCv = CONDITION_VARIABLE_INIT;
-    static LifecycleState g_lifecycleState = LifecycleState::Uninitialized;
-    static bool g_explicitLifecycle = false;
+    static LifecycleState g_lifecycleState = LifecycleState::Inactive;
     static std::unique_ptr<ctsSimpleAcceptImpl> g_pimpl; // NOLINT(clang-diagnostic-exit-time-destructors)
 }
 
+// State transitions:
+// - Under exclusive g_simpleAcceptLock, waits on g_simpleAcceptCv while ShuttingDown (enforcing
+//   full rundown before re-initialization); returns NO_ERROR if already Running.
+// - Inactive -> Running: constructs ctsSimpleAcceptImpl (listening sockets + WSAEventSelect + TP work).
+//   On exception, g_lifecycleState remains Inactive and returns a non-zero Win32 error.
 [[nodiscard]] DWORD InitializeSimpleAccept() noexcept
 {
     const auto lock = wil::AcquireSRWLockExclusive(&details::g_simpleAcceptLock);
@@ -436,14 +442,12 @@ namespace details
     }
     if (details::LifecycleState::Running == details::g_lifecycleState)
     {
-        details::g_explicitLifecycle = true;
         return NO_ERROR;
     }
 
     try
     {
         details::g_pimpl = std::make_unique<details::ctsSimpleAcceptImpl>();
-        details::g_explicitLifecycle = true;
         details::g_lifecycleState = details::LifecycleState::Running;
         return NO_ERROR;
     }
@@ -454,6 +458,9 @@ namespace details
     }
 }
 
+// Locking / Threading:
+// - Acquires shared g_simpleAcceptLock; admits only in LifecycleState::Running with live g_pimpl
+//   (otherwise completes sharedSocket with WSAECONNABORTED strictly outside g_simpleAcceptLock).
 void ctsSimpleAccept(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
 {
     const auto sharedSocket = weakSocket.lock();
@@ -464,47 +471,14 @@ void ctsSimpleAccept(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
 
     DWORD error = NO_ERROR;
     {
-        auto sharedLock = wil::AcquireSRWLockShared(&details::g_simpleAcceptLock);
-        if (details::LifecycleState::Running == details::g_lifecycleState)
+        const auto sharedLock = wil::AcquireSRWLockShared(&details::g_simpleAcceptLock);
+        if (details::LifecycleState::Running == details::g_lifecycleState && details::g_pimpl)
         {
             error = details::g_pimpl->AcceptSocket(weakSocket);
         }
-        else if (details::LifecycleState::ShuttingDown == details::g_lifecycleState ||
-                 details::LifecycleState::Stopped == details::g_lifecycleState)
-        {
-            error = WSAECONNABORTED;
-        }
         else
         {
-            sharedLock.reset();
-            const auto exclusiveLock = wil::AcquireSRWLockExclusive(&details::g_simpleAcceptLock);
-            if (details::LifecycleState::ShuttingDown == details::g_lifecycleState ||
-                details::LifecycleState::Stopped == details::g_lifecycleState)
-            {
-                error = WSAECONNABORTED;
-            }
-            else
-            {
-                if (details::LifecycleState::Uninitialized == details::g_lifecycleState)
-                {
-                    try
-                    {
-                        details::g_pimpl = std::make_unique<details::ctsSimpleAcceptImpl>();
-                        details::g_explicitLifecycle = false;
-                        details::g_lifecycleState = details::LifecycleState::Running;
-                    }
-                    catch (...)
-                    {
-                        error = ctsConfig::PrintThrownException();
-                    }
-                }
-
-                if (NO_ERROR == error)
-                {
-                    // Enqueue under the same exclusive lock to eliminate any unlock/relock race.
-                    error = details::g_pimpl->AcceptSocket(weakSocket);
-                }
-            }
+            error = WSAECONNABORTED;
         }
     }
 
@@ -514,17 +488,19 @@ void ctsSimpleAccept(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
     }
 }
 
+// Preconditions: must NOT be called from inside ctsSimpleAcceptImpl::ThreadPoolWorker.
+// State transitions:
+// - Idempotent and concurrent-caller safe: non-owners wait on g_simpleAcceptCv while ShuttingDown;
+//   no-op if Inactive.
+// - Running -> ShuttingDown -> Inactive: moves g_pimpl out under g_simpleAcceptLock, then strictly
+//   outside g_simpleAcceptLock signals m_shutdownEvent, drains ThreadPoolWorker callbacks, closes
+//   listeners, and completes queued sockets with WSAECONNABORTED; then sets Inactive under
+//   g_simpleAcceptLock and wakes g_simpleAcceptCv outside it.
 void ShutdownSimpleAccept() noexcept
 {
     std::unique_ptr<details::ctsSimpleAcceptImpl> impl;
-    bool explicitLifecycle = false;
     {
         const auto lock = wil::AcquireSRWLockExclusive(&details::g_simpleAcceptLock);
-        if (details::LifecycleState::Uninitialized == details::g_lifecycleState ||
-            details::LifecycleState::Stopped == details::g_lifecycleState)
-        {
-            return;
-        }
         if (details::LifecycleState::ShuttingDown == details::g_lifecycleState)
         {
             while (details::LifecycleState::ShuttingDown == details::g_lifecycleState)
@@ -533,8 +509,10 @@ void ShutdownSimpleAccept() noexcept
             }
             return;
         }
-        explicitLifecycle = details::g_explicitLifecycle;
-        details::g_explicitLifecycle = false;
+        if (details::LifecycleState::Inactive == details::g_lifecycleState)
+        {
+            return;
+        }
         details::g_lifecycleState = details::LifecycleState::ShuttingDown;
         impl = std::move(details::g_pimpl);
     }
@@ -557,9 +535,7 @@ void ShutdownSimpleAccept() noexcept
 
     {
         const auto lock = wil::AcquireSRWLockExclusive(&details::g_simpleAcceptLock);
-        details::g_lifecycleState = explicitLifecycle
-            ? details::LifecycleState::Stopped
-            : details::LifecycleState::Uninitialized;
+        details::g_lifecycleState = details::LifecycleState::Inactive;
     }
     WakeAllConditionVariable(&details::g_simpleAcceptCv);
 }

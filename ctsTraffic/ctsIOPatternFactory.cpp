@@ -15,6 +15,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsIOPatternInterface.h"
 // cpp headers
 #include <memory>
+#include <type_traits>
 // ctl headers
 #include <ctFailfast.hpp>
 // project headers
@@ -62,16 +63,11 @@ template <typename Role, typename PatternTag, typename Rate, typename Verificati
 InterfacePtr MakeComposition(bool requireAck)
 {
     using Buffers = ctsIoPatternBufferPolicy<Receive, Registration>;
-    if constexpr (ctsIoPatternIsValidBufferVerification<Buffers, Verification>)
-    {
-        return std::make_shared<ctsIoPatternTcp<ctsTcpStatistics, Role, PatternTag, Buffers, Verification, Rate>>(
-            ctsIoPatternAccessSharedBuffers(), requireAck);
-    }
-    else
-    {
-        // legacy also fails fast on this configuration (ctsIoPattern constructor)
-        CTS_FAIL_FAST_MSG("Cannot use a shared buffer across connections and still verify buffers");
-    }
+    static_assert(
+        ctsIoPatternIsValidBufferVerification<Buffers, Verification>,
+        "Cannot use a shared buffer across connections and still verify buffers");
+    return std::make_shared<ctsIoPatternTcp<ctsTcpStatistics, Role, PatternTag, Buffers, Verification, Rate>>(
+        ctsIoPatternAccessSharedBuffers(), requireAck);
 }
 
 template <typename Role, typename PatternTag, typename Rate, typename Verification, typename Receive>
@@ -85,9 +81,19 @@ InterfacePtr SelectRegistration(const Selection& s)
 template <typename Role, typename PatternTag, typename Rate, typename Verification>
 InterfacePtr SelectReceive(const Selection& s)
 {
-    return s.m_sharedReceive
-        ? SelectRegistration<Role, PatternTag, Rate, Verification, ctsIoPatternReceiveShared>(s)
-        : SelectRegistration<Role, PatternTag, Rate, Verification, ctsIoPatternReceivePrivate>(s);
+    if (s.m_sharedReceive)
+    {
+        if constexpr (!std::is_same_v<Verification, ctsIoPatternVerifyNone>)
+        {
+            // legacy also fails fast on this configuration (ctsIoPattern constructor)
+            CTS_FAIL_FAST_MSG("Cannot use a shared buffer across connections and still verify buffers");
+        }
+        else
+        {
+            return SelectRegistration<Role, PatternTag, Rate, Verification, ctsIoPatternReceiveShared>(s);
+        }
+    }
+    return SelectRegistration<Role, PatternTag, Rate, Verification, ctsIoPatternReceivePrivate>(s);
 }
 
 // verification: none; MsgWaitAll (each receive completes in full or ends the stream, verified at its stamped offset);

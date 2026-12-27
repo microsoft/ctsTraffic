@@ -37,7 +37,6 @@ namespace ctsTraffic { namespace ctsMediaStreamServerImpl
     {
         [[nodiscard]] DWORD Initialize() noexcept;
         void Shutdown() noexcept;
-        void InitOnce();
 
         // Schedule the first IO on the specified ctsSocket
         void ScheduleIo(const std::weak_ptr<ctsSocket>& weakSocket, const ctsTask& task);

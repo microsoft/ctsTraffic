@@ -29,32 +29,14 @@ using ctsTraffic::ctsConfig::g_configSettings;
 
 namespace ctsTraffic
 {
-namespace
-{
-    [[nodiscard]] wil::unique_threadpool_work CreateSocketStateThreadpoolWork(
-        _In_ PTP_WORK_CALLBACK callback,
-        _Inout_opt_ PVOID context)
-    {
-        // Deadlock invariant: anything that synchronously drains (ctsSocketState::Closing,
-        // ctThreadIocp::drain(), ~ctThreadIocp()) must never share a bounded threadpool with
-        // what it drains (IOCP completions or timers). Timer callbacks themselves are fast
-        // and non-blocking (they only kick off the next I/O, never Shutdown()/drain()), so
-        // timers and IOCP completions can safely share pTpEnvironment, whereas ctsSocketState
-        // lifecycle transitions must run on a disjoint pool (pSocketStateTpEnvironment) so
-        // concurrent Closing workers cannot saturate pTpEnvironment and starve the completions
-        // they wait on. Falls back to nullptr (process default pool) when pSocketStateTpEnvironment
-        // is unset in standalone unit tests.
-        const auto tpEnvironment = g_configSettings ? g_configSettings->pSocketStateTpEnvironment : nullptr;
-        wil::unique_threadpool_work worker(CreateThreadpoolWork(callback, context, tpEnvironment));
-        THROW_LAST_ERROR_IF_NULL(worker.get());
-        return worker;
-    }
-} // namespace
-
 ctsSocketState::ctsSocketState(std::weak_ptr<ctsSocketBroker> pBroker) :
-    m_threadPoolWorker(CreateSocketStateThreadpoolWork(ThreadPoolWorker, this)),
+    m_threadPoolWorker(CreateThreadpoolWork(
+        ThreadPoolWorker,
+        this,
+        g_configSettings ? g_configSettings->pTpEnvironment : nullptr)),
     m_broker(std::move(pBroker))
 {
+    THROW_LAST_ERROR_IF_NULL(m_threadPoolWorker.get());
 }
 
 ctsSocketState::~ctsSocketState() noexcept
@@ -68,6 +50,7 @@ void ctsSocketState::Shutdown() noexcept
     // In order for a graceful shutdown without risking socket extension:
     // - stop future state transitions under m_stateGuard and snapshot m_socket / move m_threadPoolWorker
     // - invoke Shutdown() on ctsSocket strictly outside m_stateGuard to close the socket and drain all callbacks
+    // - fence any in-flight async FinishClosing() continuation before waiting on TP_WORK
     // - wait for any running ctsSocketState TP callbacks to complete and close the TP work object
     //
     std::shared_ptr<ctsSocket> socket;
@@ -84,7 +67,33 @@ void ctsSocketState::Shutdown() noexcept
     {
         socket->Shutdown();
     }
+    m_asyncClosingPending.WaitUntilZero();
     worker.reset();
+}
+
+void ctsSocketState::FinishClosing(bool initiatedIo) noexcept
+{
+    // Transition to Closed last, since ctsSocketBroker looks for this state value
+    // to know when to delete the ctsSocketState instance.
+    std::weak_ptr<ctsSocketBroker> broker;
+    {
+        const auto closeLock = m_stateGuard.lock();
+        m_state = InternalState::Closed;
+        m_workPending = false;
+        m_workerActive = false;
+        broker = m_broker;
+    }
+
+    if (const auto parent = broker.lock())
+    {
+        parent->Closing(initiatedIo);
+    }
+
+    PRINT_DEBUG_INFO(L"\t\tctsSocketState Closed\n");
+
+    // Decrement last (after parent->Closing returns and parent shared_ptr is released)
+    // so ctsSocketState::Shutdown() fences this entire continuation before destruction.
+    m_asyncClosingPending.Decrement();
 }
 
 void ctsSocketState::Start() noexcept
@@ -308,14 +317,14 @@ VOID NTAPI ctsSocketState::ThreadPoolWorker(PTP_CALLBACK_INSTANCE, PVOID context
                 break;
             }
 
-            // Processing all closing tasks on the single-flight threadpool worker
-            // - this guarantees no other locks are taken
-            // - this guarantees ctsSocket won't hold the final reference to the ctsSocketState
-            //   on a threadpool thread - in which case it would deadlock on itself
+            // Processing all closing tasks asynchronously on the hot threadpool without blocking:
+            // - increments m_asyncClosingPending under m_stateGuard so concurrent Shutdown() fences FinishClosing()
+            // - calls socket->ShutdownAsync() so pTpEnvironment threads are never held waiting on IOCP completions
             case InternalState::Closing:
             {
                 const bool initiatedIo = thisPtr->m_initiatedIo;
                 const uint32_t lastError = thisPtr->m_lastError;
+                thisPtr->m_asyncClosingPending.Increment();
                 lock.reset();
 
                 if (initiatedIo)
@@ -344,37 +353,26 @@ VOID NTAPI ctsSocketState::ThreadPoolWorker(PTP_CALLBACK_INSTANCE, PVOID context
                     g_configSettings->ConnectionStatusDetails.m_connectionErrorCount.Increment();
                 }
 
-                if (socket)
+                if (!socket)
                 {
-                    socket->CloseSocket(lastError);
-                    socket->PrintPatternResults(lastError);
-
-                    if (g_configSettings->ClosingFunction)
-                    {
-                        g_configSettings->ClosingFunction(socket);
-                    }
-
-                    // Drain all pattern/socket timers and IOCP callbacks before notifying the broker
-                    // so no callback thread can drop the last reference to ctsSocketState or ctsSocket.
-                    socket->Shutdown();
-                    socket.reset();
+                    thisPtr->FinishClosing(initiatedIo);
+                    return;
                 }
 
-                // update the state last, since ctsBroker looks for this state value
-                // - to know when to delete the ctsSocketState instance
+                socket->CloseSocket(lastError);
+                socket->PrintPatternResults(lastError);
+
+                if (g_configSettings->ClosingFunction)
                 {
-                    const auto closeLock = thisPtr->m_stateGuard.lock();
-                    thisPtr->m_state = InternalState::Closed;
-                    thisPtr->m_workPending = false;
-                    thisPtr->m_workerActive = false;
+                    g_configSettings->ClosingFunction(socket);
                 }
 
-                if (const auto parent = thisPtr->m_broker.lock())
-                {
-                    parent->Closing(initiatedIo);
-                }
-
-                PRINT_DEBUG_INFO(L"\t\tctsSocketState Closed\n");
+                // Asynchronously drain all pattern/socket timers and IOCP callbacks before notifying
+                // the broker via FinishClosing(), returning this threadpool worker immediately.
+                socket->ShutdownAsync([thisPtr, initiatedIo]() noexcept {
+                    thisPtr->FinishClosing(initiatedIo);
+                });
+                socket.reset();
                 return;
             }
 

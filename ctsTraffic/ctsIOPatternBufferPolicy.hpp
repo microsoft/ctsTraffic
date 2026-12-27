@@ -67,8 +67,14 @@ constexpr uint32_t ctsIoPatternSharedBufferSize(uint32_t maxBufferSize) noexcept
 // receive-pool sizing: see ctsIOPatternInterface.h (ctsIoPatternReceivePoolSlots)
 
 
-// The process-wide shared buffers, created once (INIT_ONCE) and shared with legacy ctsIoPattern
-// (defined in ctsIOPattern.cpp; requires the configuration to be parsed)
+// Explicit per-epoch initialization/teardown of the process-wide shared buffers (defined in ctsIOPattern.cpp).
+// InitializeIoPatternSharedBuffers() must be called after ctsConfig::Startup() succeeds and before any pattern
+// accesses shared buffers; ShutdownIoPatternSharedBuffers() must be called after all patterns/functors drain.
+void InitializeIoPatternSharedBuffers();
+void ShutdownIoPatternSharedBuffers() noexcept;
+
+// Returns the currently initialized process-wide shared buffers (defined in ctsIOPattern.cpp).
+// Fails fast if InitializeIoPatternSharedBuffers() has not been called for the current epoch.
 ctsIoPatternSharedBuffers ctsIoPatternAccessSharedBuffers() noexcept;
 
 struct ctsIoPatternReceiveShared

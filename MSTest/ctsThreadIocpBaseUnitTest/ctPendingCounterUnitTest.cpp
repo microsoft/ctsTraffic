@@ -30,6 +30,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // ctl headers
 #include "ctPendingCounter.hpp"
 #include "ctRundownCounter.hpp"
+#include "ctThreadIocp.hpp"
 // wil headers always included last
 #include <wil/resource.h>
 
@@ -459,6 +460,27 @@ public:
         Assert::AreEqual<size_t>(0, counter.Count());
     }
 
+    // Verifies header-only ctl::ctThreadIocp compiles and links cleanly across multiple
+    // translation units in the same binary without ODR / duplicate-symbol errors.
+    TEST_METHOD(HeaderOnlyThreadIocp_SecondTranslationUnitLinksAndRunsCleanly)
+    {
+        WSADATA wsa{};
+        Assert::AreEqual(0, WSAStartup(WINSOCK_VERSION, &wsa));
+        const auto wsaCleanup = wil::scope_exit([]() noexcept {
+            WSACleanup();
+        });
+
+        wil::unique_socket sock(WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_OVERLAPPED));
+        Assert::AreNotEqual(INVALID_SOCKET, sock.get());
+
+        ctl::ctThreadIocp iocp(sock.get());
+        std::atomic<uint32_t> drainedCount{0};
+        iocp.close_async([&drainedCount]() noexcept {
+            drainedCount.fetch_add(1, std::memory_order_acq_rel);
+        });
+        Assert::AreEqual(1u, drainedCount.load(std::memory_order_acquire));
+    }
+
     TEST_METHOD(TryAcquireScopedMoveResetReleaseAndExceptionUnwind)
     {
         ctl::ctRundownCounter counterA;
@@ -478,7 +500,7 @@ public:
         Assert::AreEqual<size_t>(0, counterA.Count());
 
         // TryAcquireScoped + move constructor.
-        auto refA = counterA.TryAcquireScoped();
+        auto refA = counterA.TryIncrementScoped();
         Assert::IsTrue(static_cast<bool>(refA));
         Assert::AreEqual<size_t>(1, counterA.Count());
 
@@ -488,7 +510,7 @@ public:
         Assert::AreEqual<size_t>(1, counterA.Count());
 
         // Move assignment onto an active ScopedRef decrements the previously owned counter.
-        auto refB = counterB.TryAcquireScoped();
+        auto refB = counterB.TryIncrementScoped();
         Assert::IsTrue(static_cast<bool>(refB));
         Assert::AreEqual<size_t>(1, counterB.Count());
         movedRef = std::move(refB);
@@ -510,7 +532,7 @@ public:
         Assert::AreEqual<size_t>(0, counterB.Count());
 
         // Explicit reset() decrements immediately and is idempotent.
-        auto resetRef = counterA.TryAcquireScoped();
+        auto resetRef = counterA.TryIncrementScoped();
         Assert::IsTrue(static_cast<bool>(resetRef));
         Assert::AreEqual<size_t>(1, counterA.Count());
         resetRef.reset();
@@ -521,7 +543,7 @@ public:
 
         // release() disarms RAII without decrementing; caller decrements manually.
         {
-            auto releasedRef = counterA.TryAcquireScoped();
+            auto releasedRef = counterA.TryIncrementScoped();
             Assert::IsTrue(static_cast<bool>(releasedRef));
             Assert::AreEqual<size_t>(1, counterA.Count());
             releasedRef.release();
@@ -535,7 +557,7 @@ public:
         bool caught = false;
         try
         {
-            auto unwindGuard = counterA.TryAcquireScoped();
+            auto unwindGuard = counterA.TryIncrementScoped();
             Assert::IsTrue(static_cast<bool>(unwindGuard));
             Assert::AreEqual<size_t>(1, counterA.Count());
             throw std::runtime_error("forced unwind");
@@ -558,7 +580,7 @@ public:
         Assert::IsFalse(counter.TryIncrement());
         Assert::AreEqual<size_t>(0, counter.Count());
 
-        const auto rejected = counter.TryAcquireScoped();
+        const auto rejected = counter.TryIncrementScoped();
         Assert::IsFalse(static_cast<bool>(rejected));
         Assert::AreEqual<size_t>(0, counter.Count());
         Assert::IsTrue(counter.IsShuttingDown());
@@ -573,7 +595,7 @@ public:
         };
 
         auto state = std::make_shared<DrainState>();
-        auto activeRef = state->counter.TryAcquireScoped();
+        auto activeRef = state->counter.TryIncrementScoped();
         Assert::IsTrue(static_cast<bool>(activeRef));
         Assert::AreEqual<size_t>(1, state->counter.Count());
 
@@ -595,7 +617,7 @@ public:
         std::this_thread::sleep_for(c_negativeCheckDelay);
         Assert::IsFalse(state->shutdownReturned.load(std::memory_order_acquire));
         Assert::IsFalse(state->counter.TryIncrement());
-        const auto deniedRef = state->counter.TryAcquireScoped();
+        const auto deniedRef = state->counter.TryIncrementScoped();
         Assert::IsFalse(static_cast<bool>(deniedRef));
         Assert::AreEqual<size_t>(1, state->counter.Count());
 
@@ -621,7 +643,7 @@ public:
 
         constexpr size_t c_waiterCount = 4;
         auto state = std::make_shared<ConcurrentShutdownState>();
-        auto activeRef = state->counter.TryAcquireScoped();
+        auto activeRef = state->counter.TryIncrementScoped();
         Assert::IsTrue(static_cast<bool>(activeRef));
 
         std::vector<std::jthread> waiters;
@@ -678,7 +700,7 @@ public:
 
             Assert::IsTrue(counter.TryIncrement());
             {
-                auto scoped = counter.TryAcquireScoped();
+                auto scoped = counter.TryIncrementScoped();
                 Assert::IsTrue(static_cast<bool>(scoped));
                 Assert::AreEqual<size_t>(2, counter.Count());
             }
@@ -689,7 +711,7 @@ public:
             counter.ShutdownAndWait();
             Assert::IsTrue(counter.IsShuttingDown());
             Assert::IsFalse(counter.TryIncrement());
-            Assert::IsFalse(static_cast<bool>(counter.TryAcquireScoped()));
+            Assert::IsFalse(static_cast<bool>(counter.TryIncrementScoped()));
 
             counter.Reset();
             Assert::IsFalse(counter.IsShuttingDown());
@@ -698,7 +720,7 @@ public:
 
         // Final epoch: admit after Reset(), release, and drain via ShutdownAndWait().
         {
-            auto reopened = counter.TryAcquireScoped();
+            auto reopened = counter.TryIncrementScoped();
             Assert::IsTrue(static_cast<bool>(reopened));
             Assert::AreEqual<size_t>(1, counter.Count());
         }
@@ -744,7 +766,7 @@ public:
                 workers.emplace_back([state]() noexcept {
                     while (!state->stopWorkers.load(std::memory_order_acquire))
                     {
-                        if (auto guard = state->counter.TryAcquireScoped())
+                        if (auto guard = state->counter.TryIncrementScoped())
                         {
                             state->inFlight.fetch_add(1, std::memory_order_acq_rel);
                             state->totalAdmissions.fetch_add(1, std::memory_order_release);
@@ -880,7 +902,7 @@ public:
             acquiredRefs.reserve(c_destroyStressWorkers);
             for (size_t i = 0; i < c_destroyStressWorkers; ++i)
             {
-                auto acquired = counter->TryAcquireScoped();
+                auto acquired = counter->TryIncrementScoped();
                 Assert::IsTrue(static_cast<bool>(acquired));
                 acquiredRefs.push_back(std::move(acquired));
             }
@@ -908,143 +930,238 @@ public:
         }
     }
 
-    TEST_METHOD(RundownCounterInitiallyClosedRejectsUntilReset)
+    TEST_METHOD(RundownCounterCloseAsyncInlineDrainRunsOutsideLockAndSupportsSelfDestruct)
     {
-        static_assert(std::is_constructible_v<ctl::ctRundownCounter, ctl::ctRundownCounter::InitiallyClosed>);
-        static_assert(!std::is_convertible_v<ctl::ctRundownCounter::InitiallyClosed, ctl::ctRundownCounter>);
+        static_assert(std::is_trivially_destructible_v<ctl::ctRundownCounter>);
+        constinit static ctl::ctRundownCounter s_staticCloseAsyncCounter;
+        Assert::AreEqual<size_t>(0, s_staticCloseAsyncCounter.Count());
 
-        constinit static ctl::ctRundownCounter s_staticClosedCounter{ctl::ctRundownCounter::InitiallyClosed{}};
-        Assert::IsTrue(s_staticClosedCounter.IsShuttingDown());
-        Assert::AreEqual<size_t>(0, s_staticClosedCounter.Count());
-
-        ctl::ctRundownCounter counter{ctl::ctRundownCounter::InitiallyClosed{}};
-        Assert::IsTrue(counter.IsShuttingDown());
-        Assert::AreEqual<size_t>(0, counter.Count());
-
-        // Admission must be rejected while initially closed.
-        Assert::IsFalse(counter.TryIncrement());
-        Assert::AreEqual<size_t>(0, counter.Count());
+        // Case 1: Inline drain on count == 0 fires before CloseAsync returns, strictly outside m_lock.
         {
-            const auto rejected = counter.TryAcquireScoped();
-            Assert::IsFalse(static_cast<bool>(rejected));
-            Assert::AreEqual<size_t>(0, counter.Count());
+            struct InlineContext
+            {
+                ctl::ctRundownCounter* m_counter = nullptr;
+                std::atomic<uint32_t> m_calls{0};
+                size_t m_observedCount = 999;
+                bool m_observedShuttingDown = false;
+                bool m_resetSucceeded = false;
+
+                static void OnDrained(void* raw) noexcept
+                {
+                    auto* ctx = static_cast<InlineContext*>(raw);
+                    ctx->m_calls.fetch_add(1, std::memory_order_acq_rel);
+                    // Acquiring m_lock shared (Count/IsShuttingDown) and exclusive (Reset) inside
+                    // onDrained would deadlock if m_lock were still held by CloseAsync().
+                    ctx->m_observedCount = ctx->m_counter->Count();
+                    ctx->m_observedShuttingDown = ctx->m_counter->IsShuttingDown();
+                    ctx->m_counter->Reset();
+                    ctx->m_resetSucceeded = !ctx->m_counter->IsShuttingDown();
+                }
+            };
+
+            ctl::ctRundownCounter counter;
+            InlineContext ctx;
+            ctx.m_counter = &counter;
+
+            counter.CloseAsync(&InlineContext::OnDrained, &ctx);
+
+            Assert::AreEqual(1u, ctx.m_calls.load(std::memory_order_acquire));
+            Assert::AreEqual<size_t>(0, ctx.m_observedCount);
+            Assert::IsTrue(ctx.m_observedShuttingDown);
+            Assert::IsTrue(ctx.m_resetSucceeded);
+            // Reset() inside onDrained reopened admission for a fresh epoch.
+            Assert::IsFalse(counter.IsShuttingDown());
+            Assert::IsTrue(counter.TryIncrement());
+            counter.Decrement();
         }
 
-        // ShutdownAndWait() while initially closed is an idempotent no-op and returns immediately.
-        counter.ShutdownAndWait();
-        Assert::IsTrue(counter.IsShuttingDown());
-        Assert::AreEqual<size_t>(0, counter.Count());
-        Assert::IsFalse(counter.TryIncrement());
-        Assert::IsFalse(static_cast<bool>(counter.TryAcquireScoped()));
-
-        // Reset() opens admission for the first lifecycle epoch.
-        counter.Reset();
-        Assert::IsFalse(counter.IsShuttingDown());
-        Assert::AreEqual<size_t>(0, counter.Count());
-
-        Assert::IsTrue(counter.TryIncrement());
-        Assert::AreEqual<size_t>(1, counter.Count());
+        // Case 2: Null callback with count == 0 closes admission cleanly without crashing.
         {
-            const auto acquired = counter.TryAcquireScoped();
-            Assert::IsTrue(static_cast<bool>(acquired));
-            Assert::AreEqual<size_t>(2, counter.Count());
+            ctl::ctRundownCounter counter;
+            counter.CloseAsync(nullptr, nullptr);
+            Assert::IsTrue(counter.IsShuttingDown());
+            Assert::IsFalse(counter.TryIncrement());
         }
-        Assert::AreEqual<size_t>(1, counter.Count());
-        counter.Decrement();
-        Assert::AreEqual<size_t>(0, counter.Count());
 
-        // ShutdownAndWait() drains and closes admission again.
-        counter.ShutdownAndWait();
-        Assert::IsTrue(counter.IsShuttingDown());
-        Assert::AreEqual<size_t>(0, counter.Count());
-        Assert::IsFalse(counter.TryIncrement());
-        Assert::IsFalse(static_cast<bool>(counter.TryAcquireScoped()));
+        // Case 3: Destroying a heap-allocated ctRundownCounter inline inside onDrained is safe.
+        {
+            struct SelfDestructContext
+            {
+                std::unique_ptr<ctl::ctRundownCounter> m_counter;
+                std::atomic<uint32_t> m_calls{0};
+
+                static void OnDrained(void* raw) noexcept
+                {
+                    auto* ctx = static_cast<SelfDestructContext*>(raw);
+                    ctx->m_calls.fetch_add(1, std::memory_order_acq_rel);
+                    ctx->m_counter.reset();
+                }
+            };
+
+            SelfDestructContext ctx;
+            ctx.m_counter = std::make_unique<ctl::ctRundownCounter>();
+            auto* const rawCounter = ctx.m_counter.get();
+            rawCounter->CloseAsync(&SelfDestructContext::OnDrained, &ctx);
+            Assert::AreEqual(1u, ctx.m_calls.load(std::memory_order_acquire));
+            Assert::IsNull(ctx.m_counter.get());
+        }
     }
 
-    TEST_METHOD(RundownCounterInitiallyClosedConcurrentCallersBeforeFirstReset)
+    TEST_METHOD(RundownCounterCloseAsyncDeferredDrainRunsOnFinalDecrementOutsideLock)
     {
-        struct PreInitRaceState
+        struct DeferredContext
         {
-            ctl::ctRundownCounter counter{ctl::ctRundownCounter::InitiallyClosed{}};
-            std::atomic<bool> stopWorkers{false};
-            std::atomic<bool> resetStarted{false};
-            std::atomic<size_t> workersRunning{0};
-            std::atomic<size_t> rejectedAttempts{0};
-            std::atomic<size_t> preResetAdmissions{0};
-            std::atomic<size_t> postResetAdmissions{0};
+            ctl::ctRundownCounter* m_counter = nullptr;
+            std::atomic<uint32_t> m_calls{0};
+            size_t m_observedCount = 999;
+            bool m_observedShuttingDown = false;
+            bool m_resetInsideCallback = false;
+
+            static void OnDrained(void* raw) noexcept
+            {
+                auto* ctx = static_cast<DeferredContext*>(raw);
+                ctx->m_calls.fetch_add(1, std::memory_order_acq_rel);
+                ctx->m_observedCount = ctx->m_counter->Count();
+                ctx->m_observedShuttingDown = ctx->m_counter->IsShuttingDown();
+                if (ctx->m_resetInsideCallback)
+                {
+                    ctx->m_counter->Reset();
+                }
+            }
         };
 
-        constexpr size_t c_workerCount = 8;
-
-        auto state = std::make_shared<PreInitRaceState>();
-        std::vector<std::jthread> workers;
-        workers.reserve(c_workerCount);
-
-        // Declared after workers so stopWorkers is signaled before jthreads join on any exit path.
-        const auto stopWorkersOnExit = wil::scope_exit([&state]() noexcept {
-            state->stopWorkers.store(true, std::memory_order_release);
-        });
-
-        for (size_t w = 0; w < c_workerCount; ++w)
+        // Deferred drain with Reset() inside onDrained proves m_lock is released before callback.
         {
-            workers.emplace_back([state]() noexcept {
-                state->workersRunning.fetch_add(1, std::memory_order_release);
-                while (!state->stopWorkers.load(std::memory_order_acquire))
+            ctl::ctRundownCounter counter;
+            auto ref1 = counter.TryIncrementScoped();
+            auto ref2 = counter.TryIncrementScoped();
+            Assert::IsTrue(counter.TryIncrement());
+            Assert::AreEqual<size_t>(3, counter.Count());
+
+            DeferredContext ctx;
+            ctx.m_counter = &counter;
+            ctx.m_resetInsideCallback = true;
+
+            counter.CloseAsync(&DeferredContext::OnDrained, &ctx);
+            Assert::IsTrue(counter.IsShuttingDown());
+            Assert::IsFalse(counter.TryIncrement());
+            Assert::AreEqual(0u, ctx.m_calls.load(std::memory_order_acquire));
+
+            ref1.reset();
+            Assert::AreEqual<size_t>(2, counter.Count());
+            Assert::AreEqual(0u, ctx.m_calls.load(std::memory_order_acquire));
+
+            ref2.reset();
+            Assert::AreEqual<size_t>(1, counter.Count());
+            Assert::AreEqual(0u, ctx.m_calls.load(std::memory_order_acquire));
+
+            // Final Decrement() must fire onDrained strictly once and outside m_lock.
+            counter.Decrement();
+            Assert::AreEqual(1u, ctx.m_calls.load(std::memory_order_acquire));
+            Assert::AreEqual<size_t>(0, ctx.m_observedCount);
+            Assert::IsTrue(ctx.m_observedShuttingDown);
+            Assert::IsFalse(counter.IsShuttingDown(), L"Reset() inside onDrained must reopen counter");
+
+            // Fresh lifecycle epoch after Reset() supports a second CloseAsync cycle.
+            auto freshRef = counter.TryIncrementScoped();
+            Assert::IsTrue(static_cast<bool>(freshRef));
+            ctx.m_resetInsideCallback = false;
+            counter.CloseAsync(&DeferredContext::OnDrained, &ctx);
+            Assert::AreEqual(1u, ctx.m_calls.load(std::memory_order_acquire));
+            freshRef.reset();
+            Assert::AreEqual(2u, ctx.m_calls.load(std::memory_order_acquire));
+            Assert::IsTrue(counter.IsShuttingDown());
+        }
+
+        // Deferred self-destruct inside onDrained on the final Decrement().
+        {
+            struct SelfDestructContext
+            {
+                std::unique_ptr<ctl::ctRundownCounter> m_counter;
+                std::atomic<uint32_t> m_calls{0};
+
+                static void OnDrained(void* raw) noexcept
                 {
-                    if (auto guard = state->counter.TryAcquireScoped())
-                    {
-                        if (!state->resetStarted.load(std::memory_order_acquire))
-                        {
-                            state->preResetAdmissions.fetch_add(1, std::memory_order_release);
-                        }
-                        else
-                        {
-                            state->postResetAdmissions.fetch_add(1, std::memory_order_release);
-                        }
-                        std::this_thread::yield();
-                    }
-                    else
-                    {
-                        state->rejectedAttempts.fetch_add(1, std::memory_order_release);
-                        std::this_thread::yield();
-                    }
+                    auto* ctx = static_cast<SelfDestructContext*>(raw);
+                    ctx->m_calls.fetch_add(1, std::memory_order_acq_rel);
+                    ctx->m_counter.reset();
                 }
-            });
+            };
+
+            SelfDestructContext ctx;
+            ctx.m_counter = std::make_unique<ctl::ctRundownCounter>();
+            Assert::IsTrue(ctx.m_counter->TryIncrement());
+            auto* const rawCounter = ctx.m_counter.get();
+            rawCounter->CloseAsync(&SelfDestructContext::OnDrained, &ctx);
+            Assert::AreEqual(0u, ctx.m_calls.load(std::memory_order_acquire));
+            rawCounter->Decrement();
+            Assert::AreEqual(1u, ctx.m_calls.load(std::memory_order_acquire));
+            Assert::IsNull(ctx.m_counter.get());
         }
+    }
 
-        // Wait until all workers are actively hammering the initially-closed gate.
-        Assert::IsTrue(WaitForCondition(
-            [&state]() noexcept {
-                return state->workersRunning.load(std::memory_order_acquire) == c_workerCount &&
-                       state->rejectedAttempts.load(std::memory_order_acquire) >= c_workerCount;
-            },
-            c_waitTimeout));
-
-        // Hold the closed gate open to concurrent callers briefly before the first Reset().
-        std::this_thread::sleep_for(c_negativeCheckDelay);
-        Assert::IsTrue(state->counter.IsShuttingDown());
-        Assert::AreEqual<size_t>(0, state->counter.Count());
-        Assert::AreEqual<size_t>(0, state->preResetAdmissions.load(std::memory_order_acquire));
-
-        // First Reset() must succeed without fail-fast (zero pre-init admissions) and open admission.
-        state->resetStarted.store(true, std::memory_order_release);
-        state->counter.Reset();
-
-        Assert::IsTrue(WaitForCondition(
-            [&state]() noexcept { return state->postResetAdmissions.load(std::memory_order_acquire) >= c_workerCount; },
-            c_waitTimeout));
-
-        state->stopWorkers.store(true, std::memory_order_release);
-        for (auto& worker : workers)
+    TEST_METHOD(RundownCounterShutdownAndWaitPreservesCloseAsyncContinuation)
+    {
+        struct InteractionState
         {
-            worker.join();
+            ctl::ctRundownCounter m_counter;
+            std::atomic<uint32_t> m_drainedCalls{0};
+            wil::unique_event m_drainedEvent{wil::EventOptions::ManualReset};
+            wil::unique_event m_waitReturned{wil::EventOptions::ManualReset};
+
+            static void OnDrained(void* raw) noexcept
+            {
+                auto* st = static_cast<InteractionState*>(raw);
+                st->m_drainedCalls.fetch_add(1, std::memory_order_acq_rel);
+                st->m_drainedEvent.SetEvent();
+            }
+        };
+
+        // Case A: CloseAsync armed while count > 0, then concurrent ShutdownAndWait() blocks until
+        // final Decrement() and preserves the CloseAsync continuation so both complete cleanly.
+        {
+            auto state = std::make_shared<InteractionState>();
+            auto ref = state->m_counter.TryIncrementScoped();
+            Assert::IsTrue(static_cast<bool>(ref));
+
+            state->m_counter.CloseAsync(&InteractionState::OnDrained, state.get());
+            Assert::AreEqual(0u, state->m_drainedCalls.load(std::memory_order_acquire));
+
+            std::jthread waiter([state]() noexcept {
+                state->m_counter.ShutdownAndWait();
+                state->m_waitReturned.SetEvent();
+            });
+
+            Assert::IsFalse(state->m_waitReturned.wait(25),
+                L"ShutdownAndWait must remain blocked while active reference is held");
+            Assert::AreEqual(0u, state->m_drainedCalls.load(std::memory_order_acquire));
+
+            ref.reset();
+
+            Assert::IsTrue(state->m_drainedEvent.wait(5000),
+                L"ShutdownAndWait must preserve pending CloseAsync continuation");
+            Assert::IsTrue(state->m_waitReturned.wait(5000),
+                L"ShutdownAndWait must wake when final Decrement() reaches zero");
+            waiter.join();
+            Assert::AreEqual(1u, state->m_drainedCalls.load(std::memory_order_acquire));
+            Assert::AreEqual<size_t>(0, state->m_counter.Count());
+            Assert::IsTrue(state->m_counter.IsShuttingDown());
+
+            // Reset after both have completed allows a fresh epoch.
+            state->m_counter.Reset();
+            Assert::IsFalse(state->m_counter.IsShuttingDown());
         }
 
-        state->counter.ShutdownAndWait();
-        Assert::IsTrue(state->counter.IsShuttingDown());
-        Assert::AreEqual<size_t>(0, state->counter.Count());
-        Assert::AreEqual<size_t>(0, state->preResetAdmissions.load(std::memory_order_acquire));
-        Assert::IsTrue(state->postResetAdmissions.load(std::memory_order_acquire) >= c_workerCount);
+        // Case B: ShutdownAndWait() completes first (count == 0), then CloseAsync invokes inline.
+        {
+            auto state = std::make_shared<InteractionState>();
+            state->m_counter.ShutdownAndWait();
+            Assert::IsTrue(state->m_counter.IsShuttingDown());
+
+            state->m_counter.CloseAsync(&InteractionState::OnDrained, state.get());
+            Assert::AreEqual(1u, state->m_drainedCalls.load(std::memory_order_acquire));
+            Assert::IsTrue(state->m_drainedEvent.wait(0));
+        }
     }
 };
 } // namespace ctsUnitTest

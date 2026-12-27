@@ -49,7 +49,7 @@ Abbreviations:
 | Operation | Contract | Evidence |
 | --- | --- | --- |
 | `MakeIoPattern()` | Factory keyed on `IoPattern`: Pull, Push, PushPull, Duplex, and MediaStream (server if listening, else client). An unknown value is FAIL_FAST. It can throw on allocation or on a RIO registration failure. | `ctsIOPattern.cpp:97-123` |
-| `AccessSharedBuffer()` | Runs the INIT_ONCE and returns the process-wide sender pattern buffer. | `ctsIOPattern.cpp:126-131` |
+| `AccessSharedBuffer()` | Returns the current epoch's shared sender pattern buffer; fails fast if accessed uninitialized (requires `InitializeIoPatternSharedBuffers()` / `ctsIoPatternSharedBuffersGuard`). | `ctsIOPattern.cpp:189-196` |
 | `IsProtocolError(status)` | True for `MAXINT-3 <= status < MAXINT`. | `ctsIOPattern.h:55-58` |
 | `BuildProtocolErrorString(status)` | Returns text for the three protocol codes. Any other value is FAIL_FAST. | `ctsIOPattern.h:60-77` |
 | `PrintStatistics`, `PrintTcpInfo` | Pure virtual; implemented by `ctsIoPatternStatistics<S>`. | `ctsIOPattern.h:87-88`, `446-466` |
@@ -423,7 +423,7 @@ the legacy failure is characterized separately.
 
 | Resource | Owner and lifetime | Evidence |
 | --- | --- | --- |
-| Sender pattern buffer | Process-wide INIT_ONCE. Size = 0x10000 + `GetMaxBufferSize()`, sampled once per process. Made read-only (VirtualProtect) unless RIO. Never freed. | `ctsIOPattern.cpp:44-95` |
+| Sender pattern buffer | Explicit per-epoch lifecycle (`InitializeIoPatternSharedBuffers()` / `ShutdownIoPatternSharedBuffers()` / `ctsIoPatternSharedBuffersGuard`). Transactional `VirtualAlloc` per epoch with size = 0x10000 + `GetMaxBufferSize()` sampled per epoch; protected `PAGE_READONLY` (`VirtualProtect`) unless RIO (which requires writable pages); freed via `VirtualFree` strictly after `broker->Shutdown()` and `ShutdownFunctors()`; fails fast if accessed uninitialized. | `ctsIOPattern.h:39-83`, `ctsIOPattern.cpp:47-153`, `ctsTraffic.cpp:99-109` |
 | Shared receive buffer | Process-wide. Used when `UseSharedBuffer`. Shared receive buffers and verification together are a FAIL_FAST in the constructor (`:226-228`). | `:133-146` |
 | Private receive buffers | `m_recvBufferContainer`: `MaxBuffer × recvCount`, plus a free list of pointers. | `:147-165` |
 | Connection-ID storage | Inside the derived `m_statistics` (`GetConnectionIdentifier()`). The server generates it in the constructor (`ctsIOPattern.h:423-427`). The client receives it into the same storage. | `ctsStatistics.hpp:36-66`, `259` |
@@ -488,8 +488,10 @@ deregistration precedes destruction of the storage. This avoids the legacy
 order, in which the derived `m_statistics` (`ctsIOPattern.h:492`) is destroyed
 before the base RIO IDs (`ctsIOPattern.h:266-269`) (P9).
 
-Process-wide INIT_ONCE buffers are shared with legacy and must not be
-duplicated with different sizes.
+Per-epoch shared buffers (`InitializeIoPatternSharedBuffers()` /
+`ShutdownIoPatternSharedBuffers()` / `ctsIoPatternSharedBuffersGuard`) are
+shared between legacy and template engines and must not be duplicated with
+different sizes; accessing them uninitialized fails fast.
 
 ---
 
@@ -664,7 +666,7 @@ less (a negative rate also uses burst):
 | --- | --- | --- |
 | Transfer size | once per pattern (state member initializer) | `ctsIOPatternState.hpp:74` |
 | Buffer size | per task | `ctsIOPattern.cpp:559` |
-| Max/min buffer size | once per process (INIT_ONCE), plus per pattern for private receive buffers and the ISB | `ctsIOPattern.cpp:60-61`, `:148` |
+| Max/min buffer size | once per epoch in `InitializeIoPatternSharedBuffers()`, plus per pattern for private receive buffers and the ISB | `ctsIOPattern.cpp:81-88`, `:213` |
 | Rate | once per pattern | `ctsIOPattern.cpp:223` |
 | Shutdown type (including Random) | at the "DONE" receive transition | `ctsIOPatternState.hpp:447` |
 | Burst count/delay | per pattern copy; count reset from config | `ctsIOPattern.cpp:221-222`, `:661` |
@@ -1045,12 +1047,17 @@ Rules:
   the configured positive send depth, or the existing 16 MiB-based
   allowance in automatic ISB mode.
 
-The policies never allocate, free or write these buffers. The process-wide
-INIT_ONCE owns them (`:44-90`). Done in batch 3+4 (row S): legacy and the engine
-share that INIT_ONCE. `ctsIoPatternAccessSharedBuffers()` (`ctsIOPattern.cpp`) returns
-the descriptor. `ctsIoPatternSharedBufferSize` in `ctsIOPatternBufferPolicy.hpp`
-sizes the process-wide storage; `RioSendPoolSize()` sizes each connection's
-send-ID pool in both engines.
+The policies never allocate, free or write these buffers. Explicit per-epoch
+lifecycle (`InitializeIoPatternSharedBuffers()` /
+`ShutdownIoPatternSharedBuffers()` / `ctsIoPatternSharedBuffersGuard` in
+`ctsIOPattern.{h,cpp}`) owns them: transactional `VirtualAlloc` per epoch (RIO
+writable vs non-RIO `PAGE_READONLY`), `VirtualFree` strictly after
+`broker->Shutdown()` and `ShutdownFunctors()`, and fail-fast if accessed
+uninitialized. Legacy and the template engine share that epoch storage via
+`ctsIoPatternAccessSharedBuffers()` (`ctsIOPattern.cpp:198-211`).
+`ctsIoPatternSharedBufferSize` in `ctsIOPatternBufferPolicy.hpp` sizes the
+epoch storage; `RioSendPoolSize()` sizes each connection's send-ID pool in
+both engines.
 
 **Receive-slot count.** This is the payload receive-slot count of the selected
 Pattern, exactly as legacy:
@@ -1418,7 +1425,7 @@ Layer key:
 | `-MsgWaitAll:on` with `-io:ReadWriteFile` (template only, 2026-12-13) | `-PatternEngine:template` rejects the combination at the command line (`ctsConfig.cpp`, checked after all arguments are parsed, so argument order does not matter) with `std::invalid_argument` naming `-MsgWaitAll` and `ReadWriteFile`: `ReadFile` cannot pass MSG_WAITALL (honored only by `ctsSendRecvIocp.cpp` and `ctsRioIocp.cpp`). Template always honors an explicit `-MsgWaitAll:on` or `:off` for payload receives. When `-MsgWaitAll` is not specified, the template payload default (`ApplyMsgWaitAllDefault` in `ctsConfig.cpp`, run after `-Verify`, `-io` and `-PrePostRecvs` are parsed, so argument order does not matter) is off, except on when ALL of: `-Verify:data`, `-PrePostRecvs` greater than 1, and an IO function that can pass the flag (not `-io:ReadWriteFile`); the on default avoids the 2 x `-PrePostRecvs` pool of the queued policy. With `-io:ReadWriteFile`, `-Verify:data` and `-PrePostRecvs` greater than 1 the default is off (queued policy, 2N pool) and the banner says `(MsgWaitAll defaulted off: ReadFile cannot pass MSG_WAITALL)`. Fixed-size TCP control receives request wait-all independently of this option on IOCP and RIO; see the [wire protocol](ctsTraffic_WireProtocol.md). | Legacy accepts `-MsgWaitAll:on` with `-io:ReadWriteFile` silently, and always forces the flag on (even after `-MsgWaitAll:off`, a pre-existing quirk of `ParseForMsgWaitAll`, and with no verify or receive-depth condition); `ReadFile` ignores it. Legacy unchanged, so its default differs from the template's; cross-engine comparisons must give `-MsgWaitAll` explicitly | Intentional; the user may decide to extend the rejection to legacy |
 | Start-of-test banner and help for receive memory (template, 2026-12-13) | With TCP and `-PrePostRecvs` greater than 1 the settings banner prints `receive buffers per connection: <bytes> (= max buffer size x PrePostRecvs [x 2: -Verify:data with MsgWaitAll off])` and the verification policy in effect (legacy, none, MsgWaitAll, or queued). The bytes use `ctsIoPatternReceivePoolSlots` (`ctsIOPatternInterface.h`), the function the engine allocates with, applied to the Pattern policy's slot count (Push client and Pull server 0, PushPull 1, otherwise `-PrePostRecvs`) so the figure matches the allocation. Help text for `-PrePostRecvs`, `-Verify` and `-MsgWaitAll` states the memory impact and the ReadWriteFile rule | Banner did not report it | Visibility only; no behavior change |
 | Statistics end/start bookkeeping (PP10, template, 2026-12-13) | The template engine no longer calls `EndStatistics` from its destructor (the statistics are a member destroyed with it, so the call was unobservable) and no longer keeps an `m_started` flag (`SetConditionally` keeps the first start). Unchanged: the stage ends in `InitiateIo` (SendCompletion, RecvCompletion, GracefulShutdown, HardShutdown, RequestFin), the end in `CompleteIo` on completion or failure, and the end in `PrintTcpInfo`; first end wins | Legacy keeps the destructor call and `m_started` | No observable behavior change |
-| Post-parity decisions PP1-PP9, PP12-PP14 (template, 2026-12-13) | PP1/PP2: `ctsIoPatternInterface::SetParent` and `RegisterCallback` are non-pure no-ops; the template engine no longer stores a parent or callback (it never locked or called back), legacy overrides both unchanged. PP3: `GetRioBufferIdCount` stays `size_t`. PP4-PP6: the sampling and connection-ID order stay, as invariants. PP7: `wasMoreIo` stays the protocol state at completion. PP8: a failed Recv after completion still runs `CompletedTask`, which releases its in-flight bytes. PP9: the process-wide `TcpStatusDetails` counters keep counting control bytes (status output unchanged). PP12: the Duplex `MAXLONG` per-IO cap stays. PP13: the shared-buffer and RIO send-ID formulas stay (shared by both engines). PP14: the exact legacy rate algorithm stays | Legacy unchanged | PP1/PP2 are no observable change (the template's methods were stores that nothing read); every other item is a kept decision with no behavior change |
+| Post-parity decisions PP1-PP9, PP12-PP14 (template, 2026-12-13) | PP1/PP2: `ctsIoPatternInterface::SetParent` and `RegisterCallback` were initially non-pure no-ops (subsequently made pure virtual `= 0` along with `ClearCallback`, `StopUnderLock`, `DrainShutdown`, and `NeedsTimerDrain` so new engines and test fakes implement them explicitly; template TCP provides explicit empty overrides and still stores no parent or callback, legacy overrides unchanged). PP3: `GetRioBufferIdCount` stays `size_t`. PP4-PP6: the sampling and connection-ID order stay, as invariants. PP7: `wasMoreIo` stays the protocol state at completion. PP8: a failed Recv after completion still runs `CompletedTask`, which releases its in-flight bytes. PP9: the process-wide `TcpStatusDetails` counters keep counting control bytes (status output unchanged). PP12: the Duplex `MAXLONG` per-IO cap stays. PP13: the shared-buffer and RIO send-ID formulas stay (shared by both engines). PP14: the exact legacy rate algorithm stays | Legacy unchanged | PP1/PP2 are no observable change (the template's methods were stores that nothing read); every other item is a kept decision with no behavior change |
 | Zero-byte success (Q24) | Template TCP and UDP only (2026-12-13): a connection that completes successfully with zero bytes transferred is reported as a failure, and an earlier error always wins. TCP: the success recording in `ctsIOPatternTcp.h` calls `UpdateLastPatternError(TooFewBytesNoData)` (reported as `c_statusErrorNoDataTransferred`, callers see TooFewBytes) when the statistics hold no bytes. UDP: `ctsIoPatternUdpStatus::UpdateResult` records `c_statusErrorNotAllDataTransferred` for a success with no bytes (bytes are the server's confirmed totals or the recorded statistics). No configuration has a legitimate zero-byte transfer (Q24), so nothing valid is affected | Legacy's `PrintStatistics` check never takes effect, and zero-byte success is unreachable through config | Intentional difference (user-decided 2026-12-13); legacy unchanged. Tests: `Q24_*` in `ctsIOPatternTcpUnitTest`, `ZeroByteSuccessIsReportedAsNotAllDataTransferred` in `ctsIOPatternUdpEngineUnitTest` |
 | Running versus success | `GetLastError()` returns 0 while unset (:242-250) | `MAXINT` = running | Resolved 2026-12-09 (batch 2d, U1): `MAXINT` while running, 0 on success (see §7, §10) |
 | ID failure | NoConnectionGuid (:365) | TooFewBytes / `NotAllDataTransferred` | Resolved 2026-12-09 (batch 2d, U1) with legacy's TooFewBytes; superseded 2026-12-12 by the ERR row (NoConnectionGuid) |

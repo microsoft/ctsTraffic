@@ -14,6 +14,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <sdkddkver.h>
 #include <atomic>
 #include <chrono>
+#include <mutex>
 #include <string>
 #include <thread>
 #include "CppUnitTest.h"
@@ -158,12 +159,18 @@ namespace ctsConfig
 }
 
 /// ctsSocketBroker stubs - when ctsSocketState calls out to update the broker
+static std::function<void(bool)> g_brokerClosingHook;
+
 void ctsSocketBroker::InitiatingIo() noexcept
 {
 }
 
-void ctsSocketBroker::Closing(bool) noexcept
+void ctsSocketBroker::Closing(bool wasActive) noexcept
 {
+    if (g_brokerClosingHook)
+    {
+        g_brokerClosingHook(wasActive);
+    }
 }
 
 [[nodiscard]] wil::cs_leave_scope_exit ctsIoPattern::AcquireIoPatternLock() const noexcept
@@ -537,6 +544,362 @@ public:
                     .c_str());
             Assert::AreEqual(0, round->m_activeCallbacks.load(std::memory_order_acquire));
             Assert::AreEqual(1, round->m_closingCalls.load(std::memory_order_acquire));
+        }
+    }
+
+    TEST_METHOD(NullSocketClosing_ReachesClosedAndNotifiesBrokerWithoutNullDeref)
+    {
+        const auto savedCreate = ctsConfig::g_configSettings->CreateFunction;
+        const auto savedConnect = ctsConfig::g_configSettings->ConnectFunction;
+        const auto savedIo = ctsConfig::g_configSettings->IoFunction;
+        const auto savedClosing = ctsConfig::g_configSettings->ClosingFunction;
+        const auto restoreHooks = wil::scope_exit([&savedCreate, &savedConnect, &savedIo, &savedClosing]() noexcept {
+            ctsConfig::g_configSettings->CreateFunction = savedCreate;
+            ctsConfig::g_configSettings->ConnectFunction = savedConnect;
+            ctsConfig::g_configSettings->IoFunction = savedIo;
+            ctsConfig::g_configSettings->ClosingFunction = savedClosing;
+            g_brokerClosingHook = nullptr;
+        });
+
+        struct BrokerObserver
+        {
+            std::atomic<uint32_t> m_brokerClosingCalls{0};
+            std::atomic<bool> m_sawInitiatedIo{true};
+            std::atomic<uint32_t> m_closingFnCalls{0};
+            wil::unique_event m_brokerNotified{wil::EventOptions::ManualReset};
+        };
+
+        auto observer = std::make_shared<BrokerObserver>();
+        g_brokerClosingHook = [observer](bool initiatedIo) noexcept {
+            observer->m_sawInitiatedIo.store(initiatedIo, std::memory_order_release);
+            observer->m_brokerClosingCalls.fetch_add(1, std::memory_order_acq_rel);
+            observer->m_brokerNotified.SetEvent();
+        };
+        ctsConfig::g_configSettings->ClosingFunction = [observer](std::weak_ptr<ctsSocket>) noexcept {
+            observer->m_closingFnCalls.fetch_add(1, std::memory_order_acq_rel);
+        };
+
+        // Construct a real non-null fake broker pointer without running ctsSocketBroker's constructor;
+        // ctsSocketState only calls parent->Closing(initiatedIo), which hits our unit-test stub above.
+        auto dummyStorage = std::make_shared<int>(0);
+        const std::shared_ptr<ctsSocketBroker> fakeBroker(
+            dummyStorage, reinterpret_cast<ctsSocketBroker*>(dummyStorage.get()));
+
+        const auto state = std::make_shared<ctsSocketState>(fakeBroker);
+        Assert::AreEqual(ctsSocketState::InternalState::Creating, state->GetCurrentState());
+
+        // Trigger CompleteState(error) BEFORE Start() ever constructs m_socket -> enters Closing with m_socket == nullptr.
+        state->CompleteState(ERROR_OUTOFMEMORY);
+
+        Assert::IsTrue(observer->m_brokerNotified.wait(5000),
+            L"null-socket Closing must notify broker->Closing");
+        Assert::AreEqual(ctsSocketState::InternalState::Closed, state->GetCurrentState());
+        Assert::AreEqual(1u, observer->m_brokerClosingCalls.load(std::memory_order_acquire));
+        Assert::IsFalse(observer->m_sawInitiatedIo.load(std::memory_order_acquire),
+            L"null-socket Closing before IO must report initiatedIo == false");
+        Assert::AreEqual(0u, observer->m_closingFnCalls.load(std::memory_order_acquire),
+            L"ClosingFunction must not be invoked when m_socket is null");
+    }
+
+    TEST_METHOD(SingleThreadPool_ConcurrentClosingWithInFlightIocpCompletesWithoutDeadlock)
+    {
+        wil::unique_any<PTP_POOL, decltype(&::CloseThreadpool), ::CloseThreadpool> pool(CreateThreadpool(nullptr));
+        Assert::IsNotNull(pool.get());
+        SetThreadpoolThreadMaximum(pool.get(), 1);
+        Assert::IsTrue(!!SetThreadpoolThreadMinimum(pool.get(), 1));
+
+        TP_CALLBACK_ENVIRON env{};
+        InitializeThreadpoolEnvironment(&env);
+        SetThreadpoolCallbackPool(&env, pool.get());
+        const auto destroyEnv = wil::scope_exit([&env]() noexcept {
+            DestroyThreadpoolEnvironment(&env);
+        });
+
+        const auto savedTpEnv = ctsConfig::g_configSettings->pTpEnvironment;
+        const auto savedCreate = ctsConfig::g_configSettings->CreateFunction;
+        const auto savedConnect = ctsConfig::g_configSettings->ConnectFunction;
+        const auto savedIo = ctsConfig::g_configSettings->IoFunction;
+        const auto savedClosing = ctsConfig::g_configSettings->ClosingFunction;
+        const auto restoreConfig = wil::scope_exit(
+            [&savedTpEnv, &savedCreate, &savedConnect, &savedIo, &savedClosing]() noexcept {
+                ctsConfig::g_configSettings->pTpEnvironment = savedTpEnv;
+                ctsConfig::g_configSettings->CreateFunction = savedCreate;
+                ctsConfig::g_configSettings->ConnectFunction = savedConnect;
+                ctsConfig::g_configSettings->IoFunction = savedIo;
+                ctsConfig::g_configSettings->ClosingFunction = savedClosing;
+                g_brokerClosingHook = nullptr;
+            });
+
+        ctsConfig::g_configSettings->pTpEnvironment = &env;
+
+        constexpr size_t c_socketCount = 12;
+
+        struct PerSocketIo
+        {
+            char m_buf[32]{};
+            WSABUF m_wsaBuf{};
+            sockaddr_in m_from{};
+            int m_fromLen = sizeof(sockaddr_in);
+            DWORD m_flags = 0;
+        };
+
+        struct BatchState
+        {
+            std::vector<std::unique_ptr<PerSocketIo>> m_ioBuffers;
+            std::atomic<size_t> m_nextIndex{0};
+            std::atomic<size_t> m_ioCallbacksRun{0};
+            std::atomic<size_t> m_brokerClosings{0};
+            wil::unique_event m_allClosed{wil::EventOptions::ManualReset};
+        };
+
+        auto batch = std::make_shared<BatchState>();
+        batch->m_ioBuffers.reserve(c_socketCount);
+        for (size_t i = 0; i < c_socketCount; ++i)
+        {
+            batch->m_ioBuffers.push_back(std::make_unique<PerSocketIo>());
+        }
+
+        g_brokerClosingHook = [batch](bool) noexcept {
+            if (batch->m_brokerClosings.fetch_add(1, std::memory_order_acq_rel) + 1 == c_socketCount)
+            {
+                batch->m_allClosed.SetEvent();
+            }
+        };
+
+        ctsConfig::g_configSettings->CreateFunction = [](std::weak_ptr<ctsSocket> weakSock) noexcept {
+            if (const auto s = weakSock.lock())
+            {
+                const SOCKET raw = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_OVERLAPPED);
+                if (raw != INVALID_SOCKET)
+                {
+                    sockaddr_in addr{};
+                    addr.sin_family = AF_INET;
+                    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                    addr.sin_port = 0;
+                    if (0 == ::bind(raw, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)))
+                    {
+                        s->SetSocket(raw);
+                        s->CompleteState(NO_ERROR);
+                        return;
+                    }
+                    ::closesocket(raw);
+                }
+                s->CompleteState(WSAENOBUFS);
+            }
+        };
+
+        ctsConfig::g_configSettings->ConnectFunction = [](std::weak_ptr<ctsSocket> weakSock) noexcept {
+            if (const auto s = weakSock.lock())
+            {
+                s->CompleteState(NO_ERROR);
+            }
+        };
+
+        ctsConfig::g_configSettings->IoFunction = [batch](std::weak_ptr<ctsSocket> weakSock) noexcept {
+            if (const auto s = weakSock.lock())
+            {
+                const size_t idx = batch->m_nextIndex.fetch_add(1, std::memory_order_acq_rel);
+                auto& io = *batch->m_ioBuffers[idx];
+                io.m_wsaBuf.buf = io.m_buf;
+                io.m_wsaBuf.len = sizeof(io.m_buf);
+
+                // Post a real pending overlapped WSARecvFrom on the SAME 1-thread pTpEnvironment
+                // so Closing MUST drain the in-flight IOCP completion asynchronously without deadlocking.
+                const auto iocp = s->GetIocpThreadpool();
+                if (iocp)
+                {
+                    OVERLAPPED* const ov = iocp->new_request([batch](OVERLAPPED*) noexcept {
+                        batch->m_ioCallbacksRun.fetch_add(1, std::memory_order_acq_rel);
+                    });
+                    DWORD bytes = 0;
+                    const auto guard = s->AcquireSocketLock();
+                    const int rc = WSARecvFrom(
+                        guard.GetSocket(), &io.m_wsaBuf, 1, &bytes, &io.m_flags,
+                        reinterpret_cast<sockaddr*>(&io.m_from), &io.m_fromLen, ov, nullptr);
+                    if (rc != SOCKET_ERROR || WSAGetLastError() != WSA_IO_PENDING)
+                    {
+                        iocp->cancel_request(ov);
+                    }
+                }
+                // Transition directly to Closing while the IOCP receive is still in flight.
+                s->CompleteState(NO_ERROR);
+            }
+        };
+
+        ctsConfig::g_configSettings->ClosingFunction = [](std::weak_ptr<ctsSocket>) noexcept {};
+
+        auto dummyStorage = std::make_shared<int>(0);
+        const std::shared_ptr<ctsSocketBroker> fakeBroker(
+            dummyStorage, reinterpret_cast<ctsSocketBroker*>(dummyStorage.get()));
+
+        std::vector<std::shared_ptr<ctsSocketState>> states;
+        states.reserve(c_socketCount);
+        const auto startTime = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < c_socketCount; ++i)
+        {
+            states.push_back(std::make_shared<ctsSocketState>(fakeBroker));
+        }
+        for (auto& st : states)
+        {
+            st->Start();
+        }
+
+        Assert::IsTrue(batch->m_allClosed.wait(2000),
+            L"1-thread bounded pTpEnvironment deadlocked or timed out (>2s) closing concurrent sockets with in-flight IOCP");
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - startTime).count();
+        Assert::IsTrue(elapsedMs < 2000,
+            wil::str_printf<std::wstring>(L"expected < 2000ms, took %lld ms", elapsedMs).c_str());
+
+        for (const auto& st : states)
+        {
+            Assert::AreEqual(ctsSocketState::InternalState::Closed, st->GetCurrentState());
+        }
+        Assert::AreEqual(c_socketCount, batch->m_ioCallbacksRun.load(std::memory_order_acquire),
+            L"every socket's in-flight IOCP completion must have drained before Closed");
+
+        // Destroy all states cleanly and verify zero hang.
+        states.clear();
+    }
+
+    TEST_METHOD(EarlyClosedPublicationVsBrokerRefreshDestruction_NoUafOrDeadlock)
+    {
+        // Simulates ctsSocketBroker::RefreshSockets() destroying a Closed ctsSocketState on a
+        // separate broker thread BOTH:
+        //  (A) racing directly against an in-progress broker->Closing() callback (early Closed publication),
+        //      proving m_asyncClosingPending fences ~ctsSocketState() until FinishClosing() completes, and
+        //  (B) submitted asynchronously from broker->Closing() (matching m_tpFlatQueue.submit).
+        const auto savedCreate = ctsConfig::g_configSettings->CreateFunction;
+        const auto savedConnect = ctsConfig::g_configSettings->ConnectFunction;
+        const auto savedIo = ctsConfig::g_configSettings->IoFunction;
+        const auto savedClosing = ctsConfig::g_configSettings->ClosingFunction;
+        const auto restoreHooks = wil::scope_exit([&savedCreate, &savedConnect, &savedIo, &savedClosing]() noexcept {
+            ctsConfig::g_configSettings->CreateFunction = savedCreate;
+            ctsConfig::g_configSettings->ConnectFunction = savedConnect;
+            ctsConfig::g_configSettings->IoFunction = savedIo;
+            ctsConfig::g_configSettings->ClosingFunction = savedClosing;
+            g_brokerClosingHook = nullptr;
+        });
+
+        constexpr int c_rounds = 24;
+        for (int round = 0; round < c_rounds; ++round)
+        {
+            const bool pauseInsideBrokerClosing = (round % 2) == 0;
+
+            struct RefreshState
+            {
+                std::mutex m_vecMutex;
+                std::shared_ptr<ctsSocketState> m_brokerOwnedState;
+                wil::unique_event m_enteredBrokerClosing{wil::EventOptions::ManualReset};
+                wil::unique_event m_brokerClosingReturned{wil::EventOptions::ManualReset};
+                wil::unique_event m_destroyed{wil::EventOptions::ManualReset};
+                std::atomic<bool> m_destroyedBeforeClosingReturned{false};
+                std::atomic<bool> m_stopPoller{false};
+            };
+
+            auto rs = std::make_shared<RefreshState>();
+
+            ctsConfig::g_configSettings->CreateFunction = [](std::weak_ptr<ctsSocket> weakSock) noexcept {
+                if (const auto s = weakSock.lock())
+                {
+                    const SOCKET raw = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_OVERLAPPED);
+                    if (raw != INVALID_SOCKET)
+                    {
+                        s->SetSocket(raw);
+                    }
+                    s->CompleteState(NO_ERROR);
+                }
+            };
+            ctsConfig::g_configSettings->ConnectFunction = [](std::weak_ptr<ctsSocket> weakSock) noexcept {
+                if (const auto s = weakSock.lock())
+                {
+                    s->CompleteState(NO_ERROR);
+                }
+            };
+            ctsConfig::g_configSettings->IoFunction = [](std::weak_ptr<ctsSocket> weakSock) noexcept {
+                if (const auto s = weakSock.lock())
+                {
+                    s->CompleteState(NO_ERROR);
+                }
+            };
+            ctsConfig::g_configSettings->ClosingFunction = [](std::weak_ptr<ctsSocket>) noexcept {};
+
+            g_brokerClosingHook = [rs, pauseInsideBrokerClosing](bool) noexcept {
+                rs->m_enteredBrokerClosing.SetEvent();
+                if (pauseInsideBrokerClosing)
+                {
+                    // Hold FinishClosing() active briefly so the concurrent broker refresh thread
+                    // observes InternalState::Closed and enters ~ctsSocketState() -> Shutdown()
+                    // while FinishClosing() is still running on this thread.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                }
+                rs->m_brokerClosingReturned.SetEvent();
+            };
+
+            auto dummyStorage = std::make_shared<int>(0);
+            const std::shared_ptr<ctsSocketBroker> fakeBroker(
+                dummyStorage, reinterpret_cast<ctsSocketBroker*>(dummyStorage.get()));
+
+            std::shared_ptr<ctsSocketState> rawState(
+                new ctsSocketState(fakeBroker),
+                [rs](ctsSocketState* ptr) noexcept {
+                    // ~ctsSocketState() -> Shutdown() -> m_asyncClosingPending.WaitUntilZero()
+                    // must fence FinishClosing() so delete ptr never returns before
+                    // broker->Closing() has returned.
+                    delete ptr;
+                    if (!rs->m_brokerClosingReturned.is_signaled())
+                    {
+                        rs->m_destroyedBeforeClosingReturned.store(true, std::memory_order_release);
+                    }
+                    rs->m_destroyed.SetEvent();
+                });
+            {
+                const std::scoped_lock lock(rs->m_vecMutex);
+                rs->m_brokerOwnedState = rawState;
+            }
+
+            std::thread refreshPoller([rs]() noexcept {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!rs->m_stopPoller.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < deadline)
+                {
+                    std::shared_ptr<ctsSocketState> toDestroy;
+                    {
+                        const std::scoped_lock lock(rs->m_vecMutex);
+                        if (rs->m_brokerOwnedState &&
+                            rs->m_brokerOwnedState->GetCurrentState() == ctsSocketState::InternalState::Closed)
+                        {
+                            toDestroy = std::move(rs->m_brokerOwnedState);
+                        }
+                    }
+                    if (toDestroy)
+                    {
+                        toDestroy.reset();
+                        return;
+                    }
+                    ::SwitchToThread();
+                }
+            });
+            const auto joinPoller = wil::scope_exit([&rs, &refreshPoller]() noexcept {
+                rs->m_stopPoller.store(true, std::memory_order_release);
+                if (refreshPoller.joinable())
+                {
+                    refreshPoller.join();
+                }
+            });
+
+            rawState->Start();
+            rawState.reset();
+
+            Assert::IsTrue(rs->m_enteredBrokerClosing.wait(5000),
+                wil::str_printf<std::wstring>(L"round %d: broker->Closing never fired", round).c_str());
+            Assert::IsTrue(rs->m_destroyed.wait(5000),
+                wil::str_printf<std::wstring>(L"round %d: ctsSocketState destruction timed out / deadlocked", round).c_str());
+            rs->m_stopPoller.store(true, std::memory_order_release);
+            refreshPoller.join();
+            Assert::IsFalse(rs->m_destroyedBeforeClosingReturned.load(std::memory_order_acquire),
+                wil::str_printf<std::wstring>(
+                    L"round %d: ~ctsSocketState destroyed object before FinishClosing() exited broker->Closing (UAF!)", round).c_str());
         }
     }
 };

@@ -27,6 +27,19 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctsTraffic
 {
+//
+// Lifecycle contract (owner = the code that created the shared_ptr, e.g. wmain):
+// 1. make_shared<ctsSocketBroker>() -> Start() exactly once (Start uses shared_from_this()).
+// 2. Wait() any number of times, from the owner thread.
+// 3. Shutdown() explicitly from the owner thread (never from a threadpool callback), BEFORE
+//    releasing the owner's reference.
+// 4. Release the reference.
+// Why step 3 is mandatory: child continuations (ctsSocketState::FinishClosing, RefreshSockets)
+// briefly hold strong references. If the owner's reference is dropped first, the last reference
+// can be released on one of those callbacks, and ~ctsSocketBroker -> Shutdown() would then wait on
+// the very callback it is running on (self-deadlock). The destructor's Shutdown() call is
+// a safety net for the single-threaded, never-started case only.
+//
 class ctsSocketBroker : public std::enable_shared_from_this<ctsSocketBroker>
 {
 public:
@@ -34,14 +47,23 @@ public:
     ctsSocketBroker();
     ~ctsSocketBroker() noexcept;
 
+    // Preconditions: owned by std::shared_ptr; called once.
     void Start();
+    // Idempotent and safe for concurrent callers (late callers block until the first completes).
+    // Postconditions: m_doneEvent signaled; refresh queue cancelled and drained; every child
+    // ctsSocketState::Shutdown() has returned and the pool is released. Must not be called from a
+    // broker/socket threadpool callback (see lifecycle contract above).
     void Shutdown() noexcept;
 
     // methods that the child ctsSocketState objects will invoke when they change state
+    // - InitiatingIo: a pending socket became active (pending--, active++).
+    // - Closing: socket finished; wasActive selects which counter is decremented. Schedules a refresh.
     void InitiatingIo() noexcept;
     void Closing(bool wasActive) noexcept;
 
-    // method to wait on when all connections are completed
+    // Returns true once all connections completed, Shutdown() was called (both signal m_doneEvent),
+    // or the user hit Ctrl-C (ctsConfig CtrlCHandle); false on timeout. Does NOT imply children have
+    // drained - call Shutdown() for that.
     bool Wait(DWORD milliseconds) const noexcept;
 
     // not copyable

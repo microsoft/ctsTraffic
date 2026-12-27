@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <new>
 // os headers
 #include <Windows.h>
 // ctl headers
@@ -53,9 +54,28 @@ public:
         EndStatistics();
     }
 
-    void RegisterCallback(std::function<void(const ctsTask&)> callback) noexcept override
+    [[nodiscard]] DWORD RegisterCallback(ctsIoPatternCallback_t callback) noexcept override
     {
-        m_callback = std::move(callback);
+        if (!callback)
+        {
+            m_callback.reset();
+            return ERROR_SUCCESS;
+        }
+
+        try
+        {
+            m_callback = std::make_shared<const ctsIoPatternCallback_t>(std::move(callback));
+            return ERROR_SUCCESS;
+        }
+        catch (const std::bad_alloc&)
+        {
+            return ERROR_OUTOFMEMORY;
+        }
+    }
+
+    void ClearCallback() noexcept override
+    {
+        m_callback.reset();
     }
 
     [[nodiscard]] uint32_t GetLastPatternError() const noexcept override
@@ -66,6 +86,19 @@ public:
     void SetParent(const std::shared_ptr<ctsSocket>& parentSocket) noexcept override
     {
         m_parentSocket = parentSocket;
+    }
+
+    void StopUnderLock() noexcept override
+    {
+    }
+
+    void DrainShutdown() noexcept override
+    {
+    }
+
+    [[nodiscard]] bool NeedsTimerDrain() const noexcept override
+    {
+        return false;
     }
 
     // the UDP sender is paced by the frame rate, not by the ideal send backlog
@@ -231,7 +264,7 @@ protected:
     ctsIoPatternBufferPolicy<ctsIoPatternReceivePrivate, ctsIoPatternBuffersHeap> m_buffer;
     ctsIoPatternUdpTransferTotals m_totals;
     std::weak_ptr<ctsSocket> m_parentSocket;
-    std::function<void(const ctsTask&)> m_callback;
+    std::shared_ptr<const ctsIoPatternCallback_t> m_callback;
     bool m_started{false};
 };
 } // namespace ctsTraffic::details::pattern

@@ -142,7 +142,7 @@ namespace ctsTraffic
                         task.m_timeOffsetMilliseconds = currentQuantumEndMs - currentTimeMs;
                     }
                     task.m_timeOffsetMilliseconds += msForQuantumsToSkip;
-                    PRINT_DEBUG_INFO(L"\t\tctsIOPattern : delaying the next send due to RateLimit (%llu ms)\n", task.m_timeOffsetMilliseconds);
+                    PRINT_DEBUG_INFO(L"\t\tctsIOPattern : delaying the next send due to RateLimit (%lld ms)\n", task.m_timeOffsetMilliseconds);
 
                     // move the quantum start time to the next quantum in which the IO will complete
                     m_quantumStartTimeMs += msForQuantumsToSkip + quantumPeriodMs;
@@ -187,7 +187,7 @@ namespace ctsTraffic
                 if (m_burstCount.value() == 0)
                 {
                     task.m_timeOffsetMilliseconds = m_burstDelay.value();
-                    PRINT_DEBUG_INFO(L"\t\tctsIOPattern : delaying the next send due to BurstDelay (%llu ms)\n", task.m_timeOffsetMilliseconds);
+                    PRINT_DEBUG_INFO(L"\t\tctsIOPattern : delaying the next send due to BurstDelay (%lld ms)\n", task.m_timeOffsetMilliseconds);
                     // the delayed send is the first send of the next burst
                     m_burstCount = m_originalBurstCount.value() - 1;
                 }

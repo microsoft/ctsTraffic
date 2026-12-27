@@ -101,11 +101,11 @@ namespace ctsTraffic
             }
             if (initialize || shutdown)
             {
-                m_lifecycle = std::make_shared<Lifecycle>(Lifecycle{std::move(initialize), std::move(shutdown), false});
+                m_lifecycle = std::make_shared<Lifecycle>(Lifecycle{.Initialize = std::move(initialize), .Shutdown = std::move(shutdown), .Started = false});
             }
         }
 
-        [[nodiscard]] DWORD Start() noexcept
+        [[nodiscard]] DWORD Start() const noexcept
         {
             if (!m_lifecycle || m_lifecycle->Started)
             {
@@ -123,7 +123,7 @@ namespace ctsTraffic
             return NO_ERROR;
         }
 
-        void Stop() noexcept
+        void Stop() const noexcept
         {
             if (!m_lifecycle || !m_lifecycle->Started)
             {
@@ -370,8 +370,36 @@ namespace ctsTraffic
         //
         // Members within the ctsConfig namespace that can be accessed anywhere within ctsTraffic
         //
+        // Preconditions: argv[0..argc-1] contains program name + CLI options; safe across repeated
+        // epochs in unit tests.
+        // Postconditions: resets g_processStatus to Running, clears prior-epoch QoS and range bounds
+        // (g_bufferSizeLow/High, g_transferSizeLow/High, g_rateLimitLow/High) to clean defaults,
+        // creates/reuses and resets g_ctrlCEvent (rolling back handles allocated this epoch if any
+        // parse/setup step throws), and returns false if usage/help was printed.
+        // Multi-epoch limitation: g_configSettings is created once per process (INIT_ONCE) and is NOT
+        // reset between epochs. Fields that parsing only appends to or conditionally sets (e.g.,
+        // ListenAddresses, Accept/Create/ClosingFunction, SocketFlags such as WSA_FLAG_REGISTERED_IO,
+        // Options, g_mediaStreamSettings.FrameSizeBytes) carry over into the next Startup(). Callers
+        // running more than one epoch per process must reset those fields themselves.
         bool Startup(int argc, _In_reads_(argc) const wchar_t** argv);
+        // Preconditions: call after Startup(); idempotent while already registered.
+        // Postconditions: resets g_ctrlHandlerRundown and installs CtrlRoutineHandler via
+        // SetConsoleCtrlHandler(..., TRUE) (shuts down rundown and throws on Win32 failure).
+        // Limitation: Win32 SetConsoleCtrlHandler(..., FALSE) in Cleanup() does not synchronously
+        // drain a kernel-dispatched console-control thread that has not yet entered CtrlRoutineHandler;
+        // re-registering in-process reopens g_ctrlHandlerRundown and cannot rule out such a late thread.
+        void RegisterConsoleCtrlHandler();
+        // Signal-only teardown notification (safe from CtrlRoutineHandler):
+        // - Postconditions: under g_shutdownLock, updates g_processStatus (never downgrading Rude)
+        //   and signals CtrlCHandle via SetEvent. NEVER closes CtrlCHandle or g_qosHandle (active
+        //   waiters/sockets may still use them; handle release belongs strictly to Cleanup()).
         void Shutdown(ExitProcessType type) noexcept;
+        // Preconditions: call only after ctsSocketBroker, all sockets, and all functors have drained.
+        // Postconditions: idempotently unregisters CtrlRoutineHandler and drains g_ctrlHandlerRundown
+        // strictly outside g_shutdownLock (preventing deadlock with Shutdown()), clears CtrlCHandle,
+        // resets QoS DSCP / range bounds / timeBeginPeriod(1) refcount under g_shutdownLock, and
+        // releases RAII handles (g_ctrlCEvent, g_qosHandle) outside all locks.
+        void Cleanup() noexcept;
         void CleanupTimerResolution() noexcept;
 
         enum class PrintUsageOption : std::uint8_t
@@ -638,7 +666,6 @@ namespace ctsTraffic
 
             HANDLE CtrlCHandle = nullptr;
             PTP_CALLBACK_ENVIRON pTpEnvironment = nullptr;
-            PTP_CALLBACK_ENVIRON pSocketStateTpEnvironment = nullptr;
 
             wil::network::winsock_extension_function_table winsockFunctions;
             wil::network::rio_extension_function_table rioFunctions;
@@ -648,6 +675,10 @@ namespace ctsTraffic
             ctsSocketFunction IoFunction;
             ctsSocketFunction ClosingFunction; // optional
 
+            // Preconditions: after Startup() and ctsIoPatternSharedBuffersGuard::Initialize(), before
+            // broker->Start(); must run off pTpEnvironment (rollback drains IOCP synchronously).
+            // Postconditions: NO_ERROR => every configured functor started; otherwise all functors are
+            // stopped again (ShutdownFunctors() via rollback) and the first failing error is returned.
             [[nodiscard]] DWORD InitializeFunctors() noexcept
             {
                 auto rollback = wil::scope_exit([this]() noexcept {
@@ -677,6 +708,11 @@ namespace ctsTraffic
                 return NO_ERROR;
             }
 
+            // Preconditions: broker->Shutdown() has returned, so no ctsSocket can still reference a functor's
+            // listener/RIO/IOCP state. Some Stop() implementations (e.g., RIO) wait for, but do not cancel,
+            // outstanding per-socket state and hang if this ordering is violated.
+            // Postconditions: idempotent for a single owner thread (Started is not atomic); stops
+            // functors in reverse start order.
             void ShutdownFunctors() noexcept
             {
                 ClosingFunction.Stop();

@@ -15,6 +15,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // ReSharper disable CppClangTidyCppcoreguidelinesInterfacesGlobalInit
 // ReSharper disable CppClangTidyClangDiagnosticExitTimeDestructors
 #include <atomic>
+#include <tuple>
 #include <vector>
 #include <string>
 #include <string_view>
@@ -30,6 +31,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <ctNetAdapterAddresses.hpp>
 #include <ctTimer.hpp>
 #include <ctRandom.hpp>
+#include <ctRundownCounter.hpp>
 #include <ctWmiInstance.hpp>
 // project headers
 #include "ctsConfig.h"
@@ -71,7 +73,7 @@ namespace ctsTraffic::ctsConfig
 	// This design avoids having to pass a "config" object all over to share this information
 	//
 	static SRWLOCK g_statusUpdateLock = SRWLOCK_INIT;
-	static SRWLOCK g_shutdownLock = SRWLOCK_INIT;
+	static wil::srwlock g_shutdownLock;
 
 	constexpr WORD c_defaultPort = 4444;
 
@@ -91,7 +93,6 @@ namespace ctsTraffic::ctsConfig
 	constexpr uint32_t c_maxIocpBatchSize = 256U;
 
     static ctsThreadpoolEnvironment* g_ioThreadPoolEnvironment = nullptr;
-    static ctsThreadpoolEnvironment* g_socketStateThreadPoolEnvironment = nullptr;
     static uint32_t g_threadPoolThreadCount = 0;
     static bool g_threadPoolRunsLong = false;
 
@@ -107,6 +108,12 @@ namespace ctsTraffic::ctsConfig
 	static bool g_msgWaitAllSpecified = false;
 
 	// connection info + error info
+	// Per-epoch range-bound invariant:
+	// - Single configured values are stored in g_*Low with g_*High == 0; unsigned buffer/transfer ranges
+	//   set g_*High >= g_*Low > 0, while signed g_rateLimitLow/High ranges enforce g_rateLimitLow != 0
+	//   and g_rateLimitHigh >= g_rateLimitLow without crossing zero.
+	// - Both Startup() and Cleanup() reset all g_*Low/g_*High pairs to epoch defaults so a new Startup()
+	//   never inherits a stale non-zero g_*High bound from a prior epoch.
 	static uint32_t g_consoleVerbosity = 4;
 	static uint32_t g_bufferSizeLow = 0;
 	static uint32_t g_bufferSizeHigh = 0;
@@ -128,10 +135,34 @@ namespace ctsTraffic::ctsConfig
 	static NET_IF_COMPARTMENT_ID g_compartmentId = NET_IF_COMPARTMENT_ID_UNSPECIFIED;
 
 	static MediaStreamSettings g_mediaStreamSettings;
-	static ctRandomTwister g_randomTwister;  // NOLINT(bugprone-throwing-static-initialization)
+	static wil::srwlock g_randomLock;
+	_Guarded_by_(g_randomLock) static ctRandomTwister g_randomTwister;  // NOLINT(bugprone-throwing-static-initialization)
 
-	static HANDLE g_qosHandle = nullptr;
+	// Preconditions: lowerInclusiveBound <= upperInclusiveBound.
+	// Postconditions: returns a uniformly sampled value in [lowerInclusiveBound, upperInclusiveBound].
+	// Locking / Threading: thread-safe — serializes g_randomTwister under exclusive g_randomLock
+	// (fails fast if an unexpected exception escapes).
+	template <typename IntegerT>
+	[[nodiscard]] static IntegerT SampleUniformInt(IntegerT lowerInclusiveBound, IntegerT upperInclusiveBound) noexcept
+	{
+		try
+		{
+			const auto lock = g_randomLock.lock_exclusive();
+			return g_randomTwister.uniform_int<IntegerT>(lowerInclusiveBound, upperInclusiveBound);
+		}
+		catch (...)
+		{
+			FAIL_FAST_CAUGHT_EXCEPTION();
+		}
+	}
+
+	using unique_qos_handle = wil::unique_any<HANDLE, decltype(&::QOSCloseHandle), ::QOSCloseHandle>;
+	static wil::unique_event g_ctrlCEvent;
+	static unique_qos_handle g_qosHandle;
 	static uint32_t g_qosDscpValue = 0;
+	static wil::srwlock g_ctrlHandlerLifecycleLock;
+	static ctl::ctRundownCounter g_ctrlHandlerRundown;
+	_Guarded_by_(g_ctrlHandlerLifecycleLock) static bool g_ctrlHandlerRegistered = false;
 
 	// default to 5 seconds
 	constexpr uint32_t c_defaultStatusUpdateFrequency = 5000;
@@ -1115,8 +1146,10 @@ namespace ctsTraffic::ctsConfig
 
 			// verify we can load QoS
 			QOS_VERSION QosVersion{.MajorVersion = 1, .MinorVersion = 0 };
-			THROW_IF_WIN32_BOOL_FALSE_MSG(QOSCreateHandle(&QosVersion, &g_qosHandle), "QOSCreateHandle failed");
+			unique_qos_handle newQosHandle;
+			THROW_IF_WIN32_BOOL_FALSE_MSG(QOSCreateHandle(&QosVersion, newQosHandle.put()), "QOSCreateHandle failed");
 
+			g_qosHandle = std::move(newQosHandle);
 			g_qosDscpValue = value;
 
 			// always remove the arg from our vector
@@ -1467,6 +1500,7 @@ namespace ctsTraffic::ctsConfig
 
 			// finally calculate the total stream length after all settings are captured from the user
 			g_transferSizeLow = g_mediaStreamSettings.CalculateTransferSize();
+			g_transferSizeHigh = 0;
 		}
 	}
 
@@ -1949,8 +1983,9 @@ namespace ctsTraffic::ctsConfig
 			}
 			else
 			{
-				// singe values are written to g_BufferSizeLow, with g_BufferSizeHigh left at zero
+				// single values are written to g_bufferSizeLow, with g_bufferSizeHigh set to zero
 				g_bufferSizeLow = ConvertToIntegral<uint32_t>(value);
+				g_bufferSizeHigh = 0;
 			}
 			if (0 == g_bufferSizeLow)
 			{
@@ -1994,8 +2029,9 @@ namespace ctsTraffic::ctsConfig
 			}
 			else
 			{
-				// singe values are written to g_TransferSizeLow, with g_TransferSizeHigh left at zero
+				// single values are written to g_transferSizeLow, with g_transferSizeHigh set to zero
 				g_transferSizeLow = ConvertToIntegral<uint64_t>(value);
+				g_transferSizeHigh = 0;
 			}
 			if (0 == g_transferSizeLow)
 			{
@@ -2003,6 +2039,14 @@ namespace ctsTraffic::ctsConfig
 			}
 			// always remove the arg from our vector
 			args.erase(foundArgument);
+		}
+		else
+		{
+			if (g_configSettings->Protocol != ProtocolType::UDP)
+			{
+				g_transferSizeLow = c_defaultTransfer;
+			}
+			g_transferSizeHigh = 0;
 		}
 	}
 
@@ -2096,8 +2140,9 @@ namespace ctsTraffic::ctsConfig
 			}
 			else
 			{
-				// single values are written to g_rateLimitLow, with g_rateLimitHigh left at zero
-				g_rateLimitLow = ConvertToIntegral<int64_t>(ParseArgument(*foundRateLimit, L"-RateLimit"));
+				// single values are written to g_rateLimitLow, with g_rateLimitHigh set to zero
+				g_rateLimitLow = ConvertToIntegral<int64_t>(value);
+				g_rateLimitHigh = 0;
 			}
 			if (0LL == g_rateLimitLow)
 			{
@@ -2111,6 +2156,11 @@ namespace ctsTraffic::ctsConfig
 			}
 			// always remove the arg from our vector
 			args.erase(foundRateLimit);
+		}
+		else
+		{
+			g_rateLimitLow = 0;
+			g_rateLimitHigh = 0;
 		}
 
 		const auto foundRateLimitPeriod = ranges::find_if(args, [](const wchar_t* parameter) -> bool
@@ -2713,11 +2763,9 @@ namespace ctsTraffic::ctsConfig
     }
 
     //
-    // Sets threadpool environments for TP APIs to consume:
-    // - pTpEnvironment: bounded pool for non-blocking IOCP completions and timers
-    // - pSocketStateTpEnvironment: disjoint bounded pool sharing all ctsConfig threadpool
-    //   policies, used by ctsSocketState lifecycle transitions that synchronously drain
-    //   callbacks queued to pTpEnvironment
+    // Sets the hot threadpool environment (pTpEnvironment) for TP APIs to consume:
+    // IOCP completions, timers, AcceptEx refill work, and non-blocking ctsSocketState
+    // transitions (including asynchronous Closing) all share this single bounded pool.
     //
     static void ParseForThreadpool(vector<const wchar_t*>& args)
     {
@@ -2748,20 +2796,14 @@ namespace ctsTraffic::ctsConfig
         g_threadPoolThreadCount = ComputeThreadPoolThreadCount();
 
         auto ioEnvironment = CreateThreadpoolEnvironment();
-        auto socketStateEnvironment = CreateThreadpoolEnvironment();
 
-        // Keep the active threadpool environments alive for process lifetime (matching
+        // Keep the active threadpool environment alive for process lifetime (matching
         // g_configSettings) to avoid exit-time static-destructor ordering hazards.
         // On repeated Startup() calls in unit tests, release superseded instances only
-        // after publishing the replacements (CloseThreadpool defers teardown if work remains).
+        // after publishing the replacement (CloseThreadpool defers teardown if work remains).
         const std::unique_ptr<ctsThreadpoolEnvironment> previousIoEnvironment(g_ioThreadPoolEnvironment);
-        const std::unique_ptr<ctsThreadpoolEnvironment> previousSocketStateEnvironment(g_socketStateThreadPoolEnvironment);
-
         g_ioThreadPoolEnvironment = ioEnvironment.release();
-        g_socketStateThreadPoolEnvironment = socketStateEnvironment.release();
-
         g_configSettings->pTpEnvironment = g_ioThreadPoolEnvironment->Get();
-        g_configSettings->pSocketStateTpEnvironment = g_socketStateThreadPoolEnvironment->Get();
     }
 
 	//
@@ -2872,12 +2914,15 @@ namespace ctsTraffic::ctsConfig
 		}
 	}
 
-	struct ParsedDurationMilliseconds
-	{
-		uint32_t Value = 0;
-		uint32_t Low = 0;
-		uint32_t High = 0;
-	};
+	namespace
+    {
+        struct ParsedDurationMilliseconds
+        {
+            uint32_t Value = 0;
+            uint32_t Low = 0;
+            uint32_t High = 0;
+        };
+    }
 
 	static ParsedDurationMilliseconds ParseDurationMilliseconds(_In_z_ const wchar_t* value, _In_z_ const char* optionName)
 	{
@@ -2905,12 +2950,12 @@ namespace ctsTraffic::ctsConfig
 				ReadRangeValues(value, parsedLow, parsedHigh);
 				const auto low = validateBound(parsedLow);
 				const auto high = validateBound(parsedHigh);
-				const auto sampled = g_randomTwister.uniform_int<uint32_t>(low, high);
-				return { sampled, low, high };
+				const auto sampled = SampleUniformInt<uint32_t>(low, high);
+				return { .Value = sampled, .Low = low, .High = high };
 			}
 
 			const auto singleValue = validateBound(ConvertToIntegral<uint32_t>(wstring(valueView)));
-			return { singleValue, singleValue, 0 };
+			return { .Value = singleValue, .Low = singleValue, .High = 0 };
 		}
 		catch (const std::out_of_range&)
 		{
@@ -3547,9 +3592,21 @@ namespace ctsTraffic::ctsConfig
 
 	// forward declare this function called by Startup, but implemented later in this function
 	static bool SetProcessDefaultCpuSets();
+	// Preconditions: argv[0..argc-1] supplies program name and CLI flags; safe across repeated epochs.
+	// Postconditions:
+	// - Initializes g_configSettings once, resets g_processStatus to Running, resets QoS handle and
+	//   all range bounds (g_bufferSizeLow/High, g_transferSizeLow/High, g_rateLimitLow/High), and
+	//   creates/reuses and resets g_ctrlCEvent (rolling back handles allocated this epoch on throw).
+	// - Returns false if help/usage was printed; returns true when configuration is ready for use.
 	bool Startup(int argc, _In_reads_(argc) const wchar_t** argv)
 	{
 		ctsConfigInitOnce();
+
+		// Always begin each Startup() epoch in a clean running state (safe across repeated Startup() calls in tests).
+		{
+			const auto lock = g_shutdownLock.lock_exclusive();
+			g_processStatus.store(ExitProcessType::Running, std::memory_order_release);
+		}
 
 		if (argc < 2)
 		{
@@ -3603,12 +3660,53 @@ namespace ctsTraffic::ctsConfig
 			return false;
 		}
 
-		// create the handle for ctrl-c
-		g_configSettings->CtrlCHandle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		if (!g_configSettings->CtrlCHandle)
+		// Clear any QoS handle and range bounds from a prior epoch so a new Startup() never inherits stale state.
+		g_qosHandle.reset();
+		g_qosDscpValue = 0;
+		g_bufferSizeLow = c_defaultBufferSize;
+		g_bufferSizeHigh = 0;
+		g_transferSizeLow = c_defaultTransfer;
+		g_transferSizeHigh = 0;
+		g_rateLimitLow = 0;
+		g_rateLimitHigh = 0;
+
+		// Create or reuse the manual-reset Ctrl-C event owned by g_ctrlCEvent.
+		// Reusing an existing event makes repeated Startup() calls in tests leak-free without requiring Cleanup().
+		bool createdCtrlCEvent = false;
+		if (!g_ctrlCEvent)
 		{
-			THROW_WIN32_MSG(GetLastError(), "CreateEvent");
+			wil::unique_event newCtrlCEvent;
+			newCtrlCEvent.create(wil::EventOptions::ManualReset);
+			const auto lock = g_shutdownLock.lock_exclusive();
+			g_ctrlCEvent = std::move(newCtrlCEvent);
+			g_configSettings->CtrlCHandle = g_ctrlCEvent.get();
+			createdCtrlCEvent = true;
 		}
+		else
+		{
+			const auto lock = g_shutdownLock.lock_exclusive();
+			g_ctrlCEvent.ResetEvent();
+			g_configSettings->CtrlCHandle = g_ctrlCEvent.get();
+		}
+
+		// Roll back handles allocated during this Startup() epoch if any parsing or setup step throws.
+		auto rollbackHandles = wil::scope_exit([createdCtrlCEvent]() noexcept {
+			wil::unique_event localCtrlCEvent;
+			unique_qos_handle localQosHandle;
+			{
+				const auto lock = g_shutdownLock.lock_exclusive();
+				localQosHandle = std::move(g_qosHandle);
+				g_qosDscpValue = 0;
+				if (createdCtrlCEvent)
+				{
+					if (g_configSettings->CtrlCHandle == g_ctrlCEvent.get())
+					{
+						g_configSettings->CtrlCHandle = nullptr;
+					}
+					localCtrlCEvent = std::move(g_ctrlCEvent);
+				}
+			}
+		});
 
 		// Many of the below settings must be made in a specified order - comments below help to explain this reasoning
 		// note: the IO function definitions must come after *all* other settings
@@ -3960,20 +4058,73 @@ namespace ctsTraffic::ctsConfig
 			{
 				THROW_WIN32_MSG(timerResult, "timeBeginPeriod");
 			}
-			const auto lock = wil::AcquireSRWLockExclusive(&g_shutdownLock);
+			const auto lock = g_shutdownLock.lock_exclusive();
 			++g_timePeriodRefCount;
 		}
 
+		rollbackHandles.release();
 		return true;
 	}
 
+	// Locking / Threading: admits via g_ctrlHandlerRundown.TryIncrementScoped() so Cleanup() can
+	// drain any active handler before releasing g_ctrlCEvent. If rundown is already closed (late
+	// OS-dispatched signal during/after Cleanup()), returns TRUE immediately without touching state.
+	static BOOL WINAPI CtrlRoutineHandler(DWORD) noexcept
+	{
+		const auto rundownGuard = g_ctrlHandlerRundown.TryIncrementScoped();
+		if (!rundownGuard)
+		{
+			return TRUE;
+		}
+		// handle all exit types - notify config that it's time to shut down
+		PrintSummary(L"\n  **** ctrl-break hit -- shutting down ****\n");
+		Shutdown(ExitProcessType::Rude);
+		return TRUE;
+	}
+
+	// Preconditions: called after Startup(); idempotent while g_ctrlHandlerRegistered is true.
+	// Postconditions:
+	// - Under g_ctrlHandlerLifecycleLock, resets g_ctrlHandlerRundown and installs CtrlRoutineHandler
+	//   via SetConsoleCtrlHandler(..., TRUE). On failure, shuts down g_ctrlHandlerRundown and throws.
+	// Win32 limitation:
+	// - SetConsoleCtrlHandler(..., FALSE) in Cleanup() does not synchronously drain a kernel-dispatched
+	//   console-control thread poised before TryIncrementScoped(). While rundown stays closed, such a
+	//   thread exits harmlessly; in-process re-registration reopens g_ctrlHandlerRundown and cannot
+	//   exclude a pre-existing kernel dispatch from a prior epoch.
+	void RegisterConsoleCtrlHandler()
+	{
+		ctsConfigInitOnce();
+
+		const auto lifecycleLock = g_ctrlHandlerLifecycleLock.lock_exclusive();
+		if (g_ctrlHandlerRegistered)
+		{
+			return;
+		}
+
+		g_ctrlHandlerRundown.Reset();
+		if (!SetConsoleCtrlHandler(CtrlRoutineHandler, TRUE))
+		{
+			const auto error = GetLastError();
+			g_ctrlHandlerRundown.ShutdownAndWait();
+			THROW_WIN32_MSG(error, "SetConsoleCtrlHandler");
+		}
+
+		g_ctrlHandlerRegistered = true;
+	}
+
+	// Signal-only shutdown notification (safe to invoke from CtrlRoutineHandler or worker threads):
+	// - Locking: acquires g_shutdownLock exclusively.
+	// - Postconditions: updates g_processStatus (never downgrades ExitProcessType::Rude) and signals
+	//   g_configSettings->CtrlCHandle if non-null. NEVER closes CtrlCHandle or g_qosHandle.
 	void Shutdown(ExitProcessType type) noexcept
 	{
 		ctsConfigInitOnce();
 
-		const auto lock = wil::AcquireSRWLockExclusive(&g_shutdownLock);
+		const auto lock = g_shutdownLock.lock_exclusive();
 
-		// never overwrite a rude shutdown status
+		// Signal-only teardown notification: never close CtrlCHandle or g_qosHandle here
+		// because wmain, ctsSocketBroker::Wait, and active sockets may still be using them.
+		// Never overwrite a rude shutdown status.
 		if (g_processStatus.load(std::memory_order_acquire) != ExitProcessType::Rude)
 		{
 			g_processStatus.store(type, std::memory_order_release);
@@ -3990,9 +4141,61 @@ namespace ctsTraffic::ctsConfig
 		}
 	}
 
+	// Preconditions:
+	// - Caller must invoke Cleanup() only after ctsSocketBroker, all sockets, and all functors have
+	//   finished draining (no remaining waiters on CtrlCHandle or sockets using g_qosHandle).
+	// Postconditions / Locking order (strict DAG: g_ctrlHandlerLifecycleLock -> g_shutdownLock):
+	// - Idempotent. Unregisters CtrlRoutineHandler and drains g_ctrlHandlerRundown strictly outside
+	//   g_shutdownLock (preventing deadlock with Shutdown()), then under g_shutdownLock clears
+	//   CtrlCHandle, extracts RAII handle owners, resets range bounds / QoS DSCP / timeBeginPeriod(1)
+	//   refcount, and closes extracted handles strictly outside both locks.
+	void Cleanup() noexcept
+	{
+		ctsConfigInitOnce();
+
+		wil::unique_event localCtrlCEvent;
+		unique_qos_handle localQosHandle;
+		{
+			const auto lifecycleLock = g_ctrlHandlerLifecycleLock.lock_exclusive();
+
+			// 1. Unregister the console control handler and drain any in-flight CtrlRoutineHandler
+			//    strictly outside g_shutdownLock so Shutdown() inside an active handler cannot deadlock.
+			if (std::exchange(g_ctrlHandlerRegistered, false))
+			{
+				std::ignore = SetConsoleCtrlHandler(CtrlRoutineHandler, FALSE);
+			}
+			g_ctrlHandlerRundown.ShutdownAndWait();
+
+			// 2. Clear the non-owning CtrlCHandle alias and extract RAII handle owners under g_shutdownLock.
+			{
+				const auto lock = g_shutdownLock.lock_exclusive();
+				if (g_configSettings->CtrlCHandle == g_ctrlCEvent.get())
+				{
+					g_configSettings->CtrlCHandle = nullptr;
+				}
+				localCtrlCEvent = std::move(g_ctrlCEvent);
+				localQosHandle = std::move(g_qosHandle);
+				g_qosDscpValue = 0;
+				g_bufferSizeLow = 0;
+				g_bufferSizeHigh = 0;
+				g_transferSizeLow = c_defaultTransfer;
+				g_transferSizeHigh = 0;
+				g_rateLimitLow = 0;
+				g_rateLimitHigh = 0;
+
+				while (g_timePeriodRefCount > 0)
+				{
+					std::ignore = timeEndPeriod(1);
+					--g_timePeriodRefCount;
+				}
+			}
+		}
+		// 3. Close handles outside both locks via local RAII destructors (idempotent).
+	}
+
 	void CleanupTimerResolution() noexcept
 	{
-		const auto lock = wil::AcquireSRWLockExclusive(&g_shutdownLock);
+		const auto lock = g_shutdownLock.lock_exclusive();
 		while (g_timePeriodRefCount > 0)
 		{
 			(void)timeEndPeriod(1);
@@ -5151,7 +5354,7 @@ namespace ctsTraffic::ctsConfig
 	{
 		ctsConfigInitOnce();
 
-		return 0 == g_bufferSizeHigh ? g_bufferSizeLow : g_randomTwister.uniform_int(g_bufferSizeLow, g_bufferSizeHigh);
+		return 0 == g_bufferSizeHigh ? g_bufferSizeLow : SampleUniformInt(g_bufferSizeLow, g_bufferSizeHigh);
 	}
 
 	uint32_t GetMaxBufferSize() noexcept
@@ -5174,14 +5377,14 @@ namespace ctsTraffic::ctsConfig
 
 		return 0 == g_transferSizeHigh
 			? g_transferSizeLow
-			: g_randomTwister.uniform_int(g_transferSizeLow, g_transferSizeHigh);
+			: SampleUniformInt(g_transferSizeLow, g_transferSizeHigh);
 	}
 
 	int64_t GetTcpBytesPerSecond() noexcept
 	{
 		ctsConfigInitOnce();
 
-		return 0 == g_rateLimitHigh ? g_rateLimitLow : g_randomTwister.uniform_int(g_rateLimitLow, g_rateLimitHigh);
+		return 0 == g_rateLimitHigh ? g_rateLimitLow : SampleUniformInt(g_rateLimitLow, g_rateLimitHigh);
 	}
 
 	bool IsTcpRateLimited() noexcept
@@ -5211,7 +5414,7 @@ namespace ctsTraffic::ctsConfig
 			return g_configSettings->TcpShutdown;
 		}
 
-		const auto randomValue = g_randomTwister.uniform_int(0, 1);
+		const auto randomValue = SampleUniformInt(0, 1);
 		return (randomValue == 0) ? TcpShutdownType::GracefulShutdown : TcpShutdownType::HardShutdown;
 	}
 
@@ -5643,7 +5846,7 @@ namespace ctsTraffic::ctsConfig
 
 			QOS_FLOWID flowID{ 0 };
 			if (!QOSAddSocketToFlow(
-				g_qosHandle,
+				g_qosHandle.get(),
 				socket,
 				destinationAddress.sockaddr(),
 				QOSTrafficTypeBestEffort,
@@ -5656,7 +5859,7 @@ namespace ctsTraffic::ctsConfig
 			else
 			{
 				if (!QOSSetFlow(
-					g_qosHandle,
+					g_qosHandle.get(),
 					flowID,
 					QOSSetOutgoingDSCPValue,
 					sizeof(DWORD),

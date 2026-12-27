@@ -362,7 +362,9 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\ctl\ctTimer.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsIOPatternUdpServices.cpp" />
+    <ClCompile Include="..\..\ctsTraffic\ctsMediaStreamClient.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsSocket.cpp" />
     <ClCompile Include="ctsSocketUnitTest.cpp" />
   </ItemGroup>

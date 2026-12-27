@@ -517,13 +517,14 @@ static void ResetTestState()
 TEST_MODULE_INITIALIZE(EngineModuleInitialize)
 {
     ResetTestState();
-    // the first initializer of the process-wide buffers is a heap one (SocketFlags 0): the send buffer is PAGE_READONLY,
-    // as in a heap run of ctsTraffic. Nothing in this DLL writes to it; the RIO fakes never touch the memory.
-    (void)ctsIoPatternAccessSharedBuffers();
+    // Initialize the process-wide shared buffers for this module epoch (heap SocketFlags 0:
+    // the send buffer is PAGE_READONLY, as in a heap run of ctsTraffic; RIO fakes never touch the memory).
+    InitializeIoPatternSharedBuffers();
 }
 
 TEST_MODULE_CLEANUP(EngineModuleCleanup)
 {
+    ShutdownIoPatternSharedBuffers();
     delete ctsConfig::g_configSettings;
     ctsConfig::g_configSettings = nullptr;
 }
@@ -2028,13 +2029,13 @@ public:
             uint32_t status;
             const char* invalidFrame;
         } cases[] = {
-            {0, NO_ERROR, nullptr},
-            {2, NO_ERROR, nullptr},
-            {0, WSAECONNRESET, nullptr},
-            {2, WSAECONNRESET, nullptr},
-            {0, ERROR_OPERATION_ABORTED, nullptr},
-            {2, ERROR_OPERATION_ABORTED, nullptr},
-            {0, NO_ERROR, "OKAY"},
+            {.prefix = 0, .status = NO_ERROR, .invalidFrame = nullptr},
+            {.prefix = 2, .status = NO_ERROR, .invalidFrame = nullptr},
+            {.prefix = 0, .status = WSAECONNRESET, .invalidFrame = nullptr},
+            {.prefix = 2, .status = WSAECONNRESET, .invalidFrame = nullptr},
+            {.prefix = 0, .status = ERROR_OPERATION_ABORTED, .invalidFrame = nullptr},
+            {.prefix = 2, .status = ERROR_OPERATION_ABORTED, .invalidFrame = nullptr},
+            {.prefix = 0, .status = NO_ERROR, .invalidFrame = "OKAY"},
         };
         for (const bool graceful : {false, true})
         {
@@ -2475,11 +2476,22 @@ public:
 
     TEST_METHOD(SetParentAndRegisterCallback_DoNotAffectTheTransfer)
     {
+        auto throwingLambda = [](const ctsTask&) {};
+        auto noexceptLambda = [](const ctsTask&) noexcept {};
+        static_assert(!std::is_constructible_v<ctsIoPatternCallback_t, decltype(throwingLambda)>);
+        static_assert(std::is_constructible_v<ctsIoPatternCallback_t, decltype(noexceptLambda)>);
+
         Configure(false, ctsConfig::IoPatternType::Pull, 100, 100);
         EngineLockstep<Client, Pull> lockstep;
         bool called = false;
         lockstep.Composed().SetParent(nullptr);
-        lockstep.Composed().RegisterCallback([&called](const ctsTask&) { called = true; });
+        static_assert(noexcept(lockstep.Composed().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
+        static_assert(std::is_same_v<DWORD, decltype(lockstep.Composed().RegisterCallback(std::declval<ctsIoPatternCallback_t>()))>);
+        Assert::AreEqual(
+            static_cast<DWORD>(ERROR_SUCCESS),
+            lockstep.Composed().RegisterCallback([&called](const ctsTask&) noexcept { called = true; }));
+        static_assert(noexcept(lockstep.Composed().ClearCallback()));
+        lockstep.Composed().ClearCallback();
         const auto fin = ClientToRequestFin(lockstep, ctsTaskAction::Recv);
         lockstep.Complete(fin, NO_ERROR, 0, L"FIN");
         lockstep.AssertLastError(c_success, L"after the FIN");

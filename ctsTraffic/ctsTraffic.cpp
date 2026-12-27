@@ -22,6 +22,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <Windows.h>
 // local headers
 #include "ctsConfig.h"
+#include "ctsIOPattern.h"
 #include "ctsSocketBroker.h"
 #include "ctsMediaStreamServer.h"
 // wil headers always included last
@@ -35,14 +36,6 @@ using ctsConfig::g_configSettings;
 // global ptr for easing debugging
 static ctsSocketBroker* g_socketBroker = nullptr;
 
-static BOOL WINAPI CtrlBreakHandlerRoutine(DWORD) noexcept
-{
-	// handle all exit types - notify config that it's time to shut down
-	ctsConfig::PrintSummary(L"\n  **** ctrl-break hit -- shutting down ****\n");
-	ctsConfig::Shutdown(ctsConfig::ExitProcessType::Rude);
-	return TRUE;
-}
-
 int __cdecl wmain(int argc, _In_reads_z_(argc) const wchar_t** argv)
 {
 	WSADATA wsadata{};
@@ -53,8 +46,11 @@ int __cdecl wmain(int argc, _In_reads_z_(argc) const wchar_t** argv)
 		return err;
 	}
 
-	const auto cleanupTimerResolution = wil::scope_exit([]() noexcept {
-		ctsConfig::CleanupTimerResolution();
+	// Runs last on every exit path (strictly after broker->Shutdown(), ShutdownFunctors(),
+	// and ShutdownIoPatternSharedBuffers()): unregisters Ctrl handler, closes RAII handles,
+	// and restores timer resolution.
+	const auto cleanupConfig = wil::scope_exit([]() noexcept {
+		ctsConfig::Cleanup();
 	});
 
 	try
@@ -94,14 +90,15 @@ int __cdecl wmain(int argc, _In_reads_z_(argc) const wchar_t** argv)
 
 	try
 	{
-		if (!SetConsoleCtrlHandler(CtrlBreakHandlerRoutine, TRUE))
-		{
-			THROW_WIN32_MSG(GetLastError(), "SetConsoleCtrlHandler");
-		}
+		ctsConfig::RegisterConsoleCtrlHandler();
 
 		ctsConfig::PrintSettings();
 		ctsConfig::PrintLegend();
 		fflush(stdout);
+
+		// Explicit per-epoch shared IO buffers: initialized after Startup() succeeds and
+		// destroyed strictly after shutdownBroker runs broker->Shutdown() and ShutdownFunctors().
+		const auto sharedBuffersGuard = ctsIoPatternSharedBuffersGuard::Initialize();
 
 		// set the start timer as close as possible to the start of the engine
 		g_configSettings->StartTimeMilliseconds = ctl::ctTimer::snap_qpc_as_msec();

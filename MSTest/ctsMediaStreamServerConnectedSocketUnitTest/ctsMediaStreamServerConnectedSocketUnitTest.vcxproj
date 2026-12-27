@@ -363,6 +363,7 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\ctl\ctTimer.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsMediaStreamServerConnectedSocket.cpp" />
     <ClCompile Include="ctsMediaStreamServerConnectedSocketUnitTest.cpp" />
   </ItemGroup>

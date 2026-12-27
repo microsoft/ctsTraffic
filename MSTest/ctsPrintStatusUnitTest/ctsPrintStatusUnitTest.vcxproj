@@ -172,6 +172,7 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\ctl\ctTimer.cpp" />
     <ClCompile Include="ctsPrintStatusUnitTest.cpp" />
   </ItemGroup>
   <ItemGroup>

@@ -33,6 +33,8 @@ namespace ctsTraffic
 {
 class ctsSocket;
 
+using ctsIoPatternCallback_t = std::move_only_function<void(const ctsTask&) const noexcept>;
+
 // Possible status values returned to the caller upon completing IO
 // - on failure, these codes can be reported as errors back to the caller
 enum class ctsIoStatus : std::uint8_t
@@ -178,25 +180,40 @@ public:
 
     virtual void PrintStatistics(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr) noexcept = 0;
     virtual void PrintTcpInfo(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr, SOCKET socket) noexcept = 0;
-
-    // used by UDP MediaStream client engines (legacy and template) for out-of-band timer tasks; engines that never call it keep this no-op
-    virtual void RegisterCallback([[maybe_unused]] std::function<void(const ctsTask&)> callback) noexcept
-    {
-    }
+    // Preconditions: caller holds parent socket lock.
+    // Postconditions: installs out-of-band task callback (used by UDP MediaStream client engines).
+    // Returns ERROR_SUCCESS on success, or a Win32 error code (e.g., ERROR_OUTOFMEMORY) if
+    // callback storage allocation fails; never throws.
+    [[nodiscard]] virtual DWORD RegisterCallback(ctsIoPatternCallback_t callback) noexcept = 0;
+    // Preconditions: caller holds parent socket lock.
+    // Postconditions: clears any registered OOB callback so no *new* callbacks are dispatched.
+    // - NOT a drain barrier: an implementation may have already snapshotted the callback and be
+    //   invoking it outside the lock (template UDP) when ClearCallback() returns. Callers that need
+    //   "no callback running" must rely on DrainShutdown() / ctsSocket::Shutdown(), not this method.
+    // - TCP patterns ignore RegisterCallback()/ClearCallback() (they never dispatch OOB callbacks).
+    virtual void ClearCallback() noexcept = 0;
     [[nodiscard]] virtual uint32_t GetLastPatternError() const noexcept = 0;
-    // used by engines whose timer callbacks acquire the parent socket lock (legacy and template UDP); engines that never lock keep this no-op
-    virtual void SetParent([[maybe_unused]] const std::shared_ptr<ctsSocket>& parentSocket) noexcept
-    {
-    }
-    // Two-phase shutdown called by ctsSocket::Shutdown():
-    // - StopUnderLock runs while holding the parent socket lock and must never block or wait on callbacks.
-    // - DrainShutdown runs strictly outside the parent socket lock and waits for in-flight callbacks to finish.
-    virtual void StopUnderLock() noexcept
-    {
-    }
-    virtual void DrainShutdown() noexcept
-    {
-    }
+    // Preconditions: caller holds parent socket lock; invoked once during ctsSocket::SetIoPattern().
+    // Postconditions: stores a non-owning weak reference to parentSocket for timer callbacks that
+    // must re-acquire the parent socket lock.
+    virtual void SetParent(const std::shared_ptr<ctsSocket>& parentSocket) noexcept = 0;
+    // Two-phase shutdown protocol called by ctsSocket::Shutdown() / ShutdownAsync():
+    //
+    // StopUnderLock():
+    // - Preconditions: caller holds parent socket lock (ctsSocket::BeginShutdownUnderLock()).
+    // - Postconditions: marks pattern stopped and disarms any pending timers; MUST NEVER block
+    //   or wait on callbacks (would deadlock callbacks that acquire the parent socket lock).
+    virtual void StopUnderLock() noexcept = 0;
+    // DrainShutdown():
+    // - Preconditions: caller MUST NOT hold parent socket lock; when NeedsTimerDrain() is true,
+    //   must NOT run on the bounded pTpEnvironment whose timer callbacks it waits on (offloaded
+    //   via default-TP m_asyncDrainWork in ShutdownAsync()).
+    // - Postconditions: synchronously waits until all in-flight pattern callbacks/timers have
+    //   exited; idempotent.
+    virtual void DrainShutdown() noexcept = 0;
+    // Postconditions: returns true iff DrainShutdown() performs blocking threadpool timer teardown,
+    // signalling ctsSocket::SetIoPattern() to pre-allocate off-pool m_asyncDrainWork.
+    [[nodiscard]] virtual bool NeedsTimerDrain() const noexcept = 0;
     virtual void SetIdealSendBacklog(uint32_t newIsb) noexcept = 0;
     [[nodiscard]] virtual size_t GetRioBufferIdCount() const noexcept = 0;
 

@@ -15,9 +15,10 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #pragma once
 
 // cpp headers
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <utility>
-#include <functional>
 // os headers
 #include <excpt.h>
 #include <Windows.h>
@@ -27,8 +28,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wil/network.h>
 
 #include "ctFailfast.hpp"
+#include "ctRundownCounter.hpp"
 #include "ctThreadIocp_base.hpp"
-#include "ctPendingCounter.hpp"
 
 namespace ctl
 {
@@ -36,10 +37,9 @@ namespace ctl
 // not using an unnamed namespace as debugging this is unnecessarily difficult with Windows debuggers
 //
 //
-// typedef used for the std::function to be given to ctThreadIocpCallbackInfo
-// - constructed by ctThreadIocp
+// ctThreadIocpCallback_t is defined in ctThreadIocp_base.hpp (included above)
 //
-using ctThreadIocpCallback_t = std::function<void(OVERLAPPED*)>;
+using ctThreadIocpDrainCallback_t = std::move_only_function<void() noexcept>;
 
 //
 // structure passed to the ctThreadIocp IO completion function
@@ -49,7 +49,7 @@ using ctThreadIocpCallback_t = std::function<void(OVERLAPPED*)>;
 struct ctThreadIocpCallbackInfo
 {
     OVERLAPPED ov{};
-    PVOID padding{}; // required padding before the std::function for the below static_assert alignment/sizing to be correct
+    PVOID padding{}; // required padding before the callback for the below static_assert alignment/sizing to be correct
     ctThreadIocpCallback_t callback;
 
     explicit ctThreadIocpCallbackInfo(ctThreadIocpCallback_t&& _callback) noexcept :
@@ -90,12 +90,20 @@ static_assert(sizeof(ctThreadIocpCallbackInfo) == sizeof(OVERLAPPED) + sizeof(PV
 //    - that OVERLAPPED* is no longer valid and cannot be reused 
 //      [new_request must be called again for another OVERLAPPED*]
 //
-// Additional notes regarding OVERLAPPED I/O:
+// Additional notes regarding OVERLAPPED I/O and threadpool lifetime:
 // - the user must call new_request to get a new OVERLAPPED* before every Win32 API being made
 //   - an OVERLAPPED* is valid only for that one API call and is invalid once the corresponding callback completes
-// - if the IO call must be canceled after is completed successfully or returned ERROR_IO_PENDING, 
+// - if the IO call must be canceled after it completed successfully or returned ERROR_IO_PENDING,
 //   the user should take care to call the appropriate API (CancelIo, CancelIoEx, CloseHandle, closesocket)
 //   - the user should then expect the callback to be invoked for all IO requests on that HANDLE/SOCKET
+// - passing _ptp_env == nullptr binds the TP_IO to Win32's default process threadpool (valid for
+//   single-process executables and test hosts where all ctThreadIocp instances are explicitly drained
+//   via drain() or close_async() before process/DLL teardown).
+// - IoCompletionCallback calls DisassociateCurrentThreadFromCallback() after the user callback returns
+//   and before decrementing the rundown counter. Consequently, once all outstanding requests drain to
+//   zero (either observed by drain() or signaled to close_async()'s continuation), Win32's active
+//   callback count on the TP_IO is 0, so CloseThreadpoolIo() / WaitForThreadpoolIoCallbacks() complete
+//   without blocking even when invoked from the disassociated continuation thread.
 class ctThreadIocp : public ctThreadIocp_base
 {
 public:
@@ -104,10 +112,10 @@ public:
     // - wil::ResultException (from the ThreadPool APIs)
     //
     explicit ctThreadIocp(HANDLE _handle, _In_opt_ PTP_CALLBACK_ENVIRON _ptp_env = nullptr) :
-        m_pending(std::make_unique<ctPendingCounter>()),
-        m_tpIo(CreateThreadpoolIo(_handle, IoCompletionCallback, m_pending.get(), _ptp_env))
+        m_state(std::make_shared<State>())
     {
-        THROW_LAST_ERROR_IF_NULL(m_tpIo);
+        m_state->m_tpIo.reset(CreateThreadpoolIo(_handle, IoCompletionCallback, m_state.get(), _ptp_env));
+        THROW_LAST_ERROR_IF_NULL(m_state->m_tpIo);
     }
 
     explicit ctThreadIocp(SOCKET _socket, _In_opt_ PTP_CALLBACK_ENVIRON _ptp_env = nullptr) :
@@ -115,17 +123,20 @@ public:
     {
     }
 
-    // Synchronously calls drain() before closing the TP_IO handle; callers must satisfy
-    // the drain() threadpool-disjointness invariant when destroying a ctThreadIocp.
+    // Preconditions:
+    // - If not already drained via close_async(), caller must satisfy drain()'s re-entrancy
+    //   and threadpool-disjointness preconditions (never destroy an undrained ctThreadIocp from
+    //   inside its own IoCompletionCallback or on a saturated shared bounded threadpool).
+    // Postconditions:
+    // - All admitted requests are drained and m_state / m_tpIo are released.
     ~ctThreadIocp() noexcept override
     {
         drain();
-        m_tpIo.reset();
+        m_state.reset();
     }
 
     ctThreadIocp(ctThreadIocp&& rhs) noexcept :
-        m_pending(std::move(rhs.m_pending)),
-        m_tpIo(std::move(rhs.m_tpIo))
+        m_state(std::move(rhs.m_state))
     {
     }
 
@@ -134,43 +145,88 @@ public:
         if (this != &rhs)
         {
             drain();
-            m_tpIo.reset();
-            m_pending = std::move(rhs.m_pending);
-            m_tpIo = std::move(rhs.m_tpIo);
+            m_state.reset();
+            m_state = std::move(rhs.m_state);
         }
         return *this;
     }
 
-    //
-    // Wait until all outstanding requests initiated through new_request() have either been
-    // cancelled via cancel_request() or completed through IoCompletionCallback, and all
-    // threadpool I/O callbacks have returned. Callers must close or cancel the underlying
-    // HANDLE/SOCKET before calling drain() and must not call drain() from inside a callback.
-    //
-    // Deadlock invariant: anything that synchronously drains (calling drain() or destroying
-    // ctThreadIocp) must never share a bounded threadpool (PTP_CALLBACK_ENVIRON) with the
-    // callbacks it drains (IOCP completions or timers). Concurrent draining workers would
-    // saturate the pool's maximum thread count and starve the very completions they wait on.
-    // Fast, non-blocking callbacks (such as timers that only initiate I/O and never call
-    // drain() or teardown) may safely share that pool, whereas synchronous drainers must run
-    // on a disjoint threadpool.
-    //
-    void drain() noexcept
+    // Preconditions:
+    // - Caller must close or cancel the underlying HANDLE/SOCKET before calling drain() so
+    //   pending I/O requests can complete.
+    // - Must NOT be called from inside this object's own IoCompletionCallback while the user
+    //   callback is active (enforced via IsCurrentThreadInCallback() fail-fast in Debug and
+    //   Release). Safe to call from a close_async() continuation after ScopedActiveCallback
+    //   exits and DisassociateCurrentThreadFromCallback() has run on the callback thread.
+    // - Must NOT run on the same bounded threadpool (PTP_CALLBACK_ENVIRON) as the callbacks it
+    //   drains (use close_async() instead to avoid pool-exhaustion deadlock). Cross-object
+    //   teardown (callback of IOCP A draining IOCP B) is valid only when A and B do not share
+    //   a saturated bounded threadpool.
+    // Postconditions:
+    // - No-op on a moved-from object (!m_state).
+    // - Admission for new_request() is permanently closed; all admitted requests have either
+    //   been cancelled via cancel_request() or completed through IoCompletionCallback; and
+    //   WaitForThreadpoolIoCallbacks(m_tpIo, FALSE) has returned with zero active callbacks.
+    // Locking / Threading:
+    // - Idempotent and safe for concurrent callers; blocks until rundown reaches 0 and TP_IO
+    //   callbacks finish.
+    void drain() const noexcept
     {
-        if (m_pending)
+        if (!m_state)
         {
-            m_pending->WaitUntilZero();
+            return;
         }
-        if (m_tpIo)
+        CTS_FAIL_FAST_IF_MSG(
+            m_state->IsCurrentThreadInCallback(),
+            "ctThreadIocp::drain() cannot be called from inside its own IoCompletionCallback");
+        m_state->m_rundown.ShutdownAndWait();
+        if (m_state->m_tpIo)
         {
-            WaitForThreadpoolIoCallbacks(m_tpIo.get(), FALSE);
+            WaitForThreadpoolIoCallbacks(m_state->m_tpIo.get(), FALSE);
         }
+    }
+
+    // Preconditions:
+    // - Single-call invariant: must be called at most once per live ctThreadIocp instance
+    //   (a second call fails fast via m_closeAsyncArmed).
+    // - Caller must not touch `this` after calling close_async() if onDrained may destroy *this.
+    // Postconditions:
+    // - Permanently closes admission for new_request() without blocking the calling thread.
+    // - If 0 requests are outstanding (or *this is moved-from), onDrained runs inline before
+    //   close_async() returns; otherwise the last IoCompletionCallback (strictly after
+    //   DisassociateCurrentThreadFromCallback) or cancel_request() invokes onDrained once.
+    // - Safe to invoke from inside a bounded threadpool worker without blocking pool threads.
+    void close_async(ctThreadIocpDrainCallback_t onDrained) const noexcept
+    {
+        auto state = m_state;
+        if (!state)
+        {
+            if (onDrained)
+            {
+                onDrained();
+            }
+            return;
+        }
+
+        const bool alreadyArmed = state->m_closeAsyncArmed.exchange(true, std::memory_order_acq_rel);
+        CTS_FAIL_FAST_IF_MSG(
+            alreadyArmed,
+            "ctThreadIocp::close_async: called more than once on the same ctThreadIocp");
+
+        state->m_drainedCallback = std::move(onDrained);
+        state->m_asyncKeepAlive = state;
+        auto* const rawState = state.get();
+        state.reset();
+
+        // Do not touch `this` after CloseAsync: if m_count == 0, OnRundownDrained runs inline
+        // and may destroy *this before CloseAsync returns.
+        rawState->m_rundown.CloseAsync(&OnRundownDrained, rawState);
     }
 
     //
     // new_request is expected to be called before each call to a Win32 function taking an OVERLAPPED*
-    // - which the caller expects to have their std::function invoked with the following signature:
-    //     void callback_function(OVERLAPPED* _overlapped)
+    // - which the caller expects to have their noexcept callback invoked with the following signature:
+    //     void callback_function(OVERLAPPED* _overlapped) noexcept
     //
     // The OVERLAPPED* returned is always owned by the object - never by the caller
     // - the caller is expected to pass it directly to a Win32 API
@@ -183,37 +239,56 @@ public:
     // If the API which is given the associated HANDLE/SOCKET + OVERLAPPED* fails with an error other than ERROR_IO_PENDING
     // - the caller should immediately call cancel_request() with the corresponding OVERLAPPED*
     //
-    // Callers can invoke new_request to issue separate and concurrent IO over the same HANDLE/SOCKET
-    // - each call will return a unique OVERLAPPED*
-    // - the callback will be given the OVERLAPPED* matching the IO that completed
+    // Throws wil::ResultException(ERROR_INVALID_PARAMETER) if _callback is empty, or
+    // wil::ResultException(ERROR_OPERATION_ABORTED) if close_async() or drain() has already
+    // closed admission. Callers can invoke new_request concurrently over the same HANDLE/SOCKET.
     //
-    OVERLAPPED* new_request(std::function<void(OVERLAPPED*)> _callback) const override
+    OVERLAPPED* new_request(ctThreadIocpCallback_t _callback) const override
     {
-        // this can fail by throwing std::bad_alloc
+        THROW_WIN32_IF(ERROR_INVALID_PARAMETER, !_callback);
+
+        const auto state = m_state;
+        if (!state || !state->m_rundown.TryIncrement())
+        {
+            THROW_WIN32_MSG(ERROR_OPERATION_ABORTED, "ctThreadIocp::new_request called after shutdown/close");
+        }
+
+        // Roll back the rundown ref if allocating ctThreadIocpCallbackInfo throws so
+        // TryIncrement() and StartThreadpoolIo() remain strictly 1:1 paired.
+        auto rollback = wil::scope_exit([&]() noexcept {
+            state->m_rundown.Decrement();
+        });
+
         auto* new_callback = new ctThreadIocpCallbackInfo(std::move(_callback));
 
-        // once creating a new request succeeds, track pending and start the IO
-        // - all below calls are no-fail calls
-        m_pending->Increment();
-        StartThreadpoolIo(m_tpIo.get());
+        // All remaining calls are noexcept; commit admission and pair with StartThreadpoolIo.
+        rollback.release();
+        StartThreadpoolIo(state->m_tpIo.get());
         ZeroMemory(&new_callback->ov, sizeof OVERLAPPED);
         return &new_callback->ov;
     }
 
-    //
-    // This function should be called only if the Win32 API call which was given the OVERLAPPED* from new_request
-    // - failed with an error other than ERROR_IO_PENDING
-    //
-    // *Note*
-    // This function does *not* cancel the IO call (e.g. does not cancel the ReadFile or WSARecv request)
-    // - it is only to notify the threadpool that there will not be any IO over the OVERLAPPED*
-    //
+    // Preconditions:
+    // - *this must not be moved-from (fails fast if !m_state).
+    // - pOverlapped must be an OVERLAPPED* returned by new_request() whose Win32 I/O call
+    //   failed synchronously with an error other than ERROR_IO_PENDING (or completed inline
+    //   with FILE_SKIP_COMPLETION_PORT_ON_SUCCESS).
+    // Postconditions:
+    // - Calls CancelThreadpoolIo(), deletes the associated ctThreadIocpCallbackInfo (pOverlapped
+    //   is invalid thereafter), and decrements m_rundown last (may invoke close_async()
+    //   continuation inline and destroy *this).
+    // - Does NOT cancel an already-pending kernel I/O (use CancelIoEx/CloseHandle/closesocket).
     void cancel_request(const OVERLAPPED* pOverlapped) const noexcept override
     {
-        CancelThreadpoolIo(m_tpIo.get());
+        const auto state = m_state;
+        CTS_FAIL_FAST_IF_MSG(
+            !state,
+            "ctThreadIocp::cancel_request called on moved-from ctThreadIocp");
+        CancelThreadpoolIo(state->m_tpIo.get());
         const auto* const old_request = reinterpret_cast<const ctThreadIocpCallbackInfo*>(pOverlapped);
         delete old_request;
-        m_pending->Decrement();
+        // Decrement last: if close_async() is armed, its continuation may run inline and destroy *this.
+        state->m_rundown.Decrement();
     }
 
     ctThreadIocp() = delete;
@@ -221,9 +296,135 @@ public:
     ctThreadIocp& operator=(const ctThreadIocp&) = delete;
 
 private:
-    // Declared before m_tpIo so m_tpIo is always closed and drained before m_pending is freed.
-    std::unique_ptr<ctPendingCounter> m_pending;
-    wil::unique_threadpool_io_nocancel m_tpIo{};
+    // Shared heap state owned by ctThreadIocp and pinned on the stack of every active
+    // IoCompletionCallback (plus m_asyncKeepAlive while close_async() is pending).
+    // Tracks active callback threads via an intrusive, allocation-free doubly-linked list
+    // (ActiveCallbackNode / ScopedActiveCallback) protected by m_activeCallbackLock so
+    // drain() can detect and fail fast on same-thread re-entrant teardown.
+    struct State : std::enable_shared_from_this<State>
+    {
+        // Intrusive stack-allocated node linking one active IoCompletionCallback frame on
+        // m_threadId into State::m_activeCallbackHead (guarded by m_activeCallbackLock).
+        struct ActiveCallbackNode
+        {
+            DWORD m_threadId = 0;
+            ActiveCallbackNode* m_prev = nullptr;
+            ActiveCallbackNode* m_next = nullptr;
+        };
+
+        // RAII frame guard around InvokeCallbackSeh(): pushes the current thread's
+        // ActiveCallbackNode on construction and pops it on destruction (strictly before
+        // DisassociateCurrentThreadFromCallback and m_rundown.Decrement()).
+        class ScopedActiveCallback
+        {
+        public:
+            explicit ScopedActiveCallback(State& state) noexcept :
+                m_state(state),
+                m_node{ .m_threadId = GetCurrentThreadId(), .m_prev = nullptr, .m_next = nullptr }
+            {
+                m_state.PushActiveCallback(m_node);
+            }
+
+            ~ScopedActiveCallback() noexcept
+            {
+                m_state.PopActiveCallback(m_node);
+            }
+
+            ScopedActiveCallback(const ScopedActiveCallback&) = delete;
+            ScopedActiveCallback& operator=(const ScopedActiveCallback&) = delete;
+            ScopedActiveCallback(ScopedActiveCallback&&) = delete;
+            ScopedActiveCallback& operator=(ScopedActiveCallback&&) = delete;
+
+        private:
+            State& m_state;
+            ActiveCallbackNode m_node;
+        };
+
+        // Locking / Threading: acquires m_activeCallbackLock exclusively only for O(1) list link.
+        void PushActiveCallback(ActiveCallbackNode& node) noexcept
+        {
+            const auto lock = m_activeCallbackLock.lock_exclusive();
+            node.m_prev = nullptr;
+            node.m_next = m_activeCallbackHead;
+            if (m_activeCallbackHead != nullptr)
+            {
+                m_activeCallbackHead->m_prev = &node;
+            }
+            m_activeCallbackHead = &node;
+        }
+
+        // Preconditions: node is currently linked in m_activeCallbackHead (fails fast on corruption).
+        // Locking / Threading: acquires m_activeCallbackLock exclusively only for O(1) list unlink.
+        void PopActiveCallback(ActiveCallbackNode& node) noexcept
+        {
+            const auto lock = m_activeCallbackLock.lock_exclusive();
+            if (node.m_prev != nullptr)
+            {
+                node.m_prev->m_next = node.m_next;
+            }
+            else
+            {
+                CTS_FAIL_FAST_IF_MSG(
+                    m_activeCallbackHead != &node,
+                    "ctThreadIocp::State::PopActiveCallback: active callback list corruption");
+                m_activeCallbackHead = node.m_next;
+            }
+            if (node.m_next != nullptr)
+            {
+                node.m_next->m_prev = node.m_prev;
+            }
+            node.m_prev = nullptr;
+            node.m_next = nullptr;
+        }
+
+        // Locking / Threading: acquires m_activeCallbackLock shared and scans active callback frames.
+        // Postconditions: returns true iff the calling thread is currently inside InvokeCallbackSeh()
+        // for this State (returns false once ScopedActiveCallback exits, before disassociation).
+        [[nodiscard]] bool IsCurrentThreadInCallback() const noexcept
+        {
+            const DWORD currentThreadId = GetCurrentThreadId();
+            const auto lock = m_activeCallbackLock.lock_shared();
+            for (const auto* node = m_activeCallbackHead; node != nullptr; node = node->m_next)
+            {
+                if (node->m_threadId == currentThreadId)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Declared before m_tpIo so m_tpIo is always closed before m_rundown and
+        // m_activeCallbackLock are destroyed.
+        ctRundownCounter m_rundown;
+        mutable wil::srwlock m_activeCallbackLock;
+        ActiveCallbackNode* m_activeCallbackHead = nullptr;
+        ctThreadIocpDrainCallback_t m_drainedCallback;
+        std::shared_ptr<State> m_asyncKeepAlive;
+        wil::unique_threadpool_io_nocancel m_tpIo{};
+        std::atomic<bool> m_closeAsyncArmed{ false };
+    };
+
+    std::shared_ptr<State> m_state;
+
+    static void OnRundownDrained(void* context) noexcept
+    {
+        auto* const rawState = static_cast<State*>(context);
+        CTS_FAIL_FAST_IF_MSG(
+            nullptr == rawState,
+            "ctThreadIocp::OnRundownDrained: null State context");
+
+        // Move keep-alive and callback to stack locals and release m_asyncKeepAlive before
+        // invoking onDrained so destroying ctThreadIocp inside onDrained releases State immediately
+        // on the inline drain path without retaining an extra reference.
+        auto keepAlive = std::move(rawState->m_asyncKeepAlive);
+        auto onDrained = std::move(rawState->m_drainedCallback);
+        keepAlive.reset();
+        if (onDrained)
+        {
+            onDrained();
+        }
+    }
 
     static void InvokeCallbackSeh(PVOID _overlapped) noexcept
     {
@@ -235,8 +436,11 @@ private:
         const EXCEPTION_POINTERS* exr = nullptr;
         __try
         {
-            const auto* _request = static_cast<ctThreadIocpCallbackInfo*>(_overlapped);
-            _request->callback(static_cast<OVERLAPPED*>(_overlapped));
+            auto* _request = static_cast<ctThreadIocpCallbackInfo*>(_overlapped);
+            if (_request->callback)
+            {
+                _request->callback(static_cast<OVERLAPPED*>(_overlapped));
+            }
             delete _request;
         }
         // ReSharper disable once CppAssignedValueIsNeverUsed (exr is used in the except handler)
@@ -258,18 +462,33 @@ private:
     }
 
     static void CALLBACK IoCompletionCallback(
-        PTP_CALLBACK_INSTANCE /*_instance*/,
+        PTP_CALLBACK_INSTANCE _instance,
         PVOID _context,
         PVOID _overlapped,
         ULONG /*_ioResult*/,
         ULONG_PTR /*_numberOfBytesTransferred*/,
         PTP_IO /*_io*/) noexcept
     {
-        InvokeCallbackSeh(_overlapped);
         CTS_FAIL_FAST_IF_MSG(
             nullptr == _context,
-            "ctThreadIocp::IoCompletionCallback: null pending-counter context");
-        static_cast<ctPendingCounter*>(_context)->Decrement();
+            "ctThreadIocp::IoCompletionCallback: null State context");
+
+        // Hold a stack shared_ptr<State> for the entire callback lifetime so State remains valid
+        // even if the user callback or close_async() continuation destroys ctThreadIocp.
+        const auto state = static_cast<State*>(_context)->shared_from_this();
+        {
+            const State::ScopedActiveCallback activeCallback(*state);
+            InvokeCallbackSeh(_overlapped);
+        }
+
+        // Ordering invariants on this callback frame:
+        // 1. ScopedActiveCallback has already popped (IsCurrentThreadInCallback() is now false).
+        // 2. DisassociateCurrentThreadFromCallback(_instance) must run ONCE per callback instance
+        //    and STRICTLY BEFORE state->m_rundown.Decrement() so any close_async() continuation
+        //    (or unblocked drain()) invoked when rundown reaches 0 can safely destroy ctThreadIocp
+        //    and close/wait on m_tpIo from this thread without self-deadlock.
+        DisassociateCurrentThreadFromCallback(_instance);
+        state->m_rundown.Decrement();
     }
 };
-} // namespace
+} // namespace ctl

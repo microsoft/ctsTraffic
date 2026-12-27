@@ -41,7 +41,7 @@ namespace ctsTraffic
 		const std::shared_ptr<ctsSocket>& sharedSocket,
 		SOCKET socket,
 		const ctsTask& task,
-		std::function<void(OVERLAPPED*)>&& callback) noexcept
+		ctl::ctThreadIocpCallback_t callback) noexcept
 	{
 		if (INVALID_SOCKET == socket)
 		{
@@ -108,7 +108,7 @@ namespace ctsTraffic
 		const std::shared_ptr<ctsSocket>& sharedSocket,
 		SOCKET socket,
 		const ctsTask& task,
-		std::function<void(OVERLAPPED*)>&& callback) noexcept
+		ctl::ctThreadIocpCallback_t callback) noexcept
 	{
 		if (INVALID_SOCKET == socket)
 		{

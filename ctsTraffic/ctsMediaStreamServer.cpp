@@ -12,6 +12,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 */
 
 // cpp headers
+#include <atomic>
 #include <memory>
 #include <vector>
 #include <algorithm>
@@ -42,10 +43,14 @@ using ctsTraffic::ctsConfig::g_configSettings;
 
 namespace ctsTraffic
 {
+    namespace ctsMediaStreamServerImpl
+    {
+        [[nodiscard]] static bool IsRunning() noexcept;
+    }
+
     // Called to 'accept' incoming connections
     void ctsMediaStreamServerListener(const std::weak_ptr<ctsSocket>& weakSocket) noexcept try
     {
-        ctsMediaStreamServerImpl::InitOnce();
         // ctsMediaStreamServerImpl will complete the ctsSocket object
         // when a client request comes in to be 'accepted'
         ctsMediaStreamServerImpl::AcceptSocket(weakSocket);
@@ -76,11 +81,18 @@ namespace ctsTraffic
             return;
         }
 
+        if (!ctsMediaStreamServerImpl::IsRunning())
+        {
+            if (0 == sharedSocket->GetPendedIoCount())
+            {
+                sharedSocket->CompleteState(WSAECONNABORTED);
+            }
+            return;
+        }
+
         ctsTask nextTask;
         try
         {
-            ctsMediaStreamServerImpl::InitOnce();
-
             do
             {
                 nextTask = lockedPattern->InitiateIo();
@@ -125,57 +137,122 @@ namespace ctsTraffic
         // function for doing the actual IO for a UDP media stream datagram connection
         static wsIOResult ConnectedSocketIo(_In_ ctsMediaStreamServerConnectedSocket* connectedSocket) noexcept;
 
-        enum class LifecycleState : uint8_t
+        // Upper bound on unmatched client START endpoints queued in ServerState::m_awaitingEndpoints
+        // before an accepting ctsSocket arrives; once reached, Start() drops additional unmatched
+        // START packets (tracked via m_droppedAwaitingEndpoints with power-of-two rate-limited logging)
+        // to bound memory under spoofed or flooded UDP START traffic.
+        constexpr size_t c_maxAwaitingEndpoints = 4096;
+
+        namespace
         {
-            Uninitialized,
-            Initializing,
-            Running,
-            ShuttingDown,
-            Stopped
-        };
+            // Functor lifecycle state machine (guarded by g_lifecycleLock; waiters sleep on g_lifecycleCv):
+            //   Inactive -> Initializing -> Running (InitializeImpl; rolls back Initializing -> Inactive on error)
+            //   Running  -> ShuttingDown -> Inactive (Shutdown; full caller/socket/listener rundown before re-init)
+            enum class LifecycleState : uint8_t
+            {
+                Inactive,
+                Initializing,
+                Running,
+                ShuttingDown
+            };
+
+            struct ServerState
+            {
+                SRWLOCK m_socketVectorGuard = SRWLOCK_INIT;
+                ctl::ctRundownCounter m_activeCallers;
+                std::atomic<uint64_t> m_droppedAwaitingEndpoints{0};
+
+                _Guarded_by_(m_socketVectorGuard) std::vector<std::unique_ptr<ctsMediaStreamServerListeningSocket>> m_listeningSockets;
+                _Guarded_by_(m_socketVectorGuard) std::vector<std::shared_ptr<ctsMediaStreamServerConnectedSocket>> m_connectedSockets;
+                // weak_ptr<> to ctsSocket objects ready to accept a connection
+                _Guarded_by_(m_socketVectorGuard) std::vector<std::weak_ptr<ctsSocket>> m_acceptingSockets;
+                // endpoints that have been received from clients not yet matched to ctsSockets
+                _Guarded_by_(m_socketVectorGuard) std::vector<std::pair<SOCKET, wil::network::socket_address>> m_awaitingEndpoints;
+            };
+        }
 
         // Lock hierarchy (strict DAG):
-        //   g_lifecycleLock -> g_socketVectorGuard -> listener->m_listeningSocketLock
-        //   g_activeCallers is never nested with g_lifecycleLock or g_socketVectorGuard;
-        //   callers admit via TryAcquireScoped() before g_socketVectorGuard and release after it.
+        //   g_lifecycleLock is a leaf lock protecting g_lifecycleState, g_state, and g_finalListenerInfos
+        //   (never nested with ServerState::m_activeCallers or ServerState::m_socketVectorGuard).
+        //   Callers snapshot g_state under shared g_lifecycleLock, release g_lifecycleLock, then admit
+        //   via m_activeCallers.TryIncrementScoped() before acquiring m_socketVectorGuard -> listener->m_listeningSocketLock.
         // Never call CompleteState, ScheduleTask, listener->Shutdown(), or destroy ctsMediaStreamServerConnectedSocket
-        // while holding g_lifecycleLock or g_socketVectorGuard.
+        // while holding g_lifecycleLock or ServerState::m_socketVectorGuard.
         static SRWLOCK g_lifecycleLock = SRWLOCK_INIT;
         static CONDITION_VARIABLE g_lifecycleCv = CONDITION_VARIABLE_INIT;
-        static LifecycleState g_lifecycleState = LifecycleState::Uninitialized;
+        _Guarded_by_(g_lifecycleLock) static LifecycleState g_lifecycleState = LifecycleState::Inactive;
+        _Guarded_by_(g_lifecycleLock) static std::shared_ptr<ServerState> g_state; // NOLINT(clang-diagnostic-exit-time-destructors)
+        _Guarded_by_(g_lifecycleLock) static std::vector<ListenerInfo> g_finalListenerInfos; // NOLINT(clang-diagnostic-exit-time-destructors)
 
-        static SRWLOCK g_socketVectorGuard = SRWLOCK_INIT;
-        static ctl::ctRundownCounter g_activeCallers{ ctl::ctRundownCounter::InitiallyClosed{} };
+        namespace
+        {
+            struct AdmittedCaller
+            {
+                // Declaration order matters: m_state destroys LAST so m_callerGuard
+                // always decrements a live ServerState::m_activeCallers.
+                std::shared_ptr<ServerState> m_state;
+                ctl::ctRundownCounter::ScopedRef m_callerGuard;
 
-        _Guarded_by_(g_socketVectorGuard) static std::vector<std::unique_ptr<ctsMediaStreamServerListeningSocket>> g_listeningSockets; // NOLINT(clang-diagnostic-exit-time-destructors)
+                [[nodiscard]] explicit operator bool() const noexcept
+                {
+                    return m_state && static_cast<bool>(m_callerGuard);
+                }
+            };
+        }
 
-        _Guarded_by_(g_socketVectorGuard) static std::vector<ListenerInfo> g_finalListenerInfos; // NOLINT(clang-diagnostic-exit-time-destructors)
+        [[nodiscard]] static bool IsRunning() noexcept
+        {
+            const auto lock = wil::AcquireSRWLockShared(&g_lifecycleLock);
+            return LifecycleState::Running == g_lifecycleState && nullptr != g_state;
+        }
 
-        _Guarded_by_(g_socketVectorGuard) static std::vector<std::shared_ptr<ctsMediaStreamServerConnectedSocket>> g_connectedSockets; // NOLINT(clang-diagnostic-exit-time-destructors)
+        [[nodiscard]] static AdmittedCaller TryAdmitCaller(bool allowInitializing) noexcept
+        {
+            std::shared_ptr<ServerState> state;
+            {
+                const auto lock = wil::AcquireSRWLockShared(&g_lifecycleLock);
+                if (LifecycleState::Running == g_lifecycleState ||
+                    (allowInitializing && LifecycleState::Initializing == g_lifecycleState))
+                {
+                    state = g_state;
+                }
+            }
+            if (!state)
+            {
+                return {};
+            }
 
-        // weak_ptr<> to ctsSocket objects ready to accept a connection
-        _Guarded_by_(g_socketVectorGuard) static std::vector<std::weak_ptr<ctsSocket>> g_acceptingSockets; // NOLINT(clang-diagnostic-exit-time-destructors)
+            auto callerGuard = state->m_activeCallers.TryIncrementScoped();
+            if (!callerGuard)
+            {
+                return {};
+            }
 
-        // endpoints that have been received from clients not yet matched to ctsSockets
-        _Guarded_by_(g_socketVectorGuard) static std::vector<std::pair<SOCKET, wil::network::socket_address>> g_awaitingEndpoints; // NOLINT(clang-diagnostic-exit-time-destructors)
+            return AdmittedCaller{ .m_state = std::move(state), .m_callerGuard = std::move(callerGuard) };
+        }
 
-        // Drains all active callers, connected sockets, listening sockets, and pending acceptors.
-        // Caller must own the lifecycle transition (Initializing rollback or ShuttingDown).
-        static void DrainAndTeardownLocked(bool captureFinalListenerInfos) noexcept
+        // Preconditions: caller owns the lifecycle transition (Initializing rollback or ShuttingDown)
+        // and does NOT hold g_lifecycleLock or state.m_socketVectorGuard; must NOT run on the threadpool
+        // or shard worker threads whose callbacks it drains.
+        // Postconditions: runs strict 6-step teardown: (1) m_activeCallers.ShutdownAndWait(),
+        // (2) extract collections, (3) destroy connected sockets FIRST while listening UDP sockets stay open,
+        // (4) shut down listeners to drain RecvCompletion callbacks, (5) snapshot final ListenerInfos if requested
+        // and destroy listeners, (6) complete drained accepting sockets with WSAECONNABORTED outside all locks.
+        static void DrainAndTeardown(ServerState& state, bool captureFinalListenerInfos) noexcept
         {
             // Step 1: reject new callers and wait for every admitted caller to finish
             // (including destruction of any local connected-socket references) before draining collections.
-            g_activeCallers.ShutdownAndWait();
+            state.m_activeCallers.ShutdownAndWait();
 
             // Step 2: move connected/accepting/awaiting collections out now that no callers are active.
             std::vector<std::shared_ptr<ctsMediaStreamServerConnectedSocket>> localConnectedSockets;
             std::vector<std::weak_ptr<ctsSocket>> localAcceptingSockets;
             std::vector<std::pair<SOCKET, wil::network::socket_address>> localAwaitingEndpoints;
             {
-                const auto lock = wil::AcquireSRWLockExclusive(&g_socketVectorGuard);
-                localConnectedSockets = std::move(g_connectedSockets);
-                localAcceptingSockets = std::move(g_acceptingSockets);
-                localAwaitingEndpoints = std::move(g_awaitingEndpoints);
+                const auto lock = wil::AcquireSRWLockExclusive(&state.m_socketVectorGuard);
+                localConnectedSockets = std::move(state.m_connectedSockets);
+                localAcceptingSockets = std::move(state.m_acceptingSockets);
+                localAwaitingEndpoints = std::move(state.m_awaitingEndpoints);
             }
 
             // Step 3: destroy connected sockets FIRST while listening sockets are still open
@@ -186,8 +263,8 @@ namespace ctsTraffic
             // Step 4: move listening sockets out and shut down each listener to drain RecvCompletion callbacks.
             std::vector<std::unique_ptr<ctsMediaStreamServerListeningSocket>> localListeners;
             {
-                const auto lock = wil::AcquireSRWLockExclusive(&g_socketVectorGuard);
-                localListeners = std::move(g_listeningSockets);
+                const auto lock = wil::AcquireSRWLockExclusive(&state.m_socketVectorGuard);
+                localListeners = std::move(state.m_listeningSockets);
             }
             for (const auto& listener : localListeners)
             {
@@ -210,8 +287,12 @@ namespace ctsTraffic
                             .ShardIndex = shardIndex++
                         });
                     }
-                    const auto lock = wil::AcquireSRWLockExclusive(&g_socketVectorGuard);
-                    g_finalListenerInfos = std::move(finalInfos);
+                    std::vector<ListenerInfo> previousInfos;
+                    {
+                        const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
+                        previousInfos = std::move(g_finalListenerInfos);
+                        g_finalListenerInfos = std::move(finalInfos);
+                    }
                 }
                 catch (...)
                 {
@@ -230,9 +311,17 @@ namespace ctsTraffic
             }
         }
 
-        static bool InitializeImpl(bool allowFromStopped)
+        // Preconditions: must NOT run on bounded pTpEnvironment (rollback may call DrainAndTeardown()).
+        // State transitions:
+        // - Waits on g_lifecycleCv while Initializing or ShuttingDown (enforcing full rundown before re-init);
+        //   no-op if already Running.
+        // - Inactive -> Initializing -> Running: creates all listeners locally first, publishes fresh g_state
+        //   while still Initializing (so early START packets from InitiateRecv() are admitted via
+        //   TryAdmitCaller(true)), then transitions to Running and wakes g_lifecycleCv.
+        // - On exception, rollbackInit tears down published state or tempListeners, restores Inactive, and
+        //   wakes g_lifecycleCv before propagating.
+        static void InitializeImpl()
         {
-            LifecycleState previousState = LifecycleState::Uninitialized;
             {
                 const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
                 while (LifecycleState::Initializing == g_lifecycleState ||
@@ -242,22 +331,26 @@ namespace ctsTraffic
                 }
                 if (LifecycleState::Running == g_lifecycleState)
                 {
-                    return true;
+                    return;
                 }
-                if (LifecycleState::Stopped == g_lifecycleState && !allowFromStopped)
-                {
-                    return false;
-                }
-                previousState = g_lifecycleState;
                 g_lifecycleState = LifecycleState::Initializing;
             }
 
             bool published = false;
             std::vector<std::unique_ptr<ctsMediaStreamServerListeningSocket>> tempListeners;
-            auto rollbackInit = wil::scope_exit([&tempListeners, &published, previousState]() noexcept {
+            auto rollbackInit = wil::scope_exit([&tempListeners, &published]() noexcept {
                 if (published)
                 {
-                    DrainAndTeardownLocked(false);
+                    std::shared_ptr<ServerState> failedState;
+                    {
+                        const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
+                        failedState = std::move(g_state);
+                    }
+                    if (failedState)
+                    {
+                        DrainAndTeardown(*failedState, false);
+                        failedState.reset();
+                    }
                 }
                 else
                 {
@@ -269,7 +362,7 @@ namespace ctsTraffic
                 }
                 {
                     const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
-                    g_lifecycleState = previousState;
+                    g_lifecycleState = LifecycleState::Inactive;
                 }
                 WakeAllConditionVariable(&g_lifecycleCv);
             });
@@ -408,40 +501,42 @@ namespace ctsTraffic
                 throw std::runtime_error("ctsMediaStreamServer invoked with no listening addresses specified");
             }
 
-            // Publish listeners while still in LifecycleState::Initializing (blocks concurrent Initialize/Shutdown).
+            auto newState = std::make_shared<ServerState>();
             {
-                const auto lock = wil::AcquireSRWLockExclusive(&g_socketVectorGuard);
-                g_finalListenerInfos.clear();
-                g_listeningSockets = std::move(tempListeners);
+                const auto lock = wil::AcquireSRWLockExclusive(&newState->m_socketVectorGuard);
+                newState->m_listeningSockets = std::move(tempListeners);
+            }
+
+            // Publish fresh ServerState while still in LifecycleState::Initializing so early START
+            // packets arriving on RecvCompletion are admitted by Start() while Initialize/Shutdown remain serialized.
+            std::vector<ListenerInfo> previousInfos;
+            {
+                const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
+                previousInfos = std::move(g_finalListenerInfos);
+                g_state = newState;
                 published = true;
             }
 
-            // Reopen caller admission outside g_socketVectorGuard before initiating receives.
-            g_activeCallers.Reset();
-
-            // Initiate receives on all published listeners (safe: Initializing prevents concurrent mutation of g_listeningSockets).
-            for (const auto& listener : g_listeningSockets)
+            // Initiate receives on all published listeners (safe: Initializing prevents concurrent mutation of m_listeningSockets).
+            for (const auto& listener : newState->m_listeningSockets)
             {
                 listener->InitiateRecv();
             }
 
             rollbackInit.release();
+            newState.reset();
             {
                 const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
                 g_lifecycleState = LifecycleState::Running;
             }
             WakeAllConditionVariable(&g_lifecycleCv);
-            return true;
         }
 
         [[nodiscard]] DWORD Initialize() noexcept
         {
             try
             {
-                if (!InitializeImpl(true))
-                {
-                    return WSAECONNABORTED;
-                }
+                InitializeImpl();
                 return NO_ERROR;
             }
             catch (...)
@@ -451,9 +546,16 @@ namespace ctsTraffic
             }
         }
 
+        // Preconditions: must NOT run on bounded pTpEnvironment or shard worker threads.
+        // State transitions:
+        // - Waits on g_lifecycleCv if Initializing; concurrent Shutdown() callers wait while ShuttingDown
+        //   until Inactive; no-op if Inactive.
+        // - Running -> ShuttingDown -> Inactive: moves g_state out under g_lifecycleLock, executes
+        //   DrainAndTeardown(*localState, true) strictly outside g_lifecycleLock, then sets Inactive and
+        //   wakes g_lifecycleCv.
         void Shutdown() noexcept
         {
-            bool wasRunning = false;
+            std::shared_ptr<ServerState> localState;
             {
                 const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
                 while (LifecycleState::Initializing == g_lifecycleState)
@@ -468,63 +570,49 @@ namespace ctsTraffic
                     }
                     return;
                 }
-                if (LifecycleState::Stopped == g_lifecycleState)
+                if (LifecycleState::Inactive == g_lifecycleState)
                 {
                     return;
                 }
-                wasRunning = (LifecycleState::Running == g_lifecycleState);
+                localState = std::move(g_state);
                 g_lifecycleState = LifecycleState::ShuttingDown;
             }
 
-            DrainAndTeardownLocked(wasRunning);
+            if (localState)
+            {
+                DrainAndTeardown(*localState, true);
+                localState.reset();
+            }
 
             {
                 const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
-                g_lifecycleState = LifecycleState::Stopped;
+                g_lifecycleState = LifecycleState::Inactive;
             }
             WakeAllConditionVariable(&g_lifecycleCv);
-        }
-
-        void InitOnce()
-        {
-            {
-                const auto lock = wil::AcquireSRWLockShared(&g_lifecycleLock);
-                if (LifecycleState::Running == g_lifecycleState)
-                {
-                    return;
-                }
-                if (LifecycleState::ShuttingDown == g_lifecycleState ||
-                    LifecycleState::Stopped == g_lifecycleState)
-                {
-                    THROW_WIN32_MSG(WSAECONNABORTED, "ctsMediaStreamServer is shut down");
-                }
-            }
-
-            if (!InitializeImpl(false))
-            {
-                THROW_WIN32_MSG(WSAECONNABORTED, "ctsMediaStreamServer is shut down");
-            }
         }
 
         std::vector<ListenerInfo> GetListenerInfos() noexcept
         {
             try
             {
-                const auto lock = wil::AcquireSRWLockShared(&g_socketVectorGuard);
-                if (!g_listeningSockets.empty())
+                if (const auto admitted = TryAdmitCaller(false))
                 {
+                    const auto lock = wil::AcquireSRWLockShared(&admitted.m_state->m_socketVectorGuard);
                     std::vector<ListenerInfo> infos;
-                    infos.reserve(g_listeningSockets.size());
-                    for (size_t i = 0; i < g_listeningSockets.size(); ++i)
+                    infos.reserve(admitted.m_state->m_listeningSockets.size());
+                    size_t shardIndex = 0;
+                    for (const auto& listener : admitted.m_state->m_listeningSockets)
                     {
                         infos.push_back(ListenerInfo{
-                            .ListeningAddress = g_listeningSockets[i]->GetListeningAddress(),
-                            .ConnectionCount = g_listeningSockets[i]->GetConnectionCount(),
-                            .ShardIndex = i
+                            .ListeningAddress = listener->GetListeningAddress(),
+                            .ConnectionCount = listener->GetConnectionCount(),
+                            .ShardIndex = shardIndex++
                         });
                     }
                     return infos;
                 }
+
+                const auto lock = wil::AcquireSRWLockShared(&g_lifecycleLock);
                 return g_finalListenerInfos;
             }
             catch (...)
@@ -542,27 +630,28 @@ namespace ctsTraffic
                 THROW_WIN32_MSG(WSAECONNABORTED, "ctsSocket already freed");
             }
 
-            const auto callerGuard = g_activeCallers.TryAcquireScoped();
-            if (!callerGuard)
+            const auto admitted = TryAdmitCaller(false);
+            if (!admitted)
             {
-                THROW_WIN32_MSG(WSAECONNABORTED, "ctsMediaStreamServer is shutting down");
+                THROW_WIN32_MSG(WSAECONNABORTED, "ctsMediaStreamServer is not running");
             }
+            auto& state = *admitted.m_state;
 
-            // Declared after callerGuard so sharedConnectedSocket destroys first (draining m_taskTimer
-            // while callerGuard holds off listener teardown).
+            // Declared after admitted so sharedConnectedSocket destroys first (draining m_taskTimer
+            // while m_callerGuard holds off listener teardown).
             std::shared_ptr<ctsMediaStreamServerConnectedSocket> sharedConnectedSocket;
             {
-                const auto lockConnectedObject = wil::AcquireSRWLockExclusive(&g_socketVectorGuard);
+                const auto lockConnectedObject = wil::AcquireSRWLockExclusive(&state.m_socketVectorGuard);
 
                 // find the matching connected_socket
                 const auto foundSocket = std::ranges::find_if(
-                    g_connectedSockets,
+                    state.m_connectedSockets,
                     [&sharedSocket](const std::shared_ptr<ctsMediaStreamServerConnectedSocket>& connectedSocket) noexcept {
                         return sharedSocket->GetRemoteSockaddr() == connectedSocket->GetRemoteAddress();
                     }
                 );
 
-                if (foundSocket == std::end(g_connectedSockets))
+                if (foundSocket == std::end(state.m_connectedSockets))
                 {
                     ctsConfig::PrintErrorInfo(
                         L"ctsMediaStreamServer - failed to find the socket with remote address %ws in our connected socket list to continue sending datagrams",
@@ -590,34 +679,35 @@ namespace ctsTraffic
                 return;
             }
 
-            const auto callerGuard = g_activeCallers.TryAcquireScoped();
-            if (!callerGuard)
+            const auto admitted = TryAdmitCaller(false);
+            if (!admitted)
             {
                 sharedSocket->CompleteState(WSAECONNABORTED);
                 return;
             }
+            auto& state = *admitted.m_state;
 
             bool accepted = false;
             wil::network::socket_address localAddr;
             wil::network::socket_address remoteAddr;
             {
-                const auto lockAwaitingObject = wil::AcquireSRWLockExclusive(&g_socketVectorGuard);
-                if (g_awaitingEndpoints.empty())
+                const auto lockAwaitingObject = wil::AcquireSRWLockExclusive(&state.m_socketVectorGuard);
+                if (state.m_awaitingEndpoints.empty())
                 {
                     // just add it to our accepting sockets vector under the writer lock
-                    g_acceptingSockets.push_back(weakSocket);
+                    state.m_acceptingSockets.push_back(weakSocket);
                 }
                 else
                 {
-                    auto waitingEndpoint = g_awaitingEndpoints.rbegin();
+                    auto waitingEndpoint = state.m_awaitingEndpoints.rbegin();
 
                     const auto existingSocket = std::ranges::find_if(
-                        g_connectedSockets,
+                        state.m_connectedSockets,
                         [&waitingEndpoint](const std::shared_ptr<ctsMediaStreamServerConnectedSocket>& connectedSocket) noexcept {
                             return waitingEndpoint->second == connectedSocket->GetRemoteAddress();
                         });
 
-                    if (existingSocket != std::end(g_connectedSockets))
+                    if (existingSocket != std::end(state.m_connectedSockets))
                     {
                         g_configSettings->UdpStatusDetails.m_duplicateFrames.Increment();
                         PRINT_DEBUG_INFO(L"\t\tctsMediaStreamServer::accept_socket - socket with remote address %ws asked to be Started but was already established",
@@ -628,16 +718,16 @@ namespace ctsTraffic
                     }
 
                     const auto foundSocket = std::ranges::find_if(
-                        g_listeningSockets,
+                        state.m_listeningSockets,
                         [&waitingEndpoint](const std::unique_ptr<ctsMediaStreamServerListeningSocket>& listener) noexcept {
                             return listener->GetSocket() == waitingEndpoint->first;
                         });
                     CTS_FAIL_FAST_IF_MSG(
-                        foundSocket == g_listeningSockets.end(),
+                        foundSocket == state.m_listeningSockets.end(),
                         "Could not find the socket (%Iu) in the waiting_endpoint from our listening sockets (%p)\n",
-                        waitingEndpoint->first, &g_listeningSockets);
+                        waitingEndpoint->first, &state.m_listeningSockets);
 
-                    g_connectedSockets.emplace_back(
+                    state.m_connectedSockets.emplace_back(
                         std::make_shared<ctsMediaStreamServerConnectedSocket>(
                             weakSocket,
                             waitingEndpoint->first,
@@ -650,7 +740,7 @@ namespace ctsTraffic
                     localAddr = (*foundSocket)->GetListeningAddress();
                     remoteAddr = waitingEndpoint->second;
                     // if added to connected_sockets, can then safely remove it from the waiting endpoint
-                    g_awaitingEndpoints.pop_back();
+                    state.m_awaitingEndpoints.pop_back();
                     accepted = true;
                 }
             }
@@ -671,56 +761,63 @@ namespace ctsTraffic
         // - remove_socket takes the remote address to find the socket
         void RemoveSocket(const wil::network::socket_address& targetAddr)
         {
-            const auto callerGuard = g_activeCallers.TryAcquireScoped();
-            if (!callerGuard)
+            const auto admitted = TryAdmitCaller(false);
+            if (!admitted)
             {
                 return;
             }
+            auto& state = *admitted.m_state;
 
-            // Declared after callerGuard so removedSocket destroys outside g_socketVectorGuard
-            // while callerGuard holds off listener teardown.
+            // Declared after admitted so removedSocket destroys outside m_socketVectorGuard
+            // while m_callerGuard holds off listener teardown.
             std::shared_ptr<ctsMediaStreamServerConnectedSocket> removedSocket;
             {
-                const auto lockConnectedObject = wil::AcquireSRWLockExclusive(&g_socketVectorGuard);
+                const auto lockConnectedObject = wil::AcquireSRWLockExclusive(&state.m_socketVectorGuard);
 
                 const auto foundSocket = std::ranges::find_if(
-                    g_connectedSockets,
+                    state.m_connectedSockets,
                     [&targetAddr](const std::shared_ptr<ctsMediaStreamServerConnectedSocket>& connectedSocket) noexcept {
                         return targetAddr == connectedSocket->GetRemoteAddress();
                     });
 
-                if (foundSocket == std::end(g_connectedSockets))
+                if (foundSocket == std::end(state.m_connectedSockets))
                 {
                     return;
                 }
 
                 removedSocket = std::move(*foundSocket);
-                g_connectedSockets.erase(foundSocket);
+                state.m_connectedSockets.erase(foundSocket);
             }
         }
 
-        // Processes the incoming START request from the client
-        // - if we have a waiting ctsSocket to accept it, will add it to connected_sockets
-        // - else we'll queue it to awaiting_endpoints
+        // Processes an incoming client START datagram:
+        // - Locking / Threading: admits during both Initializing and Running via TryAdmitCaller(true);
+        //   deduplicates against m_connectedSockets and m_awaitingEndpoints under m_socketVectorGuard;
+        //   completes any matched ctsSocket strictly outside m_socketVectorGuard.
+        // - Bounded-queue invariant: if no accepting ctsSocket is waiting and m_awaitingEndpoints has
+        //   reached c_maxAwaitingEndpoints (4096), drops the START packet and increments
+        //   m_droppedAwaitingEndpoints (power-of-two rate-limited debug logging).
         void Start(SOCKET socket, const wil::network::socket_address& localAddr, const wil::network::socket_address& targetAddr)
         {
-            const auto callerGuard = g_activeCallers.TryAcquireScoped();
-            if (!callerGuard)
+            // Admit during both Initializing (early START packets after InitiateRecv) and Running.
+            const auto admitted = TryAdmitCaller(true);
+            if (!admitted)
             {
                 return;
             }
+            auto& state = *admitted.m_state;
 
-            // Declared after callerGuard so acceptedSocket destroys before callerGuard releases.
+            // Declared after admitted so acceptedSocket destroys before m_callerGuard releases.
             std::shared_ptr<ctsSocket> acceptedSocket;
             {
-                const auto lockAwaitingObject = wil::AcquireSRWLockExclusive(&g_socketVectorGuard);
+                const auto lockAwaitingObject = wil::AcquireSRWLockExclusive(&state.m_socketVectorGuard);
 
                 const auto existingSocket = std::ranges::find_if(
-                    g_connectedSockets,
+                    state.m_connectedSockets,
                     [&targetAddr](const std::shared_ptr<ctsMediaStreamServerConnectedSocket>& connectedSocket) noexcept {
                         return targetAddr == connectedSocket->GetRemoteAddress();
                     });
-                if (existingSocket != std::end(g_connectedSockets))
+                if (existingSocket != std::end(state.m_connectedSockets))
                 {
                     g_configSettings->UdpStatusDetails.m_duplicateFrames.Increment();
                     PRINT_DEBUG_INFO(L"\t\tctsMediaStreamServer::start - socket with remote address %ws asked to be Started but was already in connected_sockets",
@@ -731,11 +828,11 @@ namespace ctsTraffic
                 }
 
                 const auto awaitingEndpoint = std::ranges::find_if(
-                    g_awaitingEndpoints,
+                    state.m_awaitingEndpoints,
                     [&targetAddr](const std::pair<SOCKET, wil::network::socket_address>& endpoint) noexcept {
                         return targetAddr == endpoint.second;
                     });
-                if (awaitingEndpoint != std::end(g_awaitingEndpoints))
+                if (awaitingEndpoint != std::end(state.m_awaitingEndpoints))
                 {
                     g_configSettings->UdpStatusDetails.m_duplicateFrames.Increment();
                     PRINT_DEBUG_INFO(L"\t\tctsMediaStreamServer::start - socket with remote address %ws asked to be Started but was already in awaiting endpoints",
@@ -747,13 +844,13 @@ namespace ctsTraffic
 
                 // find a ctsSocket waiting to 'accept' a connection and complete it
                 auto addToAwaiting = true;
-                while (!g_acceptingSockets.empty())
+                while (!state.m_acceptingSockets.empty())
                 {
-                    auto weakInstance = *g_acceptingSockets.rbegin();
+                    auto weakInstance = *state.m_acceptingSockets.rbegin();
                     if (const auto sharedInstance = weakInstance.lock())
                     {
                         // 'move' the accepting socket to connected
-                        g_connectedSockets.emplace_back(
+                        state.m_connectedSockets.emplace_back(
                             std::make_shared<ctsMediaStreamServerConnectedSocket>(weakInstance, socket, targetAddr, ConnectedSocketIo));
 
                         PRINT_DEBUG_INFO(L"\t\tctsMediaStreamServer::start - socket with remote address %ws added to connected_sockets",
@@ -761,22 +858,38 @@ namespace ctsTraffic
 
                         // verify is successfully added to connected_sockets before popping off accepting_sockets
                         addToAwaiting = false;
-                        g_acceptingSockets.pop_back();
+                        state.m_acceptingSockets.pop_back();
                         acceptedSocket = sharedInstance;
                         break;
                     }
                     // discard expired weak_ptr entries
-                    g_acceptingSockets.pop_back();
+                    state.m_acceptingSockets.pop_back();
                 }
 
                 // if we didn't find a waiting connection to accept it, queue it for when one arrives later
                 if (addToAwaiting)
                 {
+                    if (state.m_awaitingEndpoints.size() >= c_maxAwaitingEndpoints)
+                    {
+                        const uint64_t droppedCount =
+                            state.m_droppedAwaitingEndpoints.fetch_add(1, std::memory_order_relaxed) + 1;
+                        // Rate-limit diagnostics: log on the 1st drop and powers of two (1, 2, 4, 8, ...).
+                        if ((droppedCount & (droppedCount - 1)) == 0)
+                        {
+                            PRINT_DEBUG_INFO(
+                                L"\t\tctsMediaStreamServer::start - awaiting_endpoints at capacity (%zu); dropping START from %ws (total dropped: %llu)",
+                                c_maxAwaitingEndpoints,
+                                targetAddr.format_complete_address().c_str(),
+                                droppedCount);
+                        }
+                        return;
+                    }
+
                     PRINT_DEBUG_INFO(L"\t\tctsMediaStreamServer::start - socket with remote address %ws added to awaiting_endpoints",
                         targetAddr.format_complete_address().c_str());
 
                     // only queue it if we aren't already waiting on this address
-                    g_awaitingEndpoints.emplace_back(socket, targetAddr);
+                    state.m_awaitingEndpoints.emplace_back(socket, targetAddr);
                 }
             }
 

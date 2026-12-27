@@ -1,0 +1,107 @@
+# ctsTraffic — Copilot & LLM Engineering Guidance
+
+Repository-specific architectural invariants, concurrency rules, and validation
+quirks for `ctsTraffic`, `ctsPerf`, `ctl`, and `MSTest`.
+
+## 1. Build & Static Analysis Matrix
+
+- Validate changes across all four PE flavors: `Release|x64`, `Debug|x64`,
+  `Release|Win32`, and `Debug|Win32` (`/W4 /WX`, `stdcpplatest`, `/permissive-`).
+- Always pass `/p:SolutionDir=<repo-root>\` (with trailing backslash) when
+  invoking `msbuild` on individual `.vcxproj` files.
+- Include WIL headers last (after Windows/STL/local headers).
+- **Static analysis & `/bigobj` parity:** `ctsTraffic.vcxproj` and `ctsPerf.vcxproj`
+  enable `<RunCodeAnalysis>true</RunCodeAnalysis>` (`AllRules.ruleset`) by default
+  and keep `<EnablePREfast>false</EnablePREfast>` in `<ClCompile>` across Release
+  configs so `/p:RunCodeAnalysis=false` is honored uniformly. `ctsIOPatternFactory.cpp`
+  requires `<AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>` in
+  every `.vcxproj` that compiles it directly (`ctsTraffic`, `ctsIOPatternFactoryUnitTest`,
+  `ctsConfigPatternEngineUnitTest`) to stay below the COFF 65,535-section limit in `Debug`.
+
+## 2. Explicit Per-Epoch Lifecycle (No Header-Only Lazy Singletons)
+
+- Process and multi-epoch test lifecycle order:
+  1. `ctsConfig::Startup()`
+  2. `ctsConfig::RegisterConsoleCtrlHandler()`
+  3. `ctsIoPatternSharedBuffersGuard::Initialize()`
+  4. `ctsConfig::g_configSettings->InitializeFunctors()`
+  5. `broker->Start()`
+- Reverse teardown order:
+  1. `broker->Shutdown()`
+  2. `ctsConfig::g_configSettings->ShutdownFunctors()`
+  3. `~ctsIoPatternSharedBuffersGuard()` (`ShutdownIoPatternSharedBuffers()` -> `VirtualFree`)
+  4. `ctsConfig::Cleanup()`
+- **Never** put non-`inline` mutable `static` state (including `static INIT_ONCE`)
+  in headers — every translation unit gets its own copy. `ctl\ctTimer.cpp` owns
+  the process-wide QPF `INIT_ONCE`; shared I/O buffers use explicit per-epoch
+  `InitializeIoPatternSharedBuffers()` / `ShutdownIoPatternSharedBuffers()` so
+  RIO writable (`PAGE_READWRITE`) vs. non-RIO read-only (`PAGE_READONLY`)
+  buffers never lock in to the first epoch's configuration.
+- **Multi-epoch config hygiene:** Single-value CLI parses in `ctsConfig.cpp`
+  (`ParseForBuffer`, `ParseForTransfer`, `ParseForRateLimit`, UDP `ParseForIoPattern`)
+  **must** clear their paired `g_*High` global to `0`, and `Startup()`/`Cleanup()`
+  must reset all coupled globals; otherwise stale `g_*High` values cause
+  `low > high` Debug STL `uniform_int_distribution` assertions in later epochs.
+- **Functor state machines:** `ctsAcceptEx`, `ctsSimpleAccept`, `ctsRioIocp`,
+  and `ctsMediaStreamServer` follow
+  `Inactive -> [Initializing ->] Running -> ShuttingDown -> Inactive` with
+  off-lock drain before re-acquiring the lifecycle lock to transition back to
+  `Inactive` and waking waiters (`WakeAllConditionVariable` outside the lock in
+  `ctsSimpleAccept`, `ctsRioIocp`, and `ctsMediaStreamServer`; under
+  `g_acceptExLock` in `ctsAcceptEx`).
+
+## 3. Threadpool, Concurrency & Teardown Invariants
+
+- **Bounded `pTpEnvironment` vs. default process TP (`nullptr`):** Never block
+  a `pTpEnvironment` worker waiting for timers, IOCP callbacks, or rundown that
+  may dispatch onto `pTpEnvironment`. In `ctsSocket`, pre-allocate
+  `m_asyncDrainWork` on the default process threadpool (`nullptr` env) during
+  throwing setup (`SetTimer()`, `SetIoPattern()` when `NeedsTimerDrain()` is
+  true) so `ShutdownAsync()` is allocation-free, `noexcept`, and calls
+  `DisassociateCurrentThreadFromCallback` before draining timers and IOCP.
+- **`ctl\ctThreadIocp.hpp` (100% header-only, zero TLS):** Do not reintroduce
+  `ctThreadIocp.cpp` or `thread_local` callback tracking. Same-thread `drain()`
+  / destructor deadlock fail-fast uses the `State`-owned SRW-locked intrusive
+  doubly-linked list (`ActiveCallbackNode` / `ScopedActiveCallback` /
+  `IsCurrentThreadInCallback()`). `IoCompletionCallback` must call
+  `DisassociateCurrentThreadFromCallback` strictly before `m_rundown.Decrement()`.
+- **`ctl\ctThreadIocp_shard.hpp`:** Preallocate per-worker `OVERLAPPED_ENTRY`
+  buffers before starting worker threads. Never close/reset `m_iocp` while
+  workers remain unjoined — use bounded `GetQueuedCompletionStatusEx` timeouts
+  with PQCS retry fallback and call `m_iocp.reset()` strictly post-join.
+- **`ctl\ctThreadpoolQueue.hpp` (`Flat` policy):** Replace queued items in-place
+  without allocating under `m_lock`, and abort displaced waitable results
+  strictly outside `m_lock`.
+- **Non-movable callback-bearing RAII:** Keep move operations deleted on types
+  that register raw `this` with OS/ETW/WMI/TP callbacks (`ctEtwReader`,
+  `ctPerformanceCounter`, `ctsThreadpoolEnvironment`). Transfer ownership via
+  `std::unique_ptr`.
+- **`SetConsoleCtrlHandler` boundary:** `ctsConfig::Shutdown()` is signal-only
+  (safe from `CtrlRoutineHandler`, never closes handles). `ctsConfig::Cleanup()`
+  unregisters `CtrlRoutineHandler` and drains `g_ctrlHandlerRundown` strictly
+  outside `g_shutdownLock` before closing RAII handles. Note that Win32
+  `SetConsoleCtrlHandler(..., FALSE)` provides no context pointer or kernel
+  dispatch-to-entry barrier across in-process re-registration.
+- **Pure-virtual interfaces, `noexcept`, RNG & DoS bounds:**
+  - Keep `ctsIoPatternInterface` and `ctsIoPatternUdpTimer` methods pure virtual
+    (`= 0`) — no silent empty stubs.
+  - Keep Win32/threadpool callbacks `noexcept` (`FAIL_FAST_CAUGHT_EXCEPTION` at
+    boundaries).
+  - Access `g_randomTwister` only through `SampleUniformInt()` under
+    `g_randomLock`.
+  - Keep remote-keyed collections bounded (`c_maxAwaitingEndpoints = 4096` in
+    `ctsMediaStreamServer.cpp`).
+
+## 4. Unit-Test Hygiene (`MSTest\`)
+
+- Declare local state referenced by `std::jthread` or callback owners *before*
+  the thread/owner so reverse-order stack destruction joins before destroying
+  referenced locals.
+- Never use `[&]` captures in async or worker-thread test lambdas; use explicit
+  captures with verified lifetimes.
+- Bind a live parent `ctsSocket` via `SetParent()` in legacy UDP client
+  fixtures, and pair multi-epoch `ctsConfig::Startup()` calls with
+  `ctsConfig::Cleanup()` and `ctsIoPatternSharedBuffersGuard`.
+- Run `ctsConfigPatternEngineUnitTest.dll` with `/InIsolation` (avoids stdout
+  handle conflicts with `CaptureStdout` and isolates long WMI `CheckOffloadRss`
+  queries).

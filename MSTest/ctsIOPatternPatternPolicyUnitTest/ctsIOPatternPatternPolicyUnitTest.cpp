@@ -194,8 +194,15 @@ static void ResetPatternTestState()
     ctl::ctTimer::g_unitTestQpcTimeMs = c_testBaseTimeMs;
 }
 
+TEST_MODULE_INITIALIZE(PatternPolicyModuleInitialize)
+{
+    ResetPatternTestState();
+    InitializeIoPatternSharedBuffers();
+}
+
 TEST_MODULE_CLEANUP(PatternPolicyModuleCleanup)
 {
+    ShutdownIoPatternSharedBuffers();
     delete ctsConfig::g_configSettings;
     ctsConfig::g_configSettings = nullptr;
 }

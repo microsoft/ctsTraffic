@@ -14,6 +14,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #pragma once
 
 // cpp headers
+#include <functional>
 #include <memory>
 // os headers
 #include <Windows.h>
@@ -29,7 +30,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 namespace ctsTraffic
 {
 class ctsMediaStreamServerConnectedSocket;
-using ctsMediaStreamConnectedSocketIoFunctor = std::function<wsIOResult (ctsMediaStreamServerConnectedSocket*)>;
+using ctsMediaStreamConnectedSocketIoFunctor = std::move_only_function<wsIOResult(ctsMediaStreamServerConnectedSocket*) const noexcept>;
 
 class ctsMediaStreamServerConnectedSocket
 {
