@@ -261,7 +261,12 @@ Both clients and servers can bound a run by elapsed time:
         `[1, 4294967294]`) that calls `TerminateProcess` with exit code
         `1067` (`ERROR_PROCESS_ABORTED`) without graceful shutdown,
         letting the OS close socket handles directly (sending TCP RST to
-        peers) for resilience testing.
+        peers) for resilience testing. The timer covers only the traffic
+        window: it is canceled once all connections complete, so it never
+        fires during `-PauseAtEnd` or the graceful shutdown that follows.
+
+`-TimeLimit` and `-RudeExit` are alternatives: specifying both fails
+argument validation.
 
 Clients can also exit based on total connection count:
 

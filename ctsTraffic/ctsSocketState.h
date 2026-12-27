@@ -14,6 +14,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #pragma once
 
 // cpp headers
+#include <cstddef>
 #include <memory>
 // os headers
 #include <Windows.h>
@@ -111,7 +112,7 @@ private:
     //   acceptable because the broker is itself shutting down.
     void Shutdown() noexcept;
     // Final continuation of Closing (from ctsSocket::ShutdownAsync's callback, or inline when no
-    // ctsSocket exists). Publishes Closed, calls broker->Closing(), and decrements
+    // ctsSocket exists). Publishes Closed, calls broker->Closing(initiatedIo, this), and decrements
     // m_asyncClosingPending LAST. It temporarily holds a strong broker reference, so the broker's
     // owner must call ctsSocketBroker::Shutdown() explicitly rather than relying on its destructor.
     void FinishClosing(bool initiatedIo) noexcept;
@@ -125,8 +126,14 @@ private:
     std::weak_ptr<ctsSocketBroker> m_broker{};
     _Guarded_by_(m_stateGuard) std::shared_ptr<ctsSocket> m_socket{};
     ctl::ctPendingCounter m_asyncClosingPending;
-    _Guarded_by_(m_stateGuard) InternalState m_state = InternalState::Creating;
+    // Broker-owned pool index in ctsSocketBroker::m_socketPool (read/written exclusively by
+    // ctsSocketBroker under ctsSocketBroker::m_lock; never touched by ctsSocketState).
+    static constexpr size_t c_invalidBrokerPoolIndex = static_cast<size_t>(-1);
+    size_t m_brokerPoolIndex = c_invalidBrokerPoolIndex;
+
     _Guarded_by_(m_stateGuard) uint32_t m_lastError = 0UL;
+
+    _Guarded_by_(m_stateGuard) InternalState m_state = InternalState::Creating;
     _Guarded_by_(m_stateGuard) bool m_initiatedIo = false;
     _Guarded_by_(m_stateGuard) bool m_shutdown = false;
     _Guarded_by_(m_stateGuard) bool m_workerActive = false;

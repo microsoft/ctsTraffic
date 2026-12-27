@@ -34,6 +34,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // wil headers always included last
 #include <wil/resource.h>
 
+#include "..\ctsStressSupport.h"
+
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace ctsUnitTest
@@ -338,7 +340,7 @@ public:
         }
     }
 
-    TEST_METHOD(DestroyImmediatelyAfterWaitUntilZeroStress)
+    CTS_STRESS_TEST_METHOD(DestroyImmediatelyAfterWaitUntilZeroStress)
     {
         struct StressState
         {
@@ -402,7 +404,7 @@ public:
             });
         }
 
-        for (size_t iter = 0; iter < c_destroyStressIterations; ++iter)
+        for (size_t iter = 0; iter < ctsUnitTest::StressIterations(c_destroyStressIterations); ++iter)
         {
             auto counter = std::make_unique<ctl::ctPendingCounter>();
             {
@@ -632,7 +634,7 @@ public:
         Assert::IsTrue(state->counter.IsShuttingDown());
     }
 
-    TEST_METHOD(ConcurrentAndRepeatedShutdownAndWaitAreIdempotent)
+    CTS_STRESS_TEST_METHOD(ConcurrentAndRepeatedShutdownAndWaitAreIdempotent)
     {
         struct ConcurrentShutdownState
         {
@@ -729,7 +731,7 @@ public:
         Assert::AreEqual<size_t>(0, counter.Count());
     }
 
-    TEST_METHOD(MultiThreadedAdmissionStormRacingShutdownAndReset)
+    CTS_STRESS_TEST_METHOD(MultiThreadedAdmissionStormRacingShutdownAndReset)
     {
         struct StormState
         {
@@ -741,7 +743,7 @@ public:
             std::atomic<size_t> postShutdownViolations{0};
         };
 
-        constexpr size_t c_roundCount = 10;
+        const size_t c_roundCount = ctsUnitTest::StressIterations(10);
         constexpr size_t c_workerCount = 8;
 
         auto state = std::make_shared<StormState>();
@@ -821,7 +823,7 @@ public:
         }
     }
 
-    TEST_METHOD(DestroyImmediatelyAfterShutdownAndWaitStress)
+    CTS_STRESS_TEST_METHOD(DestroyImmediatelyAfterShutdownAndWaitStress)
     {
         struct StressState
         {
@@ -895,7 +897,7 @@ public:
             });
         }
 
-        for (size_t iter = 0; iter < c_destroyStressIterations; ++iter)
+        for (size_t iter = 0; iter < ctsUnitTest::StressIterations(c_destroyStressIterations); ++iter)
         {
             auto counter = std::make_unique<ctl::ctRundownCounter>();
             std::vector<ctl::ctRundownCounter::ScopedRef> acquiredRefs;

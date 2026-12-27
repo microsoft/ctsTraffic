@@ -55,6 +55,8 @@ inline std::wstring ToString<ctsTraffic::ctsSocketState::InternalState>(const ct
 }
 }
 
+#include "..\ctsStressSupport.h"
+
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace std;
 
@@ -165,7 +167,7 @@ void ctsSocketBroker::InitiatingIo() noexcept
 {
 }
 
-void ctsSocketBroker::Closing(bool wasActive) noexcept
+void ctsSocketBroker::Closing(bool wasActive, _In_opt_ ctsSocketState*) noexcept
 {
     if (g_brokerClosingHook)
     {
@@ -343,7 +345,7 @@ public:
         Assert::AreEqual(3L, g_CallbackCount.load());
     }
 
-    TEST_METHOD(SynchronousCompleteStateIsSingleFlightAndDestroysWithoutDeadlock)
+    CTS_STRESS_TEST_METHOD(SynchronousCompleteStateIsSingleFlightAndDestroysWithoutDeadlock)
     {
         struct RoundState
         {
@@ -384,7 +386,7 @@ public:
             ctsConfig::g_configSettings->ClosingFunction = savedClosing;
         });
 
-        constexpr int c_totalRounds = 45;
+        const int c_totalRounds = static_cast<int>(ctsUnitTest::StressIterations(45));
         constexpr int c_probeRounds = 30;
         constexpr DWORD c_overlapProbeMs = 5;
         constexpr DWORD c_stageProbeMs = 2;
@@ -580,7 +582,7 @@ public:
         };
 
         // Construct a real non-null fake broker pointer without running ctsSocketBroker's constructor;
-        // ctsSocketState only calls parent->Closing(initiatedIo), which hits our unit-test stub above.
+        // ctsSocketState only calls parent->Closing(initiatedIo, this), which hits our unit-test stub above.
         auto dummyStorage = std::make_shared<int>(0);
         const std::shared_ptr<ctsSocketBroker> fakeBroker(
             dummyStorage, reinterpret_cast<ctsSocketBroker*>(dummyStorage.get()));
@@ -601,7 +603,7 @@ public:
             L"ClosingFunction must not be invoked when m_socket is null");
     }
 
-    TEST_METHOD(SingleThreadPool_ConcurrentClosingWithInFlightIocpCompletesWithoutDeadlock)
+    CTS_STRESS_TEST_METHOD(SingleThreadPool_ConcurrentClosingWithInFlightIocpCompletesWithoutDeadlock)
     {
         wil::unique_any<PTP_POOL, decltype(&::CloseThreadpool), ::CloseThreadpool> pool(CreateThreadpool(nullptr));
         Assert::IsNotNull(pool.get());
@@ -762,7 +764,7 @@ public:
         states.clear();
     }
 
-    TEST_METHOD(EarlyClosedPublicationVsBrokerRefreshDestruction_NoUafOrDeadlock)
+    CTS_STRESS_TEST_METHOD(EarlyClosedPublicationVsBrokerRefreshDestruction_NoUafOrDeadlock)
     {
         // Simulates ctsSocketBroker::RefreshSockets() destroying a Closed ctsSocketState on a
         // separate broker thread BOTH:
@@ -781,7 +783,7 @@ public:
             g_brokerClosingHook = nullptr;
         });
 
-        constexpr int c_rounds = 24;
+        const int c_rounds = static_cast<int>(ctsUnitTest::StressIterations(24));
         for (int round = 0; round < c_rounds; ++round)
         {
             const bool pauseInsideBrokerClosing = (round % 2) == 0;

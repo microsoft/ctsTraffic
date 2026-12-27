@@ -73,8 +73,8 @@ void ctsSocketState::Shutdown() noexcept
 
 void ctsSocketState::FinishClosing(bool initiatedIo) noexcept
 {
-    // Transition to Closed last, since ctsSocketBroker looks for this state value
-    // to know when to delete the ctsSocketState instance.
+    // Publish Closed before notifying the broker so GetCurrentState() reflects the terminal state
+    // before parent->Closing(initiatedIo, this) partitions this instance for reaping.
     std::weak_ptr<ctsSocketBroker> broker;
     {
         const auto closeLock = m_stateGuard.lock();
@@ -86,7 +86,7 @@ void ctsSocketState::FinishClosing(bool initiatedIo) noexcept
 
     if (const auto parent = broker.lock())
     {
-        parent->Closing(initiatedIo);
+        parent->Closing(initiatedIo, this);
     }
 
     PRINT_DEBUG_INFO(L"\t\tctsSocketState Closed\n");

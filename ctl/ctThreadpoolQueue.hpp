@@ -197,13 +197,18 @@ namespace ctl
 
 		// Postconditions:
 		// - Enqueues functor (FIFO for Growable; single-slot latest-wins replacement for Flat).
-		// - Silently dropped if cancel() has already closed admission (or logged on exception).
+		// - Returns true iff EnqueueItem() accepted the item; returns false if cancel() has already
+		//   closed admission, m_tpHandle is null, or an exception was caught and logged.
 		template <typename FunctorType>
-		void submit(FunctorType&& functor) noexcept try
+		bool submit(FunctorType&& functor) noexcept try
 		{
-			EnqueueItem(FunctionVariantT(std::in_place_type<SimpleFunctionT>, std::forward<FunctorType>(functor)));
+			return EnqueueItem(FunctionVariantT(std::in_place_type<SimpleFunctionT>, std::forward<FunctorType>(functor)));
 		}
-		CATCH_LOG()
+		catch (...)
+		{
+			LOG_CAUGHT_EXCEPTION();
+			return false;
+		}
 
 		// Preconditions:
 		// - GrowthPolicy MUST be Growable (fails fast on Flat because later submissions could displace it).

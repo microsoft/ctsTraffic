@@ -54,11 +54,13 @@ quirks for `ctsTraffic`, `ctsPerf`, `ctl`, and `MSTest`.
 
 - **Bounded `pTpEnvironment` vs. default process TP (`nullptr`):** Never block
   a `pTpEnvironment` worker waiting for timers, IOCP callbacks, or rundown that
-  may dispatch onto `pTpEnvironment`. In `ctsSocket`, pre-allocate
-  `m_asyncDrainWork` on the default process threadpool (`nullptr` env) during
-  throwing setup (`SetTimer()`, `SetIoPattern()` when `NeedsTimerDrain()` is
-  true) so `ShutdownAsync()` is allocation-free, `noexcept`, and calls
-  `DisassociateCurrentThreadFromCallback` before draining timers and IOCP.
+  may dispatch onto `pTpEnvironment`. In `ctsSocket::ShutdownAsync()` (run on a
+  `pTpEnvironment` worker by `ctsSocketState` Closing), timer teardown runs
+  inline: the cancel-pending waits (`WaitForThreadpoolTimerCallbacks(..., TRUE)`)
+  only wait for callbacks already running on other threads, and timer callbacks
+  must never wait on threadpool work. IOCP rundown, which needs pool threads to
+  deliver completions, must stay asynchronous via `ctThreadIocp::close_async`.
+  `ShutdownAsync_FromSaturatedBoundedPoolDrainsTimersWithoutDeadlock` guards this.
 - **`ctl\ctThreadIocp.hpp` (100% header-only, zero TLS):** Do not reintroduce
   `ctThreadIocp.cpp` or `thread_local` callback tracking. Same-thread `drain()`
   / destructor deadlock fail-fast uses the `State`-owned SRW-locked intrusive

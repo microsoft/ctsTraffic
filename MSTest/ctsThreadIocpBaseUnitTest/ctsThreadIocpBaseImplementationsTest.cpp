@@ -37,6 +37,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wil/resource.h>
 #include <wil/network.h>
 
+#include "..\ctsStressSupport.h"
+
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace std;
 
@@ -991,7 +993,7 @@ public:
     // Exercises State-owned SRW intrusive callback tracking under concurrent multi-thread
     // callbacks on the same ctThreadIocp, nested cross-object callbacks (A triggers and drains B),
     // and close_async inline + deferred completion (including self-destruction inside onDrained).
-    TEST_METHOD(ThreadIocp_StateOwnedCallbackListSupportsConcurrentAndNestedCallbacksAndCloseAsync)
+    CTS_STRESS_TEST_METHOD(ThreadIocp_StateOwnedCallbackListSupportsConcurrentAndNestedCallbacksAndCloseAsync)
     {
         auto createBoundUdpSocket = [](uint16_t* outPort = nullptr) -> wil::unique_socket {
             wil::unique_socket s(WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_OVERLAPPED));
@@ -1329,7 +1331,7 @@ public:
         Assert::IsTrue(completed, L"ctThreadIocp_shard shutdown hung after rejected empty new_request (m_pendingRequests leaked)");
     }
 
-    TEST_METHOD(Shard_ExplicitShutdownRejectsNewRequestsDrainsInFlightAndIsSafeConcurrently)
+    CTS_STRESS_TEST_METHOD(Shard_ExplicitShutdownRejectsNewRequestsDrainsInFlightAndIsSafeConcurrently)
     {
         wil::unique_socket sock(WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_OVERLAPPED));
         Assert::AreNotEqual(INVALID_SOCKET, sock.get());
@@ -1605,7 +1607,7 @@ public:
         Assert::AreEqual(0u, displacedRuns.load(std::memory_order_acquire));
     }
 
-    TEST_METHOD(ThreadpoolQueue_CancelRacesSubmitWithResultsAndPostCancelReturnsAborted)
+    CTS_STRESS_TEST_METHOD(ThreadpoolQueue_CancelRacesSubmitWithResultsAndPostCancelReturnsAborted)
     {
         // Part 1: Post-cancel submit_with_results immediately returns an aborted handle without hanging.
         {
@@ -1625,7 +1627,7 @@ public:
         }
 
         // Part 2: Concurrent cancel() racing submit_with_results() never strands or hangs any waiter.
-        for (int round = 0; round < 10; ++round)
+        for (int round = 0; round < static_cast<int>(ctsUnitTest::StressIterations(10)); ++round)
         {
             wil::unique_event startGate{wil::EventOptions::ManualReset};
             wil::unique_event releaseBlocker{wil::EventOptions::ManualReset};
@@ -1697,6 +1699,123 @@ public:
                         L"Every submit_with_results handle racing cancel() must resolve to NO_ERROR or ERROR_CANCELLED");
                 }
             }
+        }
+    }
+
+    TEST_METHOD(SubmitReturnsTrueWhileOpenAndFalseAfterCancel)
+    {
+        // Part 1: Flat queue returns true while open (idle, queued, and in-place replacement),
+        // and returns false after cancel() without executing post-cancel functors.
+        {
+            struct FlatState
+            {
+                wil::unique_event m_firstEntered{wil::EventOptions::ManualReset};
+                wil::unique_event m_releaseFirst{wil::EventOptions::ManualReset};
+                wil::unique_event m_replacementDone{wil::EventOptions::ManualReset};
+                std::atomic<uint32_t> m_firstRuns{0};
+                std::atomic<uint32_t> m_displacedRuns{0};
+                std::atomic<uint32_t> m_replacementRuns{0};
+                std::atomic<uint32_t> m_postCancelRuns{0};
+            };
+
+            const auto state = std::make_shared<FlatState>();
+            ctl::ctThreadpoolQueue<ctl::ctThreadpoolGrowthPolicy::Flat> queue;
+            static_assert(std::is_same_v<decltype(queue.submit([]() noexcept {})), bool>);
+            const auto cleanup = wil::scope_exit([state, &queue]() noexcept {
+                state->m_releaseFirst.SetEvent();
+                queue.cancel();
+            });
+
+            // Initial submit onto an idle Flat queue returns true and occupies the single worker.
+            const bool acceptedFirst = queue.submit([state]() noexcept {
+                state->m_firstRuns.fetch_add(1, std::memory_order_acq_rel);
+                state->m_firstEntered.SetEvent();
+                (void)state->m_releaseFirst.wait(5000);
+            });
+            Assert::IsTrue(acceptedFirst, L"Flat submit must return true while open (idle)");
+            Assert::IsTrue(state->m_firstEntered.wait(5000), L"First Flat callback did not enter worker");
+
+            // Queuing a pending item while the worker is blocked returns true.
+            const bool acceptedPending = queue.submit([state]() noexcept {
+                state->m_displacedRuns.fetch_add(1, std::memory_order_acq_rel);
+            });
+            Assert::IsTrue(acceptedPending, L"Flat submit must return true while open (queued)");
+
+            // Replacing the pending item in-place in Flat mode returns true and supersedes the displaced functor.
+            const bool acceptedReplacement = queue.submit([state]() noexcept {
+                state->m_replacementRuns.fetch_add(1, std::memory_order_acq_rel);
+                state->m_replacementDone.SetEvent();
+            });
+            Assert::IsTrue(acceptedReplacement, L"Flat submit must return true on in-place replacement");
+
+            state->m_releaseFirst.SetEvent();
+            Assert::IsTrue(state->m_replacementDone.wait(5000), L"Replacement Flat callback did not run");
+
+            queue.cancel();
+            Assert::AreEqual(1u, state->m_firstRuns.load(std::memory_order_acquire));
+            Assert::AreEqual(0u, state->m_displacedRuns.load(std::memory_order_acquire));
+            Assert::AreEqual(1u, state->m_replacementRuns.load(std::memory_order_acquire));
+
+            // Post-cancel submits return false and never invoke their functors (including after idempotent cancel).
+            const bool postCancelFirst = queue.submit([state]() noexcept {
+                state->m_postCancelRuns.fetch_add(1, std::memory_order_acq_rel);
+            });
+            Assert::IsFalse(postCancelFirst, L"Flat submit must return false after cancel()");
+
+            queue.cancel();
+            const bool postCancelSecond = queue.submit([state]() noexcept {
+                state->m_postCancelRuns.fetch_add(1, std::memory_order_acq_rel);
+            });
+            Assert::IsFalse(postCancelSecond, L"Flat submit must remain false after repeated cancel()");
+            Assert::AreEqual(0u, state->m_postCancelRuns.load(std::memory_order_acquire),
+                L"Post-cancel Flat functors must never run");
+        }
+
+        // Part 2: Growable queue returns true while open for queued FIFO items,
+        // and returns false after cancel() without executing post-cancel functors.
+        {
+            constexpr uint32_t c_expectedItems = 3;
+            struct GrowableState
+            {
+                wil::unique_event m_allDone{wil::EventOptions::ManualReset};
+                std::atomic<uint32_t> m_completedRuns{0};
+                std::atomic<uint32_t> m_postCancelRuns{0};
+            };
+
+            const auto state = std::make_shared<GrowableState>();
+            ctl::ctThreadpoolQueue<ctl::ctThreadpoolGrowthPolicy::Growable> queue;
+            static_assert(std::is_same_v<decltype(queue.submit([]() noexcept {})), bool>);
+            const auto cleanup = wil::scope_exit([&queue]() noexcept {
+                queue.cancel();
+            });
+
+            for (uint32_t i = 0; i < c_expectedItems; ++i)
+            {
+                const bool accepted = queue.submit([state]() noexcept {
+                    if (state->m_completedRuns.fetch_add(1, std::memory_order_acq_rel) + 1 == c_expectedItems)
+                    {
+                        state->m_allDone.SetEvent();
+                    }
+                });
+                Assert::IsTrue(accepted, L"Growable submit must return true while open");
+            }
+
+            Assert::IsTrue(state->m_allDone.wait(5000), L"Growable callbacks did not complete");
+            queue.cancel();
+            Assert::AreEqual(c_expectedItems, state->m_completedRuns.load(std::memory_order_acquire));
+
+            const bool postCancelFirst = queue.submit([state]() noexcept {
+                state->m_postCancelRuns.fetch_add(1, std::memory_order_acq_rel);
+            });
+            Assert::IsFalse(postCancelFirst, L"Growable submit must return false after cancel()");
+
+            queue.cancel();
+            const bool postCancelSecond = queue.submit([state]() noexcept {
+                state->m_postCancelRuns.fetch_add(1, std::memory_order_acq_rel);
+            });
+            Assert::IsFalse(postCancelSecond, L"Growable submit must remain false after repeated cancel()");
+            Assert::AreEqual(0u, state->m_postCancelRuns.load(std::memory_order_acquire),
+                L"Post-cancel Growable functors must never run");
         }
     }
 };

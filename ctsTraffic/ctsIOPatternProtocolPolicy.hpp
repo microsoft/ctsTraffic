@@ -703,6 +703,14 @@ inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServe
                     break;
 
                 case InternalPatternState::ServerSendFinalStatus:
+                    // a short control send is a failure, consistent with ServerSendAckConfirmation
+                    if (completedTransferredBytes != c_completionMessageSize)
+                    {
+                        PRINT_DEBUG_INFO(
+                            L"\t\tctsIOPatternState::completedTask : ErrorIoFailed (TooFewBytes) [sent %u bytes of the final status]\n",
+                            completedTransferredBytes);
+                        return ctsIoPatternError::TooFewBytes;
+                    }
                     m_internalState = m_requireAck ? InternalPatternState::ServerRecvCompletionAck : InternalPatternState::RequestFin;
                     break;
 

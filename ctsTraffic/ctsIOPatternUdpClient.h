@@ -66,11 +66,6 @@ public:
         m_startTimer->CancelAndWait();
     }
 
-    [[nodiscard]] bool NeedsTimerDrain() const noexcept override
-    {
-        return true;
-    }
-
     // legacy: the timers are cancelled and drained, so no callback can reach this engine afterwards (Q20)
     ~ctsIoPatternUdpClient() noexcept override
     {

@@ -1561,17 +1561,32 @@ public:
         state.AssertCompleted(true, L"completed");
     }
 
-    // T12/T13: the DONE send is not length-checked; the next step waits for ACK! or FIN according to the listener.
-    SERVER_POLICY_TEST_METHOD(T12_ServerCompletionMessageSendOfZeroBytesAdvances)
+    // T12: a full-length DONE send advances; the next step waits for ACK! or FIN according to the listener.
+    SERVER_POLICY_TEST_METHOD(T12_ServerCompletionMessageSendOfFullLengthAdvances)
     {
-        AssertServerCompletionMessageSendAdvances(0, requireAck);
+        AssertServerCompletionMessageSendAdvances(c_completionMessageSize, requireAck);
     }
 
-    SERVER_POLICY_TEST_METHOD(T13_ServerCompletionMessageSendOfAnyLengthAdvances)
+    // U9 (policy only, an intended difference from legacy, which advances with any count): a short DONE send fails
+    // with TooFewBytes, like the other control sends
+    SERVER_POLICY_TEST_METHOD(U9_ServerShortCompletionMessageSendFails)
     {
-        AssertServerCompletionMessageSendAdvances(1, requireAck);
-        AssertServerCompletionMessageSendAdvances(3, requireAck);
-        AssertServerCompletionMessageSendAdvances(c_completionMessageSize, requireAck);
+        for (const uint32_t bytes : {0u, 1u, c_completionMessageSize - 1})
+        {
+            ResetProtocolTestState();
+            ConfigureLockstep(true, ctsConfig::IoPatternType::Push, 100, 100);
+            PolicyOnlySequence<ctsIoPatternProtocolTcpServer> sequence{requireAck};
+            const auto id = sequence.Post(
+                ctsIoPatternType::SendConnectionGuid, ctsTaskAction::Send, false, ctsStatistics::ConnectionIdLength, L"connection ID");
+            sequence.Complete(id, ctsStatistics::ConnectionIdLength, ctsIoPatternError::NoError, L"connection ID");
+            const auto payload = sequence.Post(ctsIoPatternType::MoreIo, ctsTaskAction::Recv, true, 100, L"payload");
+            sequence.Complete(payload, 100, ctsIoPatternError::NoError, L"payload");
+            const auto message = sequence.Post(
+                ctsIoPatternType::SendCompletion, ctsTaskAction::Send, false, c_completionMessageSize, L"completion message");
+            sequence.Complete(message, bytes, ctsIoPatternError::TooFewBytes, L"short completion message Send");
+            Assert::AreEqual(c_lastErrorTooFew, sequence.Policy().GetLastError(), L"short completion message last error");
+            Assert::IsTrue(sequence.Policy().IsCompleted(), L"completed after the short completion message Send");
+        }
     }
 
     // T14: a failing CompletedTask completes the transfer even after UpdateLastError(0) while running

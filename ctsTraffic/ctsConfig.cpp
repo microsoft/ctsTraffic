@@ -3553,6 +3553,10 @@ namespace ctsTraffic::ctsConfig
 				L"   - supports range : [low,high] chooses one random duration in [low, high] ms at startup\n"
 				L"   - valid values are in [1, 4294967294] ms; terminates via TerminateProcess with exit code 1067\n"
 				L"     (ERROR_PROCESS_ABORTED) so the OS closes socket handles directly (sending TCP RST to peers)\n"
+				L"   - covers only the traffic window: the timer is canceled once all connections complete,\n"
+				L"     so it never fires during -PauseAtEnd or the graceful shutdown that follows\n"
+				L"   - cannot be combined with -TimeLimit: -RudeExit bounds a run by abrupt termination,\n"
+				L"     -TimeLimit by graceful shutdown; specify only one\n"
 				L"-SendBufValue:#####\n"
 				L"   - specifies the value to pass to the SO_SNDBUF socket option\n"
 				L"     <default> == <not set>\n"
@@ -3578,6 +3582,8 @@ namespace ctsTraffic::ctsConfig
 				L"     note : this is to be used only to cap the maximum time to run, as this will log an error\n"
 				L"            if this TimeLimit is exceeded; predictable results should have the scenario finish\n"
 				L"            before this time limit is hit\n"
+				L"   - cannot be combined with -RudeExit: -TimeLimit bounds a run by graceful shutdown,\n"
+				L"     -RudeExit by abrupt termination; specify only one\n"
 				L"-Workaround:<name>[,<name>...]  [-Workaround:<...>]\n"
 				L"   - opt-in workarounds for filed Windows OS bugs that can block stress runs\n"
 				L"     <default> == <none> (disabled so OS bugs remain reproducible and OS fixes remain testable)\n"
@@ -3851,6 +3857,13 @@ namespace ctsTraffic::ctsConfig
 		ParseForRateLimit(args);
 		ParseForTimeLimit(args);
 		ParseForRudeExit(args);
+
+		// -TimeLimit ends the run gracefully; -RudeExit terminates the process without a graceful shutdown.
+		// They are alternative ways to bound a run, so only one may be specified.
+		if (g_configSettings->TimeLimit > 0 && g_configSettings->RudeExit > 0)
+		{
+			throw invalid_argument("-TimeLimit and -RudeExit cannot be used concurrently: specify only one");
+		}
 
 		if (g_rateLimitLow > 0LL && g_configSettings->BurstDelay.has_value())
 		{

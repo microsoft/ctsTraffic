@@ -210,49 +210,28 @@ namespace ctsTraffic
         m_targetSockaddr = targetAddress;
     }
 
-    // Preconditions: expects ShutdownState::Open (no-op if already shutting down, destroying any
-    // locally constructed pattern strictly outside m_lock).
-    // Postconditions: if pattern->NeedsTimerDrain() is true, lazily pre-allocates m_asyncDrainWork
-    // on the default process threadpool (nullptr) before installing m_pattern so ShutdownAsync()
-    // can offload timer drain without allocating or failing.
+    // Preconditions: called at most once per socket (fails fast if a pattern is already installed:
+    // replacing it would run the old pattern's timer-draining destructor under m_lock).
+    // No-op if no longer ShutdownState::Open.
+    // Locking: the pattern is constructed under m_lock in a single critical section. This is safe:
+    // constructors only create (never arm) timers, nothing can call back into this socket before
+    // SetParent(), and construction takes only leaf locks (g_sharedBuffersLock, g_randomLock).
+    // If construction throws, the partially built pattern has no armed timers to wait on.
     void ctsSocket::SetIoPattern()
     {
-        bool requireAck = true;
         {
             const auto lock = m_lock.lock();
             if (m_shutdownState != ShutdownState::Open)
             {
                 return;
             }
-            requireAck = m_requireAck;
-        }
+            CTS_FAIL_FAST_IF_MSG(!!m_pattern, "ctsSocket::SetIoPattern called more than once (this == %p)", this);
 
-        auto pattern = ctsIoPatternInterface::MakeIoPattern(requireAck);
-        if (!pattern)
-        {
-            // in test scenarios
-            return;
-        }
-
-        wil::unique_threadpool_work asyncDrainWork;
-        if (pattern->NeedsTimerDrain())
-        {
-            // Default process threadpool (nullptr) is strictly disjoint from bounded pTpEnvironment.
-            asyncDrainWork.reset(CreateThreadpoolWork(AsyncDrainWorkCallback, this, nullptr));
-            THROW_LAST_ERROR_IF(!asyncDrainWork);
-        }
-
-        {
-            const auto lock = m_lock.lock();
-            if (m_shutdownState != ShutdownState::Open)
+            auto pattern = ctsIoPatternInterface::MakeIoPattern(m_requireAck);
+            if (!pattern)
             {
-                // release m_lock before local pattern destructs (its destructor may drain timers)
+                // in test scenarios
                 return;
-            }
-
-            if (asyncDrainWork && !m_asyncDrainWork)
-            {
-                m_asyncDrainWork = std::move(asyncDrainWork);
             }
 
             pattern->SetParent(shared_from_this());
@@ -539,39 +518,6 @@ namespace ctsTraffic
     }
 
     // Preconditions:
-    // - Runs on the default process threadpool (nullptr callback environment, disjoint from bounded
-    //   pTpEnvironment) after ShutdownAsync() moved ownership into m_asyncDrainState and submitted m_asyncDrainWork.
-    // Postconditions / Ordering:
-    // - Moves m_asyncDrainState to stack locals first, then calls DisassociateCurrentThreadFromCallback()
-    //   strictly before releasing localSelf or finalizing IOCP so destroying *this on this thread cannot
-    //   self-deadlock in ~unique_threadpool_work().
-    // - Calls m_pattern->DrainShutdown() and m_tpTimer.reset() strictly outside m_lock, then chains
-    //   into FinishAsyncDrainAfterTimers().
-    void NTAPI ctsSocket::AsyncDrainWorkCallback(PTP_CALLBACK_INSTANCE instance, PVOID pContext, PTP_WORK) noexcept
-    {
-        auto* const pThis = static_cast<ctsSocket*>(pContext);
-        CTS_FAIL_FAST_IF_MSG(!pThis, "ctsSocket::AsyncDrainWorkCallback invoked with null context");
-
-        // Move all owned state onto local stack variables first; never access pThis or m_asyncDrainState afterwards.
-        auto localSelf = std::move(pThis->m_asyncDrainState.m_self);
-        auto localHandles = std::move(pThis->m_asyncDrainState.m_handles);
-
-        // Disassociate BEFORE releasing localSelf or running close_async/finalizer so if this thread
-        // drops the final shared_ptr<ctsSocket>, ~ctsSocket() -> ~unique_threadpool_work() ->
-        // WaitForThreadpoolWorkCallbacks cannot self-deadlock on this callback instance.
-        DisassociateCurrentThreadFromCallback(instance);
-
-        if (localHandles.m_pattern)
-        {
-            localHandles.m_pattern->DrainShutdown();
-            localHandles.m_pattern.reset();
-        }
-        localHandles.m_tpTimer.reset();
-
-        FinishAsyncDrainAfterTimers(std::move(localSelf), std::move(localHandles.m_tpIocp));
-    }
-
-    // Preconditions:
     // - Must NOT run on the bounded pTpEnvironment whose callbacks it drains or inside its own IOCP callback.
     // State transitions:
     // - Open -> Draining -> Drained (owner); Draining -> waits on m_shutdownCv until Drained; Drained -> no-op.
@@ -623,21 +569,18 @@ namespace ctsTraffic
     // Preconditions:
     // - *this must be managed by std::shared_ptr (fails fast if weak_from_this().lock() is null).
     // - At most one ShutdownAsync() may be registered while Draining (fails fast on duplicate).
-    // - When timer teardown is needed, m_asyncDrainWork must already exist (pre-allocated in
-    //   SetIoPattern()/SetTimer(); fails fast if null).
-    // State transitions & Non-blocking contract:
-    // - Open -> Draining: offloads blocking timer teardown to default-TP m_asyncDrainWork (if needed)
-    //   and drains IOCP via close_async() without ever blocking a bounded pTpEnvironment worker.
+    // - Must NOT be called from inside a socket-timer or pattern-timer callback of this socket
+    //   (the inline timer wait would wait on itself).
+    // State transitions & blocking contract:
+    // - Open -> Draining: cancels and waits for pattern/socket timers inline, then drains IOCP via
+    //   close_async(). Safe on a bounded pTpEnvironment worker: the timer waits cancel pending
+    //   callbacks and only wait for ones already running on another thread, which never wait for
+    //   pTpEnvironment work. Only IOCP rundown (which can need pool threads) is asynchronous.
     // - Draining (owned by Shutdown()): attaches onDrained to m_shutdownDoneCallback for Shutdown() to run.
     // - Drained: invokes onDrained() immediately outside m_lock.
     void ctsSocket::ShutdownAsync(ShutdownCallbackFn drainCallback) noexcept
     {
-        // True non-blocking shutdown for ctsSocketState::Closing running on bounded pTpEnvironment.
-        // Never calls WaitForThreadpoolTimerCallbacks synchronously on a pTpEnvironment worker:
-        // when pattern or socket timer teardown is required, hands off to m_asyncDrainWork on the
-        // default process threadpool (nullptr callback environment).
         ShutdownHandles handles;
-        PTP_WORK drainWork = nullptr;
         bool startingDrain = false;
         bool alreadyDrained = false;
         {
@@ -647,7 +590,6 @@ namespace ctsTraffic
                 // Open -> Draining: claim ownership and engage m_shutdownDoneCallback (even if empty).
                 handles = BeginShutdownUnderLock();
                 m_shutdownDoneCallback.emplace(std::move(drainCallback));
-                drainWork = m_asyncDrainWork.get();
                 startingDrain = true;
             }
             else if (m_shutdownState == ShutdownState::Drained)
@@ -685,25 +627,13 @@ namespace ctsTraffic
             !localSelf,
             "ctsSocket::ShutdownAsync called on a ctsSocket not owned by std::shared_ptr");
 
-        const bool needsOffPoolTimerDrain =
-            static_cast<bool>(handles.m_tpTimer) ||
-            (handles.m_pattern && handles.m_pattern->NeedsTimerDrain());
-
-        if (needsOffPoolTimerDrain)
+        if (handles.m_pattern)
         {
-            CTS_FAIL_FAST_IF_MSG(
-                !drainWork,
-                "ctsSocket::ShutdownAsync: timer drain requested without pre-created m_asyncDrainWork");
-            m_asyncDrainState.m_self = std::move(localSelf);
-            m_asyncDrainState.m_handles = std::move(handles);
-            // Do not touch `this` after SubmitThreadpoolWork: AsyncDrainWorkCallback may already be running.
-            SubmitThreadpoolWork(drainWork);
-            return;
+            handles.m_pattern->DrainShutdown();
+            handles.m_pattern.reset();
         }
+        handles.m_tpTimer.reset();
 
-        // Fast path (no active socket timer and pattern requires no blocking timer drain):
-        // drop pattern reference and finalize IOCP inline with zero extra thread hops.
-        handles.m_pattern.reset();
         FinishAsyncDrainAfterTimers(std::move(localSelf), std::move(handles.m_tpIocp));
     }
 
@@ -711,8 +641,7 @@ namespace ctsTraffic
     // - func non-empty (throws WSAEINVAL); ShutdownState::Open (throws WSAECONNABORTED);
     //   no pending m_timerTask (throws WSAEALREADY — D1 single-pending-send invariant).
     // Postconditions:
-    // - Lazily pre-allocates m_asyncDrainWork (default process TP, nullptr) and m_tpTimer
-    //   (pTpEnvironment) before arming m_timerTask so ShutdownAsync() never allocates or fails.
+    // - Lazily creates m_tpTimer (pTpEnvironment) before arming m_timerTask.
     // - On throw, m_timerTask is left unchanged and func is never invoked.
     void ctsSocket::SetTimer(const ctsTask& task, TimerCallbackFn func)
     {
@@ -728,13 +657,6 @@ namespace ctsTraffic
         if (m_timerTask.has_value())
         {
             THROW_WIN32_MSG(WSAEALREADY, "ctsSocket::SetTimer called while a task is already pending (violates D1: no further Send while a delayed Send is pending)");
-        }
-
-        if (!m_asyncDrainWork)
-        {
-            // Default process threadpool (nullptr) is strictly disjoint from bounded pTpEnvironment.
-            m_asyncDrainWork.reset(CreateThreadpoolWork(AsyncDrainWorkCallback, this, nullptr));
-            THROW_LAST_ERROR_IF(!m_asyncDrainWork);
         }
 
         if (!m_tpTimer)

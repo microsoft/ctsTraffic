@@ -134,11 +134,6 @@ public:
     {
     }
 
-    [[nodiscard]] bool NeedsTimerDrain() const noexcept override
-    {
-        return false;
-    }
-
     void SetIdealSendBacklog(uint32_t newIsb) noexcept override
     {
         m_patternState.SetIdealSendBacklog(newIsb);
@@ -703,11 +698,6 @@ public:
     ctsIoPatternError CompleteTaskBackToPattern(const ctsTask& task, uint32_t completedBytes) noexcept override;
     void StopUnderLock() noexcept override;
     void DrainShutdown() noexcept override;
-    [[nodiscard]] bool NeedsTimerDrain() const noexcept override
-    {
-        return true;
-    }
-
 private:
     // private member variables
     PTP_TIMER m_rendererTimer = nullptr;

@@ -96,11 +96,6 @@ public:
     {
     }
 
-    [[nodiscard]] bool NeedsTimerDrain() const noexcept override
-    {
-        return false;
-    }
-
     // the UDP sender is paced by the frame rate, not by the ideal send backlog
     void SetIdealSendBacklog(uint32_t) noexcept override
     {

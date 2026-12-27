@@ -155,14 +155,10 @@ public:
     void SetRemoteSockaddr(const wil::network::socket_address& targetAddress) noexcept;
 
     // Preconditions:
-    // - Should be called while ShutdownState::Open (returns silently if already Draining/Drained,
-    //   destroying any locally created pattern outside m_lock).
+    // - Called at most once per socket (fails fast otherwise); no-op if no longer ShutdownState::Open.
     // Postconditions:
-    // - Creates the configured IO pattern; if pattern->NeedsTimerDrain() is true, lazily pre-allocates
-    //   m_asyncDrainWork on the default process threadpool (nullptr, disjoint from bounded
-    //   pTpEnvironment) in this throwing path so ShutdownAsync() never allocates or fails.
-    // - Attaches parent weak_ptr, installs m_pattern under m_lock, and starts ISB notifications
-    //   if PrePostSends == 0.
+    // - In one m_lock critical section: creates the configured IO pattern, attaches parent weak_ptr,
+    //   and installs m_pattern; then starts ISB notifications if PrePostSends == 0.
     void SetIoPattern();
     [[nodiscard]] bool IsShutdown() const noexcept;
 
@@ -192,9 +188,7 @@ public:
     // - Must be called while ShutdownState::Open (throws WSAECONNABORTED after Shutdown/ShutdownAsync).
     // - At most one task may be pending (D1 invariant; throws WSAEALREADY without altering the pending task).
     // Postconditions:
-    // - Lazily pre-allocates m_asyncDrainWork (default process threadpool, disjoint from bounded
-    //   pTpEnvironment) and m_tpTimer (on pTpEnvironment) in this throwing path before arming m_timerTask,
-    //   so ShutdownAsync() can offload timer teardown without allocating or failing.
+    // - Lazily creates m_tpTimer (on pTpEnvironment) before arming m_timerTask.
     // - On success, func is invoked exactly once under m_lock (after task.m_timeOffsetMilliseconds elapses,
     //   or during CompleteShutdown() after socket close if still pending). func may call SetTimer() again.
     // - If SetTimer throws, nothing is scheduled and func is never invoked.
@@ -218,13 +212,15 @@ private:
     //   (outside m_lock), timer and IOCP drained outside m_lock, pending timer task run once,
     //   m_shutdownCv notified, and any registered ShutdownAsync callback invoked outside m_lock.
     void Shutdown() noexcept;
-    // Non-blocking teardown safe for bounded pTpEnvironment workers:
+    // Teardown safe for bounded pTpEnvironment workers (ctsSocketState::Closing):
     // - Preconditions: *this must be owned by std::shared_ptr (fails fast otherwise); must NOT be
     //   called concurrently with another ShutdownAsync() while Draining (fails fast on duplicate);
-    //   m_asyncDrainWork must have been pre-allocated by SetTimer()/SetIoPattern() if timer drain is needed.
-    // - State transitions: Open -> Draining -> Drained (offloading blocking timer teardown to
-    //   m_asyncDrainWork on the default process threadpool, then draining IOCP via close_async);
-    //   if Draining under Shutdown(), attaches onDrained; if already Drained, invokes onDrained inline.
+    //   must NOT be called from inside one of this socket's timer or pattern-timer callbacks.
+    // - State transitions: Open -> Draining -> Drained. Timer teardown (pattern DrainShutdown() and
+    //   m_tpTimer) runs inline: it cancels pending callbacks and waits only for already-running ones,
+    //   which never wait on pTpEnvironment work. IOCP teardown is asynchronous via close_async, and
+    //   onDrained runs when it finishes (possibly inline, possibly on an IOCP callback thread).
+    //   If Draining under Shutdown(), attaches onDrained; if already Drained, invokes onDrained inline.
     void ShutdownAsync(ShutdownCallbackFn drainCallback) noexcept;
 
     // ctsIoPattern and ctsIoPatternUdpProductionServices are given friend-access to acquire the socket lock
@@ -273,24 +269,10 @@ private:
         wil::unique_threadpool_timer m_tpTimer;
     };
 
-    // Single-writer / single-consumer handoff between the winner of Open -> Draining in ShutdownAsync()
-    // (before SubmitThreadpoolWork) and AsyncDrainWorkCallback() on the default process threadpool.
-    struct AsyncDrainState
-    {
-        std::shared_ptr<ctsSocket> m_self;
-        ShutdownHandles m_handles;
-    };
-
     // one threadpool timer, armed for the one pending task
     // - no queue or ordering is needed: D1 bounds the depth at one, and SetTimer throws on a second task
     _Guarded_by_(m_lock) wil::unique_threadpool_timer m_tpTimer;
     _Guarded_by_(m_lock) std::optional<TimerTask> m_timerTask;
-
-    // Off-pool work item (default process threadpool, disjoint from bounded pTpEnvironment)
-    // created lazily in throwing paths (SetIoPattern when NeedsTimerDrain(), SetTimer) so
-    // ShutdownAsync() can offload blocking timer teardown without allocating or failing.
-    _Guarded_by_(m_lock) wil::unique_threadpool_work m_asyncDrainWork;
-    AsyncDrainState m_asyncDrainState;
 
     wil::network::socket_address m_localSockaddr;
     wil::network::socket_address m_targetSockaddr;
@@ -331,6 +313,5 @@ private:
     _Requires_lock_held_(m_lock) void RunTimerTask() noexcept;
 
     static void NTAPI ThreadPoolTimerCallback(PTP_CALLBACK_INSTANCE, PVOID pContext, PTP_TIMER) noexcept;
-    static void NTAPI AsyncDrainWorkCallback(PTP_CALLBACK_INSTANCE instance, PVOID pContext, PTP_WORK) noexcept;
 };
 } // namespace

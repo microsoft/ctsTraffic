@@ -110,11 +110,6 @@ public:
     void DrainShutdown() noexcept override
     {
     }
-    [[nodiscard]] bool NeedsTimerDrain() const noexcept override
-    {
-        return false;
-    }
-
     // a zero-byte completion is recorded as a failure when the success would be recorded (Q24), so this prints the status as it is
     void PrintStatistics(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr) noexcept override;
 

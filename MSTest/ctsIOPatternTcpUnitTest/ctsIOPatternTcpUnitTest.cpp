@@ -1063,7 +1063,7 @@ static void AssertServerResetOnTheFinRecvCompletes(DWORD status)
     lockstep.Post(ctsTaskAction::None, L"no IO after the reset FIN Recv");
 }
 
-// T12/T13: the server's completion message Send is not length-checked: any count moves to RequestFin
+// T12: a full-length completion message Send moves the server to RequestFin on both engines
 static void AssertServerCompletionMessageSendAdvances(uint32_t bytes)
 {
     ResetTestState();
@@ -2001,22 +2001,25 @@ public:
         Assert::AreEqual(ctsIoStatus::CompletedIo, engine.CompleteIo(fin, 0, NO_ERROR));
     }
 
-    TEST_METHOD(Ack_ServerShortDoneStillRequiresAckAndOtherSendErrorsFail)
+    TEST_METHOD(ServerShortDoneAndSendErrorsFailInBothModes)
     {
-        for (const uint32_t status : {0u, static_cast<uint32_t>(WSAECONNABORTED), static_cast<uint32_t>(ERROR_OPERATION_ABORTED)})
+        for (const auto requireAck : {false, true})
         {
-            Configure(true, ctsConfig::IoPatternType::Push, 100, 100);
-            Engine<Server, Push> engine(ctsIoPatternAccessSharedBuffers());
-            CompleteAckTestPayload(engine, ctsTaskAction::Recv);
-            const auto done = PostAckSend(engine, "DONE");
-            if (status != NO_ERROR)
+            for (const uint32_t status : {0u, static_cast<uint32_t>(WSAECONNABORTED), static_cast<uint32_t>(ERROR_OPERATION_ABORTED)})
             {
-                AssertAckIoFails(engine, done, 0, status, status);
-            }
-            else
-            {
-                Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(done, 2, NO_ERROR));
-                AssertAckIoFails(engine, PostAckReceive(engine), 0, NO_ERROR, c_lastErrorTooFew);
+                Configure(true, ctsConfig::IoPatternType::Push, 100, 100);
+                Engine<Server, Push> engine(ctsIoPatternAccessSharedBuffers(), requireAck);
+                CompleteAckTestPayload(engine, ctsTaskAction::Recv);
+                const auto done = PostAckSend(engine, "DONE");
+                if (status != NO_ERROR)
+                {
+                    AssertAckIoFails(engine, done, 0, status, status);
+                }
+                else
+                {
+                    // a short final-status send fails like the other control sends instead of advancing
+                    AssertAckIoFails(engine, done, 2, NO_ERROR, c_lastErrorTooFew);
+                }
             }
         }
     }
@@ -2257,21 +2260,35 @@ public:
         lockstep.AssertEngineCompleted(true, L"completed");
     }
 
-    TEST_METHOD(T12_ServerCompletionMessageSendOfZeroBytesAdvances)
+    TEST_METHOD(T12_ServerCompletionMessageSendOfFullLengthAdvances)
     {
-        AssertServerCompletionMessageSendAdvances(0);
-    }
-
-    TEST_METHOD(T13_ServerCompletionMessageSendOfAnyLengthAdvances)
-    {
-        AssertServerCompletionMessageSendAdvances(1);
-        AssertServerCompletionMessageSendAdvances(3);
         AssertServerCompletionMessageSendAdvances(c_completionMessageSize);
     }
 
     //
     // Intentional differences from legacy
     //
+
+    // U9: a short completion message Send fails the template server with TooFewBytes, like its other control
+    // sends; legacy does not check the count and moves to RequestFin
+    TEST_METHOD(U9_ServerShortCompletionMessageSendFailsOnlyOnTemplate)
+    {
+        for (const uint32_t bytes : {0u, 1u, c_completionMessageSize - 1})
+        {
+            ResetTestState();
+            Configure(true, ctsConfig::IoPatternType::Push, 100, 100);
+            EngineLockstep<Server, Push> lockstep;
+            const auto message = ServerToSendCompletion(lockstep);
+
+            Assert::AreEqual(ctsIoStatus::ContinueIo, lockstep.Legacy().CompleteIo(message.m_legacy, bytes, NO_ERROR));
+            Assert::AreEqual(ctsTaskAction::Recv, lockstep.Legacy().InitiateIo().m_ioAction, L"legacy posts the FIN Recv");
+
+            Assert::AreEqual(ctsIoStatus::FailedIo, lockstep.Composed().CompleteIo(message.m_engine, bytes, NO_ERROR));
+            Assert::AreEqual(c_lastErrorTooFew, lockstep.Composed().GetLastPatternError());
+            lockstep.AssertEngineCompleted(true, L"completed after the short completion message Send");
+            Assert::AreEqual(ctsTaskAction::None, lockstep.Composed().InitiateIo().m_ioAction, L"no FIN Recv after the failure");
+        }
+    }
 
     // U8: corruption reported after a success was recorded still fails the connection (legacy keeps the success)
     TEST_METHOD(U8_CorruptionAfterARecordedSuccessReportsDataDidNotMatch)

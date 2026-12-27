@@ -50,6 +50,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wil/resource.h>
 #include <wil/network.h>
 
+#include "..\ctsStressSupport.h"
+
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace ctsTraffic;
 
@@ -386,8 +388,8 @@ BOOL PASCAL InjectSocketFlagsFaultAfterNCallsAcceptEx(
     const uint32_t calls = g_acceptExHookCalls.fetch_add(1, std::memory_order_acq_rel) + 1;
     if (calls == g_acceptExFaultAfterCalls && ctsConfig::g_configSettings != nullptr)
     {
-        // Force WSASocket failure (WSAEINVAL) on the next InitiateAcceptEx -> ctsConfig::CreateSocket call
-        // during Phase 2 of ctsAcceptExImpl::Start() after earlier slots have already posted real AcceptEx IRPs.
+        // Force WSASocket failure (WSAEINVAL) on subsequent ctsAcceptContext::Initiate -> ctsConfig::CreateSocket
+        // calls after earlier posts have already pended real AcceptEx IRPs on both listeners.
         ctsConfig::g_configSettings->SocketFlags = 0xFFFFFFFFu;
     }
     return ok;
@@ -396,6 +398,8 @@ BOOL PASCAL InjectSocketFlagsFaultAfterNCallsAcceptEx(
 LPFN_ACCEPTEX g_syncErrorRealAcceptEx = nullptr;
 std::atomic<uint32_t> g_syncErrorAcceptExCalls{0};
 DWORD g_syncErrorFirstCallError = NO_ERROR;
+// number of leading AcceptEx calls that fail synchronously with g_syncErrorFirstCallError
+uint32_t g_syncErrorFailCount = 1;
 
 BOOL PASCAL InjectSyncErrorOnFirstAcceptEx(
     SOCKET sListenSocket,
@@ -408,7 +412,7 @@ BOOL PASCAL InjectSyncErrorOnFirstAcceptEx(
     LPOVERLAPPED lpOverlapped) noexcept
 {
     const uint32_t callIndex = g_syncErrorAcceptExCalls.fetch_add(1, std::memory_order_acq_rel);
-    if (callIndex == 0 && g_syncErrorFirstCallError != NO_ERROR)
+    if (callIndex < g_syncErrorFailCount && g_syncErrorFirstCallError != NO_ERROR)
     {
         SetLastError(g_syncErrorFirstCallError);
         return FALSE;
@@ -562,6 +566,20 @@ void ConfigureSimpleAcceptCallbacks(const std::shared_ptr<SimpleAcceptTracker>& 
         }
     };
 }
+
+// Polls until counter >= target or timeoutMs elapses; returns the final observed value.
+uint32_t WaitForAtLeast(const std::atomic<uint32_t>& counter, uint32_t target, DWORD timeoutMs)
+{
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    uint32_t value = counter.load(std::memory_order_acquire);
+    while (value < target && GetTickCount64() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        value = counter.load(std::memory_order_acquire);
+    }
+    return value;
+}
+
 }
 
 TEST_CLASS(ctsConfigPatternEngineUnitTest)
@@ -1325,6 +1343,68 @@ public:
         return text;
     }
 
+    // Preconditions: InitializeAcceptEx() succeeded for listeners on every port in ports.
+    // Connects one loopback client per port and starts ports.size() + extraWaiters ctsAcceptEx waiters
+    // (extraWaiters consume any queued accept failures first). Returns how many waiters received a real
+    // accepted connection within timeoutMs. Postconditions: calls ShutdownAcceptEx() before destroying
+    // the waiters, so any still-pended waiters complete with WSAECONNABORTED.
+    static uint32_t AcceptOneConnectionPerPortViaAcceptEx(const std::vector<uint16_t>& ports, uint32_t extraWaiters, DWORD timeoutMs)
+    {
+        struct Tracker
+        {
+            std::atomic<uint32_t> m_accepted{0};
+        };
+        const auto tracker = std::make_shared<Tracker>();
+        auto& cfg = *ctsConfig::g_configSettings;
+        cfg.CreateFunction = [](std::weak_ptr<ctsSocket> weakSocket) noexcept {
+            ctsTraffic::ctsAcceptEx(weakSocket);
+        };
+        cfg.ConnectFunction = [tracker](std::weak_ptr<ctsSocket> weakSocket) noexcept {
+            if (const auto sock = weakSocket.lock())
+            {
+                tracker->m_accepted.fetch_add(1, std::memory_order_acq_rel);
+                // ERROR_CANCELLED transitions straight to Closing without needing an IoPattern
+                sock->CompleteState(ERROR_CANCELLED);
+            }
+        };
+        cfg.IoFunction = nullptr;
+        cfg.ClosingFunction = [](std::weak_ptr<ctsSocket>) noexcept {};
+
+        uint32_t accepted = 0;
+        (void)CaptureStdout([&ports, extraWaiters, &tracker, &accepted, timeoutMs]() {
+            std::vector<wil::unique_socket> clients;
+            for (const auto port : ports)
+            {
+                sockaddr_in connectAddr{};
+                connectAddr.sin_family = AF_INET;
+                connectAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                connectAddr.sin_port = htons(port);
+                wil::unique_socket s(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+                Assert::IsTrue(!!s, L"fixture: client socket");
+                linger rst{.l_onoff = 1, .l_linger = 0};
+                (void)setsockopt(s.get(), SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&rst), sizeof rst);
+                Assert::AreEqual(
+                    0,
+                    connect(s.get(), reinterpret_cast<const sockaddr*>(&connectAddr), sizeof connectAddr),
+                    wil::str_printf<std::wstring>(L"fixture: connect to %u failed (gle %d)", port, WSAGetLastError()).c_str());
+                clients.push_back(std::move(s));
+            }
+
+            std::vector<std::shared_ptr<ctsSocketState>> states;
+            const auto cleanupStates = wil::scope_exit([&states]() noexcept {
+                ctsTraffic::ShutdownAcceptEx();
+                states.clear();
+            });
+            for (size_t i = 0; i < ports.size() + extraWaiters; ++i)
+            {
+                states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
+                states.back()->Start();
+            }
+            accepted = WaitForAtLeast(tracker->m_accepted, static_cast<uint32_t>(ports.size()), timeoutMs);
+        });
+        return accepted;
+    }
+
     static std::string CaptureBanner()
     {
         return CaptureStdout([] { ctsConfig::PrintSettings(); });
@@ -1992,7 +2072,7 @@ public:
             L"retry cancelled worker must complete with WSAECONNABORTED (10053)");
     }
 
-    TEST_METHOD(SimpleAccept_ConcurrentEntrantsRacingShutdownCompleteCleanly)
+    CTS_STRESS_TEST_METHOD(SimpleAccept_ConcurrentEntrantsRacingShutdownCompleteCleanly)
     {
         ScopedSimpleAcceptEnv env;
 
@@ -2014,7 +2094,7 @@ public:
             wil::unique_event m_entrantsReady{wil::EventOptions::ManualReset};
         };
 
-        constexpr uint32_t roundCount = 10;
+        const uint32_t roundCount = ctsUnitTest::StressIterations(10);
         constexpr uint32_t initialWaiterCount = 2;
         constexpr uint32_t entrantCount = 3;
         constexpr uint32_t totalSocketCount = initialWaiterCount + entrantCount;
@@ -2989,12 +3069,12 @@ public:
         Assert::AreEqual(0, TryBindLoopbackPort(port2), L"ShutdownAcceptEx must release port2");
     }
 
-    TEST_METHOD(AcceptEx_Phase2InitFailureRollsBackPartialListenersAndReleasesPorts)
+    // Post failures after the listeners are bound (here: CreateSocket throwing for every accept socket) must
+    // never fail InitializeAcceptEx or permanently lose accept capacity: each listener is blocked for an
+    // exponential backoff and replenishes to c_pendedAcceptRequests once the failure clears.
+    TEST_METHOD(AcceptEx_PostFailuresAfterBindNeverFailInitAndRecoverAfterBackoff)
     {
         ScopedSimpleAcceptEnv env;
-        const auto shutdownAcceptEx = wil::scope_exit([]() noexcept {
-            ctsTraffic::ShutdownAcceptEx();
-        });
 
         auto probe1 = BindLoopbackPort();
         auto probe2 = BindLoopbackPort();
@@ -3015,13 +3095,15 @@ public:
         Assert::IsNotNull(winsockTable->AcceptEx, L"AcceptEx extension pointer must be loaded");
 
         const uint32_t savedSocketFlags = ctsConfig::g_configSettings->SocketFlags;
-        // Listener 1 posts 100 AcceptEx slots (c_pendedAcceptRequests); fail during listener 2's 6th slot
-        // so both listeners are bound and have live posted AcceptEx IRPs when Phase 2 throws.
+        // Fail every CreateSocket after 105 posted AcceptEx calls, so both listeners have live AcceptEx
+        // IRPs (the initial fill is round-robin) and both are below target when posting starts failing.
         constexpr uint32_t faultAfterCalls = 105;
+        constexpr uint32_t c_pendedAcceptRequests = 100;
         g_realAcceptEx = winsockTable->AcceptEx;
         g_acceptExHookCalls.store(0, std::memory_order_release);
         g_acceptExFaultAfterCalls = faultAfterCalls;
         winsockTable->AcceptEx = InjectSocketFlagsFaultAfterNCallsAcceptEx;
+        // Declare restoreHook BEFORE shutdownAcceptEx so unwinding drains AcceptEx before restoring the hook.
         const auto restoreHook = wil::scope_exit([winsockTable, savedSocketFlags]() noexcept {
             winsockTable->AcceptEx = g_realAcceptEx;
             g_realAcceptEx = nullptr;
@@ -3031,62 +3113,42 @@ public:
                 ctsConfig::g_configSettings->SocketFlags = savedSocketFlags;
             }
         });
+        const auto shutdownAcceptEx = wil::scope_exit([]() noexcept {
+            ctsTraffic::ShutdownAcceptEx();
+        });
 
-        const DWORD initError = ctsTraffic::InitializeAcceptEx();
-        Assert::AreEqual(static_cast<DWORD>(WSAEINVAL), initError,
-            L"Phase-2 AcceptEx initialization failure must return the thrown WSAEINVAL error");
-        Assert::AreEqual(faultAfterCalls, g_acceptExHookCalls.load(std::memory_order_acquire),
-            L"Phase 2 must have posted AcceptEx IRPs across both listeners before faulting");
-
-        // Verify BEFORE calling ShutdownAcceptEx() that Phase-2 rollback drained all posted AcceptEx IRPs,
-        // closed both partial listeners, and released both ports.
-        Assert::AreEqual(0, TryBindLoopbackPort(port1),
-            L"Phase-2 rollback must close listener 1 and release port1");
-        Assert::AreEqual(0, TryBindLoopbackPort(port2),
-            L"Phase-2 rollback must close listener 2 and release port2");
-
-        // Calling ctsAcceptEx() after Phase-2 failure must fail fast with WSAECONNABORTED without binding either port.
-        {
-            const auto failTracker = std::make_shared<SimpleAcceptTracker>();
-            failTracker->m_expectedSubmits = 1;
-            failTracker->m_expectedCloses = 1;
-            ctsConfig::g_configSettings->CreateFunction = [failTracker](std::weak_ptr<ctsSocket> weakSocket) noexcept {
-                ctsTraffic::ctsAcceptEx(weakSocket);
-                if (failTracker->m_submittedCount.fetch_add(1, std::memory_order_acq_rel) + 1 == failTracker->m_expectedSubmits)
-                {
-                    failTracker->m_allSubmitted.SetEvent();
-                }
-            };
-            ctsConfig::g_configSettings->ClosingFunction = [failTracker](std::weak_ptr<ctsSocket>) noexcept {
-                if (failTracker->m_closedCount.fetch_add(1, std::memory_order_acq_rel) + 1 == failTracker->m_expectedCloses)
-                {
-                    failTracker->m_allClosed.SetEvent();
-                }
-            };
-
-            const auto failOutput = CaptureStdout([&failTracker, port1, port2]() {
-                std::vector<std::shared_ptr<ctsSocketState>> states;
-                states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
-                states.back()->Start();
-                Assert::IsTrue(failTracker->m_allClosed.wait(5000),
-                    L"ctsAcceptEx after Phase-2 rollback must complete immediately");
-                Assert::AreEqual(0, TryBindLoopbackPort(port1), L"port1 must remain unbound");
-                Assert::AreEqual(0, TryBindLoopbackPort(port2), L"port2 must remain unbound");
-                states.clear();
+        DWORD initError = ERROR_GEN_FAILURE;
+        (void)CaptureStderr([&initError]() {
+            (void)CaptureStdout([&initError]() {
+                initError = ctsTraffic::InitializeAcceptEx();
             });
-            Assert::AreEqual(size_t{1}, CountOccurrences(failOutput, "TCP connection failed with the error 10053:"),
-                L"ctsAcceptEx after Phase-2 rollback must complete with WSAECONNABORTED (10053)");
-        }
+        });
+        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), initError,
+            L"post failures after bind must not fail InitializeAcceptEx");
+        Assert::AreEqual(faultAfterCalls, g_acceptExHookCalls.load(std::memory_order_acquire),
+            L"both listeners must stop posting (blocked for backoff) once CreateSocket starts failing");
+        Assert::AreEqual(static_cast<int>(WSAEADDRINUSE), TryBindLoopbackPort(port1), L"listener 1 must stay bound");
+        Assert::AreEqual(static_cast<int>(WSAEADDRINUSE), TryBindLoopbackPort(port2), L"listener 2 must stay bound");
 
-        // Restore valid AcceptEx pointer and SocketFlags, then verify clean retry succeeds and shuts down cleanly.
-        winsockTable->AcceptEx = g_realAcceptEx;
+        // Let several backoff retries fail (CreateSocket still throws, so AcceptEx is never reached).
+        (void)CaptureStderr([]() {
+            (void)CaptureStdout([]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            });
+        });
+        Assert::AreEqual(faultAfterCalls, g_acceptExHookCalls.load(std::memory_order_acquire),
+            L"failing retries must not reach AcceptEx");
+
+        // Clear the failure: both listeners must replenish to the full target after their backoff expires.
         ctsConfig::g_configSettings->SocketFlags = savedSocketFlags;
-        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), ctsTraffic::InitializeAcceptEx(),
-            L"retry InitializeAcceptEx after Phase-2 rollback must succeed");
-        Assert::AreEqual(static_cast<int>(WSAEADDRINUSE), TryBindLoopbackPort(port1), L"retry must bind port1");
-        Assert::AreEqual(static_cast<int>(WSAEADDRINUSE), TryBindLoopbackPort(port2), L"retry must bind port2");
+        const uint32_t replenished = WaitForAtLeast(g_acceptExHookCalls, 2 * c_pendedAcceptRequests, 10000);
+        Assert::IsTrue(replenished >= 2 * c_pendedAcceptRequests,
+            wil::str_printf<std::wstring>(
+                L"both listeners must replenish to %u outstanding AcceptEx calls after recovery (got %u total calls)",
+                c_pendedAcceptRequests, replenished).c_str());
 
-        ctsTraffic::ShutdownAcceptEx();
+        Assert::AreEqual(2u, AcceptOneConnectionPerPortViaAcceptEx({port1, port2}, 0, 5000),
+            L"both recovered listeners must accept a real connection");
         Assert::AreEqual(0, TryBindLoopbackPort(port1), L"ShutdownAcceptEx must release port1");
         Assert::AreEqual(0, TryBindLoopbackPort(port2), L"ShutdownAcceptEx must release port2");
     }
@@ -3997,7 +4059,7 @@ public:
         AssertInvalidArgument(udpArgs, L"udp -TimeLimit:0", "-TimeLimit");
     }
 
-    TEST_METHOD(RudeExit_ValidSingleValuesRangesBoundariesRolesAndCombinedWithTimeLimit)
+    TEST_METHOD(RudeExit_ValidSingleValuesRangesBoundariesRolesAndRejectedWithTimeLimit)
     {
         RateStateRestorer cleanRates;
         ScopedConfigCleanup cleanup;
@@ -4080,36 +4142,32 @@ public:
         Assert::AreEqual(0u, ctsConfig::g_configSettings->RudeExitLow);
         Assert::AreEqual(0u, ctsConfig::g_configSettings->RudeExitHigh);
 
-        // Combined -RudeExit + -TimeLimit across client & server, TCP & UDP
+        // -RudeExit and -TimeLimit are mutually exclusive across client & server, TCP & UDP, in either order
         for (const bool isServer : {false, true})
         {
             for (const bool isUdp : {false, true})
             {
-                auto args = RoleProtocolArgs(isServer, isUdp);
-                args.push_back(L"-TimeLimit:[200,400]");
-                args.push_back(L"-RudeExit:[600,900]");
-                Assert::IsTrue(MustStart(args));
                 if (isUdp)
                 {
                     cleanup.m_usedUdp = true;
-                    ResetMediaStreamFrameSize();
                 }
 
-                Assert::IsTrue(
-                    ctsConfig::g_configSettings->TimeLimit >= 200u &&
-                    ctsConfig::g_configSettings->TimeLimit <= 400u,
-                    L"combined TimeLimit must remain within [200, 400]");
-                Assert::AreEqual(200u, ctsConfig::g_configSettings->TimeLimitLow);
-                Assert::AreEqual(400u, ctsConfig::g_configSettings->TimeLimitHigh);
+                auto args = RoleProtocolArgs(isServer, isUdp);
+                args.push_back(L"-TimeLimit:[200,400]");
+                args.push_back(L"-RudeExit:[600,900]");
+                AssertInvalidArgument(args, L"-TimeLimit with -RudeExit", "-TimeLimit and -RudeExit cannot be used concurrently");
 
-                Assert::IsTrue(
-                    ctsConfig::g_configSettings->RudeExit >= 600u &&
-                    ctsConfig::g_configSettings->RudeExit <= 900u,
-                    L"combined RudeExit must remain within [600, 900]");
-                Assert::AreEqual(600u, ctsConfig::g_configSettings->RudeExitLow);
-                Assert::AreEqual(900u, ctsConfig::g_configSettings->RudeExitHigh);
+                auto reversed = RoleProtocolArgs(isServer, isUdp);
+                reversed.push_back(L"-RudeExit:600");
+                reversed.push_back(L"-TimeLimit:200");
+                AssertInvalidArgument(reversed, L"-RudeExit with -TimeLimit", "-TimeLimit and -RudeExit cannot be used concurrently");
             }
         }
+
+        // either option alone still starts after a rejected combination
+        Assert::IsTrue(MustStart({L"-Target:127.0.0.1", L"-TimeLimit:200"}));
+        Assert::IsTrue(MustStart({L"-Target:127.0.0.1", L"-RudeExit:600"}));
+        Assert::AreEqual(0u, ctsConfig::g_configSettings->TimeLimit, L"-TimeLimit must not leak into the next parse");
     }
 
     TEST_METHOD(RudeExit_RejectsOutOfDomainMalformedAndDuplicateValues)
@@ -4540,7 +4598,7 @@ public:
     // both ctsSocketState lifecycle callbacks AND ctThreadIocp completions share the single
     // 1-thread pTpEnvironment. Concurrent Closing across 6 sockets with pending WSARecv + ISB
     // notifications must complete cleanly without deadlocking the single worker thread.
-    TEST_METHOD(SocketState_ConcurrentClosingDoesNotDeadlockSingleThreadBoundedPool)
+    CTS_STRESS_TEST_METHOD(SocketState_ConcurrentClosingDoesNotDeadlockSingleThreadBoundedPool)
     {
         ScopedConfigCleanup cleanup;
 
@@ -4975,7 +5033,7 @@ public:
         ctsConfig::g_configSettings->ListenAddresses = {{.Address = MakeLoopbackAddress(port), .RequireAck = true}};
 
         // 240 concurrent connections exceeds both c_pendedAcceptRequests (100) and
-        // c_maxQueuedAcceptedConnections (200), forcing backpressure slot pausing + refill wakeup.
+        // c_maxQueuedAcceptedConnections (200), forcing backpressure (posting stops) + pump replenishment.
         constexpr uint32_t c_burstCount = 240;
 
         sockaddr_in connectAddr{};
@@ -4987,7 +5045,7 @@ public:
             Assert::AreEqual(static_cast<DWORD>(NO_ERROR), ctsTraffic::InitializeAcceptEx());
 
             // Connect first 220 clients BEFORE posting any ctsAcceptEx waiters so AcceptEx fills
-            // m_acceptedConnections past c_maxQueuedAcceptedConnections (200) and pauses slots.
+            // m_acceptedConnections past c_maxQueuedAcceptedConnections (200) and stops posting.
             std::vector<wil::unique_socket> clients;
             clients.reserve(c_burstCount);
             for (uint32_t i = 0; i < 220; ++i)
@@ -5045,14 +5103,14 @@ public:
                 states.clear();
             });
 
-            // Start all c_burstCount waiters -> drains queued connections and must wake paused slots via refill work.
+            // Start all c_burstCount waiters -> drains queued connections and must restart posting via the pump.
             for (uint32_t i = 0; i < c_burstCount; ++i)
             {
                 states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
                 states.back()->Start();
             }
 
-            // Connect the remaining 20 clients AFTER refill begins to confirm paused slots resumed accepting.
+            // Connect the remaining 20 clients AFTER draining begins to confirm posting resumed.
             for (uint32_t i = 220; i < c_burstCount; ++i)
             {
                 wil::unique_socket s(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
@@ -5068,7 +5126,7 @@ public:
 
             Assert::IsTrue(tracker->m_allAccepted.wait(10000),
                 wil::str_printf<std::wstring>(
-                    L"AcceptEx lost connections or refill wakeups under backpressure (accepted %u / %u)",
+                    L"AcceptEx lost connections or failed to resume posting under backpressure (accepted %u / %u)",
                     tracker->m_accepted.load(std::memory_order_acquire), c_burstCount).c_str());
             Assert::IsTrue(tracker->m_allClosed.wait(10000),
                 L"accepted states did not finish Closing cleanly");
@@ -5087,7 +5145,7 @@ public:
         });
 
         // Two distinct loopback listeners (127.0.0.1:port1 and 127.0.0.2:port2), each owning
-        // c_pendedAcceptRequests (100) slots sharing the c_maxQueuedAcceptedConnections (200) queue cap.
+        // c_pendedAcceptRequests (100) outstanding AcceptEx calls sharing the c_maxQueuedAcceptedConnections (200) queue cap.
         uint16_t port1 = 0;
         uint16_t port2 = 0;
         {
@@ -5105,7 +5163,7 @@ public:
         };
 
         // Pre-connect 120 clients per listener (240 total > c_maxQueuedAcceptedConnections = 200),
-        // then drain incrementally while the queue is non-empty (exercising bounded 1-slot headroom
+        // then drain incrementally while the queue is non-empty (exercising headroom-gated posting
         // resumption) and finally drain + connect 10 more per listener (260 total: 130 per listener).
         static constexpr uint32_t c_initialPerListener = 120;
         static constexpr uint32_t c_postDrainPerListener = 10;
@@ -5149,7 +5207,7 @@ public:
                 clients.push_back(connectOne(connectAddr2, i * 2 + 1));
             }
 
-            // Allow both listeners' AcceptEx completions to fill the shared 200-entry queue and pause slots.
+            // Allow both listeners' AcceptEx completions to fill the shared 200-entry queue and stop posting.
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
 
             struct MultiListenerTracker
@@ -5208,7 +5266,7 @@ public:
             });
 
             // Stage 1: Drain c_incrementalDrainCount (40) connections while queue stays non-empty,
-            // exercising headroom-bounded 1-slot resumption without thundering-herd wakeup.
+            // exercising headroom-gated resumption of posting.
             for (uint32_t i = 0; i < c_incrementalDrainCount; ++i)
             {
                 states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
@@ -5218,7 +5276,7 @@ public:
                 L"incremental drain stage did not complete under multi-listener backpressure");
 
             // Stage 2: Drain the remaining connections and open 10 additional connections per listener
-            // to prove paused slots on BOTH listeners resumed cleanly with zero stranded slots.
+            // to prove posting on BOTH listeners resumed cleanly with zero lost capacity.
             for (uint32_t i = c_incrementalDrainCount; i < c_totalConnections; ++i)
             {
                 states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
@@ -5232,7 +5290,7 @@ public:
 
             Assert::IsTrue(tracker->m_allAccepted.wait(10000),
                 wil::str_printf<std::wstring>(
-                    L"multi-listener AcceptEx lost connections or stranded paused slots (total=%u/%u, L1=%u/%u, L2=%u/%u)",
+                    L"multi-listener AcceptEx lost connections or failed to resume posting (total=%u/%u, L1=%u/%u, L2=%u/%u)",
                     tracker->m_acceptedTotal.load(std::memory_order_acquire), c_totalConnections,
                     tracker->m_acceptedListener1.load(std::memory_order_acquire), c_expectedPerListener,
                     tracker->m_acceptedListener2.load(std::memory_order_acquire), c_expectedPerListener).c_str());
@@ -5253,13 +5311,12 @@ public:
         });
     }
 
-    // Regression test for BH-R2-1 (FIFO fairness in m_pausedAcceptSlots under sustained 199 <-> 200
-    // backpressure): with two listeners sharing c_maxQueuedAcceptedConnections (200), pause all 100
-    // slots of Listener 1 ahead of all 100 slots of Listener 2, then oscillate m_acceptedConnections
-    // between 199 and 200 by popping 1 connection and pushing 1 fresh connection onto Listener 2.
-    // Under FIFO, Listener 1's paused slots resume from the front and accept pending Listener 1
-    // connections during the sustained oscillation (under LIFO, Listener 2's slots at the back
-    // continuously re-pause and starve Listener 1 completely).
+    // Regression test for BH-R2-1 (listener fairness under sustained 199 <-> 200 backpressure): with two
+    // listeners sharing c_maxQueuedAcceptedConnections (200), drain both listeners' outstanding AcceptEx
+    // calls to zero (Listener 1 first), then oscillate m_acceptedConnections between 199 and 200 by
+    // popping 1 connection and pushing 1 fresh connection onto Listener 2. The pump posts round-robin
+    // across listeners, so Listener 1 resumes posting and accepts its pending connections during the
+    // sustained oscillation instead of being starved by Listener 2.
     TEST_METHOD(AcceptEx_MultiListenerSustainedBackpressureFifoPreventsListenerStarvation)
     {
         ScopedSimpleAcceptEnv env;
@@ -5283,19 +5340,19 @@ public:
             {.Address = addr2, .RequireAck = true},
         };
 
-        // Phase 1 fills m_acceptedConnections to 199 (100 L1 + 99 L2, zero slots paused), then
-        // connects 100 more on L1 (pausing all 100 L1 slots at the front of m_pausedAcceptSlots,
-        // queue=299) and 100 more on L2 (pausing all 100 L2 slots at the back, queue=399).
+        // Phase 1 fills m_acceptedConnections to 199 (100 L1 + 99 L2, below the cap so every completion
+        // reposts), then connects 100 more on L1 (draining all 100 L1 AcceptEx calls without reposting,
+        // queue=299) and 100 more on L2 (draining all 100 L2 AcceptEx calls, queue=399).
         static constexpr uint32_t c_phase1PreCapL1 = 100;
         static constexpr uint32_t c_phase1PreCapL2 = 99;
         static constexpr uint32_t c_phase1PauseL1 = 100;
         static constexpr uint32_t c_phase1PauseL2 = 100;
         static constexpr uint32_t c_phase1L1Count = c_phase1PreCapL1 + c_phase1PauseL1; // 200
         static constexpr uint32_t c_phase1L2Count = c_phase1PreCapL2 + c_phase1PauseL2; // 199
-        static constexpr uint32_t c_trimToCapPops = 199; // 399 -> 200 without resuming any paused slot
+        static constexpr uint32_t c_trimToCapPops = 199; // 399 -> 200 without reopening headroom
 
-        // Phase 2 queues pending clients on both listeners while all 200 slots are paused, then
-        // runs 240 single-pop oscillation steps (> 200 queue cap so newly accepted Phase 2 slots
+        // Phase 2 queues pending clients on both listeners while neither listener has AcceptEx outstanding,
+        // then runs 240 single-pop oscillation steps (> 200 queue cap so newly accepted Phase 2 connections
         // exit the FIFO m_acceptedConnections queue during the oscillation itself) while pushing
         // 1 fresh connection onto Listener 2 on every step.
         static constexpr uint32_t c_phase2PendingL1 = 40;
@@ -5336,7 +5393,7 @@ public:
             clients.reserve(c_totalConnections);
             uint32_t connectSeq = 0;
 
-            // Phase 1a: Fill m_acceptedConnections to 199 (< 200 cap) so zero slots pause yet.
+            // Phase 1a: Fill m_acceptedConnections to 199 (< 200 cap) so every completion reposts.
             for (uint32_t i = 0; i < c_phase1PreCapL1; ++i)
             {
                 clients.push_back(connectOne(connectAddr1, connectSeq++));
@@ -5348,7 +5405,7 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
 
             // Phase 1b: Connect 100 more on Listener 1 -> queue hits 200..299 and all 100 Listener 1
-            // accept slots pause at the front of m_pausedAcceptSlots.
+            // AcceptEx calls complete without reposting.
             for (uint32_t i = 0; i < c_phase1PauseL1; ++i)
             {
                 clients.push_back(connectOne(connectAddr1, connectSeq++));
@@ -5356,7 +5413,7 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
 
             // Phase 1c: Connect 100 more on Listener 2 -> queue hits 300..399 and all 100 Listener 2
-            // accept slots pause at the back of m_pausedAcceptSlots behind Listener 1.
+            // AcceptEx calls complete without reposting.
             for (uint32_t i = 0; i < c_phase1PauseL2; ++i)
             {
                 clients.push_back(connectOne(connectAddr2, connectSeq++));
@@ -5431,7 +5488,7 @@ public:
             });
 
             // Trim m_acceptedConnections from 399 down to exactly 200 (the queue cap); because the
-            // queue stays >= 200 throughout, zero paused slots are resumed yet.
+            // queue stays >= 200 throughout, nothing is posted yet.
             for (uint32_t i = 0; i < c_trimToCapPops; ++i)
             {
                 states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
@@ -5441,7 +5498,7 @@ public:
                 tracker->WaitForAcceptedAtLeast(c_trimToCapPops, std::chrono::seconds(10)),
                 L"trim stage (399 -> 200) did not complete");
 
-            // Queue pending connections on BOTH listeners while all 200 accept slots remain paused.
+            // Queue pending connections on BOTH listeners while neither listener has AcceptEx outstanding.
             for (uint32_t i = 0; i < c_phase2PendingL1; ++i)
             {
                 clients.push_back(connectOne(connectAddr1, connectSeq++));
@@ -5452,7 +5509,7 @@ public:
             }
 
             // Phase 2: Sustained 199 <-> 200 oscillation. Pop 1 connection, wait for delivery,
-            // push 1 fresh connection onto Listener 2, and allow the single resumed refill slot to
+            // push 1 fresh connection onto Listener 2, and allow the resumed posting to
             // complete back to 200 before the next pop.
             for (uint32_t step = 0; step < c_oscillationSteps; ++step)
             {
@@ -5520,7 +5577,7 @@ public:
         });
     }
 
-    TEST_METHOD(AcceptEx_PartialStartRollbackOnSingleThreadPoolDoesNotDeadlock)
+    CTS_STRESS_TEST_METHOD(AcceptEx_PartialStartRollbackOnSingleThreadPoolDoesNotDeadlock)
     {
         ScopedSimpleAcceptEnv env;
 
@@ -5576,7 +5633,7 @@ public:
         });
     }
 
-    TEST_METHOD(AcceptEx_SyncTransientErrorReportsFailureAndRepostsSlot)
+    TEST_METHOD(AcceptEx_SyncTransientErrorReportsFailureAndRepostsImmediately)
     {
         ScopedSimpleAcceptEnv env;
 
@@ -5622,12 +5679,12 @@ public:
         Assert::AreEqual(static_cast<DWORD>(NO_ERROR), initError,
             L"InitializeAcceptEx must succeed when first AcceptEx fails synchronously with transient WSAECONNRESET");
         Assert::AreEqual(size_t{0}, CountOccurrences(initStderr, "AcceptEx failed"),
-            L"InitiateAcceptEx must not duplicate-log synchronous WSAECONNRESET before delivery");
+            L"posting must not duplicate-log synchronous WSAECONNRESET before delivery");
 
         const uint32_t totalCalls = g_syncErrorAcceptExCalls.load(std::memory_order_acquire);
         Assert::IsTrue(totalCalls >= c_pendedAcceptRequests + 1,
             wil::str_printf<std::wstring>(
-                L"transient synchronous WSAECONNRESET must repost the slot (expected >= %u AcceptEx calls, got %u)",
+                L"transient synchronous WSAECONNRESET must repost immediately (expected >= %u AcceptEx calls, got %u)",
                 c_pendedAcceptRequests + 1, totalCalls).c_str());
 
         const auto tracker = std::make_shared<SimpleAcceptTracker>();
@@ -5693,7 +5750,7 @@ public:
             L"ShutdownAcceptEx must cancel and drain all real AcceptEx IRPs and release the listening port");
     }
 
-    TEST_METHOD(AcceptEx_SyncNonTransientErrorReportsFailureAndRetiresSlot)
+    TEST_METHOD(AcceptEx_SyncNonTransientErrorReportsFailureOnceAndRetriesAfterBackoff)
     {
         ScopedSimpleAcceptEnv env;
 
@@ -5739,11 +5796,11 @@ public:
         Assert::AreEqual(static_cast<DWORD>(NO_ERROR), initError,
             L"InitializeAcceptEx must succeed when first AcceptEx fails synchronously with non-transient WSAEINVAL");
         Assert::AreEqual(size_t{0}, CountOccurrences(initStderr, "AcceptEx failed"),
-            L"InitiateAcceptEx must not duplicate-log synchronous WSAEINVAL before delivery");
+            L"posting must not duplicate-log synchronous WSAEINVAL before delivery");
 
         const uint32_t totalCalls = g_syncErrorAcceptExCalls.load(std::memory_order_acquire);
-        Assert::AreEqual(c_pendedAcceptRequests, totalCalls,
-            L"non-transient synchronous WSAEINVAL must retire the failed slot without reposting");
+        Assert::AreEqual(1u, totalCalls,
+            L"non-transient synchronous WSAEINVAL must block the listener for backoff instead of posting more");
 
         const auto tracker = std::make_shared<SimpleAcceptTracker>();
         tracker->m_expectedSubmits = 1;
@@ -5803,9 +5860,143 @@ public:
         Assert::AreEqual(size_t{1}, CountOccurrences(initStderr + deliveryStderr, "AcceptEx failed"),
             L"single synchronous WSAEINVAL must produce exactly one 'AcceptEx failed' log across init and delivery");
 
-        ctsTraffic::ShutdownAcceptEx();
+        // After the backoff expires the listener must replenish to the full target and accept connections.
+        const uint32_t replenished = WaitForAtLeast(g_syncErrorAcceptExCalls, c_pendedAcceptRequests + 1, 5000);
+        Assert::IsTrue(replenished >= c_pendedAcceptRequests + 1,
+            wil::str_printf<std::wstring>(
+                L"listener must replenish after backoff (expected >= %u AcceptEx calls, got %u)",
+                c_pendedAcceptRequests + 1, replenished).c_str());
+        Assert::AreEqual(1u, AcceptOneConnectionPerPortViaAcceptEx({port}, 0, 5000),
+            L"listener must accept a real connection after recovering from a non-transient AcceptEx failure");
         Assert::AreEqual(0, TryBindLoopbackPort(port),
             L"ShutdownAcceptEx must cancel and drain all remaining real AcceptEx IRPs and release the listening port");
+    }
+
+    // Repeated non-transient synchronous AcceptEx failures must back off (bounded retry rate), report each
+    // failure exactly once, and never permanently reduce accept capacity.
+    TEST_METHOD(AcceptEx_RepeatedSyncNonTransientErrorsBackOffAndRecoverFullCapacity)
+    {
+        ScopedSimpleAcceptEnv env;
+
+        uint16_t port = 0;
+        {
+            const auto probe = BindLoopbackPort();
+            port = probe.m_port;
+        }
+        ctsConfig::g_configSettings->ListenAddresses = {{.Address = MakeLoopbackAddress(port), .RequireAck = true}};
+
+        auto* const winsockTable = const_cast<wil::network::WINSOCK_EXTENSION_FUNCTION_TABLE*>(
+            ctsConfig::g_configSettings->winsockFunctions.operator->());
+        Assert::IsNotNull(winsockTable, L"winsock extension function table must be available");
+        Assert::IsNotNull(winsockTable->AcceptEx, L"AcceptEx extension pointer must be loaded");
+
+        // backoff before each retry: 100 + 200 + 400 ms -> the 4th failure occurs about 700 ms after Init
+        constexpr uint32_t c_failCount = 4;
+        constexpr uint32_t c_pendedAcceptRequests = 100;
+        const LPFN_ACCEPTEX savedAcceptEx = winsockTable->AcceptEx;
+        g_syncErrorRealAcceptEx = savedAcceptEx;
+        g_syncErrorFirstCallError = static_cast<DWORD>(WSAEINVAL);
+        g_syncErrorFailCount = c_failCount;
+        g_syncErrorAcceptExCalls.store(0, std::memory_order_release);
+        winsockTable->AcceptEx = InjectSyncErrorOnFirstAcceptEx;
+        // Declare restoreHook BEFORE shutdownAcceptEx so unwinding drains AcceptEx before restoring the hook.
+        const auto restoreHook = wil::scope_exit([winsockTable, savedAcceptEx]() noexcept {
+            winsockTable->AcceptEx = savedAcceptEx;
+            g_syncErrorRealAcceptEx = nullptr;
+            g_syncErrorFirstCallError = NO_ERROR;
+            g_syncErrorFailCount = 1;
+            g_syncErrorAcceptExCalls.store(0, std::memory_order_release);
+        });
+        const auto shutdownAcceptEx = wil::scope_exit([]() noexcept {
+            ctsTraffic::ShutdownAcceptEx();
+        });
+
+        const ULONGLONG startTick = GetTickCount64();
+        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), ctsTraffic::InitializeAcceptEx());
+
+        // Not yet failed c_failCount times: the retries are paced by the backoff, not a hot loop.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Assert::AreEqual(1u, g_syncErrorAcceptExCalls.load(std::memory_order_acquire),
+            L"a non-transient failure must not be retried before its backoff expires");
+
+        const uint32_t replenished = WaitForAtLeast(g_syncErrorAcceptExCalls, c_failCount + c_pendedAcceptRequests, 10000);
+        const ULONGLONG elapsedMs = GetTickCount64() - startTick;
+        Assert::IsTrue(replenished >= c_failCount + c_pendedAcceptRequests,
+            wil::str_printf<std::wstring>(
+                L"listener must replenish after repeated failures (expected >= %u AcceptEx calls, got %u)",
+                c_failCount + c_pendedAcceptRequests, replenished).c_str());
+        Assert::IsTrue(elapsedMs >= 600,
+            wil::str_printf<std::wstring>(
+                L"repeated failures must back off exponentially (recovered after only %llu ms)", elapsedMs).c_str());
+
+        // The c_failCount failures are queued for delivery ahead of the real connection.
+        Assert::AreEqual(1u, AcceptOneConnectionPerPortViaAcceptEx({port}, c_failCount, 5000),
+            L"listener must accept a real connection after repeated non-transient AcceptEx failures");
+        Assert::AreEqual(0, TryBindLoopbackPort(port), L"ShutdownAcceptEx must release the listening port");
+    }
+
+    // Persistent synchronous *transient* AcceptEx failures must not spin: after 100 consecutive failures
+    // without a usable accepted connection the listener backs off, then recovers full capacity, and every
+    // queued failure is still delivered ahead of the real connection.
+    TEST_METHOD(AcceptEx_PersistentSyncTransientErrorsArePacedAndRecoverFullCapacity)
+    {
+        ScopedSimpleAcceptEnv env;
+
+        uint16_t port = 0;
+        {
+            const auto probe = BindLoopbackPort();
+            port = probe.m_port;
+        }
+        ctsConfig::g_configSettings->ListenAddresses = {{.Address = MakeLoopbackAddress(port), .RequireAck = true}};
+
+        auto* const winsockTable = const_cast<wil::network::WINSOCK_EXTENSION_FUNCTION_TABLE*>(
+            ctsConfig::g_configSettings->winsockFunctions.operator->());
+        Assert::IsNotNull(winsockTable, L"winsock extension function table must be available");
+        Assert::IsNotNull(winsockTable->AcceptEx, L"AcceptEx extension pointer must be loaded");
+
+        // c_maxConsecutiveFailuresBeforeBackoff (100) failures at Init, then one more after the first
+        // 100 ms backoff, then a 200 ms backoff before posting succeeds.
+        constexpr uint32_t c_pendedAcceptRequests = 100;
+        constexpr uint32_t c_failCount = c_pendedAcceptRequests + 1;
+        const LPFN_ACCEPTEX savedAcceptEx = winsockTable->AcceptEx;
+        g_syncErrorRealAcceptEx = savedAcceptEx;
+        g_syncErrorFirstCallError = static_cast<DWORD>(WSAECONNRESET);
+        g_syncErrorFailCount = c_failCount;
+        g_syncErrorAcceptExCalls.store(0, std::memory_order_release);
+        winsockTable->AcceptEx = InjectSyncErrorOnFirstAcceptEx;
+        // Declare restoreHook BEFORE shutdownAcceptEx so unwinding drains AcceptEx before restoring the hook.
+        const auto restoreHook = wil::scope_exit([winsockTable, savedAcceptEx]() noexcept {
+            winsockTable->AcceptEx = savedAcceptEx;
+            g_syncErrorRealAcceptEx = nullptr;
+            g_syncErrorFirstCallError = NO_ERROR;
+            g_syncErrorFailCount = 1;
+            g_syncErrorAcceptExCalls.store(0, std::memory_order_release);
+        });
+        const auto shutdownAcceptEx = wil::scope_exit([]() noexcept {
+            ctsTraffic::ShutdownAcceptEx();
+        });
+
+        const ULONGLONG startTick = GetTickCount64();
+        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), ctsTraffic::InitializeAcceptEx());
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Assert::AreEqual(c_pendedAcceptRequests, g_syncErrorAcceptExCalls.load(std::memory_order_acquire),
+            L"persistent transient failures must stop after 100 consecutive failures (backoff), not hot-loop");
+
+        const uint32_t replenished = WaitForAtLeast(g_syncErrorAcceptExCalls, c_failCount + c_pendedAcceptRequests, 10000);
+        const ULONGLONG elapsedMs = GetTickCount64() - startTick;
+        Assert::IsTrue(replenished >= c_failCount + c_pendedAcceptRequests,
+            wil::str_printf<std::wstring>(
+                L"listener must replenish after paced transient failures (expected >= %u AcceptEx calls, got %u)",
+                c_failCount + c_pendedAcceptRequests, replenished).c_str());
+        Assert::IsTrue(elapsedMs >= 250,
+            wil::str_printf<std::wstring>(
+                L"transient failures must back off 100 ms then 200 ms (recovered after only %llu ms)", elapsedMs).c_str());
+
+        // all c_failCount failures are queued (they do not consume accepted-connection headroom) ahead of the real one
+        Assert::AreEqual(1u, AcceptOneConnectionPerPortViaAcceptEx({port}, c_failCount, 10000),
+            L"listener must accept a real connection after persistent transient AcceptEx failures");
+        Assert::AreEqual(0, TryBindLoopbackPort(port), L"ShutdownAcceptEx must release the listening port");
     }
 
     TEST_METHOD(AcceptEx_UpdateAcceptContextFailureLogsOnceWithExactApiNameOffLock)
@@ -5860,7 +6051,7 @@ public:
         const uint32_t totalCalls = g_inlineNoAcceptCalls.load(std::memory_order_acquire);
         Assert::IsTrue(totalCalls >= c_pendedAcceptRequests + 1,
             wil::str_printf<std::wstring>(
-                L"inline completion slot must repost after setsockopt failure (expected >= %u AcceptEx calls, got %u)",
+                L"posting must continue after an inline completion fails setsockopt (expected >= %u AcceptEx calls, got %u)",
                 c_pendedAcceptRequests + 1, totalCalls).c_str());
 
         const auto tracker = std::make_shared<SimpleAcceptTracker>();
@@ -5982,22 +6173,22 @@ public:
             L"PrintErrorIfFailed requires error-logging ConsoleVerbosity to observe stderr");
 
         Assert::AreEqual(static_cast<DWORD>(NO_ERROR), ctsTraffic::InitializeAcceptEx(),
-            L"InitializeAcceptEx must succeed and post all initial AcceptEx slots");
+            L"InitializeAcceptEx must succeed and post the initial AcceptEx calls");
         const SOCKET listenSocket = g_asyncCancelListenSocket;
         OVERLAPPED* const overlapped = g_asyncCancelOverlapped;
-        Assert::IsTrue(listenSocket != INVALID_SOCKET, L"slot 0 must have recorded its listen socket");
-        Assert::IsNotNull(overlapped, L"slot 0 must have recorded its pending OVERLAPPED*");
+        Assert::IsTrue(listenSocket != INVALID_SOCKET, L"the first AcceptEx must have recorded its listen socket");
+        Assert::IsNotNull(overlapped, L"the first AcceptEx must have recorded its pending OVERLAPPED*");
 
-        // Cancel only slot 0's pending AcceptEx IRP while no ctsSocket waiter is pended.
-        // Waiting for repostedEvent (slot 0 reposted after HandleCompletedAcceptEx returns)
+        // Cancel only the first pending AcceptEx IRP while no ctsSocket waiter is pended.
+        // Waiting for repostedEvent (the completion callback reposts after delivering the failure)
         // proves GetAcceptedSocket() ran to completion without logging under m_lock/m_ioLock.
         const auto cancelStderr = CaptureStderr([&repostedEvent, listenSocket, overlapped]() {
             Assert::IsTrue(
                 !!CancelIoEx(reinterpret_cast<HANDLE>(listenSocket), overlapped),
-                L"CancelIoEx must cancel slot 0's pending AcceptEx IRP");
+                L"CancelIoEx must cancel the first pending AcceptEx IRP");
             Assert::IsTrue(
                 repostedEvent.wait(5000),
-                L"ctsAcceptExIoCompletionCallback must process canceled slot 0 and repost it");
+                L"the AcceptEx completion callback must process the canceled request and repost");
         });
         Assert::AreEqual(size_t{0}, CountOccurrences(cancelStderr, "AcceptEx failed"),
             L"GetAcceptedSocket must not log async WSAGetOverlappedResult failure under m_lock/m_ioLock");
@@ -6113,11 +6304,11 @@ public:
             L"PrintErrorIfFailed requires error-logging ConsoleVerbosity to observe stderr");
 
         Assert::AreEqual(static_cast<DWORD>(NO_ERROR), ctsTraffic::InitializeAcceptEx(),
-            L"InitializeAcceptEx must succeed and post all initial AcceptEx slots");
+            L"InitializeAcceptEx must succeed and post the initial AcceptEx calls");
         const SOCKET listenSocket = g_asyncCancelListenSocket;
         OVERLAPPED* const overlapped = g_asyncCancelOverlapped;
-        Assert::IsTrue(listenSocket != INVALID_SOCKET, L"slot 0 must have recorded its listen socket");
-        Assert::IsNotNull(overlapped, L"slot 0 must have recorded its pending OVERLAPPED*");
+        Assert::IsTrue(listenSocket != INVALID_SOCKET, L"the first AcceptEx must have recorded its listen socket");
+        Assert::IsNotNull(overlapped, L"the first AcceptEx must have recorded its pending OVERLAPPED*");
 
         const auto tracker = std::make_shared<SimpleAcceptTracker>();
         tracker->m_expectedSubmits = 1;
@@ -6147,7 +6338,7 @@ public:
             }
         };
 
-        // Pend a ctsSocket waiter BEFORE canceling slot 0 so DeliverAcceptedConnection takes
+        // Pend a ctsSocket waiter BEFORE canceling the first AcceptEx so DeliverAcceptedConnection takes
         // the CompleteAcceptedSocket() delivery path rather than queueing in m_acceptedConnections.
         std::string output;
         const auto deliveryStderr = CaptureStderr([&tracker, &output, &repostedEvent, listenSocket, overlapped]() {
@@ -6163,11 +6354,11 @@ public:
                 Assert::IsTrue(tracker->m_allSubmitted.wait(5000), L"ctsAcceptEx waiter did not submit");
                 Assert::IsTrue(
                     !!CancelIoEx(reinterpret_cast<HANDLE>(listenSocket), overlapped),
-                    L"CancelIoEx must cancel slot 0's pending AcceptEx IRP");
+                    L"CancelIoEx must cancel the first pending AcceptEx IRP");
                 Assert::IsTrue(tracker->m_allClosed.wait(5000),
                     L"CompleteAcceptedSocket must deliver async ERROR_OPERATION_ABORTED to pended ctsSocket waiter");
                 Assert::IsTrue(repostedEvent.wait(5000),
-                    L"ctsAcceptExIoCompletionCallback must repost slot 0 after delivering async failure");
+                    L"the AcceptEx completion callback must repost after delivering the async failure");
                 states.clear();
             });
         });
@@ -6422,7 +6613,7 @@ public:
             L"Duplicate Epoch 2 Cleanup must leave CtrlCHandle cleared");
     }
 
-    TEST_METHOD(Config_ConcurrentMultiThreadRngSamplingProducesInRangeValuesWithoutRace)
+    CTS_STRESS_TEST_METHOD(Config_ConcurrentMultiThreadRngSamplingProducesInRangeValuesWithoutRace)
     {
         ScopedConfigCleanup cleanup;
         Assert::IsTrue(MustStart(RoleProtocolArgs(false, true)));
@@ -6457,7 +6648,7 @@ public:
             L"StartupWith randomized range config must succeed");
 
         constexpr size_t c_threadCount = 8;
-        constexpr size_t c_samplesPerThread = 2000;
+        const size_t c_samplesPerThread = ctsUnitTest::StressIterations(2000);
         wil::unique_event startGate{wil::EventOptions::ManualReset};
         std::atomic<uint32_t> outOfRangeCount{0};
         std::atomic<uint32_t> gracefulCount{0};
@@ -6478,7 +6669,7 @@ public:
 
         for (size_t i = 0; i < c_threadCount; ++i)
         {
-            workers.emplace_back([&startGate, &outOfRangeCount, &gracefulCount, &hardCount]() noexcept {
+            workers.emplace_back([&startGate, &outOfRangeCount, &gracefulCount, &hardCount, c_samplesPerThread]() noexcept {
                 (void)startGate.wait(5000);
                 for (size_t iter = 0; iter < c_samplesPerThread; ++iter)
                 {

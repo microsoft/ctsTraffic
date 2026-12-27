@@ -376,11 +376,12 @@ namespace ctsTraffic
         // (g_bufferSizeLow/High, g_transferSizeLow/High, g_rateLimitLow/High) to clean defaults,
         // creates/reuses and resets g_ctrlCEvent (rolling back handles allocated this epoch if any
         // parse/setup step throws), and returns false if usage/help was printed.
-        // Multi-epoch limitation: g_configSettings is created once per process (INIT_ONCE) and is NOT
-        // reset between epochs. Fields that parsing only appends to or conditionally sets (e.g.,
-        // ListenAddresses, Accept/Create/ClosingFunction, SocketFlags such as WSA_FLAG_REGISTERED_IO,
-        // Options, g_mediaStreamSettings.FrameSizeBytes) carry over into the next Startup(). Callers
-        // running more than one epoch per process must reset those fields themselves.
+        // Epoch model: ctsTraffic.exe runs exactly ONE epoch per process (Startup ... Cleanup, then exit).
+        // Repeated Startup()/Cleanup() in one process is a unit-test-only pattern and is NOT a full reset:
+        // g_configSettings is created once per process (INIT_ONCE) and only the globals listed above are
+        // reset. Fields that parsing appends to or conditionally sets (e.g., ListenAddresses,
+        // Accept/Create/ClosingFunction, SocketFlags such as WSA_FLAG_REGISTERED_IO, Options,
+        // g_mediaStreamSettings.FrameSizeBytes) carry over; multi-epoch tests must reset them explicitly.
         bool Startup(int argc, _In_reads_(argc) const wchar_t** argv);
         // Preconditions: call after Startup(); idempotent while already registered.
         // Postconditions: resets g_ctrlHandlerRundown and installs CtrlRoutineHandler via
@@ -713,7 +714,7 @@ namespace ctsTraffic
             // outstanding per-socket state and hang if this ordering is violated.
             // Postconditions: idempotent for a single owner thread (Started is not atomic); stops
             // functors in reverse start order.
-            void ShutdownFunctors() noexcept
+            void ShutdownFunctors() const noexcept
             {
                 ClosingFunction.Stop();
                 IoFunction.Stop();

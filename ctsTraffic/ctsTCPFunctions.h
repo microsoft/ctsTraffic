@@ -57,8 +57,10 @@ void ctsSimpleAccept(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ShutdownSimpleAccept() noexcept;
 
 // Must be invoked off g_configSettings->pTpEnvironment (for example, from wmain via
-// InitializeFunctors()), because Phase-2 initialization rollback synchronously drains
-// ctThreadIocp on failure.
+// InitializeFunctors()), because failure rollback synchronously drains ctThreadIocp.
+// Fails only if no listener can be bound; AcceptEx post failures after binding are
+// reported and retried with backoff, never returned. See ctsAcceptEx.cpp for the
+// replenishment design.
 [[nodiscard]] DWORD InitializeAcceptEx() noexcept;
 void ctsAcceptEx(const std::weak_ptr<ctsSocket>& weakSocket) noexcept;
 void ShutdownAcceptEx() noexcept;

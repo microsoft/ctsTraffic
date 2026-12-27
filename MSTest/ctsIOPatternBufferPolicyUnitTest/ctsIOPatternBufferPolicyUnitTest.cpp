@@ -34,6 +34,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wil/stl.h>
 #include <wil/network.h>
 
+#include "..\ctsStressSupport.h"
+
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 ///
@@ -1671,7 +1673,7 @@ public:
         ReceivePoolExhaustionGivesNoResourceUntilASlotReturns<PrivateRio>();
     }
 
-    TEST_METHOD(B23_PoolBookkeepingUnderChurn)
+    CTS_STRESS_TEST_METHOD(B23_PoolBookkeepingUnderChurn)
     {
         PoolBookkeepingUnderChurn<SharedRio>();
         PoolBookkeepingUnderChurn<PrivateRio>();

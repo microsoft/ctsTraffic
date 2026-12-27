@@ -45,33 +45,54 @@ The server also copies `AcceptFunction` into `CreateFunction` and nulls
 
 ```
 ctsSocketBroker()                    // ctor
- ├─ if AcceptFunction (server): totalRemaining=ServerExitLimit, pendingLimit=AcceptLimit
- ├─ else (client): totalRemaining = Iterations*ConnectionLimit, pendingLimit=ConnectionLimit
- ├─ clamp pendingLimit ≤ totalRemaining
+ ├─ m_socketCounts = ctsSocketBrokerCounts::FromConfig():
+ │    server: remaining=ServerExitLimit, pendingLimit=AcceptLimit (no live/throttle limits)
+ │    client: remaining=Iterations*ConnectionLimit, pendingLimit=ConnectionLimit,
+ │            live ≤ ConnectionLimit, pending ≤ ConnectionThrottleLimit
+ │    (pendingLimit clamped ≤ remaining)
  └─ create manual-reset done-event
 
 Start()  (under lock)
- └─ while totalRemaining>0 && pendingSockets<pendingLimit:
-        (client also breaks at ConnectionThrottleLimit)
-        pool.push_back(make_shared<ctsSocketState>(shared_from_this()))
-        state->Start(); ++pendingSockets; --totalRemaining
+ ├─ while m_socketCounts.CanCreate():
+ │      AddSocketLocked()            // reserve m_tempRemovedObjects, append live ctsSocketState,
+ │                                   // assign m_brokerPoolIndex, m_socketCounts.OnCreated(), Start()
+ └─ ScheduleRefreshLocked()          // normally a no-op; signals done if zero connections configured
 ```
 
+`m_socketPool` is partitioned under `m_lock` into live sockets
+`[0, m_socketCounts.Live())` (where `Live()` is pending + active) and
+closed-pending-reap sockets `[m_socketCounts.Live(), size())`. All counts and limits
+live in the small `ctsSocketBrokerCounts` value type (not thread-safe; only
+touched under `m_lock`), which fails fast on any counter underflow.
+
 Callbacks from each `ctsSocketState`:
-- `InitiatingIo()` → `--pendingSockets; ++activeSockets;` then queue
-  `RefreshSockets()`.
-- `Closing(wasActive)` → decrement the appropriate counter, queue
-  `RefreshSockets()`.
+- `InitiatingIo()` → `m_socketCounts.OnConnected()` (pending→active), then conditionally
+  schedule `RefreshSockets()` via `ScheduleRefreshLocked()` (only when work is
+  needed; the `Flat` queue coalesces a refresh that is already queued).
+- `Closing(wasActive, closingSocket)` → `m_socketCounts.OnClosed(wasActive)`
+  (reducing `Live()` by 1), `O(1)` swap `closingSocket` to the
+  closed-pending-reap tail (updating the swapped live socket's
+  `m_brokerPoolIndex`), then conditionally schedule `RefreshSockets()` via
+  `ScheduleRefreshLocked()`.
 
-`RefreshSockets()` (on the `ctThreadpoolQueue`):
-- If `totalRemaining==0 && pending==0 && active==0` → move whole pool out, then
-  `SetEvent(done)` (this unblocks `wmain`'s `Wait`).
-- Else erase any `Closed` states, and (unless the done-event is signaled) create
-  new states to refill the pending window, respecting `ConnectionLimit` and
-  `ConnectionThrottleLimit` for clients.
+`RefreshSockets()` (on the single-threaded `Flat` `ctThreadpoolQueue`):
+- If `m_socketCounts.IsComplete()` (`remaining==0 && pending==0 && active==0`) →
+  swap `m_socketPool` into `m_tempRemovedObjects`, drain/shut down outside
+  `m_lock`, then `SetEvent(done)` (this unblocks `wmain`'s `Wait`).
+- Else move only `[m_socketCounts.Live(), size())` into pre-reserved
+  `m_tempRemovedObjects` and shrink `m_socketPool` to `m_socketCounts.Live()`
+  (`O(closed)`, `noexcept`, no `ctsSocketState` lock), refill the pending
+  window while `m_socketCounts.CanCreate()` (unless the done-event is signaled), then
+  shut down and clear `m_tempRemovedObjects` strictly outside `m_lock`.
+- If a refresh cannot be submitted, or creating a socket throws, while no socket
+  is live, nothing could ever trigger a retry: `EndRunIfStalledLocked()` prints
+  an error and signals the done-event instead of leaving `Wait()` hung.
 
-Destruction (`~ctsSocketBroker`): signal done, cancel the TP queue, then clear
-the pool (destroys children before the CS).
+Teardown (`Shutdown()` / `~ctsSocketBroker`): owners must call `Shutdown()`
+explicitly after `Start()` (the destructor fails fast if `Start()` ran without
+`Shutdown()`). `Shutdown()` signals done, cancels/drains the TP queue outside
+`m_lock`, moves both partitions of `m_socketPool` out under `m_lock`, and shuts
+down and destroys all children strictly outside `m_lock`.
 
 ## 3. Per-connection state machine (`ctsSocketState.cpp`)
 
@@ -107,10 +128,10 @@ Closing:
    m_socket->CloseSocket(lastError)
    m_socket->PrintPatternResults(lastError)
    ClosingFunction(m_socket)         // if set
-   m_socket->ShutdownAsync(          // non-blocking on pTpEnvironment:
-       // offloads timer drain to pre-allocated default-TP (nullptr) m_asyncDrainWork
-       // (calling DisassociateCurrentThreadFromCallback) + ctThreadIocp::close_async
-       [self] { FinishClosing(); })  // FinishClosing: state = Closed; broker->Closing(initiatedIo)
+   m_socket->ShutdownAsync(          // safe on pTpEnvironment:
+       // cancels + waits timers inline (never needs another pool thread),
+       // then IOCP rundown via ctThreadIocp::close_async
+       [self] { FinishClosing(); })  // FinishClosing: state = Closed; broker->Closing(initiatedIo, this)
 ```
 
 ### CompleteState(error) — the re-entry point (called by functors)

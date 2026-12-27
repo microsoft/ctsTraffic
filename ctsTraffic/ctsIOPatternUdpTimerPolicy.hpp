@@ -41,7 +41,11 @@ concept ctsIoPatternUdpTimestampClock = ctsIoPatternUdpClock<Clock> && requires(
     { clock.Qpf() } -> std::convertible_to<int64_t>;
 };
 
-// the production clock: milliseconds from the performance counter, as legacy's ctTimer::snap_qpc_as_msec
+// the production clock: milliseconds from the performance counter, as legacy's ctTimer::snap_qpc_as_msec.
+// The members are intentionally non-static, even though this clock is stateless: the policies hold the clock by value
+// and call it through an instance (m_clock.NowMs()), so this production clock mirrors the stateful test clocks that
+// satisfy the same concepts. Making them static gains nothing (the empty object and calls inline away).
+// ReSharper disable CppMemberFunctionMayBeStatic
 struct ctsIoPatternUdpQpcClock
 {
     [[nodiscard]] int64_t NowMs() const noexcept
@@ -61,6 +65,7 @@ struct ctsIoPatternUdpQpcClock
         return ctl::ctTimer::snap_qpf();
     }
 };
+// ReSharper restore CppMemberFunctionMayBeStatic
 
 // Legacy only re-arms the renderer timer when the next frame is due more than this many milliseconds away; otherwise
 // the timer callback loops and renders the next frame at once.

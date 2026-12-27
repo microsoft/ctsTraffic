@@ -38,6 +38,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wil/stl.h>
 #include <wil/network.h>
 
+#include "..\ctsStressSupport.h"
+
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace Microsoft::VisualStudio::CppUnitTestFramework
@@ -1075,7 +1077,7 @@ public:
         });
     }
 
-    TEST_METHOD(RioShutdown_ConcurrentEntrantsRacingShutdownCompleteCleanly)
+    CTS_STRESS_TEST_METHOD(RioShutdown_ConcurrentEntrantsRacingShutdownCompleteCleanly)
     {
         Assert::IsTrue(static_cast<bool>(ctsConfig::g_configSettings->rioFunctions), L"RIO extension table available");
         const auto& rio = ctsConfig::g_configSettings->rioFunctions;
@@ -1100,7 +1102,7 @@ public:
         // Declared before per-round connections so any failure unwinds sockets before ShutdownRioIocp().
         const auto stopRio = wil::scope_exit([]() noexcept { ctsTraffic::ShutdownRioIocp(); });
 
-        constexpr uint32_t roundCount = 10;
+        const uint32_t roundCount = ctsUnitTest::StressIterations(10);
         constexpr uint32_t closedEntrantCount = 2;
         constexpr uint32_t openEntrantCount = 2;
         constexpr uint32_t totalThreads = 1 + closedEntrantCount + openEntrantCount;

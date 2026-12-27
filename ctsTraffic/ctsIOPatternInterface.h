@@ -205,15 +205,13 @@ public:
     //   or wait on callbacks (would deadlock callbacks that acquire the parent socket lock).
     virtual void StopUnderLock() noexcept = 0;
     // DrainShutdown():
-    // - Preconditions: caller MUST NOT hold parent socket lock; when NeedsTimerDrain() is true,
-    //   must NOT run on the bounded pTpEnvironment whose timer callbacks it waits on (offloaded
-    //   via default-TP m_asyncDrainWork in ShutdownAsync()).
-    // - Postconditions: synchronously waits until all in-flight pattern callbacks/timers have
-    //   exited; idempotent.
+    // - Preconditions: caller MUST NOT hold parent socket lock and MUST NOT be inside one of this
+    //   pattern's own timer callbacks. May run on a bounded pTpEnvironment worker (ShutdownAsync()).
+    // - Postconditions: cancels pending timer callbacks (WaitForThreadpoolTimerCallbacks(..., TRUE))
+    //   and synchronously waits until in-flight pattern callbacks/timers have exited; idempotent.
+    // - Implementations' timer callbacks MUST NOT wait for other threadpool work, so this wait
+    //   never needs a second pTpEnvironment thread to make progress.
     virtual void DrainShutdown() noexcept = 0;
-    // Postconditions: returns true iff DrainShutdown() performs blocking threadpool timer teardown,
-    // signalling ctsSocket::SetIoPattern() to pre-allocate off-pool m_asyncDrainWork.
-    [[nodiscard]] virtual bool NeedsTimerDrain() const noexcept = 0;
     virtual void SetIdealSendBacklog(uint32_t newIsb) noexcept = 0;
     [[nodiscard]] virtual size_t GetRioBufferIdCount() const noexcept = 0;
 

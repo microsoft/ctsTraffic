@@ -45,6 +45,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wil/resource.h>
 #include <wil/network.h>
 
+#include "..\ctsStressSupport.h"
+
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace ctsTraffic;
 using namespace ctsTraffic::details::pattern;
@@ -1358,7 +1360,7 @@ public:
         Assert::IsTrue(3UL == harness.m_media.ReceivesNeeded());
     }
 
-    TEST_METHOD(StopClosesTheTeardownRace)
+    CTS_STRESS_TEST_METHOD(StopClosesTheTeardownRace)
     {
         MediaHarness harness;
         harness.m_media.Stop();
