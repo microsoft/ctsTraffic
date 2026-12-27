@@ -9,9 +9,10 @@ lab owner approves each item (see [decisions](#decisions-the-lab-owner-must-make
 ## Scope
 
 `Get-CtsG1bBaselinePlan` (`TestScripts/Reliability/src/ScenarioPlan.ps1`)
-always reports `ExecutionUnsupported`, `ServerWatchdogUnresolved` and
-`ServerStopProcedureUnresolved`. In `Acceptance` mode it adds five calibration
-blockers, which block acceptance but not characterization:
+always reports `ExecutionUnsupported`, and on `v1` also reports
+`ServerWatchdogUnresolved` and `ServerStopProcedureUnresolved`. In `Acceptance`
+mode it adds five calibration blockers, which block acceptance but not
+characterization:
 
 | Blocker ID | Criterion | Item |
 | --- | --- | --- |
@@ -212,6 +213,28 @@ Per-class specifics:
    clear the blockers in the planner (separate change).
 5. Acceptance runs thereafter compare against the approved values; reapproval
    is needed if the workload, image, build, binary or topology changes.
+
+## Observed pre-hardening AMD64 data (2026-12-26; approvals deferred)
+
+Three valid clean-boot AMD64 characterization series (`2.0.4.0\x64\ctsTraffic.exe`,
+`9AC0F6A1...`, `4–8 GiB` Dynamic Memory, PowerShell Direct) were collected
+(`afc4ceb3-4d0d-46e5-8034-346a1f0c888c`, `09b83ae0-eb43-4bcc-8f5e-136ad031bdea`,
+`4bbc652d-4ab7-4f1c-95c5-d1aaa826545d`; `S0..S5` all quiescent, `0` missing
+samples). Per lab-owner direction on **2026-12-26**, numeric Acceptance
+thresholds remain **unapproved / deferred** until the updated production
+`ctsTraffic` binary is staged and recalibrated across AMD64 and ARM64:
+
+- **`G1B-03` (15 measured iterations):** `Cmin = 532`, `Cmed = 1,070`,
+  `Cmax = 1,409`, quantization floor `8 / Cmed = 0.75%`; `Bmin = 575,648,847,452`
+  bytes, `Bmed = 1,154,691,607,686` bytes; per-run spreads `29.40%`, `90.73%`,
+  `77.58%` (host CPU contention during `S2`/`S3`).
+- **`G1B-04..06` (3-fold leave-one-out):** `M = 2` with independent class
+  floors (`4 MiB` / `32` process, `16 MiB` pool totals, `64 MiB` / `5,000`
+  system memory/handles, `2 MiB` / `2,048` pool tags) produced `0` server flags
+  across all folds and `0` client flags in `S1`/`S2`; `S3` flagged client
+  `poolTag.AfdB.nonPagedUsed` (`+16.39 MB`, `4/5` intervals) and
+  `poolTotals.nonPagedBytes` (`+19.73 MB`, `4/5`, `83%` driven by `AfdB`
+  oscillating `4.8–30.2 MB` across `S0..S5`).
 
 ## Decisions the lab owner must make
 

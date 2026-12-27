@@ -9,7 +9,8 @@
         Verifies Invoke-CtsG1bOfflineSeries PlanOnly defaults, -Apply approval
         validation, atomic run directory locking and reparse-point safety,
         happy-path series execution, abort/watchdog/stop ladders, handle-relative
-        artifact commits, and Series 1 calibration-readiness regressions.
+        artifact commits, -TreatAbsentTagInCompleteSnapshotAsZero forwarding,
+        and Series 1 calibration-readiness regressions.
 
     Preconditions:
         - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester >= 5.0.
@@ -1533,6 +1534,123 @@ Describe 'Invoke-CtsG1bOfflineSeries' {
                 @($res.calibrationDisqualifiers | Where-Object { $_ -like 'ServerStop*' }).Count | Should -Be 0
             } else {
                 $res.calibrationDisqualifiers | Should -Contain $expectedDisq
+            }
+        }
+
+        It 'forwards -TreatAbsentTagInCompleteSnapshotAsZero to Server and Client leak analysis while preserving default false' {
+            $makePairWithTransient = {
+                param([string]$PointName, [long]$ElapsedMs, $Quiescence = $null, [int]$WorkIndex = 0)
+                $isS = $PointName -cmatch '\AS[0-5]\z'
+                $tags = @(
+                    @{
+                        Tag = 'TcpE'; PagedAllocs = 100; PagedFrees = 90; PagedDiff = 10; PagedUsed = 4096
+                        NonPagedAllocs = 200; NonPagedFrees = 180; NonPagedDiff = 20; NonPagedUsed = 8192
+                    }
+                )
+                if ($PointName -ceq 'S2' -or $PointName -ceq 'S4') {
+                    $tags += @{
+                        Tag = 'Trns'; PagedAllocs = 10; PagedFrees = 5; PagedDiff = 5; PagedUsed = 1024
+                        NonPagedAllocs = 20; NonPagedFrees = 10; NonPagedDiff = 10; NonPagedUsed = 2048
+                    }
+                }
+                $srvArgs = @{
+                    CapturePoint  = $PointName; DeviceId = 'vm-server'; Role = 'server'; ElapsedMs = $ElapsedMs; BootId = 'boot-server-1'
+                    PoolTags      = $tags
+                    PoolTotals    = @{ pagedBytes = 104857600L; nonPagedBytes = 52428800L }
+                    SystemMemory  = @{ committedBytes = 536870912L; availableBytes = 2147483648L }
+                    SystemObjects = @{ handleCount = 24000L; processCount = 75L; threadCount = 850L }
+                    ServerProcess = @{ pid = 5150L; privateBytes = 12582912L; workingSetBytes = 16777216L; handleCount = 110L; threadCount = 10L }
+                    NetworkState  = @{ tcpStates = @{ Listen = 1L; Established = 0L }; residualNonListenerTestPortCount = 0L }
+                }
+                $cliArgs = @{
+                    CapturePoint  = $PointName; DeviceId = 'vm-client'; Role = 'client'; ElapsedMs = $ElapsedMs; BootId = 'boot-client-1'
+                    PoolTags      = $tags
+                    PoolTotals    = @{ pagedBytes = 94371840L; nonPagedBytes = 41943040L }
+                    SystemMemory  = @{ committedBytes = 402653184L; availableBytes = 2684354560L }
+                    SystemObjects = @{ handleCount = 21000L; processCount = 65L; threadCount = 720L }
+                    NetworkState  = @{ tcpStates = @{ Established = 0L }; residualNonListenerTestPortCount = 0L }
+                }
+                if ($isS) {
+                    $work = @{
+                        completedConnections = 1000L + ($WorkIndex * 1000L)
+                        bytesSent            = 536870912L + ($WorkIndex * 536870912L)
+                        bytesRecv            = 536870912L + ($WorkIndex * 536870912L)
+                    }
+                    $srvArgs['Quiescence'] = $Quiescence
+                    $cliArgs['Quiescence'] = $Quiescence
+                    $srvArgs['CumulativeWork'] = $work
+                    $cliArgs['CumulativeWork'] = $work
+                }
+                return @{
+                    server = (New-CtsG1bSnapshotBundle @srvArgs)
+                    client = (New-CtsG1bSnapshotBundle @cliArgs)
+                }
+            }
+
+            # 1) Omitting -TreatAbsentTagInCompleteSnapshotAsZero preserves default ($false) fail-closed behavior.
+            $hDef = New-G1bHarness -ClientPollsPerSlot 6
+            $stDef = $hDef.state
+            $hDef.adapters['CaptureSnapshot'] = {
+                param($pointName, $atMs, $quiescence)
+                $stDef.calls.Add("CaptureSnapshot:$pointName")
+                $stDef.capturedPoints.Add($pointName)
+                $stDef.clockMs += 5000L
+                $w = if ($pointName -cmatch '\AS([0-5])\z') { [int]$Matches[1] } else { 0 }
+                & $makePairWithTransient -PointName $pointName -ElapsedMs $stDef.clockMs -Quiescence $quiescence -WorkIndex $w
+            }.GetNewClosure()
+
+            $resDef = Invoke-CtsG1bOfflineSeries -RunId 'orch-absent-def' -AttemptId 'att-orch-def' -Apply `
+                -Approval (New-G1bApproval -RunId 'orch-absent-def' -AttemptId 'att-orch-def') `
+                -GetElapsedMs $hDef.getElapsedMs -WaitMs $hDef.waitMs -Adapters $hDef.adapters
+
+            $resDef.seriesOutcome | Should -BeExactly 'CompletedCharacterization'
+            $resDef.offlineContractChecksPassed | Should -BeFalse
+            $resDef.leakAnalysis.server.inconclusiveReasons | Should -Contain 'MissingNoiseFloor'
+            $resDef.leakAnalysis.server.inconclusiveReasons | Should -Contain 'MissingMetricData'
+            $resDef.leakAnalysis.client.inconclusiveReasons | Should -Contain 'MissingNoiseFloor'
+            $resDef.leakAnalysis.client.inconclusiveReasons | Should -Contain 'MissingMetricData'
+            $resDef.calibrationDisqualifiers | Should -Contain 'ServerLeak:MissingNoiseFloor'
+            $resDef.calibrationDisqualifiers | Should -Contain 'ServerLeak:MissingMetricData'
+            $resDef.calibrationDisqualifiers | Should -Contain 'ClientLeak:MissingNoiseFloor'
+            $resDef.calibrationDisqualifiers | Should -Contain 'ClientLeak:MissingMetricData'
+
+            $defSrvTrns = @($resDef.leakAnalysis.server.metrics | Where-Object name -CEQ 'poolTag.Trns.nonPagedUsed')[0]
+            $defSrvTrns.complete | Should -BeFalse
+            ($null -eq $defSrvTrns.noiseSpread) | Should -BeTrue
+            $defSrvTrns.firstSeenCapturePoint | Should -BeExactly 'S2'
+
+            # 2) Passing -TreatAbsentTagInCompleteSnapshotAsZero forwards the switch to both Server & Client analyses.
+            $hZero = New-G1bHarness -ClientPollsPerSlot 6
+            $stZero = $hZero.state
+            $hZero.adapters['CaptureSnapshot'] = {
+                param($pointName, $atMs, $quiescence)
+                $stZero.calls.Add("CaptureSnapshot:$pointName")
+                $stZero.capturedPoints.Add($pointName)
+                $stZero.clockMs += 5000L
+                $w = if ($pointName -cmatch '\AS([0-5])\z') { [int]$Matches[1] } else { 0 }
+                & $makePairWithTransient -PointName $pointName -ElapsedMs $stZero.clockMs -Quiescence $quiescence -WorkIndex $w
+            }.GetNewClosure()
+
+            $resZero = Invoke-CtsG1bOfflineSeries -RunId 'orch-absent-zero' -AttemptId 'att-orch-zero' -Apply `
+                -Approval (New-G1bApproval -RunId 'orch-absent-zero' -AttemptId 'att-orch-zero') `
+                -GetElapsedMs $hZero.getElapsedMs -WaitMs $hZero.waitMs -Adapters $hZero.adapters `
+                -TreatAbsentTagInCompleteSnapshotAsZero
+
+            $resZero.seriesOutcome | Should -BeExactly 'CompletedCharacterization'
+            $resZero.offlineContractChecksPassed | Should -BeTrue
+            $resZero.calibrationDisqualifiers.Count | Should -Be 1
+            $resZero.calibrationDisqualifiers[0] | Should -BeExactly 'InjectedOfflineAdapters'
+            $resZero.leakAnalysis.server.inconclusiveReasons.Count | Should -Be 1
+            $resZero.leakAnalysis.server.inconclusiveReasons[0] | Should -BeExactly 'UnapprovedThresholds'
+            $resZero.leakAnalysis.client.inconclusiveReasons.Count | Should -Be 1
+            $resZero.leakAnalysis.client.inconclusiveReasons[0] | Should -BeExactly 'UnapprovedThresholds'
+
+            foreach ($roleRes in @($resZero.leakAnalysis.server, $resZero.leakAnalysis.client)) {
+                $trns = @($roleRes.metrics | Where-Object name -CEQ 'poolTag.Trns.nonPagedUsed')[0]
+                $trns.complete | Should -BeTrue
+                $trns.noiseSpread | Should -Be 0.0
+                $trns.firstSeenCapturePoint | Should -BeExactly 'S2'
+                $trns.values | Should -Be @(0.0, 0.0, 2048.0, 0.0, 2048.0, 0.0)
             }
         }
     }

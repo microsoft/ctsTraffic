@@ -4,6 +4,101 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2026-12-26 - Step 5 calibration-readiness fixes (`r4`) and live calibration runs
+
+**Uncommitted on top of `6c75b76de2eced39776c9b590853be2fa5d65084`
+(`docs/windows-networking-reliability-plan`).** `D:` was not accessed;
+`CtsReliability.psm1` (`2EF8F932...`, `68` exports) and all throwing live
+refusals remain unchanged.
+
+**1. `-TreatAbsentTagInCompleteSnapshotAsZero` & `G1B06-01` metadata guard (`absent-tag-zero-r2`):**
+- **`src\G1bSnapshotQuiescence.ps1` (`11C91B0E...`), `src\G1bSeriesOrchestrator.ps1`
+  (`5FBD6A2A...`), `src\G1bLiveSeriesAdapter.ps1` + `Tests\*.Tests.ps1`:**
+  Added `Test-CtsG1bPoolTagsCaptureComplete` (requiring `status == 'Complete'`,
+  `categoryStatus.poolTags == 'Complete'`, non-string enumerable `poolTags`, and
+  `errors.Count == 0`) and opt-in `-TreatAbsentTagInCompleteSnapshotAsZero`
+  (`$false` default) for `NtQuerySystemInformation(SystemPoolTagInformation)`
+  live captures.
+- **Offline verification (`20261226T071940Z`, unelevated, Pester `6.2.0`):**
+  `205/205 passed` (`0` failed/skipped) in both `pwsh` 7.7.1 and `powershell` 5.1;
+  unanimous `PASS` (`Vault`, `bug-hunter`, `security-sdl`, `security-review`).
+
+**2. Timestamp-corroborated `-TimeLimit` `ErrorNotAllDataTransferred` provenance & `C#` bounded readers (`r4`):**
+- **`src\TrafficOutput.ps1` (`21103F56...`) & `Tests\TrafficOutput.Tests.ps1` (`14C9785D...`):**
+  Added lazy `Add-Type` C# `CtsTrafficBoundedLineReader` and separately guarded
+  `CtsTrafficTcpSummaryReader` with pre-open `FileInfo.Length <= MaxArtifactBytes`
+  (`268435456L`), `MaxLineChars` (`131072`/`8192`), and `65536` summary capture cap
+  across `Get-CtsTrafficTcpSummary`, `Get-CtsTrafficTcpConnectionResults`, and
+  `Get-CtsTrafficTcpStatus` (`18.35 MB` stdout + `1.99 MB` CSV benchmarked `0.39 s`
+  PS 5.1 / `0.55 s` pwsh 7.7.1 vs `25.7 s` in PowerShell loop).
+- **`src\G1bLiveSeriesAdapter.ps1` (`7201B094...`) & `Tests\G1bLiveSeriesAdapter.Tests.ps1` (`F1F33FC6...`):**
+  Added `Test-CtsG1bServerResetProvenance` (corroborating `-TimeLimit`
+  `ErrorNotAllDataTransferred` rows within `±2.0 s` of `10054` bursts, `<= SlotCount`
+  clusters, `<= MaxSlotConnections` per burst, host-elapsed slot `-TimeLimit`
+  windows, matching `Time-limit of <N> reached` banners, unique `(slotName, RemoteAddress)`
+  claims, and `$protoAddrSet` / `MaxResets` streaming caps, supporting IPv4 and
+  bracketed IPv6).
+- **Offline verification (`r4`, Medium-IL unelevated via `explorer.exe` token
+  duplication, Pester `6.2.0`):** `pwsh` `7.7.1` **82/82 passed** and `powershell`
+  `5.1.29728.1003` **82/82 passed** (`TrafficOutput` `15/15`, `G1bLiveSeriesAdapter`
+  `67/67`, `0` failed/skipped); unanimous `PASS` (`security-sdl` `F-1` closed,
+  `Vault`, `bug-hunter`, `security-review`).
+
+**3. Live Step 5 Calibration executions (`ctsRel-A` / `ctsRel-B`, PowerShell Direct, `2.0.4.0\x64\ctsTraffic.exe` `9AC0F6A1...`):**
+- **`afc4ceb3-4d0d-46e5-8034-346a1f0c888c` (Clean-Boot Calibration Series 1, `snap-20261226T083053Z`):**
+  **`validForCalibration = true`** (`CompletedCharacterization`, `0` disqualifiers,
+  `0` missing samples, `S0..S5` all `Quiescent`, `6,680` server ok, `48× 10054`,
+  `ProtocolErrors=0`, cleanly reconciled & unregistered).
+- **`930e8723...` (`snap-20261226T060108Z`, pre-fix `6c75b76`):** `CompletedCharacterization`,
+  failed `validForCalibration` solely on transient absent pool tags (confirmed `0`
+  incomplete on replay with `-TreatAbsentTagInCompleteSnapshotAsZero`).
+- **`cbfd56ad...` (`snap-20261226T092845Z`, pre-`r4`):** `6,680` ok, `6/6` quiescent,
+  `47× 10054` + `1× ErrorNotAllDataTransferred` at `1425.697s` (`iter2` `-TimeLimit`);
+  passes `Test-CtsG1bServerResetProvenance` on `r4`.
+- **`4cebfa0d...` (`snap-20261226T123001Z`, pre-`r4` perf fix):** `7,229` ok, `6/6`
+  quiescent, `46× 10054`, `ProtocolErrors=0`; tripped `StoppedUnattributed` on
+  `25.7s` PS bounded-read loop (fixed in `r4`, `StoppedClean` verified in all 5
+  subsequent runs).
+- **`d0f83dcd...`, `ec6c2488...`, `f4c288c3...` (`snap-20261226T072800Z` / `T135704Z` / `T145818Z`):**
+  Real `311–313.5 s` `10060` hangs causing `ResidualTestPortConnections=1`
+  (`NotQuiescent` at `S2`/`S1`/`S0`) -> rightly disqualified (`validForCalibration = false`).
+- **`b52d0066...` (`snap-20261226T155908Z`):** `8,780` ok, `6/6` quiescent,
+  `StoppedClean`, `+18.91s` `TcpMaxDataRetransmissions` `10060` (`55558`) after
+  `iter3` `-TimeLimit` -> rightly disqualified (`10060`).
+- **`fa8c5eb0...` (`snap-20261226T165907Z`) & `7e8a2df0...` (`snap-20261226T175823Z`):**
+  `8,790` / `9,028` ok, `6/6` quiescent, `0` missing samples, `StoppedClean`,
+  `0` `10060` in CSV, tripped pre-`10053` provenance solely on `-TimeLimit` `10053`
+  (`WSAECONNABORTED`) at exact cutoff bursts (`7e8a2df0` verified `True` on
+  replay once `10053` + slot-teardown-window attribution were added).
+
+**4. `-TimeLimit`-corroborated `10053` + slot-teardown-window attribution (`timelimit-10053`, uncommitted on `6c75b76`):**
+- **`src\G1bLiveSeriesAdapter.ps1` (`4024EDF1...`) & `Tests\G1bLiveSeriesAdapter.Tests.ps1` (`EB5D424A...`):**
+  Extended `Test-CtsG1bServerResetProvenance` to attribute `-TimeLimit`-corroborated
+  `10053` alongside `ErrorNotAllDataTransferred` and `+18.9 s` `10054` retransmit
+  tails within `[startedElapsedMs + timeLimitMs - 3000.0, endedElapsedMs + 22000.0]`
+  (`<= MaxSlotConnections` per slot), tightened client pre-cutoff bound to
+  `timeLimitSec - 0.5`, and preserved `Fix 3b` uncorroborated `10053` rejection.
+- **Offline verification (Medium-IL unelevated via `explorer.exe` token
+  duplication, Pester `6.2.0`):** `pwsh 7.7.1` **98/98 passed** (`83 + 15`) and
+  `powershell 5.1.29728.1003` **98/98 passed** (`83 + 15`), `0` failed/skipped;
+  unanimous `PASS` (`security-sdl`, `Vault`, `bug-hunter`, `security-review`).
+- **Live Valid Clean-Boot Series 2 (`09b83ae0-eb43-4bcc-8f5e-136ad031bdea`, `snap-20261226T222615Z`):**
+  **`validForCalibration = true`**, `0` disqualifiers, `0` missing samples, `S0..S5`
+  `Quiescent`, `5,870` server ok (`4,637` measured client conns, `44× Net + 2× Proto = 46`,
+  `StoppedClean`), reconciled & unregistered.
+- **Live Valid Clean-Boot Series 3 (`4bbc652d-4ab7-4f1c-95c5-d1aaa826545d`, `snap-20261226T232449Z`):**
+  **`validForCalibration = true`**, `0` disqualifiers, `0` missing samples, `S0..S5`
+  `Quiescent`, `6,348` server ok (`5,302` measured client conns, `46× Net + 2× Proto = 48`,
+  `StoppedClean`), reconciled & unregistered; retained lab re-verified `Ready`.
+- **Step 5 Calibration Summary (`afc4ceb3` + `09b83ae0` + `4bbc652d`, 15 measured iterations):**
+  - `Cmin = 532`, `Cmed = 1,070`, `Cmax = 1,409`, quantization floor `0.75%`;
+    `Bmin = 575,648,847,452`, `Bmed = 1,154,691,607,686`; per-run spreads
+    `29.40%` (`S1`), `90.73%` (`S2`), `77.58%` (`S3`).
+  - Server leave-one-out (`M = 2` with independent class floors `4 MiB`/`32`/`16 MiB`/
+    `64 MiB`/`5000`/`2 MiB`/`2048`): `0` flags across all 3 folds. Client leave-one-out:
+    `0` flags in `S1`/`S2`; `S3` flags `AfdB.nonPagedUsed` (`+16.39 MB`, `4/5` intervals)
+    and `poolTotals.nonPagedBytes` (`+19.73 MB`, `4/5`, `83%` from `AfdB`).
+
 ## 2026-12-25 - Series 1 calibration-readiness fixes
 
 **Uncommitted on top of `57f04f1bb385360dcbd281678af4fc896385569a`

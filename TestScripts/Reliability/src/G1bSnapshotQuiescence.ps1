@@ -1082,6 +1082,22 @@ function New-CtsG1bMetricRecord {
     }
 }
 
+function Test-CtsG1bPoolTagsCaptureComplete {
+    param($Snapshot)
+    if (-not (Test-CtsEvidenceMap $Snapshot)) { return $false }
+    $snapStatus = Get-CtsPropValue $Snapshot 'status'
+    if ($snapStatus -isnot [string] -or $snapStatus -cne 'Complete') { return $false }
+    $rows = Get-CtsPropValue $Snapshot 'poolTags'
+    if ($null -eq $rows -or $rows -is [string] -or $rows -isnot [System.Collections.IEnumerable]) { return $false }
+    $catStat = Get-CtsPropValue $Snapshot 'categoryStatus'
+    if (-not (Test-CtsEvidenceMap $catStat)) { return $false }
+    $ptStatus = Get-CtsPropValue $catStat 'poolTags'
+    if ($ptStatus -isnot [string] -or $ptStatus -cne 'Complete') { return $false }
+    $errs = Get-CtsPropValue $Snapshot 'errors'
+    if ($null -eq $errs -or $errs -is [string] -or $errs -isnot [System.Collections.IEnumerable]) { return $false }
+    return (@($errs).Count -eq 0)
+}
+
 function Get-CtsG1bLeakSeriesAnalysis {
     [CmdletBinding()]
     param(
@@ -1090,7 +1106,8 @@ function Get-CtsG1bLeakSeriesAnalysis {
         $NoiseScheduleValid = $null,
         [object[]]$IterationSummaries = @(),
         [int]$MinSteadyStateSamples = 3,
-        $Thresholds = $null
+        $Thresholds = $null,
+        [switch]$TreatAbsentTagInCompleteSnapshotAsZero
     )
 
     if ($Snapshots.Count -lt 3) {
@@ -1312,9 +1329,11 @@ function Get-CtsG1bLeakSeriesAnalysis {
     $observedTags = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $firstSeenByTag = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     $snapshotTagMaps = [System.Collections.Generic.Dictionary[string, object[]][]]::new($Snapshots.Count)
+    $snapshotPoolTagsComplete = [bool[]]::new($Snapshots.Count)
     $tagFieldNames = @('PagedUsed', 'NonPagedUsed', 'PagedDiff', 'NonPagedDiff')
     for ($sIdx = 0; $sIdx -lt $Snapshots.Count; $sIdx++) {
         $s = $Snapshots[$sIdx]
+        $snapshotPoolTagsComplete[$sIdx] = Test-CtsG1bPoolTagsCaptureComplete $s
         $cp = Get-CtsPropValue $s 'capturePoint'
         $tagMap = [System.Collections.Generic.Dictionary[string, object[]]]::new([StringComparer]::Ordinal)
         $snapshotTagMaps[$sIdx] = $tagMap
@@ -1352,9 +1371,11 @@ function Get-CtsG1bLeakSeriesAnalysis {
             }
         }
     }
+    $noisePoolTagsComplete = if ($noiseValid) { [bool[]]::new($validNoiseList.Count) } else { $null }
     $noiseTagMaps = if ($noiseValid) {
         $arr = [System.Collections.Generic.Dictionary[string, object[]][]]::new($validNoiseList.Count)
         for ($nIdx = 0; $nIdx -lt $validNoiseList.Count; $nIdx++) {
+            $noisePoolTagsComplete[$nIdx] = Test-CtsG1bPoolTagsCaptureComplete $validNoiseList[$nIdx]
             $nMap = [System.Collections.Generic.Dictionary[string, object[]]]::new([StringComparer]::Ordinal)
             $arr[$nIdx] = $nMap
             $nRows = Get-CtsPropValue $validNoiseList[$nIdx] 'poolTags'
@@ -1398,6 +1419,7 @@ function Get-CtsG1bLeakSeriesAnalysis {
         @{ fieldIndex = 2; suffix = 'pagedDiff'; classes = @('G1B-06.counts', 'poolTagCounts', 'G1B-06') }
         @{ fieldIndex = 3; suffix = 'nonPagedDiff'; classes = @('G1B-06.counts', 'poolTagCounts', 'G1B-06') }
     )
+    $zeroTagValues = [object[]]@([double]0.0, [double]0.0, [double]0.0, [double]0.0)
     foreach ($tag in @($observedTags | Sort-Object -CaseSensitive)) {
         $tagName = $tag
         $firstSeen = $firstSeenByTag[$tagName]
@@ -1405,6 +1427,7 @@ function Get-CtsG1bLeakSeriesAnalysis {
         for ($sIdx = 0; $sIdx -lt $Snapshots.Count; $sIdx++) {
             $sMap = $snapshotTagMaps[$sIdx]
             if ($sMap.ContainsKey($tagName)) { $snapRowsForTag[$sIdx] = $sMap[$tagName] }
+            elseif ($TreatAbsentTagInCompleteSnapshotAsZero -and $snapshotPoolTagsComplete[$sIdx]) { $snapRowsForTag[$sIdx] = $zeroTagValues }
         }
         $noiseRowsForTag = $null
         if ($noiseValid -and $validNoiseList.Count -ge 2) {
@@ -1412,6 +1435,7 @@ function Get-CtsG1bLeakSeriesAnalysis {
             for ($nIdx = 0; $nIdx -lt $validNoiseList.Count; $nIdx++) {
                 $nMap = $noiseTagMaps[$nIdx]
                 if ($nMap.ContainsKey($tagName)) { $noiseRowsForTag[$nIdx] = $nMap[$tagName] }
+                elseif ($TreatAbsentTagInCompleteSnapshotAsZero -and $noisePoolTagsComplete[$nIdx]) { $noiseRowsForTag[$nIdx] = $zeroTagValues }
                 else { $noiseRowsForTag = $null; break }
             }
         }

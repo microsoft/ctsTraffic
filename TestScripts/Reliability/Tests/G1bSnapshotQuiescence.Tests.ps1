@@ -9,7 +9,8 @@
         Verifies New-CtsG1bSnapshotBundle, Invoke-CtsG1bIdleNoiseSchedule,
         Test-CtsG1bQuiescence, and Get-CtsG1bLeakSeriesAnalysis (including
         pool-tag dictionary indexing, delta/perGiB/noiseSpread math,
-        firstSeenCapturePoint tracking, and threshold classification).
+        firstSeenCapturePoint tracking, -TreatAbsentTagInCompleteSnapshotAsZero
+        zero-fill and fail-closed guards, and threshold classification).
 
     Preconditions:
         - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester >= 5.0.
@@ -1226,5 +1227,195 @@ Describe 'Get-CtsG1bLeakSeriesAnalysis' {
         ($null -eq $mOnlyS4.totalGrowth) | Should -BeTrue
         ($null -eq $mOnlyS4.perGiB) | Should -BeTrue
         ($null -eq $mOnlyS4.noiseSpread) | Should -BeTrue
+    }
+
+    It 'fills 0.0 for transient tags in Complete snapshots only when -TreatAbsentTagInCompleteSnapshotAsZero is specified while preserving firstSeenCapturePoint' {
+        $mkBundle = {
+            param([string]$cp, [long]$el, [object[]]$tags, [int]$wIdx = 0)
+            $p = New-CompleteTestBundleParams -CapturePoint $cp -DeviceId 'srv-01' -Role 'server' `
+                -ElapsedMs $el -BootId 'boot-srv-1' -ServerPid 4242 `
+                -CompletedConnections (1000L + $wIdx * 1000L) `
+                -BytesSent (0L + $wIdx * 536870912L) `
+                -BytesRecv (0L + $wIdx * 536870912L) `
+                -PoolTags $tags
+            New-CtsG1bSnapshotBundle @p
+        }
+
+        $noise = @(
+            (& $mkBundle 'Noise0' 0L @((New-TestPoolTagRow -Tag 'TcpE' -PagedUsed 4096 -NonPagedUsed 8192 -PagedDiff 10 -NonPagedDiff 20)))
+            (& $mkBundle 'Noise1' 60000L @((New-TestPoolTagRow -Tag 'TcpE' -PagedUsed 4096 -NonPagedUsed 8192 -PagedDiff 10 -NonPagedDiff 20)))
+            (& $mkBundle 'Noise2' 120000L @((New-TestPoolTagRow -Tag 'TcpE' -PagedUsed 4096 -NonPagedUsed 8192 -PagedDiff 10 -NonPagedDiff 20)))
+        )
+        $series = @(for ($i = 0; $i -lt 6; $i++) {
+            $rows = @(
+                (New-TestPoolTagRow -Tag 'TcpE' -PagedUsed 4096 -NonPagedUsed 8192 -PagedDiff 10 -NonPagedDiff 20)
+            )
+            if ($i -eq 2) {
+                $rows += (New-TestPoolTagRow -Tag 'Trns' -PagedUsed 1024 -NonPagedUsed 2048 -PagedDiff 5 -NonPagedDiff 8)
+            } elseif ($i -eq 4) {
+                $rows += (New-TestPoolTagRow -Tag 'Trns' -PagedUsed 2048 -NonPagedUsed 4096 -PagedDiff 9 -NonPagedDiff 12)
+                $rows += (New-TestPoolTagRow -Tag 'Late' -PagedUsed 512 -NonPagedUsed 1024 -PagedDiff 2 -NonPagedDiff 4)
+            }
+            & $mkBundle "S$i" (200000L + $i * 400000L) $rows $i
+        })
+
+        # Default ($false): absent in Noise and early/late S* triggers MissingNoiseFloor + MissingMetricData.
+        $defaultRes = Get-CtsG1bLeakSeriesAnalysis -Snapshots $series -NoiseSnapshots $noise `
+            -NoiseScheduleValid $true -Thresholds $null
+        $defaultRes.outcome | Should -BeExactly 'Inconclusive'
+        $defaultRes.inconclusiveReasons | Should -Contain 'UnapprovedThresholds'
+        $defaultRes.inconclusiveReasons | Should -Contain 'MissingNoiseFloor'
+        $defaultRes.inconclusiveReasons | Should -Contain 'MissingMetricData'
+
+        $defTrns = @($defaultRes.metrics | Where-Object name -CEQ 'poolTag.Trns.nonPagedUsed')[0]
+        $defTrns.firstSeenCapturePoint | Should -BeExactly 'S2'
+        $defTrns.complete | Should -BeFalse
+        $defTrns.missingCount | Should -Be 4
+        ($null -eq $defTrns.noiseSpread) | Should -BeTrue
+        ($null -eq $defTrns.values[0]) | Should -BeTrue
+        ($null -eq $defTrns.values[1]) | Should -BeTrue
+        $defTrns.values[2] | Should -Be 2048.0
+        ($null -eq $defTrns.values[3]) | Should -BeTrue
+        $defTrns.values[4] | Should -Be 4096.0
+        ($null -eq $defTrns.values[5]) | Should -BeTrue
+
+        # With -TreatAbsentTagInCompleteSnapshotAsZero on Complete snapshots: fills 0.0 and preserves firstSeenCapturePoint.
+        $zeroRes = Get-CtsG1bLeakSeriesAnalysis -Snapshots $series -NoiseSnapshots $noise `
+            -NoiseScheduleValid $true -Thresholds $null -TreatAbsentTagInCompleteSnapshotAsZero
+        $zeroRes.outcome | Should -BeExactly 'Inconclusive'
+        $zeroRes.inconclusiveReasons.Count | Should -Be 1
+        $zeroRes.inconclusiveReasons[0] | Should -BeExactly 'UnapprovedThresholds'
+
+        $zeroTrns = @($zeroRes.metrics | Where-Object name -CEQ 'poolTag.Trns.nonPagedUsed')[0]
+        $zeroTrns.firstSeenCapturePoint | Should -BeExactly 'S2'
+        $zeroTrns.complete | Should -BeTrue
+        $zeroTrns.missingCount | Should -Be 0
+        $zeroTrns.noiseSpread | Should -Be 0.0
+        $zeroTrns.values | Should -Be @(0.0, 0.0, 2048.0, 0.0, 4096.0, 0.0)
+
+        $zeroLate = @($zeroRes.metrics | Where-Object name -CEQ 'poolTag.Late.nonPagedUsed')[0]
+        $zeroLate.firstSeenCapturePoint | Should -BeExactly 'S4'
+        $zeroLate.complete | Should -BeTrue
+        $zeroLate.missingCount | Should -Be 0
+        $zeroLate.noiseSpread | Should -Be 0.0
+        $zeroLate.values | Should -Be @(0.0, 0.0, 0.0, 0.0, 1024.0, 0.0)
+    }
+
+    It 'fails closed with -TreatAbsentTagInCompleteSnapshotAsZero when <caseName>' -ForEach @(
+        @{ caseName = 'S1 has categoryStatus.poolTags = Partial'; target = 'S1'; mode = 'partialPoolTags'; expectedReason = 'MissingMetricData' }
+        @{ caseName = 'S1 has non-empty errors'; target = 'S1'; mode = 'nonEmptyErrors'; expectedReason = 'MissingMetricData' }
+        @{ caseName = 'Noise1 has categoryStatus.poolTags = Partial'; target = 'Noise1'; mode = 'partialPoolTags'; expectedReason = 'MissingNoiseFloor' }
+        @{ caseName = 'Noise1 has non-empty errors'; target = 'Noise1'; mode = 'nonEmptyErrors'; expectedReason = 'MissingNoiseFloor' }
+    ) {
+        $mkBundle = {
+            param([string]$cp, [long]$el, [object[]]$tags, [int]$wIdx = 0)
+            $p = New-CompleteTestBundleParams -CapturePoint $cp -DeviceId 'srv-01' -Role 'server' `
+                -ElapsedMs $el -BootId 'boot-srv-1' -ServerPid 4242 `
+                -CompletedConnections (1000L + $wIdx * 1000L) `
+                -BytesSent (0L + $wIdx * 536870912L) `
+                -BytesRecv (0L + $wIdx * 536870912L) `
+                -PoolTags $tags
+            New-CtsG1bSnapshotBundle @p
+        }
+
+        $noise = @(
+            (& $mkBundle 'Noise0' 0L @((New-TestPoolTagRow -Tag 'TcpE')))
+            (& $mkBundle 'Noise1' 60000L @((New-TestPoolTagRow -Tag 'TcpE')))
+            (& $mkBundle 'Noise2' 120000L @((New-TestPoolTagRow -Tag 'TcpE')))
+        )
+        $series = @(for ($i = 0; $i -lt 6; $i++) {
+            $rows = @((New-TestPoolTagRow -Tag 'TcpE'))
+            if ($i -eq 2 -or $i -eq 5) {
+                $rows += (New-TestPoolTagRow -Tag 'Trns' -PagedUsed 1024 -NonPagedUsed 2048 -PagedDiff 5 -NonPagedDiff 10)
+            }
+            & $mkBundle "S$i" (200000L + $i * 400000L) $rows $i
+        })
+
+        $mutated = if ($target -ceq 'S1') { $series[1] } else { $noise[1] }
+        if ($mode -ceq 'partialPoolTags') {
+            $mutated.categoryStatus.poolTags = 'Partial'
+        } else {
+            $mutated.errors = @('poolTags collector warning')
+        }
+
+        $res = Get-CtsG1bLeakSeriesAnalysis -Snapshots $series -NoiseSnapshots $noise `
+            -NoiseScheduleValid $true -Thresholds $null -TreatAbsentTagInCompleteSnapshotAsZero
+        $res.outcome | Should -BeExactly 'Inconclusive'
+        $res.inconclusiveReasons | Should -Contain $expectedReason
+
+        $trns = @($res.metrics | Where-Object name -CEQ 'poolTag.Trns.nonPagedUsed')[0]
+        if ($target -ceq 'S1') {
+            $trns.complete | Should -BeFalse
+            $trns.values[0] | Should -Be 0.0
+            ($null -eq $trns.values[1]) | Should -BeTrue
+        } else {
+            $trns.complete | Should -BeTrue
+            ($null -eq $trns.noiseSpread) | Should -BeTrue
+        }
+    }
+
+    It 'fails closed with -TreatAbsentTagInCompleteSnapshotAsZero on Complete snapshot when <caseName>' -ForEach @(
+        @{ caseName = 'S1 has missing categoryStatus'; target = 'S1'; mode = 'missingCategoryStatus'; expectedReason = 'MissingMetricData' }
+        @{ caseName = 'S1 has null categoryStatus'; target = 'S1'; mode = 'nullCategoryStatus'; expectedReason = 'MissingMetricData' }
+        @{ caseName = 'S1 has missing errors'; target = 'S1'; mode = 'missingErrors'; expectedReason = 'MissingMetricData' }
+        @{ caseName = 'S1 has null errors'; target = 'S1'; mode = 'nullErrors'; expectedReason = 'MissingMetricData' }
+        @{ caseName = 'S1 has scalar int poolTags'; target = 'S1'; mode = 'scalarIntPoolTags'; expectedReason = 'MissingMetricData' }
+        @{ caseName = 'S1 has scalar string poolTags'; target = 'S1'; mode = 'scalarStringPoolTags'; expectedReason = 'MissingMetricData' }
+        @{ caseName = 'Noise1 has missing categoryStatus'; target = 'Noise1'; mode = 'missingCategoryStatus'; expectedReason = 'MissingNoiseFloor' }
+        @{ caseName = 'Noise1 has null categoryStatus'; target = 'Noise1'; mode = 'nullCategoryStatus'; expectedReason = 'MissingNoiseFloor' }
+        @{ caseName = 'Noise1 has missing errors'; target = 'Noise1'; mode = 'missingErrors'; expectedReason = 'MissingNoiseFloor' }
+        @{ caseName = 'Noise1 has null errors'; target = 'Noise1'; mode = 'nullErrors'; expectedReason = 'MissingNoiseFloor' }
+        @{ caseName = 'Noise1 has scalar int poolTags'; target = 'Noise1'; mode = 'scalarIntPoolTags'; expectedReason = 'MissingNoiseFloor' }
+        @{ caseName = 'Noise1 has scalar string poolTags'; target = 'Noise1'; mode = 'scalarStringPoolTags'; expectedReason = 'MissingNoiseFloor' }
+    ) {
+        $mkBundle = {
+            param([string]$cp, [long]$el, [object[]]$tags, [int]$wIdx = 0)
+            $p = New-CompleteTestBundleParams -CapturePoint $cp -DeviceId 'srv-01' -Role 'server' `
+                -ElapsedMs $el -BootId 'boot-srv-1' -ServerPid 4242 `
+                -CompletedConnections (1000L + $wIdx * 1000L) `
+                -BytesSent (0L + $wIdx * 536870912L) `
+                -BytesRecv (0L + $wIdx * 536870912L) `
+                -PoolTags $tags
+            New-CtsG1bSnapshotBundle @p
+        }
+
+        $noise = @(
+            (& $mkBundle 'Noise0' 0L @((New-TestPoolTagRow -Tag 'TcpE')))
+            (& $mkBundle 'Noise1' 60000L @((New-TestPoolTagRow -Tag 'TcpE')))
+            (& $mkBundle 'Noise2' 120000L @((New-TestPoolTagRow -Tag 'TcpE')))
+        )
+        $series = @(for ($i = 0; $i -lt 6; $i++) {
+            $rows = @((New-TestPoolTagRow -Tag 'TcpE'))
+            if ($i -eq 2 -or $i -eq 5) {
+                $rows += (New-TestPoolTagRow -Tag 'Trns' -PagedUsed 1024 -NonPagedUsed 2048 -PagedDiff 5 -NonPagedDiff 10)
+            }
+            & $mkBundle "S$i" (200000L + $i * 400000L) $rows $i
+        })
+
+        $mutated = if ($target -ceq 'S1') { $series[1] } else { $noise[1] }
+        $mutated.status | Should -BeExactly 'Complete'
+        switch ($mode) {
+            'missingCategoryStatus' { $null = $mutated.PSObject.Properties.Remove('categoryStatus') }
+            'nullCategoryStatus'    { $mutated.categoryStatus = $null }
+            'missingErrors'         { $null = $mutated.PSObject.Properties.Remove('errors') }
+            'nullErrors'            { $mutated.errors = $null }
+            'scalarIntPoolTags'     { $mutated.poolTags = 42 }
+            'scalarStringPoolTags'  { $mutated.poolTags = 'foo' }
+        }
+
+        $res = Get-CtsG1bLeakSeriesAnalysis -Snapshots $series -NoiseSnapshots $noise `
+            -NoiseScheduleValid $true -Thresholds $null -TreatAbsentTagInCompleteSnapshotAsZero
+        $res.outcome | Should -BeExactly 'Inconclusive'
+        $res.inconclusiveReasons | Should -Contain $expectedReason
+
+        $trns = @($res.metrics | Where-Object name -CEQ 'poolTag.Trns.nonPagedUsed')[0]
+        if ($target -ceq 'S1') {
+            $trns.complete | Should -BeFalse
+            $trns.values[0] | Should -Be 0.0
+            ($null -eq $trns.values[1]) | Should -BeTrue
+        } else {
+            $trns.complete | Should -BeTrue
+            ($null -eq $trns.noiseSpread) | Should -BeTrue
+        }
     }
 }

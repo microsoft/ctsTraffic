@@ -32,10 +32,16 @@ Purpose:
       G1B-01 machine-scope enforcement (PilotG1bLiveMachineScopeRequired across approval/adapters/series without -AllowOfflineTestScope),
       StartUnknown admission block on uncertain StartServer failure/timeout + New-CtsG1bLiveAdapters refusal + Invoke-CtsG1bLiveCloseoutServerForAbort,
       Invoke-CtsG1bLiveSeries provenance gate (validForCalibration=$true +
-      LivePowerShellDirect iff clean + reconciled; $false with disqualifiers including null missingSampleCount, null CheckRebootOrCrash, LiveArtifactCopyOrParseFailed, serverExitCode=0 missing CSV or NetworkErrors>0, and serverExitCode=48 10054 reset provenance vs UnexpectedServerNetworkOrProtocolErrors),
+      LivePowerShellDirect iff clean + reconciled; $false with disqualifiers including null missingSampleCount, null CheckRebootOrCrash, LiveArtifactCopyOrParseFailed, serverExitCode=0 missing CSV or NetworkErrors>0, and serverExitCode=48 10054/10053/ErrorNotAllDataTransferred reset provenance
+      (including -TimeLimit-corroborated 10053, pre-cutoff -0.5s/-3000ms tightening,
+      +18.9s 10054 teardown tail attribution, bracketed IPv6, bounded-read limits,
+      caller-level oversized server-stdout.txt / server-connection.csv lines,
+      $protoAddrSet unrelated-address noise filtering, and CSV MaxResets streaming cap)
+      vs UnexpectedServerNetworkOrProtocolErrors),
       Invoke-CtsG1bLiveFinalizeServerExitArtifacts error recording on copy/summary failures,
       Invoke-CtsG1bLiveStartClient per-slot client-$SlotIndex-{connection,status}.csv paths,
       Invoke-CtsG1bLiveCloseoutClientSlot cumulative CSV accumulation and $State.errors recording,
+      -TreatAbsentTagInCompleteSnapshotAsZero transient tag calibration & Partial guard,
       CtsReliability.G1bCpuTimeProbe::MeasureCpuPercent dual-edition compilation and [0..100] output,
       and Invoke-CtsG1bLiveFailureCleanupRehearsal (abort -> cleanup ->
       Blocked restart denial -> signed reconciliation -> Idle, plus TIME_WAIT State=11 tolerance).
@@ -3424,6 +3430,1137 @@ Context 'Series 1 calibration-readiness fixes' {
             Invoke-CtsG1bLiveFinalizeServerExitArtifacts -State $stateBadSum -ExitCode 0 -StopReason 'RequestedStop'
             $stateBadSum.serverSummary | Should -BeNullOrEmpty
             (@($stateBadSum.errors | Where-Object { $_ -like '*Server stdout summary incomplete*server-stdout.txt*' })).Count | Should -Be 1
+        }
+    }
+
+    It 'Series 1 TreatAbsentTagInCompleteSnapshotAsZero: Invoke-CtsG1bLiveSeries handles transient tag in S2/S5 (<caseName>)' -ForEach @(
+        @{ caseName = 'Complete snapshots yield validForCalibration = true'; partialS0PoolTags = $false }
+        @{ caseName = 'Partial poolTags on S0 disqualifies ServerLeak:MissingMetricData'; partialS0PoolTags = $true }
+    ) {
+        $fx = New-Step4V2SnapshotFixture -LabRoot $case.Work
+        $runsOut = Join-Path $case.Work 'runs-transient-tag'
+        $null = [IO.Directory]::CreateDirectory($runsOut)
+        Set-TestProtectedDirAcl -Path $runsOut
+        $newSnapPair = ${function:New-TestSnapshotPairLocal}
+
+        InModuleScope CtsReliability -Parameters @{
+            Case              = $case
+            Fx                = $fx
+            RunsOut           = $runsOut
+            WorkerSha256      = $script:WorkerSha256
+            NewSnapPair       = $newSnapPair
+            PartialS0PoolTags = $partialS0PoolTags
+        } {
+            param($Case, $Fx, $RunsOut, $WorkerSha256, $NewSnapPair, $PartialS0PoolTags)
+
+            $invokeAnchored = ${function:Invoke-CtsPilotAnchoredAdmission}
+            $storeDir = Join-Path $Case.Work 'host-store-transient'
+            $kn = 'ctsPilotAuth-' + [guid]::NewGuid().ToString('N')
+            $Case.KeyNames.Add($kn)
+            $Case.Singletons.Add($Case.Singleton)
+            $reg = Register-CtsPilotConnectedHost -HostStoreDirectory $storeDir -RequireMachineScope $false `
+                -EnrollmentRegistryPath $Case.Singleton -AuthorityKeyName $kn
+            $Case.AnchorPaths.Add($reg.RegistryAnchorPath)
+            $Case.Disposables.Add($reg.Signer)
+            $cred = [pscredential]::new('offline', (ConvertTo-SecureString 'offline' -AsPlainText -Force))
+
+            $rId = [guid]::NewGuid()
+            $aId = [guid]::NewGuid()
+            $app = New-CtsG1bLiveApproval -Signer $reg.Signer -Definition $Fx.Definition -SnapshotBytes $Fx.SnapshotBytes `
+                -RunId $rId -AttemptId $aId -BinarySha256 $WorkerSha256 -RequireMachineScope $false -AllowOfflineTestScope
+
+            $evDir = Join-Path $Case.Work 'transient-evidence'
+            $null = [IO.Directory]::CreateDirectory($evDir)
+
+            $clientSummary = @(
+                'Historic Connection Statistics (all connections over the complete lifetime)'
+                'SuccessfulConnections [8] NetworkErrors [0] ProtocolErrors [0]'
+                'Total Bytes Recv : 1024'
+                'Total Bytes Sent : 1024'
+                'Total Time : 100 ms.'
+            ) -join "`r`n"
+            $srvSummary = @(
+                'Historic Connection Statistics (all connections over the complete lifetime)'
+                'SuccessfulConnections [16] NetworkErrors [0] ProtocolErrors [0]'
+                'Total Bytes Recv : 4096'
+                'Total Bytes Sent : 4096'
+                'Total Time : 500 ms.'
+            ) -join "`r`n"
+            [IO.File]::WriteAllText((Join-Path $evDir 'server-stdout.txt'), $srvSummary, [Text.Encoding]::UTF8)
+
+            $csvLines = [Collections.Generic.List[string]]::new()
+            $csvLines.Add('TimeSlice,LocalAddress,RemoteAddress,SendBytes,SendBps,RecvBytes,RecvBps,TimeMs,Result,ConnectionId')
+            for ($k = 1; $k -le 16; $k++) {
+                $csvLines.Add("5.0,192.168.1.1:4444,192.168.1.2:$(50000 + $k),256,50,256,50,1000,Succeeded,$k")
+            }
+            [IO.File]::WriteAllLines((Join-Path $evDir 'server-connection.csv'), $csvLines.ToArray(), [Text.Encoding]::UTF8)
+
+            $sim = @{
+                ms               = 0L
+                slotPolls        = @{}
+                authorityBinding = (Get-CtsPilotConnectedHostState -RequireMachineScope $false -EnrollmentRegistryPath $Case.Singleton).AuthorityBinding
+                reservationId    = [guid]::NewGuid()
+                startId          = [guid]::NewGuid()
+                childPin         = [guid]::NewGuid()
+                specHash         = 'F' * 64
+            }
+            $simClock = [pscustomobject]@{
+                Stopwatch    = $null
+                GetElapsedMs = { $sim.ms }.GetNewClosure()
+                WaitMs       = { param([long]$d) $sim.ms += $d }.GetNewClosure()
+            }
+
+            $localInvokeAnchored = $invokeAnchored
+            $localNewSnapPair = $NewSnapPair
+            $localWorkerSha256 = $WorkerSha256
+            $localClientSummary = $clientSummary
+            $localSrvSummary = $srvSummary
+            $localPartialS0 = $PartialS0PoolTags
+            $simAdapters = @{
+                StartServer = {
+                    param($nowMs, $dl)
+                    $srvVm = ([guid]::NewGuid()).ToString('D')
+                    $srvBoot = ([guid]::NewGuid()).ToString('D')
+                    $srvGuest = ([guid]::NewGuid()).ToString('D')
+                    $srvPin = ([guid]::NewGuid()).ToString('D')
+                    $expectedRole = @{
+                        Role = 'Server'; Vm = $srvVm; Boot = $srvBoot
+                        GuestInstallation = $srvGuest; SpecHash = $sim.specHash
+                        ExecutableHash = $localWorkerSha256; GuardianPin = $srvPin
+                    }
+                    $adm = & $localInvokeAnchored -Binding $sim.authorityBinding -Operation Start -Data @{
+                        Run = $rId; Attempt = $aId; Epoch = 1L; ExpectedRoles = @($expectedRole)
+                    }
+                    $rb = @{
+                        HostInstallation  = ([guid]$sim.authorityBinding.StoreEnrollment.HostInstallation).ToString('D')
+                        GuestInstallation = $srvGuest; Run = $rId.ToString('D'); Attempt = $aId.ToString('D')
+                        Epoch = 1L; Role = 'Server'; Vm = $srvVm; Boot = $srvBoot; SpecHash = $sim.specHash
+                        ExecutableHash = $localWorkerSha256; GuardianPin = $srvPin; Reservation = $sim.reservationId.ToString('D')
+                    }
+                    $null = & $localInvokeAnchored -Binding $sim.authorityBinding -Operation Reserve -Data $rb -AttemptSession $adm.AttemptSession
+                    $null = & $localInvokeAnchored -Binding $sim.authorityBinding -Operation Use -Data @{ Binding = $rb; Start = $sim.startId } -AttemptSession $adm.AttemptSession
+                    $null = & $localInvokeAnchored -Binding $sim.authorityBinding -Operation Observe -Data @{
+                        Kind = 'ChildBound'; ObservationId = [guid]::NewGuid(); Run = $rId; Attempt = $aId; Epoch = 1L
+                        Reservation = $sim.reservationId; Start = $sim.startId; ChildPin = $sim.childPin
+                        Created = 1000L; ExitCode = $null; PositiveExitProof = $false; EvidenceDigest = $sim.specHash
+                    }
+                    $sim.ms += 500L
+                    @{ started = $true; pid = 5150; bootIds = @{ server = 'boot-server-1'; client = 'boot-client-1' } }
+                }.GetNewClosure()
+                CheckListener      = { param($nowMs) @{ listening = $true; pid = 5150 } }.GetNewClosure()
+                StartClient        = { param($idx, $slotName, $nowMs, $dl) $sim.slotPolls[$slotName] = 0; $sim.ms += 500L; @{ started = $true; pid = (6000 + $idx) } }.GetNewClosure()
+                SampleIteration    = { param($idx, $slotName, $nowMs) @{ elapsedMs = $nowMs; status = 'Present'; clientProcess = @{ pid = (6000 + $idx); privateBytes = 8388608L; handleCount = 45L; threadCount = 6L } } }.GetNewClosure()
+                PollClient         = {
+                    param($idx, $slotName, $nowMs)
+                    $sim.slotPolls[$slotName] = [int]$sim.slotPolls[$slotName] + 1
+                    if ($sim.slotPolls[$slotName] -ge 6) {
+                        return @{ exited = $true; exitCode = 0; summary = $localClientSummary; rebooted = $false; crashed = $false }
+                    }
+                    return @{ exited = $false; exitCode = $null; summary = $null; rebooted = $false; crashed = $false }
+                }.GetNewClosure()
+                StopClient         = { param($idx, $slotName, $nowMs, $reason) @{ exitProven = $true } }.GetNewClosure()
+                ProbeQuiescence    = { param($idx, $slotName, $nowMs, $dl) @{ clientsExited = $true; clientExitCode = 0; residualNonListenerTestPortCount = 0L; cpuPercent = 1.0 } }.GetNewClosure()
+                CaptureSnapshot    = {
+                    param($pt, $nowMs, $q)
+                    $sim.ms += 1000L
+                    $w = if ($pt -cmatch '\AS([0-5])\z') { [int]$Matches[1] } else { 0 }
+                    $pair = & $localNewSnapPair -PointName $pt -ElapsedMs $sim.ms -Quiescence $q -WorkIndex $w
+                    if ($pt -ceq 'S2' -or $pt -ceq 'S5') {
+                        $trnsRow = [pscustomobject][ordered]@{
+                            Tag = 'Trns'; PagedAllocs = 10L; PagedFrees = 5L; PagedDiff = 5L; PagedUsed = 1024L
+                            NonPagedAllocs = 20L; NonPagedFrees = 10L; NonPagedDiff = 10L; NonPagedUsed = 2048L
+                        }
+                        foreach ($rl in 'server', 'client') {
+                            $snap = $pair[$rl]
+                            $snap.poolTags = @(@($snap.poolTags) + $trnsRow | Sort-Object -CaseSensitive -Property Tag)
+                        }
+                    }
+                    if ($localPartialS0 -and $pt -ceq 'S0') {
+                        $pair.server.categoryStatus.poolTags = 'Partial'
+                    }
+                    $pair
+                }.GetNewClosure()
+                DispatchStop       = {
+                    param($intent, $nowMs)
+                    $null = & $localInvokeAnchored -Binding $sim.authorityBinding -Operation Observe -Data @{
+                        Kind = 'PositiveExit'; ObservationId = [guid]::NewGuid(); Run = $rId; Attempt = $aId; Epoch = 1L
+                        Reservation = $sim.reservationId; Start = $sim.startId; ChildPin = $sim.childPin
+                        Created = 1000L; ExitCode = 0; PositiveExitProof = $true; EvidenceDigest = $sim.specHash
+                    }
+                    @{ acknowledged = $true; exitProven = $true; exitCode = 0; summary = $localSrvSummary; identityLost = $false }
+                }.GetNewClosure()
+                PollServerExit     = { param($nowMs) @{ exitProven = $true; exitCode = 0; summary = $localSrvSummary; identityLost = $false } }.GetNewClosure()
+                CheckRebootOrCrash = { param($nowMs) @{ rebooted = $false; crashed = $false; bootIds = @{ server = 'boot-server-1'; client = 'boot-client-1' } } }.GetNewClosure()
+            }
+            $simBundle = [pscustomobject]@{
+                Adapters         = $simAdapters
+                RenewServerLease = { }
+                Cleanup          = { }
+                State            = @{
+                    serverAttemptStarted = $true
+                    authorityBinding     = $sim.authorityBinding
+                    runId                = $rId
+                    attemptId            = $aId
+                    epoch                = 1L
+                    binarySha256         = $WorkerSha256
+                    evidenceDir          = $evDir
+                    errors               = [Collections.Generic.List[string]]::new()
+                    serverExited         = $true
+                    serverLossLatched    = $false
+                    healthProbeFailed    = $false
+                    bootstrapFailed      = $false
+                    hostTelemetry        = [Collections.Generic.List[object]]::new()
+                }
+            }
+            Mock New-CtsG1bLiveClock { $simClock }.GetNewClosure()
+
+            $res = Invoke-CtsG1bLiveSeries `
+                -Approval $app -Credential $cred -Definition $Fx.Definition `
+                -OutputDirectory $RunsOut -RequireMachineScope $false -EnrollmentRegistryPath $Case.Singleton `
+                -ReconcileSigner $reg.Signer -AdaptersOverride $simBundle -AllowOfflineTestScope -Apply
+
+            $srvTrns = @($res.seriesResult.leakAnalysis.server.metrics | Where-Object name -CEQ 'poolTag.Trns.nonPagedUsed')[0]
+            $cliTrns = @($res.seriesResult.leakAnalysis.client.metrics | Where-Object name -CEQ 'poolTag.Trns.nonPagedUsed')[0]
+            $srvTrns.firstSeenCapturePoint | Should -BeExactly 'S2'
+            $cliTrns.firstSeenCapturePoint | Should -BeExactly 'S2'
+            $cliTrns.complete | Should -BeTrue
+            $cliTrns.noiseSpread | Should -Be 0.0
+
+            if (-not $PartialS0PoolTags) {
+                $res.validForCalibration | Should -BeTrue -Because "disq=$($res.disqualifiers -join '; ')"
+                $res.hostReconciled | Should -BeTrue
+                $res.disqualifiers.Count | Should -Be 0
+                $srvTrns.complete | Should -BeTrue
+                $srvTrns.noiseSpread | Should -Be 0.0
+                $srvTrns.values | Should -Be @(0.0, 0.0, 2048.0, 0.0, 0.0, 2048.0)
+            } else {
+                $res.validForCalibration | Should -BeFalse
+                $res.hostReconciled | Should -BeFalse
+                $res.disqualifiers | Should -Contain 'ServerLeak:MissingMetricData'
+                $srvTrns.complete | Should -BeFalse
+                ($null -eq $srvTrns.values[0]) | Should -BeTrue
+                $null = Invoke-CtsPilotConnectedReconciliation -Signer $reg.Signer -RequireMachineScope $false -EnrollmentRegistryPath $Case.Singleton
+            }
+        }
+    }
+}
+
+Context 'Server reset provenance & -TimeLimit burst attribution' {
+    It 'LiveSeries provenance: <caseName>' -ForEach @(
+        @{
+            caseName         = 'accepts cbfd56ad-style -TimeLimit burst (47 10054 across 6 bursts + 1 ErrorNotAllDataTransferred at iter2 cutoff 1425.697s)'
+            mode             = 'PassCbfd56ad'
+            srvExit          = 48
+            netErrs          = 47
+            protoErrs        = 1
+            expectValid      = $true
+            expectDisq       = $null
+        }
+        @{
+            caseName         = 'accepts 7e8a2df0-style mixed 10054 + 10053 + +18.92s 10054 tail (47 10054 + 1 10053 at iter4 cutoff 300.008s)'
+            mode             = 'Pass7e8a2df0'
+            srvExit          = 48
+            netErrs          = 48
+            protoErrs        = 0
+            expectValid      = $true
+            expectDisq       = $null
+        }
+        @{
+            caseName         = 'rejects paired mid-run 10054 + ErrorNotAllDataTransferred inside iter2 (~1275s) outside -TimeLimit window'
+            mode             = 'FailMidRunBurst'
+            srvExit          = 48
+            netErrs          = 47
+            protoErrs        = 1
+            expectValid      = $false
+            expectDisq       = 'UnexpectedServerNetworkOrProtocolErrors'
+        }
+        @{
+            caseName         = 'rejects paired mid-run 10054 + 10053 inside iter2 (~1275s) outside -TimeLimit window'
+            mode             = 'FailMidRun10053'
+            srvExit          = 48
+            netErrs          = 48
+            protoErrs        = 0
+            expectValid      = $false
+            expectDisq       = 'UnexpectedServerNetworkOrProtocolErrors'
+        }
+        @{
+            caseName         = 'rejects 10060 at iter2 cutoff timestamp'
+            mode             = 'Fail10060'
+            srvExit          = 1
+            netErrs          = 1
+            protoErrs        = 0
+            expectValid      = $false
+            expectDisq       = 'UnexpectedServerNetworkOrProtocolErrors'
+        }
+        @{
+            caseName         = 'rejects ErrorDataDidNotMatch at iter2 cutoff timestamp'
+            mode             = 'FailDataDidNotMatch'
+            srvExit          = 1
+            netErrs          = 0
+            protoErrs        = 1
+            expectValid      = $false
+            expectDisq       = 'UnexpectedServerNetworkOrProtocolErrors'
+        }
+        @{
+            caseName         = 'rejects ErrorTooMuchDataTransferred at iter2 cutoff timestamp'
+            mode             = 'FailTooMuchData'
+            srvExit          = 1
+            netErrs          = 0
+            protoErrs        = 1
+            expectValid      = $false
+            expectDisq       = 'UnexpectedServerNetworkOrProtocolErrors'
+        }
+        @{
+            caseName         = 'rejects oversized server-stdout.txt line (> 8192 chars, no trailing newline) at caller level'
+            mode             = 'FailOversizedSrvStdoutLine'
+            srvExit          = 0
+            netErrs          = 0
+            protoErrs        = 0
+            expectValid      = $false
+            expectDisq       = @('LiveArtifactCopyOrParseFailed', 'UnexpectedServerNetworkOrProtocolErrors')
+        }
+        @{
+            caseName         = 'rejects oversized server-connection.csv line (> 8192 chars, no trailing newline) at caller level'
+            mode             = 'FailOversizedSrvCsvLine'
+            srvExit          = 0
+            netErrs          = 0
+            protoErrs        = 0
+            expectValid      = $false
+            expectDisq       = @('LiveArtifactCopyOrParseFailed', 'UnexpectedServerNetworkOrProtocolErrors')
+        }
+    ) {
+        $fx = New-Step4V2SnapshotFixture -LabRoot $case.Work
+        $runsOut = Join-Path $case.Work 'runs-provenance-e2e'
+        $null = [IO.Directory]::CreateDirectory($runsOut)
+        Set-TestProtectedDirAcl -Path $runsOut
+        $newSnapPair = ${function:New-TestSnapshotPairLocal}
+
+        InModuleScope CtsReliability -Parameters @{
+            Case         = $case
+            Fx           = $fx
+            RunsOut      = $runsOut
+            WorkerSha256 = $script:WorkerSha256
+            NewSnapPair  = $newSnapPair
+            Mode         = $mode
+            SrvExit      = $srvExit
+            NetErrs      = $netErrs
+            ProtoErrs    = $protoErrs
+            ExpectValid  = $expectValid
+            ExpectDisq   = $expectDisq
+        } {
+            param($Case, $Fx, $RunsOut, $WorkerSha256, $NewSnapPair, $Mode, $SrvExit, $NetErrs, $ProtoErrs, $ExpectValid, $ExpectDisq)
+
+            $invokeAnchored = ${function:Invoke-CtsPilotAnchoredAdmission}
+            $storeDir = Join-Path $Case.Work 'host-store-prov'
+            $kn = 'ctsPilotAuth-' + [guid]::NewGuid().ToString('N')
+            $Case.KeyNames.Add($kn)
+            $Case.Singletons.Add($Case.Singleton)
+            $reg = Register-CtsPilotConnectedHost -HostStoreDirectory $storeDir -RequireMachineScope $false `
+                -EnrollmentRegistryPath $Case.Singleton -AuthorityKeyName $kn
+            $Case.AnchorPaths.Add($reg.RegistryAnchorPath)
+            $Case.Disposables.Add($reg.Signer)
+            $cred = [pscredential]::new('offline', (ConvertTo-SecureString 'offline' -AsPlainText -Force))
+
+            $rId = [guid]::NewGuid()
+            $aId = [guid]::NewGuid()
+            $app = New-CtsG1bLiveApproval -Signer $reg.Signer -Definition $Fx.Definition -SnapshotBytes $Fx.SnapshotBytes `
+                -RunId $rId -AttemptId $aId -BinarySha256 $WorkerSha256 -RequireMachineScope $false -AllowOfflineTestScope
+
+            $evDir = Join-Path $Case.Work 'prov-evidence'
+            $null = [IO.Directory]::CreateDirectory($evDir)
+
+            $clientSummary = @(
+                'Historic Connection Statistics (all connections over the complete lifetime)'
+                'SuccessfulConnections [7] NetworkErrors [0] ProtocolErrors [0]'
+                'Total Bytes Recv : 1024'
+                'Total Bytes Sent : 1024'
+                'Total Time : 300500 ms.'
+            ) -join "`r`n"
+            $srvSummary = @(
+                'Historic Connection Statistics (all connections over the complete lifetime)'
+                "SuccessfulConnections [16] NetworkErrors [$NetErrs] ProtocolErrors [$ProtoErrs]"
+                'Total Bytes Recv : 4096'
+                'Total Bytes Sent : 4096'
+                'Total Time : 2400000 ms.'
+            ) -join "`r`n"
+            [IO.File]::WriteAllText((Join-Path $evDir 'server-stdout.txt'), $srvSummary, [Text.Encoding]::UTF8)
+
+            foreach ($sn in @('warmup', 'iter1', 'iter2', 'iter3', 'iter4', 'iter5')) {
+                $slotOutLines = [Collections.Generic.List[string]]::new()
+                if ($Mode -ceq 'Pass7e8a2df0' -and $sn -ceq 'iter4') {
+                    $slotOutLines.Add('[299.425] TCP connection established [192.168.1.2:57224 - 192.168.1.1:4444]')
+                } else {
+                    $slotOutLines.Add('[5.123] TCP connection established [192.168.1.2:53397 - 192.168.1.1:4444]')
+                }
+                $slotOutLines.Add('[6.000] TCP connection succeeded : [192.168.1.2:53398 - 192.168.1.1:4444]')
+                $slotOutLines.Add('**** Time-limit of 300000 reached ****')
+                $slotOutLines.Add($clientSummary)
+                $slotOut = $slotOutLines -join "`r`n"
+                [IO.File]::WriteAllText((Join-Path $evDir "$sn-stdout.txt"), $slotOut, [Text.Encoding]::UTF8)
+            }
+
+            $csvLines = [Collections.Generic.List[string]]::new()
+            $csvLines.Add('TimeSlice,LocalAddress,RemoteAddress,SendBytes,SendBps,RecvBytes,RecvBps,TimeMs,Result,ConnectionId')
+            for ($k = 1; $k -le 16; $k++) {
+                $csvLines.Add("5.0,192.168.1.1:4444,192.168.1.2:$(50000 + $k),256,50,256,50,1000,Succeeded,$k")
+            }
+
+            $connId = 100
+            switch ($Mode) {
+                'PassCbfd56ad' {
+                    # Bursts at warmup (~425s), iter1 (~787s), iter3 (~1788s), iter4 (~2151s), iter5 (~2513s) -> 5 * 8 = 40
+                    foreach ($burstTs in @('425.000', '787.000', '1788.500', '2151.000', '2513.500')) {
+                        for ($b = 0; $b -lt 8; $b++) {
+                            $connId++
+                            $csvLines.Add("$burstTs,192.168.1.1:4444,192.168.1.2:$(51000 + $connId),0,0,0,0,300100,10054,$connId")
+                        }
+                    }
+                    # iter2 cutoff burst at 1425.697s: 7 * 10054 + 1 * ErrorNotAllDataTransferred = 8
+                    for ($b = 0; $b -lt 7; $b++) {
+                        $connId++
+                        $csvLines.Add("1425.650,192.168.1.1:4444,192.168.1.2:$(52000 + $b),0,0,0,0,295100,10054,$connId")
+                    }
+                    $connId++
+                    $csvLines.Add("1425.697,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,295100,ErrorNotAllDataTransferred,$connId")
+                }
+                'Pass7e8a2df0' {
+                    # warmup (~425s), iter1 (~787s), iter2 (~1425.65s), iter5 (~2513.5s) -> 4 * 8 = 32
+                    foreach ($burstTs in @('425.000', '787.000', '1425.650', '2513.500')) {
+                        for ($b = 0; $b -lt 8; $b++) {
+                            $connId++
+                            $csvLines.Add("$burstTs,192.168.1.1:4444,192.168.1.2:$(51000 + $connId),0,0,0,0,300100,10054,$connId")
+                        }
+                    }
+                    # iter3 cutoff (~1788.5s): 7 * 10054 + 1 * +18.92s tail 10054 inside iter3 teardown window (1807.420s) = 8
+                    for ($b = 0; $b -lt 7; $b++) {
+                        $connId++
+                        $csvLines.Add("1788.500,192.168.1.1:4444,192.168.1.2:$(52100 + $b),0,0,0,0,300100,10054,$connId")
+                    }
+                    $connId++
+                    $csvLines.Add("1807.420,192.168.1.1:4444,192.168.1.2:52199,0,0,0,0,318900,10054,$connId")
+                    # iter4 cutoff (~2151.0s): 7 * 10054 + 1 * 10053 (192.168.1.2:57224, TimeMs=583, established [299.425] -> 300.008s) = 8
+                    for ($b = 0; $b -lt 7; $b++) {
+                        $connId++
+                        $csvLines.Add("2151.000,192.168.1.1:4444,192.168.1.2:$(52200 + $b),0,0,0,0,300100,10054,$connId")
+                    }
+                    $connId++
+                    $csvLines.Add("2151.000,192.168.1.1:4444,192.168.1.2:57224,0,0,0,0,583,10053,$connId")
+                }
+                'FailMidRunBurst' {
+                    foreach ($burstTs in @('425.000', '728.000', '1730.000', '2033.500', '2337.000')) {
+                        for ($b = 0; $b -lt 8; $b++) {
+                            $connId++
+                            $csvLines.Add("$burstTs,192.168.1.1:4444,192.168.1.2:$(51000 + $connId),0,0,0,0,300100,10054,$connId")
+                        }
+                    }
+                    # Paired burst mid-iteration inside iter2 (~1275s, ~150s before iter2 cutoff ~1426s)
+                    for ($b = 0; $b -lt 7; $b++) {
+                        $connId++
+                        $csvLines.Add("1275.000,192.168.1.1:4444,192.168.1.2:$(52000 + $b),0,0,0,0,144000,10054,$connId")
+                    }
+                    $connId++
+                    $csvLines.Add("1275.050,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,295100,ErrorNotAllDataTransferred,$connId")
+                }
+                'FailMidRun10053' {
+                    foreach ($burstTs in @('425.000', '787.000', '1788.500', '2151.000', '2513.500')) {
+                        for ($b = 0; $b -lt 8; $b++) {
+                            $connId++
+                            $csvLines.Add("$burstTs,192.168.1.1:4444,192.168.1.2:$(51000 + $connId),0,0,0,0,300100,10054,$connId")
+                        }
+                    }
+                    # Paired 10054 + 10053 mid-iteration inside iter2 (~1275s, ~150s before iter2 cutoff ~1426s)
+                    for ($b = 0; $b -lt 7; $b++) {
+                        $connId++
+                        $csvLines.Add("1275.000,192.168.1.1:4444,192.168.1.2:$(52000 + $b),0,0,0,0,144000,10054,$connId")
+                    }
+                    $connId++
+                    $csvLines.Add("1275.050,192.168.1.1:4444,192.168.1.2:53397,0,0,0,0,295100,10053,$connId")
+                }
+                'Fail10060' {
+                    $csvLines.Add('1425.697,192.168.1.1:4444,192.168.1.2:53397,0,0,0,0,295100,10060,201')
+                }
+                'FailDataDidNotMatch' {
+                    $csvLines.Add('1425.697,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,295100,ErrorDataDidNotMatch,201')
+                }
+                'FailTooMuchData' {
+                    $csvLines.Add('1425.697,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,295100,ErrorTooMuchDataTransferred,201')
+                }
+                'FailOversizedSrvStdoutLine' {
+                    [IO.File]::WriteAllText((Join-Path $evDir 'server-stdout.txt'), ($srvSummary + "`r`n" + ('X' * 8500)), [Text.Encoding]::UTF8)
+                }
+                'FailOversizedSrvCsvLine' {
+                    $csvLines[$csvLines.Count - 1] = "5.0,192.168.1.1:4444,192.168.1.2:50016,256,50,256,50,1000,Succeeded,$('9' * 8500)"
+                }
+            }
+            if ($Mode -ceq 'FailOversizedSrvCsvLine') {
+                [IO.File]::WriteAllText((Join-Path $evDir 'server-connection.csv'), ($csvLines -join "`r`n"), [Text.Encoding]::UTF8)
+            } else {
+                [IO.File]::WriteAllLines((Join-Path $evDir 'server-connection.csv'), $csvLines.ToArray(), [Text.Encoding]::UTF8)
+            }
+
+            $sim = @{
+                ms               = 0L
+                slotPolls        = @{}
+                qProbes          = @{}
+                authorityBinding = (Get-CtsPilotConnectedHostState -RequireMachineScope $false -EnrollmentRegistryPath $Case.Singleton).AuthorityBinding
+                reservationId    = [guid]::NewGuid()
+                startId          = [guid]::NewGuid()
+                childPin         = [guid]::NewGuid()
+                specHash         = 'A' * 64
+            }
+            $simClock = [pscustomobject]@{
+                Stopwatch    = $null
+                GetElapsedMs = { $sim.ms }.GetNewClosure()
+                WaitMs       = { param([long]$d) $sim.ms += $d }.GetNewClosure()
+            }
+
+            $localInvokeAnchored = $invokeAnchored
+            $localNewSnapPair = $NewSnapPair
+            $localWorkerSha256 = $WorkerSha256
+            $localClientSummary = $clientSummary
+            $localSrvSummary = $srvSummary
+            $localSrvExit = $SrvExit
+            $simAdapters = @{
+                StartServer = {
+                    param($nowMs, $dl)
+                    $srvVm = ([guid]::NewGuid()).ToString('D')
+                    $srvBoot = ([guid]::NewGuid()).ToString('D')
+                    $srvGuest = ([guid]::NewGuid()).ToString('D')
+                    $srvPin = ([guid]::NewGuid()).ToString('D')
+                    $expectedRole = @{
+                        Role = 'Server'; Vm = $srvVm; Boot = $srvBoot
+                        GuestInstallation = $srvGuest; SpecHash = $sim.specHash
+                        ExecutableHash = $localWorkerSha256; GuardianPin = $srvPin
+                    }
+                    $adm = & $localInvokeAnchored -Binding $sim.authorityBinding -Operation Start -Data @{
+                        Run = $rId; Attempt = $aId; Epoch = 1L; ExpectedRoles = @($expectedRole)
+                    }
+                    $rb = @{
+                        HostInstallation  = ([guid]$sim.authorityBinding.StoreEnrollment.HostInstallation).ToString('D')
+                        GuestInstallation = $srvGuest; Run = $rId.ToString('D'); Attempt = $aId.ToString('D')
+                        Epoch = 1L; Role = 'Server'; Vm = $srvVm; Boot = $srvBoot; SpecHash = $sim.specHash
+                        ExecutableHash = $localWorkerSha256; GuardianPin = $srvPin; Reservation = $sim.reservationId.ToString('D')
+                    }
+                    $null = & $localInvokeAnchored -Binding $sim.authorityBinding -Operation Reserve -Data $rb -AttemptSession $adm.AttemptSession
+                    $null = & $localInvokeAnchored -Binding $sim.authorityBinding -Operation Use -Data @{ Binding = $rb; Start = $sim.startId } -AttemptSession $adm.AttemptSession
+                    $null = & $localInvokeAnchored -Binding $sim.authorityBinding -Operation Observe -Data @{
+                        Kind = 'ChildBound'; ObservationId = [guid]::NewGuid(); Run = $rId; Attempt = $aId; Epoch = 1L
+                        Reservation = $sim.reservationId; Start = $sim.startId; ChildPin = $sim.childPin
+                        Created = 1000L; ExitCode = $null; PositiveExitProof = $false; EvidenceDigest = $sim.specHash
+                    }
+                    $sim.ms += 500L
+                    @{ started = $true; pid = 5150; bootIds = @{ server = 'boot-server-1'; client = 'boot-client-1' } }
+                }.GetNewClosure()
+                CheckListener      = { param($nowMs) @{ listening = $true; pid = 5150 } }.GetNewClosure()
+                StartClient        = { param($idx, $slotName, $nowMs, $dl) $sim.slotPolls[$slotName] = 0; $sim.ms += 500L; @{ started = $true; pid = (6000 + $idx) } }.GetNewClosure()
+                SampleIteration    = { param($idx, $slotName, $nowMs) @{ elapsedMs = $nowMs; status = 'Present'; clientProcess = @{ pid = (6000 + $idx); privateBytes = 8388608L; handleCount = 45L; threadCount = 6L } } }.GetNewClosure()
+                PollClient         = {
+                    param($idx, $slotName, $nowMs)
+                    $sim.slotPolls[$slotName] = [int]$sim.slotPolls[$slotName] + 1
+                    if ($sim.slotPolls[$slotName] -ge 6) {
+                        $sim.ms += 276000L
+                        return @{ exited = $true; exitCode = 0; summary = $localClientSummary; rebooted = $false; crashed = $false }
+                    }
+                    return @{ exited = $false; exitCode = $null; summary = $null; rebooted = $false; crashed = $false }
+                }.GetNewClosure()
+                StopClient         = { param($idx, $slotName, $nowMs, $reason) @{ exitProven = $true } }.GetNewClosure()
+                ProbeQuiescence    = {
+                    param($idx, $slotName, $nowMs, $dl)
+                    $cnt = if ($sim.qProbes.ContainsKey($slotName)) { [int]$sim.qProbes[$slotName] } else { 0 }
+                    $sim.qProbes[$slotName] = $cnt + 1
+                    if ($slotName -ceq 'iter1' -and $cnt -eq 0) { $sim.ms += 177500L }
+                    @{ clientsExited = $true; clientExitCode = 0; residualNonListenerTestPortCount = 0L; cpuPercent = 1.0 }
+                }.GetNewClosure()
+                CaptureSnapshot    = {
+                    param($pt, $nowMs, $q)
+                    if ($pt -ceq 'S1') { $sim.ms += 100500L } else { $sim.ms += 1000L }
+                    $w = if ($pt -cmatch '\AS([0-5])\z') { [int]$Matches[1] } else { 0 }
+                    & $localNewSnapPair -PointName $pt -ElapsedMs $sim.ms -Quiescence $q -WorkIndex $w
+                }.GetNewClosure()
+                DispatchStop       = {
+                    param($intent, $nowMs)
+                    $null = & $localInvokeAnchored -Binding $sim.authorityBinding -Operation Observe -Data @{
+                        Kind = 'PositiveExit'; ObservationId = [guid]::NewGuid(); Run = $rId; Attempt = $aId; Epoch = 1L
+                        Reservation = $sim.reservationId; Start = $sim.startId; ChildPin = $sim.childPin
+                        Created = 1000L; ExitCode = $localSrvExit; PositiveExitProof = $true; EvidenceDigest = $sim.specHash
+                    }
+                    @{ acknowledged = $true; exitProven = $true; exitCode = $localSrvExit; summary = $localSrvSummary; identityLost = $false }
+                }.GetNewClosure()
+                PollServerExit     = { param($nowMs) @{ exitProven = $true; exitCode = $localSrvExit; summary = $localSrvSummary; identityLost = $false } }.GetNewClosure()
+                CheckRebootOrCrash = { param($nowMs) @{ rebooted = $false; crashed = $false; bootIds = @{ server = 'boot-server-1'; client = 'boot-client-1' } } }.GetNewClosure()
+            }
+            $simBundle = [pscustomobject]@{
+                Adapters         = $simAdapters
+                RenewServerLease = { }
+                Cleanup          = { }
+                State            = @{
+                    serverAttemptStarted = $true
+                    authorityBinding     = $sim.authorityBinding
+                    runId                = $rId
+                    attemptId            = $aId
+                    epoch                = 1L
+                    binarySha256         = $WorkerSha256
+                    evidenceDir          = $evDir
+                    errors               = [Collections.Generic.List[string]]::new()
+                    serverExited         = $true
+                    serverLossLatched    = $false
+                    healthProbeFailed    = $false
+                    bootstrapFailed      = $false
+                    hostTelemetry        = [Collections.Generic.List[object]]::new()
+                }
+            }
+            Mock New-CtsG1bLiveClock { $simClock }.GetNewClosure()
+
+            $res = Invoke-CtsG1bLiveSeries `
+                -Approval $app -Credential $cred -Definition $Fx.Definition `
+                -OutputDirectory $RunsOut -RequireMachineScope $false -EnrollmentRegistryPath $Case.Singleton `
+                -ReconcileSigner $reg.Signer -AdaptersOverride $simBundle -AllowOfflineTestScope -Apply
+
+            if ($ExpectValid) {
+                $res.validForCalibration | Should -BeTrue -Because "disq=$($res.disqualifiers -join '; ')"
+                $res.hostReconciled | Should -BeTrue
+                $res.disqualifiers.Count | Should -Be 0
+            } else {
+                $res.validForCalibration | Should -BeFalse
+                $res.hostReconciled | Should -BeFalse
+                foreach ($ed in @($ExpectDisq)) {
+                    $res.disqualifiers | Should -Contain $ed
+                }
+                $null = Invoke-CtsPilotConnectedReconciliation -Signer $reg.Signer -RequireMachineScope $false -EnrollmentRegistryPath $Case.Singleton
+            }
+        }
+    }
+
+    It 'Test-CtsG1bServerResetProvenance edge-case matrix: <caseName>' -ForEach @(
+        @{ caseName = 'boundary +1.999s passes'; variant = 'BoundaryPass1999'; expected = $true }
+        @{ caseName = 'boundary +2.001s fails'; variant = 'BoundaryFail2001'; expected = $false }
+        @{ caseName = 'multi-cutoff ErrorNotAllDataTransferred across iter1 and iter2 passes'; variant = 'MultiCutoffPass'; expected = $true }
+        @{ caseName = 'isolated ErrorNotAllDataTransferred with no 10054 within +-2.0s fails'; variant = 'IsolatedProtoErrFail'; expected = $false }
+        @{ caseName = 'early slot exit (ended - started < timeLimit - 2000) fails'; variant = 'EarlySlotExitFail'; expected = $false }
+        @{ caseName = 'missing Time-limit reached banner in slot stdout fails'; variant = 'MissingBannerFail'; expected = $false }
+        @{ caseName = 'RemoteAddress missing from slot stdout established lines fails'; variant = 'MissingEstablishedAddrFail'; expected = $false }
+        @{ caseName = 'RemoteAddress already listed as TCP connection succeeded fails'; variant = 'AlreadySucceededAddrFail'; expected = $false }
+        @{ caseName = 'duplicate (slotName, RemoteAddress) claim across two ErrorNotAllDataTransferred rows fails'; variant = 'DuplicateSlotAddrClaimFail'; expected = $false }
+        @{ caseName = 'excess bursts (7 > 6) fails'; variant = 'ExcessBurstsFail'; expected = $false }
+        @{ caseName = 'oversized burst (9 > 8) fails'; variant = 'OversizedBurstFail'; expected = $false }
+        @{ caseName = 'SuccessfulConnections count mismatch fails'; variant = 'SuccCountMismatchFail'; expected = $false }
+        @{ caseName = '10054 NetworkErrors count mismatch fails'; variant = 'NetErrCountMismatchFail'; expected = $false }
+        @{ caseName = 'ErrorNotAllDataTransferred ProtocolErrors count mismatch fails'; variant = 'ProtoErrCountMismatchFail'; expected = $false }
+        @{ caseName = 'ServerExitCode mismatch fails'; variant = 'ExitCodeMismatchFail'; expected = $false }
+        @{ caseName = 'missing ServerStartElapsedMs ($null) with ProtocolErrors>0 fails'; variant = 'MissingServerStartMsFail'; expected = $false }
+        @{ caseName = '$null SlotTimings with ProtocolErrors>0 fails'; variant = 'NullSlotTimingsFail'; expected = $false }
+        @{ caseName = 'iter2-stdout.txt with 100+ unrelated established/succeeded addresses passes ($protoAddrSet filtering)'; variant = 'HighNoiseUnrelatedAddrsPass'; expected = $true }
+        @{ caseName = 'server-connection.csv with more 10054 rows than MaxResets (even if summary lies) fails closed'; variant = 'CsvMore10054ThanMaxResetsFail'; expected = $false }
+    ) {
+        $evDir = Join-Path $case.Work 'prov-matrix-ev'
+        $null = [IO.Directory]::CreateDirectory($evDir)
+
+        InModuleScope CtsReliability -Parameters @{
+            EvDir    = $evDir
+            Variant  = $variant
+            Expected = $expected
+        } {
+            param($EvDir, $Variant, $Expected)
+
+            $srvStdoutPath = Join-Path $EvDir 'server-stdout.txt'
+            $srvCsvPath = Join-Path $EvDir 'server-connection.csv'
+
+            $succSum = 16
+            $succCsv = 16
+            $netSum = 1
+            $protoSum = 1
+            $srvExit = 2
+            $maxResets = 48
+            $slotCount = 6
+            $maxSlotConns = 8
+            $srvStartMs = 0.0
+            $slotTimings = [ordered]@{
+                iter1 = @{ slotName = 'iter1'; startedElapsedMs = 0L; endedElapsedMs = 301000L; timeLimitMs = 300000L }
+                iter2 = @{ slotName = 'iter2'; startedElapsedMs = 400000L; endedElapsedMs = 701000L; timeLimitMs = 300000L }
+            }
+
+            $iter1Lines = [Collections.Generic.List[string]]::new()
+            $iter1Lines.Add('[5.000] TCP connection established [192.168.1.2:53397 - 192.168.1.1:4444]')
+            $iter1Lines.Add('[6.000] TCP connection succeeded : [192.168.1.2:53398 - 192.168.1.1:4444]')
+            $iter1Lines.Add('**** Time-limit of 300000 reached ****')
+            $iter1Lines.Add('Total Time : 300500 ms.')
+
+            $iter2Lines = [Collections.Generic.List[string]]::new()
+            $iter2Lines.Add('[5.000] TCP connection established [192.168.1.2:53497 - 192.168.1.1:4444]')
+            $iter2Lines.Add('**** Time-limit of 300000 reached ****')
+            $iter2Lines.Add('Total Time : 300500 ms.')
+
+            $extraCsvRows = [Collections.Generic.List[string]]::new()
+            $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,295100,ErrorNotAllDataTransferred,101')
+            $extraCsvRows.Add('301.999,192.168.1.1:4444,192.168.1.2:53301,0,0,0,0,295100,10054,102')
+
+            switch ($Variant) {
+                'BoundaryPass1999' { }
+                'BoundaryFail2001' {
+                    $extraCsvRows.Clear()
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,295100,ErrorNotAllDataTransferred,101')
+                    $extraCsvRows.Add('302.001,192.168.1.1:4444,192.168.1.2:53301,0,0,0,0,295100,10054,102')
+                }
+                'MultiCutoffPass' {
+                    $netSum = 2; $protoSum = 2; $srvExit = 4
+                    $extraCsvRows.Clear()
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,295100,ErrorNotAllDataTransferred,101')
+                    $extraCsvRows.Add('300.500,192.168.1.1:4444,192.168.1.2:53301,0,0,0,0,295100,10054,102')
+                    $extraCsvRows.Add('700.000,192.168.1.1:4444,192.168.1.2:53497,256,10,256,10,295100,ErrorNotAllDataTransferred,103')
+                    $extraCsvRows.Add('700.500,192.168.1.1:4444,192.168.1.2:53401,0,0,0,0,295100,10054,104')
+                }
+                'IsolatedProtoErrFail' {
+                    $extraCsvRows.Clear()
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,295100,ErrorNotAllDataTransferred,101')
+                    $extraCsvRows.Add('700.000,192.168.1.1:4444,192.168.1.2:53401,0,0,0,0,295100,10054,102')
+                }
+                'EarlySlotExitFail' {
+                    $slotTimings = [ordered]@{
+                        iter1 = @{ slotName = 'iter1'; startedElapsedMs = 0L; endedElapsedMs = 297999L; timeLimitMs = 300000L }
+                    }
+                }
+                'MissingBannerFail' {
+                    $iter1Lines.Clear()
+                    $iter1Lines.Add('[5.000] TCP connection established [192.168.1.2:53397 - 192.168.1.1:4444]')
+                    $iter1Lines.Add('Total Time : 300500 ms.')
+                }
+                'MissingEstablishedAddrFail' {
+                    $iter1Lines.Clear()
+                    $iter1Lines.Add('[5.000] TCP connection established [192.168.1.2:59999 - 192.168.1.1:4444]')
+                    $iter1Lines.Add('**** Time-limit of 300000 reached ****')
+                    $iter1Lines.Add('Total Time : 300500 ms.')
+                }
+                'AlreadySucceededAddrFail' {
+                    $iter1Lines.Add('[6.500] TCP connection succeeded : [192.168.1.2:53397 - 192.168.1.1:4444]')
+                }
+                'DuplicateSlotAddrClaimFail' {
+                    $netSum = 1; $protoSum = 2; $srvExit = 3
+                    $iter1Lines.Insert(1, '[5.100] TCP connection established [192.168.1.2:53397 - 192.168.1.1:4444]')
+                    $extraCsvRows.Clear()
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,295100,ErrorNotAllDataTransferred,101')
+                    $extraCsvRows.Add('300.100,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,295100,ErrorNotAllDataTransferred,102')
+                    $extraCsvRows.Add('300.200,192.168.1.1:4444,192.168.1.2:53301,0,0,0,0,295100,10054,103')
+                }
+                'ExcessBurstsFail' {
+                    $netSum = 7; $protoSum = 1; $srvExit = 8
+                    $extraCsvRows.Clear()
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,295100,ErrorNotAllDataTransferred,101')
+                    for ($b = 0; $b -lt 7; $b++) {
+                        $ts = 300 + ($b * 5)
+                        $extraCsvRows.Add("$ts.000,192.168.1.1:4444,192.168.1.2:$(53300 + $b),0,0,0,0,295100,10054,$(102 + $b)")
+                    }
+                }
+                'OversizedBurstFail' {
+                    $netSum = 8; $protoSum = 1; $srvExit = 9
+                    $extraCsvRows.Clear()
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,295100,ErrorNotAllDataTransferred,101')
+                    for ($b = 0; $b -lt 8; $b++) {
+                        $extraCsvRows.Add("300.100,192.168.1.1:4444,192.168.1.2:$(53300 + $b),0,0,0,0,295100,10054,$(102 + $b)")
+                    }
+                }
+                'SuccCountMismatchFail' {
+                    $succSum = 16; $succCsv = 15
+                }
+                'NetErrCountMismatchFail' {
+                    $netSum = 2; $protoSum = 1; $srvExit = 3
+                }
+                'ProtoErrCountMismatchFail' {
+                    $netSum = 1; $protoSum = 2; $srvExit = 3
+                }
+                'ExitCodeMismatchFail' {
+                    $srvExit = 1
+                }
+                'MissingServerStartMsFail' {
+                    $srvStartMs = $null
+                }
+                'NullSlotTimingsFail' {
+                    $slotTimings = $null
+                }
+                'HighNoiseUnrelatedAddrsPass' {
+                    for ($n = 0; $n -lt 120; $n++) {
+                        $iter2Lines.Insert(0, "[$($n + 1).000] TCP connection established [192.168.2.10:$(40000 + $n) - 192.168.1.1:4444]")
+                        $iter2Lines.Insert(1, "[$($n + 1).500] TCP connection succeeded : [192.168.2.10:$(40000 + $n) - 192.168.1.1:4444]")
+                    }
+                    $extraCsvRows.Clear()
+                    $extraCsvRows.Add('700.000,192.168.1.1:4444,192.168.1.2:53497,256,10,256,10,295100,ErrorNotAllDataTransferred,101')
+                    $extraCsvRows.Add('700.500,192.168.1.1:4444,192.168.1.2:53401,0,0,0,0,295100,10054,102')
+                }
+                'CsvMore10054ThanMaxResetsFail' {
+                    $maxResets = 2
+                    $netSum = 1
+                    $protoSum = 1
+                    $srvExit = 2
+                    $extraCsvRows.Clear()
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,295100,ErrorNotAllDataTransferred,101')
+                    $extraCsvRows.Add('300.500,192.168.1.1:4444,192.168.1.2:53301,0,0,0,0,295100,10054,102')
+                    $extraCsvRows.Add('300.600,192.168.1.1:4444,192.168.1.2:53302,0,0,0,0,295100,10054,103')
+                    $extraCsvRows.Add('300.700,192.168.1.1:4444,192.168.1.2:53303,0,0,0,0,295100,10054,104')
+                }
+            }
+
+            $srvSummary = @(
+                'Historic Connection Statistics (all connections over the complete lifetime)'
+                "SuccessfulConnections [$succSum] NetworkErrors [$netSum] ProtocolErrors [$protoSum]"
+                'Total Bytes Recv : 4096'
+                'Total Bytes Sent : 4096'
+                'Total Time : 800000 ms.'
+            ) -join "`r`n"
+            [IO.File]::WriteAllText($srvStdoutPath, $srvSummary, [Text.Encoding]::UTF8)
+            [IO.File]::WriteAllLines((Join-Path $EvDir 'iter1-stdout.txt'), $iter1Lines.ToArray(), [Text.Encoding]::UTF8)
+            [IO.File]::WriteAllLines((Join-Path $EvDir 'iter2-stdout.txt'), $iter2Lines.ToArray(), [Text.Encoding]::UTF8)
+
+            $csvRows = [Collections.Generic.List[string]]::new()
+            $csvRows.Add('TimeSlice,LocalAddress,RemoteAddress,SendBytes,SendBps,RecvBytes,RecvBps,TimeMs,Result,ConnectionId')
+            for ($k = 1; $k -le $succCsv; $k++) {
+                $csvRows.Add("5.0,192.168.1.1:4444,192.168.1.2:$(50000 + $k),256,50,256,50,1000,Succeeded,$k")
+            }
+            foreach ($er in $extraCsvRows) { $csvRows.Add($er) }
+            [IO.File]::WriteAllLines($srvCsvPath, $csvRows.ToArray(), [Text.Encoding]::UTF8)
+
+            $actual = Test-CtsG1bServerResetProvenance `
+                -ServerStdoutPath $srvStdoutPath `
+                -ServerConnectionCsvPath $srvCsvPath `
+                -ServerExitCode $srvExit `
+                -MaxResets $maxResets `
+                -SlotCount $slotCount `
+                -MaxSlotConnections $maxSlotConns `
+                -ServerStartElapsedMs $srvStartMs `
+                -SlotTimings $slotTimings `
+                -EvidenceDir $EvDir
+
+            $actual | Should -Be $Expected
+        }
+    }
+
+    It 'Test-CtsG1bServerResetProvenance 10053, pre-cutoff & +18.9s tail matrix: <caseName>' -ForEach @(
+        @{ caseName = 'single 10053 only (netErrs=1, protoErrs=0) at -TimeLimit cutoff passes'; variant = 'Single10053CutoffPass'; expected = $true }
+        @{ caseName = 'combined 10053 + ErrorNotAllDataTransferred on distinct sockets in same -TimeLimit cutoff burst passes'; variant = 'Combined10053AndProtoErrDistinctSocketsPass'; expected = $true }
+        @{ caseName = '+18.9s 10054 tail inside [ended + 22000] alongside 10053 passes'; variant = 'Tail10054Inside22sWith10053Pass'; expected = $true }
+        @{ caseName = 'orphan 10054 outside [ended + 22000] (ended + 25000) alongside 10053 fails'; variant = 'Orphan10054Outside22sAfterEndFail'; expected = $false }
+        @{ caseName = 'orphan mid-run 10054 alongside 10053 fails'; variant = 'Orphan10054MidRunFail'; expected = $false }
+        @{ caseName = 'pre-cutoff 10053 client tEst+TimeMs/1000=295.1s (errHostMs=297.5s within -3000ms) fails'; variant = 'PreCutoff10053Client295_1Host297_5Fail'; expected = $false }
+        @{ caseName = 'pre-cutoff ErrorNotAllDataTransferred client tEst+TimeMs/1000=295.1s (errHostMs=297.5s within -3000ms) fails'; variant = 'PreCutoffProtoErrClient295_1Host297_5Fail'; expected = $false }
+        @{ caseName = 'pre-cutoff 10053 client tEst+TimeMs/1000=299.4s (just below timeLimitSec-0.5=299.5s) fails'; variant = 'PreCutoff10053Client299_4Below299_5Fail'; expected = $false }
+        @{ caseName = 'pre-cutoff ErrorNotAllDataTransferred client tEst+TimeMs/1000=299.4s (just below timeLimitSec-0.5=299.5s) fails'; variant = 'PreCutoffProtoErrClient299_4Below299_5Fail'; expected = $false }
+        @{ caseName = 'pre-cutoff 10053 host errHostMs=296.9s (< startedElapsedMs+timeLimitMs-3000) fails'; variant = 'PreCutoffHost296_9BeforeMinus3000MsFail'; expected = $false }
+        @{ caseName = 'uncorroborated 10053 with $null SlotTimings fails'; variant = 'Uncorroborated10053NullSlotTimingsFail'; expected = $false }
+        @{ caseName = 'uncorroborated 10053 with missing iter1-stdout.txt fails'; variant = 'Uncorroborated10053MissingSlotStdoutFail'; expected = $false }
+        @{ caseName = 'oversized burst with 10053 (8 10054 + 1 10053 = 9 > 8) fails'; variant = 'OversizedBurstWith10053Fail'; expected = $false }
+        @{ caseName = 'per-slot > 8 errors across cutoff + +18.9s tail (7 10054 + 1 10053 at cutoff + 1 10054 tail) fails'; variant = 'PerSlotOver8AcrossCutoffAnd18_9sTailFail'; expected = $false }
+    ) {
+        $evDir = Join-Path $case.Work 'prov-10053-matrix-ev'
+        $null = [IO.Directory]::CreateDirectory($evDir)
+
+        InModuleScope CtsReliability -Parameters @{
+            EvDir    = $evDir
+            Variant  = $variant
+            Expected = $expected
+        } {
+            param($EvDir, $Variant, $Expected)
+
+            $srvStdoutPath = Join-Path $EvDir 'server-stdout.txt'
+            $srvCsvPath = Join-Path $EvDir 'server-connection.csv'
+
+            $succSum = 16
+            $succCsv = 16
+            $netSum = 1
+            $protoSum = 0
+            $srvExit = 1
+            $maxResets = 48
+            $slotCount = 6
+            $maxSlotConns = 8
+            $srvStartMs = 0.0
+            $skipIter1Stdout = $false
+            $slotTimings = [ordered]@{
+                iter1 = @{ slotName = 'iter1'; startedElapsedMs = 0L; endedElapsedMs = 301000L; timeLimitMs = 300000L }
+                iter2 = @{ slotName = 'iter2'; startedElapsedMs = 400000L; endedElapsedMs = 701000L; timeLimitMs = 300000L }
+            }
+
+            $iter1Lines = [Collections.Generic.List[string]]::new()
+            $iter1Lines.Add('[5.000] TCP connection established [192.168.1.2:53397 - 192.168.1.1:4444]')
+            $iter1Lines.Add('[6.000] TCP connection succeeded : [192.168.1.2:53398 - 192.168.1.1:4444]')
+            $iter1Lines.Add('**** Time-limit of 300000 reached ****')
+            $iter1Lines.Add('Total Time : 300500 ms.')
+
+            $iter2Lines = [Collections.Generic.List[string]]::new()
+            $iter2Lines.Add('[5.000] TCP connection established [192.168.1.2:53497 - 192.168.1.1:4444]')
+            $iter2Lines.Add('**** Time-limit of 300000 reached ****')
+            $iter2Lines.Add('Total Time : 300500 ms.')
+
+            $extraCsvRows = [Collections.Generic.List[string]]::new()
+
+            switch ($Variant) {
+                'Single10053CutoffPass' {
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,0,0,0,0,295100,10053,101')
+                }
+                'Combined10053AndProtoErrDistinctSocketsPass' {
+                    $netSum = 1; $protoSum = 1; $srvExit = 2
+                    $iter1Lines.Insert(1, '[5.100] TCP connection established [192.168.1.2:53399 - 192.168.1.1:4444]')
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,0,0,0,0,295100,10053,101')
+                    $extraCsvRows.Add('300.100,192.168.1.1:4444,192.168.1.2:53399,256,10,256,10,295100,ErrorNotAllDataTransferred,102')
+                }
+                'Tail10054Inside22sWith10053Pass' {
+                    $netSum = 2; $protoSum = 0; $srvExit = 2
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,0,0,0,0,295100,10053,101')
+                    $extraCsvRows.Add('319.900,192.168.1.1:4444,192.168.1.2:53301,0,0,0,0,295100,10054,102')
+                }
+                'Orphan10054Outside22sAfterEndFail' {
+                    $netSum = 2; $protoSum = 0; $srvExit = 2
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,0,0,0,0,295100,10053,101')
+                    $extraCsvRows.Add('326.000,192.168.1.1:4444,192.168.1.2:53301,0,0,0,0,295100,10054,102')
+                }
+                'Orphan10054MidRunFail' {
+                    $netSum = 2; $protoSum = 0; $srvExit = 2
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,0,0,0,0,295100,10053,101')
+                    $extraCsvRows.Add('150.000,192.168.1.1:4444,192.168.1.2:53301,0,0,0,0,145000,10054,102')
+                }
+                'PreCutoff10053Client295_1Host297_5Fail' {
+                    $extraCsvRows.Add('297.500,192.168.1.1:4444,192.168.1.2:53397,0,0,0,0,290100,10053,101')
+                }
+                'PreCutoffProtoErrClient295_1Host297_5Fail' {
+                    $netSum = 1; $protoSum = 1; $srvExit = 2
+                    $extraCsvRows.Add('297.500,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,290100,ErrorNotAllDataTransferred,101')
+                    $extraCsvRows.Add('297.600,192.168.1.1:4444,192.168.1.2:53301,0,0,0,0,290100,10054,102')
+                }
+                'PreCutoff10053Client299_4Below299_5Fail' {
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,0,0,0,0,294400,10053,101')
+                }
+                'PreCutoffProtoErrClient299_4Below299_5Fail' {
+                    $netSum = 1; $protoSum = 1; $srvExit = 2
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,294400,ErrorNotAllDataTransferred,101')
+                    $extraCsvRows.Add('300.100,192.168.1.1:4444,192.168.1.2:53301,0,0,0,0,294400,10054,102')
+                }
+                'PreCutoffHost296_9BeforeMinus3000MsFail' {
+                    $extraCsvRows.Add('296.900,192.168.1.1:4444,192.168.1.2:53397,0,0,0,0,295100,10053,101')
+                }
+                'Uncorroborated10053NullSlotTimingsFail' {
+                    $slotTimings = $null
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,0,0,0,0,295100,10053,101')
+                }
+                'Uncorroborated10053MissingSlotStdoutFail' {
+                    $skipIter1Stdout = $true
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,0,0,0,0,295100,10053,101')
+                }
+                'OversizedBurstWith10053Fail' {
+                    $netSum = 9; $protoSum = 0; $srvExit = 9
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,0,0,0,0,295100,10053,101')
+                    for ($b = 0; $b -lt 8; $b++) {
+                        $extraCsvRows.Add("300.100,192.168.1.1:4444,192.168.1.2:$(53300 + $b),0,0,0,0,295100,10054,$(102 + $b)")
+                    }
+                }
+                'PerSlotOver8AcrossCutoffAnd18_9sTailFail' {
+                    $netSum = 9; $protoSum = 0; $srvExit = 9
+                    $extraCsvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,0,0,0,0,295100,10053,101')
+                    for ($b = 0; $b -lt 7; $b++) {
+                        $extraCsvRows.Add("300.100,192.168.1.1:4444,192.168.1.2:$(53300 + $b),0,0,0,0,295100,10054,$(102 + $b)")
+                    }
+                    $extraCsvRows.Add('319.900,192.168.1.1:4444,192.168.1.2:53320,0,0,0,0,295100,10054,109')
+                }
+            }
+
+            $srvSummary = @(
+                'Historic Connection Statistics (all connections over the complete lifetime)'
+                "SuccessfulConnections [$succSum] NetworkErrors [$netSum] ProtocolErrors [$protoSum]"
+                'Total Bytes Recv : 4096'
+                'Total Bytes Sent : 4096'
+                'Total Time : 800000 ms.'
+            ) -join "`r`n"
+            [IO.File]::WriteAllText($srvStdoutPath, $srvSummary, [Text.Encoding]::UTF8)
+            if (-not $skipIter1Stdout) {
+                [IO.File]::WriteAllLines((Join-Path $EvDir 'iter1-stdout.txt'), $iter1Lines.ToArray(), [Text.Encoding]::UTF8)
+            }
+            [IO.File]::WriteAllLines((Join-Path $EvDir 'iter2-stdout.txt'), $iter2Lines.ToArray(), [Text.Encoding]::UTF8)
+
+            $csvRows = [Collections.Generic.List[string]]::new()
+            $csvRows.Add('TimeSlice,LocalAddress,RemoteAddress,SendBytes,SendBps,RecvBytes,RecvBps,TimeMs,Result,ConnectionId')
+            for ($k = 1; $k -le $succCsv; $k++) {
+                $csvRows.Add("5.0,192.168.1.1:4444,192.168.1.2:$(50000 + $k),256,50,256,50,1000,Succeeded,$k")
+            }
+            foreach ($er in $extraCsvRows) { $csvRows.Add($er) }
+            [IO.File]::WriteAllLines($srvCsvPath, $csvRows.ToArray(), [Text.Encoding]::UTF8)
+
+            $actual = Test-CtsG1bServerResetProvenance `
+                -ServerStdoutPath $srvStdoutPath `
+                -ServerConnectionCsvPath $srvCsvPath `
+                -ServerExitCode $srvExit `
+                -MaxResets $maxResets `
+                -SlotCount $slotCount `
+                -MaxSlotConnections $maxSlotConns `
+                -ServerStartElapsedMs $srvStartMs `
+                -SlotTimings $slotTimings `
+                -EvidenceDir $EvDir
+
+            $actual | Should -Be $Expected
+        }
+    }
+
+    It 'Test-CtsG1bServerResetProvenance IPv6 & bounded-read regression matrix: <caseName>' -ForEach @(
+        @{ caseName = 'IPv6 bracketed [::1]:53397 established + Time-limit match passes'; variant = 'Ipv6BracketedPass'; maxArtifactBytes = $null; maxLineChars = $null; expected = $true }
+        @{ caseName = 'IPv6 bracketed [::1]:53397 also TCP connection succeeded fails'; variant = 'Ipv6BracketedAlreadySucceededFail'; maxArtifactBytes = $null; maxLineChars = $null; expected = $false }
+        @{ caseName = 'oversized server-connection.csv (> -MaxArtifactBytes) fails closed'; variant = 'OversizedCsvBytesFail'; maxArtifactBytes = 512L; maxLineChars = $null; expected = $false }
+        @{ caseName = 'oversized slot stdout (<slotName>-stdout.txt > -MaxArtifactBytes) fails closed'; variant = 'OversizedSlotStdoutBytesFail'; maxArtifactBytes = 2048L; maxLineChars = $null; expected = $false }
+        @{ caseName = 'oversized single line in server-connection.csv (> default 8192 MaxLineChars, no newline) fails closed'; variant = 'OversizedCsvLineDefaultFail'; maxArtifactBytes = $null; maxLineChars = $null; expected = $false }
+        @{ caseName = 'oversized single line in slot stdout (> default 8192 MaxLineChars, no newline) fails closed'; variant = 'OversizedSlotStdoutLineDefaultFail'; maxArtifactBytes = $null; maxLineChars = $null; expected = $false }
+        @{ caseName = 'oversized single line in server-connection.csv (> explicit -MaxLineChars 128, no newline) fails closed'; variant = 'OversizedCsvLine128Fail'; maxArtifactBytes = $null; maxLineChars = 128; expected = $false }
+        @{ caseName = 'non-positive -MaxArtifactBytes 0 fails closed'; variant = 'NonPositiveMaxArtifactBytesFail'; maxArtifactBytes = 0L; maxLineChars = $null; expected = $false }
+        @{ caseName = 'non-positive -MaxLineChars 0 fails closed'; variant = 'NonPositiveMaxLineCharsFail'; maxArtifactBytes = $null; maxLineChars = 0; expected = $false }
+    ) {
+        $evDir = Join-Path $case.Work 'prov-ipv6-bounded-ev'
+        $null = [IO.Directory]::CreateDirectory($evDir)
+
+        InModuleScope CtsReliability -Parameters @{
+            EvDir            = $evDir
+            Variant          = $variant
+            MaxArtifactBytes = $maxArtifactBytes
+            MaxLineChars     = $maxLineChars
+            Expected         = $expected
+        } {
+            param($EvDir, $Variant, $MaxArtifactBytes, $MaxLineChars, $Expected)
+
+            $srvStdoutPath = Join-Path $EvDir 'server-stdout.txt'
+            $srvCsvPath = Join-Path $EvDir 'server-connection.csv'
+            $iter1StdoutPath = Join-Path $EvDir 'iter1-stdout.txt'
+
+            $slotTimings = [ordered]@{
+                iter1 = @{ slotName = 'iter1'; startedElapsedMs = 0L; endedElapsedMs = 301000L; timeLimitMs = 300000L }
+            }
+
+            $srvSummary = @(
+                'Historic Connection Statistics (all connections over the complete lifetime)'
+                'SuccessfulConnections [16] NetworkErrors [1] ProtocolErrors [1]'
+                'Total Bytes Recv : 4096'
+                'Total Bytes Sent : 4096'
+                'Total Time : 800000 ms.'
+            ) -join "`r`n"
+            [IO.File]::WriteAllText($srvStdoutPath, $srvSummary, [Text.Encoding]::UTF8)
+
+            $useIpv6 = ($Variant -ceq 'Ipv6BracketedPass' -or $Variant -ceq 'Ipv6BracketedAlreadySucceededFail')
+            $iter1Lines = [Collections.Generic.List[string]]::new()
+            $csvRows = [Collections.Generic.List[string]]::new()
+            $csvRows.Add('TimeSlice,LocalAddress,RemoteAddress,SendBytes,SendBps,RecvBytes,RecvBps,TimeMs,Result,ConnectionId')
+
+            if ($useIpv6) {
+                $iter1Lines.Add('[5.000] TCP connection established [[::1]:53397 - [::1]:4444]')
+                $iter1Lines.Add('[6.000] TCP connection succeeded : [[::1]:53398 - [::1]:4444]')
+                if ($Variant -ceq 'Ipv6BracketedAlreadySucceededFail') {
+                    $iter1Lines.Add('[6.500] TCP connection succeeded : [[::1]:53397 - [::1]:4444]')
+                }
+                $iter1Lines.Add('**** Time-limit of 300000 reached ****')
+                $iter1Lines.Add('Total Time : 300500 ms.')
+
+                for ($k = 1; $k -le 16; $k++) {
+                    $csvRows.Add("5.0,[::1]:4444,[::1]:$(50000 + $k),256,50,256,50,1000,Succeeded,$k")
+                }
+                $csvRows.Add('300.000,[::1]:4444,[::1]:53397,256,10,256,10,295100,ErrorNotAllDataTransferred,101')
+                $csvRows.Add('301.000,[::1]:4444,[::1]:53301,0,0,0,0,295100,10054,102')
+            } else {
+                $iter1Lines.Add('[5.000] TCP connection established [192.168.1.2:53397 - 192.168.1.1:4444]')
+                $iter1Lines.Add('[6.000] TCP connection succeeded : [192.168.1.2:53398 - 192.168.1.1:4444]')
+                $iter1Lines.Add('**** Time-limit of 300000 reached ****')
+                $iter1Lines.Add('Total Time : 300500 ms.')
+
+                $succLoops = if ($Variant -ceq 'OversizedCsvLineDefaultFail' -or $Variant -ceq 'OversizedCsvLine128Fail') { 15 } else { 16 }
+                for ($k = 1; $k -le $succLoops; $k++) {
+                    $csvRows.Add("5.0,192.168.1.1:4444,192.168.1.2:$(50000 + $k),256,50,256,50,1000,Succeeded,$k")
+                }
+                $csvRows.Add('300.000,192.168.1.1:4444,192.168.1.2:53397,256,10,256,10,295100,ErrorNotAllDataTransferred,101')
+                $csvRows.Add('301.000,192.168.1.1:4444,192.168.1.2:53301,0,0,0,0,295100,10054,102')
+            }
+
+            if ($Variant -ceq 'OversizedSlotStdoutBytesFail') {
+                for ($p = 0; $p -lt 40; $p++) {
+                    $iter1Lines.Add('[6.000] TCP connection succeeded : [192.168.1.2:53398 - 192.168.1.1:4444]')
+                }
+            } elseif ($Variant -ceq 'OversizedSlotStdoutLineDefaultFail') {
+                $iter1Lines.Add(('X' * 8500))
+            }
+
+            if ($Variant -ceq 'OversizedSlotStdoutLineDefaultFail') {
+                [IO.File]::WriteAllText($iter1StdoutPath, ($iter1Lines -join "`r`n"), [Text.Encoding]::UTF8)
+            } else {
+                [IO.File]::WriteAllLines($iter1StdoutPath, $iter1Lines.ToArray(), [Text.Encoding]::UTF8)
+            }
+
+            if ($Variant -ceq 'OversizedCsvLineDefaultFail') {
+                $csvRows.Add("5.0,192.168.1.1:4444,192.168.1.2:50016,256,50,256,50,1000,Succeeded,$('9' * 8500)")
+                [IO.File]::WriteAllText($srvCsvPath, ($csvRows -join "`r`n"), [Text.Encoding]::UTF8)
+            } elseif ($Variant -ceq 'OversizedCsvLine128Fail') {
+                $csvRows.Add("5.0,192.168.1.1:4444,192.168.1.2:50016,256,50,256,50,1000,Succeeded,$('9' * 200)")
+                [IO.File]::WriteAllText($srvCsvPath, ($csvRows -join "`r`n"), [Text.Encoding]::UTF8)
+            } else {
+                [IO.File]::WriteAllLines($srvCsvPath, $csvRows.ToArray(), [Text.Encoding]::UTF8)
+            }
+
+            if ($Variant -ceq 'OversizedCsvBytesFail') {
+                ([IO.FileInfo]::new($srvStdoutPath).Length) | Should -BeLessOrEqual 512
+                ([IO.FileInfo]::new($srvCsvPath).Length) | Should -BeGreaterThan 512
+            } elseif ($Variant -ceq 'OversizedSlotStdoutBytesFail') {
+                ([IO.FileInfo]::new($srvStdoutPath).Length) | Should -BeLessOrEqual 2048
+                ([IO.FileInfo]::new($srvCsvPath).Length) | Should -BeLessOrEqual 2048
+                ([IO.FileInfo]::new($iter1StdoutPath).Length) | Should -BeGreaterThan 2048
+            }
+
+            $invokeArgs = @{
+                ServerStdoutPath        = $srvStdoutPath
+                ServerConnectionCsvPath = $srvCsvPath
+                ServerExitCode          = 2
+                MaxResets               = 48
+                SlotCount               = 6
+                MaxSlotConnections      = 8
+                ServerStartElapsedMs    = 0.0
+                SlotTimings             = $slotTimings
+                EvidenceDir             = $EvDir
+            }
+            if ($null -ne $MaxArtifactBytes) {
+                $invokeArgs['MaxArtifactBytes'] = [long]$MaxArtifactBytes
+            }
+            if ($null -ne $MaxLineChars) {
+                $invokeArgs['MaxLineChars'] = [int]$MaxLineChars
+            }
+
+            $actual = Test-CtsG1bServerResetProvenance @invokeArgs
+            $actual | Should -Be $Expected
+        }
+    }
+
+    It 'Read-CtsG1bBoundedLine enforces MaxChars <= 0 and exact character boundary without trailing newline' {
+        InModuleScope CtsReliability {
+            foreach ($badLimit in @(0, -1)) {
+                $sr = [IO.StringReader]::new('abcde')
+                try {
+                    $r = Read-CtsG1bBoundedLine -Reader $sr -MaxChars $badLimit
+                    $r.TooLong | Should -BeTrue
+                    $r.Eof | Should -BeFalse
+                    ($null -eq $r.Line) | Should -BeTrue
+                } finally {
+                    $sr.Dispose()
+                }
+            }
+
+            $srExact = [IO.StringReader]::new('abcde')
+            try {
+                $r1 = Read-CtsG1bBoundedLine -Reader $srExact -MaxChars 5
+                $r1.TooLong | Should -BeFalse
+                $r1.Eof | Should -BeFalse
+                $r1.Line | Should -BeExactly 'abcde'
+
+                $r2 = Read-CtsG1bBoundedLine -Reader $srExact -MaxChars 5
+                $r2.TooLong | Should -BeFalse
+                $r2.Eof | Should -BeTrue
+                ($null -eq $r2.Line) | Should -BeTrue
+            } finally {
+                $srExact.Dispose()
+            }
+
+            $srOver = [IO.StringReader]::new('abcde')
+            try {
+                $rOver = Read-CtsG1bBoundedLine -Reader $srOver -MaxChars 4
+                $rOver.TooLong | Should -BeTrue
+                $rOver.Eof | Should -BeFalse
+                ($null -eq $rOver.Line) | Should -BeTrue
+            } finally {
+                $srOver.Dispose()
+            }
         }
     }
 }

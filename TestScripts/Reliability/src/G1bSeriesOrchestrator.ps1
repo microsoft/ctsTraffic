@@ -863,6 +863,7 @@ function Invoke-CtsG1bOfflineSeries {
         [int]$MeasuredIterations = 5,
         [ValidateRange(0, 5000)][long]$IntervalJitterToleranceMs = 0,
         [ValidateRange(0, [int]::MaxValue)][int]$MaxExpectedTimeLimitServerResets = 0,
+        [switch]$TreatAbsentTagInCompleteSnapshotAsZero,
         [switch]$Apply
     )
 
@@ -1703,7 +1704,8 @@ function Invoke-CtsG1bOfflineSeries {
             if ($ctx.sServer.Count -ge 3) {
                 try {
                     $serverLeakAnalysis = Get-CtsG1bLeakSeriesAnalysis -Snapshots @($ctx.sServer.ToArray()) `
-                        -NoiseSnapshots @($ctx.noiseServer.ToArray()) -NoiseScheduleValid $noiseValidFlag -Thresholds $null
+                        -NoiseSnapshots @($ctx.noiseServer.ToArray()) -NoiseScheduleValid $noiseValidFlag -Thresholds $null `
+                        -TreatAbsentTagInCompleteSnapshotAsZero:$TreatAbsentTagInCompleteSnapshotAsZero
                 } catch {
                     $ctx.errors.Add("Server leak characterization failed: $($_.Exception.Message)")
                 }
@@ -1712,7 +1714,8 @@ function Invoke-CtsG1bOfflineSeries {
                 try {
                     $clientLeakAnalysis = Get-CtsG1bLeakSeriesAnalysis -Snapshots @($ctx.sClient.ToArray()) `
                         -NoiseSnapshots @($ctx.noiseClient.ToArray()) -NoiseScheduleValid $noiseValidFlag `
-                        -IterationSummaries @($ctx.measuredIterations.ToArray()) -Thresholds $null
+                        -IterationSummaries @($ctx.measuredIterations.ToArray()) -Thresholds $null `
+                        -TreatAbsentTagInCompleteSnapshotAsZero:$TreatAbsentTagInCompleteSnapshotAsZero
                 } catch {
                     $ctx.errors.Add("Client leak characterization failed: $($_.Exception.Message)")
                 }

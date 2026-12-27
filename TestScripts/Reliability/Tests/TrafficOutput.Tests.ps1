@@ -1,7 +1,28 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
+<#
+Purpose:
+    Pester regression tests for `src\TrafficOutput.ps1` (exported via
+    `CtsReliability.psm1`): `Get-CtsTrafficTcpSummary`,
+    `Get-CtsTrafficTcpConnectionResults`, and `Get-CtsTrafficTcpStatus`,
+    including summary extraction, CSV schema/record validation, bounded
+    artifact/line limits, non-positive bound rejection, and
+    `CtsTrafficTcpSummaryReader` initialization after
+    `CtsTrafficBoundedLineReader` is pre-compiled by `G1bLiveSeriesAdapter`.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester 5.0+
+      (validated under Pester 6.2.0).
+    - `CtsReliability.psm1` is present at `..\CtsReliability.psm1`.
+    - No elevation required; writes fixture artifacts only inside `$TestDrive`.
+
+Post-conditions:
+    - Leaves no persistent files outside `$TestDrive` and releases all file
+      handles/streams opened during tests.
+#>
 
 BeforeAll {
-    Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
+    $script:ReliabilityRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+    Import-Module (Join-Path $script:ReliabilityRoot 'CtsReliability.psm1') -Force
     $script:Banner = @(
         '  Historic Connection Statistics (all connections over the complete lifetime)  '
         '-------------------------------------------------------------------------------'
@@ -61,6 +82,56 @@ Describe 'Get-CtsTrafficTcpSummary' {
         $result.Issue | Should -Be 'Historic connection summary exceeds the extraction limit'
         { Get-CtsTrafficTcpSummary -Path (Join-Path $TestDrive 'missing.txt') } | Should -Throw
     }
+
+    It 'rejects oversized files before opening StreamReader, oversized lines, and non-positive bounds' {
+        $validPath = Write-OutputFixture 'bounds-valid-summary.txt' $script:Banner
+        { Get-CtsTrafficTcpSummary -Path $validPath -MaxArtifactBytes 0 } | Should -Throw '*MaxArtifactBytes must be positive*'
+        { Get-CtsTrafficTcpSummary -Path $validPath -MaxArtifactBytes -1 } | Should -Throw '*MaxArtifactBytes must be positive*'
+        { Get-CtsTrafficTcpSummary -Path $validPath -MaxLineChars 0 } | Should -Throw '*MaxLineChars must be positive*'
+        { Get-CtsTrafficTcpSummary -Path $validPath -MaxLineChars -5 } | Should -Throw '*MaxLineChars must be positive*'
+
+        $oversizedPath = Write-OutputFixture 'oversized-summary.txt' @('x' * 128)
+        $lock = [System.IO.File]::Open($oversizedPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            { Get-CtsTrafficTcpSummary -Path $oversizedPath -MaxArtifactBytes 64 } | Should -Throw '*exceeds MaxArtifactBytes*'
+        }
+        finally {
+            $lock.Dispose()
+        }
+
+        $longLinePath = Write-OutputFixture 'longline-summary.txt' @('x' * 64)
+        { Get-CtsTrafficTcpSummary -Path $longLinePath -MaxLineChars 32 } | Should -Throw '*exceeds MaxLineChars*'
+
+        $noNlLongPath = Join-Path $TestDrive 'nonl-long-summary.txt'
+        [System.IO.File]::WriteAllText($noNlLongPath, ('x' * 8500))
+        { Get-CtsTrafficTcpSummary -Path $noNlLongPath -MaxLineChars 8192 } | Should -Throw '*exceeds MaxLineChars*'
+    }
+
+    It 'compiles CtsTrafficTcpSummaryReader when CtsTrafficBoundedLineReader is initialized first' {
+        $hostExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        $fixturePath = Write-OutputFixture 'init-order-complete.txt' (@('earlier status') + $script:Banner + @('later output'))
+        $adapterPath = (Join-Path $script:ReliabilityRoot 'src\G1bLiveSeriesAdapter.ps1').Replace("'", "''")
+        $modulePath = (Join-Path $script:ReliabilityRoot 'CtsReliability.psm1').Replace("'", "''")
+        $escapedFixture = $fixturePath.Replace("'", "''")
+
+        $childCommand = @(
+            "& {"
+            "`$ErrorActionPreference = 'Stop'"
+            ". '$adapterPath'"
+            "`$reader = [System.IO.StreamReader]::new('$escapedFixture', [System.Text.Encoding]::UTF8, `$true)"
+            "try { `$first = Read-CtsG1bBoundedLine -Reader `$reader -MaxChars 1024; if (`$first.Eof -or `$first.TooLong -or `$first.Line -ne 'earlier status') { throw ('Unexpected first line: ' + `$first.Line) } } finally { `$reader.Dispose() }"
+            "Import-Module '$modulePath' -Force -ErrorAction Stop"
+            "`$summary = Get-CtsTrafficTcpSummary -Path '$escapedFixture'"
+            "if (-not `$summary.Complete) { throw ('Summary incomplete: ' + `$summary.Issue) }"
+            "'COMPLETE=True'"
+            "}"
+        ) -join '; ' -replace '\{; ', '{ ' -replace '; \}', ' }'
+
+        $output = & $hostExe -NoProfile -NonInteractive -Command $childCommand 2>&1
+        $exitCode = $LASTEXITCODE
+        $exitCode | Should -Be 0 -Because ($output -join "`n")
+        ($output -join "`n") | Should -Match 'COMPLETE=True'
+    }
 }
 
 Describe 'Get-CtsTrafficTcpConnectionResults' {
@@ -98,6 +169,28 @@ Describe 'Get-CtsTrafficTcpConnectionResults' {
         { Get-CtsTrafficTcpConnectionResults -Path $invalid } | Should -Throw '*line 2*'
         { Get-CtsTrafficTcpConnectionResults -Path (Join-Path $TestDrive 'missing.csv') } | Should -Throw
     }
+
+    It 'rejects oversized files before opening StreamReader, oversized lines, and non-positive bounds' {
+        $validPath = Write-OutputFixture 'bounds-valid-conn.csv' @($script:ConnectionHeader)
+        { Get-CtsTrafficTcpConnectionResults -Path $validPath -MaxArtifactBytes 0 } | Should -Throw '*MaxArtifactBytes must be positive*'
+        { Get-CtsTrafficTcpConnectionResults -Path $validPath -MaxArtifactBytes -1 } | Should -Throw '*MaxArtifactBytes must be positive*'
+        { Get-CtsTrafficTcpConnectionResults -Path $validPath -MaxLineChars 0 } | Should -Throw '*MaxLineChars must be positive*'
+        { Get-CtsTrafficTcpConnectionResults -Path $validPath -MaxLineChars -5 } | Should -Throw '*MaxLineChars must be positive*'
+
+        $lock = [System.IO.File]::Open($validPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            { Get-CtsTrafficTcpConnectionResults -Path $validPath -MaxArtifactBytes 64 } | Should -Throw '*exceeds MaxArtifactBytes*'
+        }
+        finally {
+            $lock.Dispose()
+        }
+
+        { Get-CtsTrafficTcpConnectionResults -Path $validPath -MaxLineChars 32 } | Should -Throw '*Header line*exceeds MaxLineChars*'
+
+        $noNlLongCsvPath = Join-Path $TestDrive 'nonl-long-conn.csv'
+        [System.IO.File]::WriteAllText($noNlLongCsvPath, ($script:ConnectionHeader + "`r`n" + ('9' * 8500)))
+        { Get-CtsTrafficTcpConnectionResults -Path $noNlLongCsvPath } | Should -Throw '*Line 2*exceeds MaxLineChars*'
+    }
 }
 
 Describe 'Get-CtsTrafficTcpStatus' {
@@ -132,5 +225,27 @@ Describe 'Get-CtsTrafficTcpStatus' {
             { Get-CtsTrafficTcpStatus -Path (Write-OutputFixture 'bad-status.csv' @($script:StatusHeader, $row)) } | Should -Throw '*line 2*'
         }
         { Get-CtsTrafficTcpStatus -Path (Join-Path $TestDrive 'missing-status.csv') } | Should -Throw
+    }
+
+    It 'rejects oversized files before opening StreamReader, oversized lines, and non-positive bounds' {
+        $validPath = Write-OutputFixture 'bounds-valid-status.csv' @($script:StatusHeader, '1.000,20,30,8,2,1,0')
+        { Get-CtsTrafficTcpStatus -Path $validPath -MaxArtifactBytes 0 } | Should -Throw '*MaxArtifactBytes must be positive*'
+        { Get-CtsTrafficTcpStatus -Path $validPath -MaxArtifactBytes -1 } | Should -Throw '*MaxArtifactBytes must be positive*'
+        { Get-CtsTrafficTcpStatus -Path $validPath -MaxLineChars 0 } | Should -Throw '*MaxLineChars must be positive*'
+        { Get-CtsTrafficTcpStatus -Path $validPath -MaxLineChars -5 } | Should -Throw '*MaxLineChars must be positive*'
+
+        $lock = [System.IO.File]::Open($validPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            { Get-CtsTrafficTcpStatus -Path $validPath -MaxArtifactBytes 64 } | Should -Throw '*exceeds MaxArtifactBytes*'
+        }
+        finally {
+            $lock.Dispose()
+        }
+
+        { Get-CtsTrafficTcpStatus -Path $validPath -MaxLineChars 32 } | Should -Throw '*Header line*exceeds MaxLineChars*'
+
+        $noNlLongStatusPath = Join-Path $TestDrive 'nonl-long-status.csv'
+        [System.IO.File]::WriteAllText($noNlLongStatusPath, ($script:StatusHeader + "`r`n" + ('9' * 8500)))
+        { Get-CtsTrafficTcpStatus -Path $noNlLongStatusPath } | Should -Throw '*Line 2*exceeds MaxLineChars*'
     }
 }

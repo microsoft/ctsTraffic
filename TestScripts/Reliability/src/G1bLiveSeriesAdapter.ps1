@@ -19,9 +19,11 @@ Purpose:
       Test-CtsG1bLiveQuiescence / Test-CtsG1bLiveHealth: Bounded PowerShell
       Direct guest collectors failing closed on null/timed-out probes.
     - New-CtsG1bLiveAdapters / Invoke-CtsG1bLiveSeries /
-      Invoke-CtsG1bLiveFailureCleanupRehearsal: Complete 11-adapter orchestrator
-      integration, live provenance gate, verified artifact copy, and bounded
-      cleanup/reconciliation rehearsal.
+      Invoke-CtsG1bLiveFailureCleanupRehearsal /
+      Test-CtsG1bServerResetProvenance: Complete 11-adapter orchestrator
+      integration, live provenance gate (including -TimeLimit
+      ErrorNotAllDataTransferred / 10053 slot/socket provenance), verified artifact
+      copy, and bounded cleanup/reconciliation rehearsal.
 
 Preconditions:
     - Windows PowerShell 5.1 (.NET Framework 4.8) or PowerShell 7+ on Windows.
@@ -2199,6 +2201,11 @@ function Invoke-CtsG1bLiveStartServer {
                 hostUseReceipt = $useReceipt
             } `
             -Token $gStart.Token -TimeoutSeconds 20 -GuestSession $State.sessions.Server
+        $srvLaunchElapsedMs = if ($State.ContainsKey('clock') -and $null -ne $State['clock']) {
+            [long](& $State['clock'].GetElapsedMs)
+        } else {
+            $NowMs
+        }
         $State.serverLaunched = $launchResp.Body
         $State.serverStartedBinding = $launchResp.Body.startedBinding
         $State.serverPid = [int]$launchResp.Body.childProcessId
@@ -2240,6 +2247,7 @@ function Invoke-CtsG1bLiveStartServer {
             throw "Server listener probe did not succeed before deadline ($DeadlineMs ms)."
         }
         $State.serverLastProbe = $srvProbe
+        $State.serverStartElapsedMs = $srvLaunchElapsedMs
         Invoke-CtsG1bLiveRenewServerLease -State $State
 
         return @{
@@ -2328,6 +2336,7 @@ function Invoke-CtsG1bLiveStartClient {
         stderrGuest          = "$($State.guestRunDir)\$SlotName-stderr.txt"
         connCsvGuest         = "$($State.guestRunDir)\client-$SlotIndex-connection.csv"
         statusCsvGuest       = "$($State.guestRunDir)\client-$SlotIndex-status.csv"
+        startedElapsedMs     = $null
     }
 
     try {
@@ -2508,6 +2517,11 @@ function Invoke-CtsG1bLiveStartClient {
                 hostUseReceipt = $useReceipt
             } `
             -Token $gStart.Token -TimeoutSeconds 20 -GuestSession $State.sessions.Client
+        $ac.startedElapsedMs = if ($State.ContainsKey('clock') -and $null -ne $State['clock']) {
+            [long](& $State['clock'].GetElapsedMs)
+        } else {
+            $NowMs
+        }
         $ac.launched = $launchResp.Body
         $ac.startedBinding = $launchResp.Body.startedBinding
         $ac.pid = [int]$launchResp.Body.childProcessId
@@ -3066,6 +3080,7 @@ function New-CtsG1bLiveAdapters {
         serverExited          = $false
         serverExitCode        = $null
         serverSummary         = $null
+        serverStartElapsedMs  = $null
         serverStdoutGuest     = "$guestRunDir\server-stdout.txt"
         serverStderrGuest     = "$guestRunDir\server-stderr.txt"
         serverConnCsvGuest    = "$guestRunDir\server-connection.csv"
@@ -3073,6 +3088,7 @@ function New-CtsG1bLiveAdapters {
 
         activeClient          = $null
         slotResults           = @{}
+        slotTimings           = @{}
         clientWorkCumulative  = @{ completedConnections = 0L; bytesSent = 0L; bytesRecv = 0L }
         hostTelemetry         = [System.Collections.Generic.List[object]]::new()
         errors                = [System.Collections.Generic.List[string]]::new()
@@ -3226,6 +3242,567 @@ function Invoke-CtsG1bLiveHealthProofWrapper {
     return $hr
 }
 
+function Initialize-CtsG1bBoundedLineReader {
+    if (-not ('CtsTrafficBoundedLineReader' -as [type])) {
+        Add-Type -Language CSharp -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+
+public sealed class CtsTrafficBoundedLineResult
+{
+    public string Line { get; set; }
+    public bool TooLong { get; set; }
+    public bool Eof { get; set; }
+}
+
+public static class CtsTrafficBoundedLineReader
+{
+    public static CtsTrafficBoundedLineResult ReadLine(TextReader reader, int maxChars)
+    {
+        if (reader == null)
+        {
+            throw new ArgumentNullException("reader");
+        }
+        if (maxChars <= 0)
+        {
+            return new CtsTrafficBoundedLineResult { Eof = false, TooLong = true, Line = null };
+        }
+
+        int first = reader.Read();
+        if (first < 0)
+        {
+            return new CtsTrafficBoundedLineResult { Eof = true, TooLong = false, Line = null };
+        }
+        if (first == 13)
+        {
+            if (reader.Peek() == 10)
+            {
+                reader.Read();
+            }
+            return new CtsTrafficBoundedLineResult { Eof = false, TooLong = false, Line = string.Empty };
+        }
+        if (first == 10)
+        {
+            return new CtsTrafficBoundedLineResult { Eof = false, TooLong = false, Line = string.Empty };
+        }
+
+        int capacity = maxChars < 256 ? maxChars : 256;
+        var sb = new StringBuilder(capacity);
+        sb.Append((char)first);
+        int ch;
+        while ((ch = reader.Read()) >= 0)
+        {
+            if (ch == 13)
+            {
+                if (reader.Peek() == 10)
+                {
+                    reader.Read();
+                }
+                return new CtsTrafficBoundedLineResult { Eof = false, TooLong = false, Line = sb.ToString() };
+            }
+            if (ch == 10)
+            {
+                return new CtsTrafficBoundedLineResult { Eof = false, TooLong = false, Line = sb.ToString() };
+            }
+            if (sb.Length >= maxChars)
+            {
+                return new CtsTrafficBoundedLineResult { Eof = false, TooLong = true, Line = null };
+            }
+            sb.Append((char)ch);
+        }
+
+        return new CtsTrafficBoundedLineResult { Eof = false, TooLong = false, Line = sb.ToString() };
+    }
+}
+'@
+    }
+}
+
+function Read-CtsG1bBoundedLine {
+    <#
+    .SYNOPSIS
+    Reads one line from a TextReader with a hard character limit per line.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.IO.TextReader]$Reader,
+        [Parameter(Mandatory)][int]$MaxChars
+    )
+
+    Initialize-CtsG1bBoundedLineReader
+    $res = [CtsTrafficBoundedLineReader]::ReadLine($Reader, $MaxChars)
+    return [pscustomobject]@{
+        Eof     = $res.Eof
+        TooLong = $res.TooLong
+        Line    = $res.Line
+    }
+}
+
+function Test-CtsG1bServerResetProvenance {
+    <#
+    .SYNOPSIS
+    Proves that all non-Succeeded server connections are strictly attributable
+    to client -TimeLimit slot cutoffs (10054 bursts, -TimeLimit 10053
+    WSAECONNABORTED tear-downs, and/or -TimeLimit ErrorNotAllDataTransferred
+    tear-downs).
+
+    .DESCRIPTION
+    Threat-model boundary:
+        Copy-CtsG1bGuestFileVerified verifies host-guest copy integrity
+        (size + SHA-256 over PowerShell Direct) and does not independently
+        authenticate the guest OS against a compromised or untrusted guest.
+        Test-CtsG1bServerResetProvenance operates within the pinned
+        ctsTraffic.exe SHA-256 and provisioned-guest trust boundary to prevent
+        misattributing mid-iteration protocol/network failures or data-integrity
+        errors as -TimeLimit cutoffs.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ServerStdoutPath,
+        [Parameter(Mandatory)][string]$ServerConnectionCsvPath,
+        [Parameter(Mandatory)][int]$ServerExitCode,
+        [Parameter(Mandatory)][int]$MaxResets,
+        [int]$SlotCount = 0,
+        [int]$MaxSlotConnections = 0,
+        $ServerStartElapsedMs = $null,
+        $SlotTimings = $null,
+        [string]$EvidenceDir = '',
+        [long]$MaxArtifactBytes = 268435456L,
+        [int]$MaxLineChars = 8192
+    )
+
+    $tryFiniteDouble = {
+        param($Val)
+        if ($null -eq $Val) { return $null }
+        if ($Val -is [int] -or $Val -is [long] -or $Val -is [double] -or $Val -is [float] -or
+            $Val -is [decimal] -or $Val -is [int16] -or $Val -is [uint32] -or $Val -is [uint64] -or $Val -is [byte]) {
+            $d = [double]$Val
+            if ([double]::IsNaN($d) -or [double]::IsInfinity($d)) { return $null }
+            return $d
+        }
+        return $null
+    }
+
+    try {
+        if ($ServerExitCode -lt 0 -or $MaxResets -lt 0 -or $ServerExitCode -gt $MaxResets) {
+            return $false
+        }
+        if ($MaxArtifactBytes -le 0L -or $MaxLineChars -le 0) {
+            return $false
+        }
+        if (-not [System.IO.File]::Exists($ServerStdoutPath) -or -not [System.IO.File]::Exists($ServerConnectionCsvPath)) {
+            return $false
+        }
+        if ([System.IO.FileInfo]::new($ServerStdoutPath).Length -gt $MaxArtifactBytes -or
+            [System.IO.FileInfo]::new($ServerConnectionCsvPath).Length -gt $MaxArtifactBytes) {
+            return $false
+        }
+
+        $srvSumObj = Get-CtsTrafficTcpSummary -Path $ServerStdoutPath -MaxArtifactBytes $MaxArtifactBytes -MaxLineChars $MaxLineChars
+        if ($null -eq $srvSumObj -or -not $srvSumObj.Complete -or [string]::IsNullOrWhiteSpace($srvSumObj.Summary)) {
+            return $false
+        }
+        $m = [regex]::Match($srvSumObj.Summary, '(?m)^\s*SuccessfulConnections\s+\[(\d+)\]\s+NetworkErrors\s+\[(\d+)\]\s+ProtocolErrors\s+\[(\d+)\]\s*$')
+        if (-not $m.Success) {
+            return $false
+        }
+
+        [long]$succCount = 0L
+        [long]$netErrCount = 0L
+        [long]$protoErrCount = 0L
+        if (-not [long]::TryParse($m.Groups[1].Value, [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$succCount) -or
+            -not [long]::TryParse($m.Groups[2].Value, [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$netErrCount) -or
+            -not [long]::TryParse($m.Groups[3].Value, [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$protoErrCount)) {
+            return $false
+        }
+
+        if ($succCount -le 0L -or $netErrCount -lt 0L -or $protoErrCount -lt 0L) {
+            return $false
+        }
+        if (($netErrCount + $protoErrCount) -ne [long]$ServerExitCode) {
+            return $false
+        }
+
+        $srvConnRes = Get-CtsTrafficTcpConnectionResults -Path $ServerConnectionCsvPath -MaxArtifactBytes $MaxArtifactBytes -MaxLineChars $MaxLineChars
+        if ($null -eq $srvConnRes -or $srvConnRes.RecordedRows -le 0L) {
+            return $false
+        }
+
+        [long]$csvSuccCount = 0L
+        [long]$reset10054Count = 0L
+        [long]$abort10053Count = 0L
+        [long]$protoErrCsvCount = 0L
+        foreach ($rc in @($srvConnRes.ResultCounts)) {
+            $rName = [string]$rc.Result
+            $rCount = [long]$rc.Count
+            if ($rName -ceq 'Succeeded') {
+                $csvSuccCount += $rCount
+            } elseif ($rName -cmatch '\A10054(?::|\z)') {
+                $reset10054Count += $rCount
+            } elseif ($rName -cmatch '\A10053(?::|\z)') {
+                $abort10053Count += $rCount
+            } elseif ($rName -ceq 'ErrorNotAllDataTransferred') {
+                $protoErrCsvCount += $rCount
+            } else {
+                return $false
+            }
+        }
+
+        if ($csvSuccCount -ne $succCount -or ($reset10054Count + $abort10053Count) -ne $netErrCount -or $protoErrCsvCount -ne $protoErrCount) {
+            return $false
+        }
+
+        if ($protoErrCount -eq 0L -and $abort10053Count -eq 0L) {
+            return $true
+        }
+
+        if ($SlotCount -le 0 -or $MaxSlotConnections -le 0 -or ($reset10054Count + $abort10053Count) -le 0L) {
+            return $false
+        }
+        if ([string]::IsNullOrWhiteSpace($EvidenceDir) -or -not [System.IO.Directory]::Exists($EvidenceDir)) {
+            return $false
+        }
+        $srvStartMs = & $tryFiniteDouble $ServerStartElapsedMs
+        if ($null -eq $srvStartMs -or $srvStartMs -lt 0.0) {
+            return $false
+        }
+
+        $rawSlotTimings = if ($null -eq $SlotTimings) {
+            @()
+        } elseif ($SlotTimings -is [System.Collections.IDictionary]) {
+            @($SlotTimings.Values)
+        } else {
+            @($SlotTimings)
+        }
+        if ($rawSlotTimings.Count -eq 0) {
+            return $false
+        }
+
+        $validSlots = [System.Collections.Generic.List[object]]::new()
+        foreach ($stItem in $rawSlotTimings) {
+            if ($null -eq $stItem) { continue }
+            $sName = [string](Get-CtsPropValue $stItem 'slotName')
+            if ([string]::IsNullOrWhiteSpace($sName) -or $sName -cnotmatch '\A[A-Za-z0-9_-]+\z') { continue }
+            $sStart = & $tryFiniteDouble (Get-CtsPropValue $stItem 'startedElapsedMs')
+            $sEnd = & $tryFiniteDouble (Get-CtsPropValue $stItem 'endedElapsedMs')
+            $sTl = & $tryFiniteDouble (Get-CtsPropValue $stItem 'timeLimitMs')
+            if ($null -eq $sStart -or $null -eq $sEnd -or $null -eq $sTl) { continue }
+            if ($sTl -le 0.0 -or $sStart -lt 0.0 -or $sEnd -lt $sStart) { continue }
+            if (($sEnd - $sStart) -lt ($sTl - 2000.0)) { continue }
+            $validSlots.Add([pscustomobject]@{
+                slotName         = $sName
+                startedElapsedMs = $sStart
+                endedElapsedMs   = $sEnd
+                timeLimitMs      = $sTl
+            })
+        }
+        if ($validSlots.Count -eq 0 -or $validSlots.Count -gt $SlotCount) {
+            return $false
+        }
+        if ($validSlots.Count -gt 1) {
+            $validSlots.Sort([System.Comparison[object]]{
+                param($a, $b)
+                $a.startedElapsedMs.CompareTo($b.startedElapsedMs)
+            })
+        }
+
+        $expectedHeader = 'TimeSlice,LocalAddress,RemoteAddress,SendBytes,SendBps,RecvBytes,RecvBps,TimeMs,Result,ConnectionId'
+        $reset10054Times = [System.Collections.Generic.List[double]]::new()
+        $abort10053Times = [System.Collections.Generic.List[double]]::new()
+        $netErrTimes = [System.Collections.Generic.List[double]]::new()
+        $protoErrRows = [System.Collections.Generic.List[object]]::new()
+        $provenanceRows = [System.Collections.Generic.List[object]]::new()
+        $allErrorTimes = [System.Collections.Generic.List[double]]::new()
+        $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
+
+        if ([System.IO.FileInfo]::new($ServerConnectionCsvPath).Length -gt $MaxArtifactBytes) {
+            return $false
+        }
+
+        Initialize-CtsG1bBoundedLineReader
+        $csvReader = [System.IO.StreamReader]::new($ServerConnectionCsvPath, [System.Text.Encoding]::UTF8, $true)
+        try {
+            $hdrRes = [CtsTrafficBoundedLineReader]::ReadLine($csvReader, $MaxLineChars)
+            if ($hdrRes.TooLong -or $hdrRes.Eof -or $hdrRes.Line -cne $expectedHeader) {
+                return $false
+            }
+            while ($true) {
+                $lineRes = [CtsTrafficBoundedLineReader]::ReadLine($csvReader, $MaxLineChars)
+                if ($lineRes.TooLong) {
+                    return $false
+                }
+                if ($lineRes.Eof) {
+                    break
+                }
+                $line = $lineRes.Line
+                $fields = $line.Split(',')
+                if ($fields.Count -ne 10 -or $fields[0] -cnotmatch '\A\d+(?:\.\d+)?\z') {
+                    return $false
+                }
+                [double]$tSlice = 0.0
+                if (-not [double]::TryParse($fields[0], [System.Globalization.NumberStyles]::AllowDecimalPoint, $invCulture, [ref]$tSlice) -or
+                    [double]::IsNaN($tSlice) -or [double]::IsInfinity($tSlice)) {
+                    return $false
+                }
+                $resField = $fields[8]
+                if ($resField -ceq 'Succeeded') {
+                    continue
+                } elseif ($resField -cmatch '\A10054(?::|\z)') {
+                    if ($allErrorTimes.Count -ge $MaxResets) {
+                        return $false
+                    }
+                    $reset10054Times.Add($tSlice)
+                    $netErrTimes.Add($tSlice)
+                    $allErrorTimes.Add($tSlice)
+                } elseif ($resField -cmatch '\A10053(?::|\z)') {
+                    if ($allErrorTimes.Count -ge $MaxResets) {
+                        return $false
+                    }
+                    if ([string]::IsNullOrWhiteSpace($fields[2]) -or $fields[7] -cnotmatch '\A\d+\z') {
+                        return $false
+                    }
+                    [long]$connTimeMs = 0L
+                    if (-not [long]::TryParse($fields[7], [System.Globalization.NumberStyles]::None, $invCulture, [ref]$connTimeMs)) {
+                        return $false
+                    }
+                    $abort10053Times.Add($tSlice)
+                    $netErrTimes.Add($tSlice)
+                    $provenanceRows.Add([pscustomobject]@{
+                        TimeSlice     = $tSlice
+                        RemoteAddress = $fields[2]
+                        TimeMs        = $connTimeMs
+                    })
+                    $allErrorTimes.Add($tSlice)
+                } elseif ($resField -ceq 'ErrorNotAllDataTransferred') {
+                    if ($allErrorTimes.Count -ge $MaxResets) {
+                        return $false
+                    }
+                    if ([string]::IsNullOrWhiteSpace($fields[2]) -or $fields[7] -cnotmatch '\A\d+\z') {
+                        return $false
+                    }
+                    [long]$connTimeMs = 0L
+                    if (-not [long]::TryParse($fields[7], [System.Globalization.NumberStyles]::None, $invCulture, [ref]$connTimeMs)) {
+                        return $false
+                    }
+                    $protoRow = [pscustomobject]@{
+                        TimeSlice     = $tSlice
+                        RemoteAddress = $fields[2]
+                        TimeMs        = $connTimeMs
+                    }
+                    $protoErrRows.Add($protoRow)
+                    $provenanceRows.Add($protoRow)
+                    $allErrorTimes.Add($tSlice)
+                } else {
+                    return $false
+                }
+            }
+        }
+        finally {
+            $csvReader.Dispose()
+        }
+
+        if ($reset10054Times.Count -ne $reset10054Count -or
+            $abort10053Times.Count -ne $abort10053Count -or
+            $netErrTimes.Count -ne $netErrCount -or
+            $protoErrRows.Count -ne $protoErrCount -or
+            $allErrorTimes.Count -gt $MaxResets -or
+            $provenanceRows.Count -eq 0) {
+            return $false
+        }
+
+        foreach ($pe in $protoErrRows) {
+            $nearbyNetErr = 0
+            foreach ($tNet in $netErrTimes) {
+                if ([Math]::Abs($tNet - $pe.TimeSlice) -le 2.0) {
+                    $nearbyNetErr++
+                }
+            }
+            if ($nearbyNetErr -lt 1) {
+                return $false
+            }
+        }
+
+        foreach ($pr in $provenanceRows) {
+            $nearbyAll = 0
+            foreach ($tErr in $allErrorTimes) {
+                if ([Math]::Abs($tErr - $pr.TimeSlice) -le 2.0) {
+                    $nearbyAll++
+                }
+            }
+            if ($nearbyAll -gt $MaxSlotConnections) {
+                return $false
+            }
+        }
+
+        $slotErrorCounts = @(0L) * $validSlots.Count
+        foreach ($tErr in $allErrorTimes) {
+            $errHostMs = $srvStartMs + ($tErr * 1000.0)
+            $matchedSlotIdx = -1
+            for ($slotIdx = 0; $slotIdx -lt $validSlots.Count; $slotIdx++) {
+                $slot = $validSlots[$slotIdx]
+                if ($errHostMs -ge ($slot.startedElapsedMs + $slot.timeLimitMs - 3000.0) -and
+                    $errHostMs -le ($slot.endedElapsedMs + 22000.0)) {
+                    $matchedSlotIdx = $slotIdx
+                    break
+                }
+            }
+            if ($matchedSlotIdx -lt 0) {
+                return $false
+            }
+            $slotErrorCounts[$matchedSlotIdx]++
+            if ($slotErrorCounts[$matchedSlotIdx] -gt [long]$MaxSlotConnections) {
+                return $false
+            }
+        }
+
+        $provenanceAddrSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($pr in $provenanceRows) {
+            $null = $provenanceAddrSet.Add($pr.RemoteAddress)
+        }
+
+        $slotStdoutCache = @{}
+        $claimedSlotAddrs = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+
+        foreach ($pr in $provenanceRows) {
+            $errHostMs = $srvStartMs + ($pr.TimeSlice * 1000.0)
+            $matchedRow = $false
+
+            foreach ($slot in $validSlots) {
+                if ($errHostMs -lt ($slot.startedElapsedMs + $slot.timeLimitMs - 3000.0) -or
+                    $errHostMs -gt ($slot.endedElapsedMs + 5000.0)) {
+                    continue
+                }
+                $claimKey = "$($slot.slotName)|$($pr.RemoteAddress)"
+                if ($claimedSlotAddrs.Contains($claimKey)) {
+                    continue
+                }
+
+                if (-not $slotStdoutCache.ContainsKey($slot.slotName)) {
+                    $cliStdoutPath = Join-Path $EvidenceDir "$($slot.slotName)-stdout.txt"
+                    $parsedSlot = $null
+                    if ([System.IO.File]::Exists($cliStdoutPath) -and
+                        [System.IO.FileInfo]::new($cliStdoutPath).Length -le $MaxArtifactBytes) {
+                        $hasBanner = $false
+                        $bannerMismatch = $false
+                        $lineTooLong = $false
+                        $totalTimeMs = $null
+                        $totalTimeCount = 0
+                        $establishedByAddr = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[double]]]::new([StringComparer]::OrdinalIgnoreCase)
+                        $succeededAddrs = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+
+                        $outReader = [System.IO.StreamReader]::new($cliStdoutPath, [System.Text.Encoding]::UTF8, $true)
+                        try {
+                            while ($true) {
+                                $sLineRes = [CtsTrafficBoundedLineReader]::ReadLine($outReader, $MaxLineChars)
+                                if ($sLineRes.TooLong) {
+                                    $lineTooLong = $true
+                                    break
+                                }
+                                if ($sLineRes.Eof) {
+                                    break
+                                }
+                                $sLine = $sLineRes.Line
+                                if ($sLine -cmatch '^\s*\*\*\*\*\s+Time-limit of (\d+) reached\s+\*\*\*\*\s*$') {
+                                    [long]$bannerVal = 0L
+                                    if (-not [long]::TryParse($Matches[1], [System.Globalization.NumberStyles]::None, $invCulture, [ref]$bannerVal) -or
+                                        $bannerVal -ne [long]$slot.timeLimitMs) {
+                                        $bannerMismatch = $true
+                                        break
+                                    }
+                                    $hasBanner = $true
+                                } elseif ($sLine -cmatch '^\s*Total Time\s*:\s*(\d+)\s+ms\.\s*$') {
+                                    [long]$ttVal = 0L
+                                    if (-not [long]::TryParse($Matches[1], [System.Globalization.NumberStyles]::None, $invCulture, [ref]$ttVal)) {
+                                        $bannerMismatch = $true
+                                        break
+                                    }
+                                    $totalTimeCount++
+                                    $totalTimeMs = [double]$ttVal
+                                } elseif ($sLine -cmatch '^\s*\[(\d+(?:\.\d+)?)\]\s+TCP connection established\s+\[(\S+)\s+-\s+(\S+)\]\s*$') {
+                                    [double]$tEst = 0.0
+                                    if ([double]::TryParse($Matches[1], [System.Globalization.NumberStyles]::AllowDecimalPoint, $invCulture, [ref]$tEst) -and
+                                        -not [double]::IsNaN($tEst) -and -not [double]::IsInfinity($tEst)) {
+                                        $addrKey = $Matches[2]
+                                        if ($provenanceAddrSet.Contains($addrKey)) {
+                                            if (-not $establishedByAddr.ContainsKey($addrKey)) {
+                                                $establishedByAddr[$addrKey] = [System.Collections.Generic.List[double]]::new()
+                                            }
+                                            $establishedByAddr[$addrKey].Add($tEst)
+                                        }
+                                    }
+                                } elseif ($sLine -cmatch '^\s*\[\d+(?:\.\d+)?\]\s+TCP connection succeeded\s*:\s*\[(\S+)\s+-\s+(\S+)\]') {
+                                    $addrKey = $Matches[1]
+                                    if ($provenanceAddrSet.Contains($addrKey)) {
+                                        $null = $succeededAddrs.Add($addrKey)
+                                    }
+                                }
+                            }
+                        }
+                        finally {
+                            $outReader.Dispose()
+                        }
+
+                        $totalTimeOk = $true
+                        if ($totalTimeCount -gt 1) {
+                            $totalTimeOk = $false
+                        } elseif ($null -ne $totalTimeMs) {
+                            if ($totalTimeMs -lt ($slot.timeLimitMs - 2000.0) -or $totalTimeMs -gt ($slot.timeLimitMs + 30000.0)) {
+                                $totalTimeOk = $false
+                            }
+                        }
+
+                        if (-not $lineTooLong -and $hasBanner -and -not $bannerMismatch -and $totalTimeOk) {
+                            $timeLimitSec = $slot.timeLimitMs / 1000.0
+                            $upperSec = if ($null -ne $totalTimeMs) {
+                                [Math]::Max($timeLimitSec + 10.0, ($totalTimeMs / 1000.0) + 5.0)
+                            } else {
+                                $timeLimitSec + 10.0
+                            }
+                            $parsedSlot = [pscustomobject]@{
+                                lowerBoundSec     = $timeLimitSec - 0.5
+                                upperBoundSec     = $upperSec
+                                establishedByAddr = $establishedByAddr
+                                succeededAddrs    = $succeededAddrs
+                            }
+                        }
+                    }
+                    $slotStdoutCache[$slot.slotName] = $parsedSlot
+                }
+
+                $stdoutInfo = $slotStdoutCache[$slot.slotName]
+                if ($null -eq $stdoutInfo) { continue }
+                if ($stdoutInfo.succeededAddrs.Contains($pr.RemoteAddress)) { continue }
+                if (-not $stdoutInfo.establishedByAddr.ContainsKey($pr.RemoteAddress)) { continue }
+
+                $connDurSec = [double]$pr.TimeMs / 1000.0
+                $estMatch = $false
+                foreach ($tEst in $stdoutInfo.establishedByAddr[$pr.RemoteAddress]) {
+                    $endSec = $tEst + $connDurSec
+                    if ($endSec -ge $stdoutInfo.lowerBoundSec -and $endSec -le $stdoutInfo.upperBoundSec) {
+                        $estMatch = $true
+                        break
+                    }
+                }
+                if ($estMatch) {
+                    $null = $claimedSlotAddrs.Add($claimKey)
+                    $matchedRow = $true
+                    break
+                }
+            }
+
+            if (-not $matchedRow) {
+                return $false
+            }
+        }
+
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
 function Invoke-CtsG1bLiveSeries {
     [CmdletBinding()]
     param(
@@ -3318,19 +3895,125 @@ function Invoke-CtsG1bLiveSeries {
     $liveDisqualifiers = [System.Collections.Generic.List[string]]::new()
 
     $maxResets = 0
+    $maxSlotConnections = 0
+    $slotCount = 0
+    $slotTimeLimits = @{}
     $appSlots = Get-CtsPropValue $Approval 'clientSlots'
     if ($null -ne $appSlots) {
-        foreach ($slotArgs in @($appSlots)) {
+        $slotIdxCounter = 0
+        foreach ($slotEntry in @($appSlots)) {
+            $slotCount++
+            $slotArgs = if ($null -ne (Get-CtsPropValue $slotEntry 'arguments')) { @(Get-CtsPropValue $slotEntry 'arguments') } else { @($slotEntry) }
             foreach ($arg in @($slotArgs)) {
                 if ($arg -is [string] -and $arg -imatch '\A-Connections:(\d+)\z') {
-                    $maxResets += [int]$Matches[1]
-                    break
+                    $connVal = [int]$Matches[1]
+                    $maxResets += $connVal
+                    if ($connVal -gt $maxSlotConnections) { $maxSlotConnections = $connVal }
+                } elseif ($arg -is [string] -and $arg -imatch '\A-TimeLimit:(\d+)\z') {
+                    $slotTimeLimits[$slotIdxCounter] = [long]$Matches[1]
                 }
             }
+            $slotIdxCounter++
         }
     }
 
+    $timingState = @{
+        serverStartElapsedMs = $null
+        slotTimings          = @{}
+    }
+    $bundleState = $bundle.State
+    if ($bundleState -is [System.Collections.IDictionary]) {
+        if (-not $bundleState.Contains('serverStartElapsedMs')) {
+            $bundleState['serverStartElapsedMs'] = $null
+        }
+        if (-not $bundleState.Contains('slotTimings') -or $null -eq $bundleState['slotTimings']) {
+            $bundleState['slotTimings'] = @{}
+        }
+    }
+
+    $readAdapterProp = {
+        param($Obj, [string]$PropName)
+        if ($null -eq $Obj) { return $null }
+        if ($Obj -is [System.Collections.IDictionary]) {
+            if ($Obj.Contains($PropName)) { return $Obj[$PropName] }
+            return $null
+        }
+        $p = $Obj.PSObject.Properties[$PropName]
+        if ($null -ne $p) { return $p.Value }
+        return $null
+    }
+
+    if ($seriesAdapters.ContainsKey('StartServer') -and $seriesAdapters['StartServer'] -is [scriptblock]) {
+        $origStartServer = $seriesAdapters['StartServer']
+        $seriesAdapters['StartServer'] = {
+            param([long]$NowMs, [long]$DeadlineMs)
+            $sr = & $origStartServer $NowMs $DeadlineMs
+            if ($null -ne $sr -and ((& $readAdapterProp $sr 'started') -eq $true)) {
+                $existingStart = & $readAdapterProp $bundleState 'serverStartElapsedMs'
+                $recordedMs = if ($null -ne $existingStart) { [long]$existingStart } else { [long](& $clock.GetElapsedMs) }
+                $timingState.serverStartElapsedMs = $recordedMs
+                if ($bundleState -is [System.Collections.IDictionary] -and $null -eq $existingStart) {
+                    $bundleState['serverStartElapsedMs'] = $recordedMs
+                }
+            }
+            return $sr
+        }.GetNewClosure()
+    }
+
+    if ($seriesAdapters.ContainsKey('StartClient') -and $seriesAdapters['StartClient'] -is [scriptblock]) {
+        $origStartClient = $seriesAdapters['StartClient']
+        $seriesAdapters['StartClient'] = {
+            param([int]$SlotIndex, [string]$SlotName, [long]$NowMs, [long]$DeadlineMs)
+            $cr = & $origStartClient $SlotIndex $SlotName $NowMs $DeadlineMs
+            if ($null -ne $cr -and ((& $readAdapterProp $cr 'started') -eq $true)) {
+                $acRef = & $readAdapterProp $bundleState 'activeClient'
+                $acStartedMs = $null
+                if ($null -ne $acRef -and ((& $readAdapterProp $acRef 'slotIndex') -eq $SlotIndex)) {
+                    $acStartedMs = & $readAdapterProp $acRef 'startedElapsedMs'
+                }
+                $startedMs = if ($null -ne $acStartedMs) { [long]$acStartedMs } else { [long](& $clock.GetElapsedMs) }
+                $tlMs = if ($slotTimeLimits.ContainsKey($SlotIndex)) { [long]$slotTimeLimits[$SlotIndex] } else { $null }
+                $entry = @{
+                    slotIndex        = $SlotIndex
+                    slotName         = $SlotName
+                    startedElapsedMs = $startedMs
+                    endedElapsedMs   = $null
+                    timeLimitMs      = $tlMs
+                }
+                $timingState.slotTimings[$SlotName] = $entry
+                if ($bundleState -is [System.Collections.IDictionary] -and $bundleState['slotTimings'] -is [System.Collections.IDictionary]) {
+                    $bundleState['slotTimings'][$SlotName] = $entry
+                }
+            }
+            return $cr
+        }.GetNewClosure()
+    }
+
+    if ($seriesAdapters.ContainsKey('PollClient') -and $seriesAdapters['PollClient'] -is [scriptblock]) {
+        $origPollClient = $seriesAdapters['PollClient']
+        $seriesAdapters['PollClient'] = {
+            param([int]$SlotIndex, [string]$SlotName, [long]$NowMs)
+            $pr = & $origPollClient $SlotIndex $SlotName $NowMs
+            if ($null -ne $pr -and ((& $readAdapterProp $pr 'exited') -eq $true)) {
+                $endedMs = [long](& $clock.GetElapsedMs)
+                if ($timingState.slotTimings.ContainsKey($SlotName) -and $null -eq $timingState.slotTimings[$SlotName]['endedElapsedMs']) {
+                    $timingState.slotTimings[$SlotName]['endedElapsedMs'] = $endedMs
+                }
+                if ($bundleState -is [System.Collections.IDictionary] -and
+                    $bundleState['slotTimings'] -is [System.Collections.IDictionary] -and
+                    $bundleState['slotTimings'].Contains($SlotName) -and
+                    $null -eq $bundleState['slotTimings'][$SlotName]['endedElapsedMs']) {
+                    $bundleState['slotTimings'][$SlotName]['endedElapsedMs'] = $endedMs
+                }
+            }
+            return $pr
+        }.GetNewClosure()
+    }
+
     try {
+        # Get-CtsPoolTagSnapshot uses NtQuerySystemInformation(SystemPoolTagInformation), which enumerates
+        # all active kernel PoolTrackTable entries; passing -TreatAbsentTagInCompleteSnapshotAsZero to
+        # Invoke-CtsG1bOfflineSeries treats tags absent from a Complete live snapshot as 0 per goal1b-calibration.md.
         $seriesResult = Invoke-CtsG1bOfflineSeries `
             -RunId $runIdStr `
             -AttemptId $attemptIdStr `
@@ -3344,6 +4027,7 @@ function Invoke-CtsG1bLiveSeries {
             -MeasuredIterations 5 `
             -IntervalJitterToleranceMs $NoiseJitterToleranceMs `
             -MaxExpectedTimeLimitServerResets $maxResets `
+            -TreatAbsentTagInCompleteSnapshotAsZero `
             -Apply
     }
     finally {
@@ -3397,34 +4081,32 @@ function Invoke-CtsG1bLiveSeries {
         $serverArtifactParseOk = $false
         $serverResetProven = $false
         try {
-            if ([System.IO.File]::Exists($srvStdoutPath) -and [System.IO.File]::Exists($srvConnCsvPath)) {
-                $srvSumObj = Get-CtsTrafficTcpSummary -Path $srvStdoutPath
+            if ([System.IO.File]::Exists($srvStdoutPath) -and [System.IO.File]::Exists($srvConnCsvPath) -and
+                [System.IO.FileInfo]::new($srvStdoutPath).Length -le 268435456L -and
+                [System.IO.FileInfo]::new($srvConnCsvPath).Length -le 268435456L) {
+                $srvSumObj = Get-CtsTrafficTcpSummary -Path $srvStdoutPath -MaxArtifactBytes 268435456L -MaxLineChars 8192
                 if ($null -ne $srvSumObj -and $srvSumObj.Complete -and -not [string]::IsNullOrWhiteSpace($srvSumObj.Summary)) {
                     $m = [regex]::Match($srvSumObj.Summary, '(?m)^\s*SuccessfulConnections\s+\[(\d+)\]\s+NetworkErrors\s+\[(\d+)\]\s+ProtocolErrors\s+\[(\d+)\]\s*$')
                     if ($m.Success) {
-                        $succCount = [long]$m.Groups[1].Value
-                        $netErrCount = [long]$m.Groups[2].Value
-                        $protoErrCount = [long]$m.Groups[3].Value
-                        $srvConnRes = Get-CtsTrafficTcpConnectionResults -Path $srvConnCsvPath
+                        $srvConnRes = Get-CtsTrafficTcpConnectionResults -Path $srvConnCsvPath -MaxArtifactBytes 268435456L -MaxLineChars 8192
                         if ($null -ne $srvConnRes -and $srvConnRes.RecordedRows -gt 0L) {
                             $serverArtifactParseOk = $true
-                            if ($succCount -gt 0L -and $protoErrCount -eq 0L -and $netErrCount -eq [long]$st.exitCode) {
-                                [long]$reset10054Count = 0L
-                                $unexpectedResult = $false
-                                foreach ($rc in @($srvConnRes.ResultCounts)) {
-                                    $rName = [string]$rc.Result
-                                    if ($rName -ceq 'Succeeded') { continue }
-                                    if ($rName -cmatch '\A10054(?::|\z)') {
-                                        $reset10054Count += [long]$rc.Count
-                                    } else {
-                                        $unexpectedResult = $true
-                                        break
-                                    }
-                                }
-                                if (-not $unexpectedResult -and $reset10054Count -eq $netErrCount) {
-                                    $serverResetProven = $true
-                                }
+                            $srvStartMs = Get-CtsPropValue $bundle.State 'serverStartElapsedMs'
+                            if ($null -eq $srvStartMs) { $srvStartMs = $timingState.serverStartElapsedMs }
+                            $slotTimingsVal = Get-CtsPropValue $bundle.State 'slotTimings'
+                            if ($null -eq $slotTimingsVal -or ($slotTimingsVal -is [System.Collections.IDictionary] -and $slotTimingsVal.Count -eq 0)) {
+                                $slotTimingsVal = $timingState.slotTimings
                             }
+                            $serverResetProven = Test-CtsG1bServerResetProvenance `
+                                -ServerStdoutPath $srvStdoutPath `
+                                -ServerConnectionCsvPath $srvConnCsvPath `
+                                -ServerExitCode ([int]$st.exitCode) `
+                                -MaxResets $maxResets `
+                                -SlotCount $slotCount `
+                                -MaxSlotConnections $maxSlotConnections `
+                                -ServerStartElapsedMs $srvStartMs `
+                                -SlotTimings $slotTimingsVal `
+                                -EvidenceDir $evDir
                         }
                     }
                 }
