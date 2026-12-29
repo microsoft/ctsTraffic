@@ -425,7 +425,7 @@ private:
         {
             const auto lock = m_workLock.lock();
             const uint64_t id = m_nextId++;
-            m_stateObjectsToAdd.push_back({id, newObject});
+            m_stateObjectsToAdd.push_back({.m_id = id, .m_state = newObject});
             SubmitThreadpoolWork(m_tpWork.get());
         }
 
@@ -450,7 +450,7 @@ private:
 
             const auto parentLock = pThis->m_parent.m_lock.lock();
             pThis->m_parent.m_stateObjects.push_back(itemToAdd.m_state);
-            pThis->m_parent.m_trackedObjects.push_back({itemToAdd.m_id, itemToAdd.m_state});
+            pThis->m_parent.m_trackedObjects.push_back({.m_id = itemToAdd.m_id, .m_state = itemToAdd.m_state});
         }
     } m_work{*this};
 };
@@ -550,6 +550,7 @@ ctsSocketState::InternalState ctsSocketState::GetCurrentState() const noexcept
     return m_state;
 }
 
+// ReSharper disable once CppMemberFunctionMayBeConst - this stub defines the product's non-const ctsSocketState::Shutdown()
 void ctsSocketState::Shutdown() noexcept
 {
     if (g_socketPool)

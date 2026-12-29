@@ -421,6 +421,13 @@ public:
         Assert::AreEqual(c_maxTestBufferSize, Pattern<Pull, Server>(1000).GetIdealSendBacklog());
     }
 
+    TEST_METHOD(InitialIdealSendBacklogDoesNotWrapForLargePrePostSends)
+    {
+        // 64 KiB * 65536 == 2^32 wrapped to a zero backlog (no sends ever allowed) before the product was widened
+        ctsConfig::g_configSettings->PrePostSends = 65536;
+        Assert::AreEqual(static_cast<uint32_t>(MAXLONG), Pattern<Push, Client>(1000).GetIdealSendBacklog());
+    }
+
     TEST_METHOD(InitialIdealSendBacklogAllowsTheSameSendsAsLegacy)
     {
         for (const uint32_t prePostSends : {0u, 1u, 2u})

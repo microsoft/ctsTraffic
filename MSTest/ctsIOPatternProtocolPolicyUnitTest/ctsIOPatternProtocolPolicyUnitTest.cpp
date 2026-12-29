@@ -292,13 +292,13 @@ static void ConfigureLockstep(bool listening, ctsConfig::IoPatternType ioPattern
 
 static ctsTask PostServerControlTask(ServerPolicy& policy, ctsIoPatternType expected, ctsTaskAction action, char* buffer, uint32_t length)
 {
-    Assert::AreEqual(expected, policy.GetNextPatternType());
+    Assert::AreEqual(expected, policy.AdvanceToNextPatternType());
     ctsTask task;
     task.m_ioAction = action;
     task.m_buffer = buffer;
     task.m_bufferLength = length;
     policy.NotifyNextTask(task);
-    Assert::AreEqual(ctsIoPatternType::NoIo, policy.GetNextPatternType(), L"control IO in flight");
+    Assert::AreEqual(ctsIoPatternType::NoIo, policy.AdvanceToNextPatternType(), L"control IO in flight");
     Assert::IsFalse(policy.IsCurrentStateMoreIo(), L"control IO is not payload");
     Assert::IsFalse(policy.IsCompleted(), L"control IO still in flight");
     return task;
@@ -348,7 +348,7 @@ void AssertCompletedTaskMatchesLegacyState(const std::vector<CompletionStep>& st
                 CompleteServerAckExchange(policy, requireAck);
             }
         }
-        const auto policyNext = policy.GetNextPatternType();
+        const auto policyNext = policy.AdvanceToNextPatternType();
         if (serverFin)
         {
             Assert::AreEqual(ctsIoPatternType::RequestFin, policyNext, L"server ready for the client's FIN");
@@ -422,7 +422,7 @@ public:
         Assert::IsTrue(ToLegacyPatternType(expected) == m_legacy.GetNextPatternType(), step);
         if constexpr (c_checkPolicy)
         {
-            Assert::AreEqual(expected, m_policy.GetNextPatternType(), step);
+            Assert::AreEqual(expected, m_policy.AdvanceToNextPatternType(), step);
         }
     }
 
@@ -720,7 +720,7 @@ public:
 
     ctsTask Post(ctsIoPatternType expected, ctsTaskAction action, bool trackIo, uint32_t length, const wchar_t* step)
     {
-        Assert::AreEqual(expected, m_policy.GetNextPatternType(), step);
+        Assert::AreEqual(expected, m_policy.AdvanceToNextPatternType(), step);
         ctsTask task;
         task.m_ioAction = action;
         task.m_trackIo = trackIo;
@@ -823,7 +823,7 @@ void AssertCorruptedBytesAlwaysFails(CorruptionPoint point, bool requireAck = fa
 
     policy.UpdateLastPatternError(ctsIoPatternError::CorruptedBytes);
     Assert::IsTrue(policy.IsCompleted(), L"completed after CorruptedBytes");
-    Assert::AreEqual(ctsIoPatternType::NoIo, policy.GetNextPatternType(), L"no IO after CorruptedBytes");
+    Assert::AreEqual(ctsIoPatternType::NoIo, policy.AdvanceToNextPatternType(), L"no IO after CorruptedBytes");
     Assert::AreEqual(c_lastErrorCorrupted, policy.GetLastError(), L"last error after CorruptedBytes");
 
     // the corruption code is final: later results must not replace it
@@ -832,7 +832,7 @@ void AssertCorruptedBytesAlwaysFails(CorruptionPoint point, bool requireAck = fa
     policy.UpdateLastPatternError(ctsIoPatternError::TooFewBytes);
     policy.UpdateLastPatternError(ctsIoPatternError::SuccessfullyCompleted);
     Assert::IsTrue(policy.IsCompleted(), L"still completed after later results");
-    Assert::AreEqual(ctsIoPatternType::NoIo, policy.GetNextPatternType(), L"still no IO after later results");
+    Assert::AreEqual(ctsIoPatternType::NoIo, policy.AdvanceToNextPatternType(), L"still no IO after later results");
     Assert::AreEqual(c_lastErrorCorrupted, policy.GetLastError(), L"corruption code kept after later results");
 }
 
@@ -887,7 +887,7 @@ private:
     template <typename IoPattern>
     ctsTask RequestConnectionGuid(std::unique_ptr<ctsIoPatternProtocolPolicy<IoPattern>>& ioPattern)
     {
-        auto task = ioPattern->GetNextPatternType();
+        auto task = ioPattern->AdvanceToNextPatternType();
         if (g_isListening)
         {
             Assert::AreEqual(ctsIoPatternType::SendConnectionGuid, task);
@@ -918,7 +918,7 @@ private:
     template <typename IoPattern>
     ctsTask RequestMoreIo(std::unique_ptr<ctsIoPatternProtocolPolicy<IoPattern>>& ioPattern, uint32_t bufferLength)
     {
-        auto task = ioPattern->GetNextPatternType();
+        auto task = ioPattern->AdvanceToNextPatternType();
         Assert::AreEqual(ctsIoPatternType::MoreIo, task);
 
         ctsTask testTask;
@@ -935,8 +935,8 @@ private:
     template <typename IoPattern>
     ctsTask RequestSendStatus(std::unique_ptr<ctsIoPatternProtocolPolicy<IoPattern>>& ioPattern, _In_ uint32_t* statusBuffer)
     {
-        // GetNextPatternType
-        auto task = ioPattern->GetNextPatternType();
+        // AdvanceToNextPatternType
+        auto task = ioPattern->AdvanceToNextPatternType();
         Assert::AreEqual(ctsIoPatternType::SendCompletion, task);
 
         ctsTask testTask;
@@ -958,8 +958,8 @@ private:
     template <typename IoPattern>
     ctsTask RequestRecvStatus(std::unique_ptr<ctsIoPatternProtocolPolicy<IoPattern>>& ioPattern, _In_ uint32_t* statusBuffer)
     {
-        // GetNextPatternType
-        auto task = ioPattern->GetNextPatternType();
+        // AdvanceToNextPatternType
+        auto task = ioPattern->AdvanceToNextPatternType();
         Assert::AreEqual(ctsIoPatternType::RecvCompletion, task);
 
         ctsTask testTask;
@@ -983,8 +983,8 @@ private:
     template <typename IoPattern>
     ctsTask RequestFin(std::unique_ptr<ctsIoPatternProtocolPolicy<IoPattern>>& ioPattern)
     {
-        // GetNextPatternType
-        auto task = ioPattern->GetNextPatternType();
+        // AdvanceToNextPatternType
+        auto task = ioPattern->AdvanceToNextPatternType();
         Assert::AreEqual(ctsIoPatternType::RequestFin, task);
 
         ctsTask testTask;
@@ -1011,8 +1011,8 @@ private:
     template <typename IoPattern>
     ctsTask RequestGracefulShutdown(std::unique_ptr<ctsIoPatternProtocolPolicy<IoPattern>>& ioPattern)
     {
-        // GetNextPatternType
-        auto task = ioPattern->GetNextPatternType();
+        // AdvanceToNextPatternType
+        auto task = ioPattern->AdvanceToNextPatternType();
         Assert::AreEqual(ctsIoPatternType::GracefulShutdown, task);
 
         ctsTask testTask;
@@ -1033,8 +1033,8 @@ private:
     template <typename IoPattern>
     ctsTask RequestHardShutdown(std::unique_ptr<ctsIoPatternProtocolPolicy<IoPattern>>& ioPattern)
     {
-        // GetNextPatternType
-        auto task = ioPattern->GetNextPatternType();
+        // AdvanceToNextPatternType
+        auto task = ioPattern->AdvanceToNextPatternType();
         Assert::AreEqual(ctsIoPatternType::HardShutdown, task);
 
         ctsTask testTask;
@@ -1055,7 +1055,7 @@ private:
     template <typename IoPattern>
     void VerifyNoMoreIo(std::unique_ptr<ctsIoPatternProtocolPolicy<IoPattern>>& ioPattern)
     {
-        auto noIoTask = ioPattern->GetNextPatternType();
+        auto noIoTask = ioPattern->AdvanceToNextPatternType();
         Assert::AreEqual(ctsIoPatternType::NoIo, noIoTask);
     }
 
@@ -1113,7 +1113,7 @@ private:
         Assert::IsTrue(policy.IsCompleted(), step);
         Assert::IsFalse(policy.IsCurrentStateMoreIo(), step);
         // A terminal state itself prevents more IO; its pending flag is not separately observable.
-        Assert::AreEqual(ctsIoPatternType::NoIo, policy.GetNextPatternType(), step);
+        Assert::AreEqual(ctsIoPatternType::NoIo, policy.AdvanceToNextPatternType(), step);
         Assert::AreEqual(expected, policy.GetLastError(), step);
     }
 
@@ -1143,7 +1143,7 @@ public:
         Assert::AreEqual(g_transferSize, policy.GetMaxTransfer());
 
         Assert::IsTrue(ctsTraffic::ctsIoPatternType::RecvConnectionId == legacyState.GetNextPatternType());
-        Assert::IsTrue(ctsTraffic::details::pattern::ctsIoPatternType::RecvConnectionGuid == policy.GetNextPatternType());
+        Assert::IsTrue(ctsTraffic::details::pattern::ctsIoPatternType::RecvConnectionGuid == policy.AdvanceToNextPatternType());
     }
 
     //
@@ -1343,21 +1343,21 @@ public:
         ctsTask task;
         task.m_buffer = message;
 
-        Assert::AreEqual(ctsIoPatternType::SendConnectionGuid, policy.GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::SendConnectionGuid, policy.AdvanceToNextPatternType());
         task.m_ioAction = ctsTaskAction::Send;
         task.m_trackIo = false;
         task.m_bufferLength = ctsStatistics::ConnectionIdLength;
         policy.NotifyNextTask(task);
         Assert::AreEqual(ctsIoPatternError::NoError, policy.CompletedTask(task, ctsStatistics::ConnectionIdLength));
 
-        Assert::AreEqual(ctsIoPatternType::MoreIo, policy.GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::MoreIo, policy.AdvanceToNextPatternType());
         task.m_ioAction = ctsTaskAction::Recv;
         task.m_trackIo = true;
         task.m_bufferLength = 100;
         policy.NotifyNextTask(task);
         Assert::AreEqual(ctsIoPatternError::NoError, policy.CompletedTask(task, 100));
 
-        Assert::AreEqual(ctsIoPatternType::SendCompletion, policy.GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::SendCompletion, policy.AdvanceToNextPatternType());
         task.m_ioAction = ctsTaskAction::Send;
         task.m_trackIo = false;
         task.m_bufferLength = c_completionMessageSize;
@@ -1365,7 +1365,7 @@ public:
         Assert::AreEqual(ctsIoPatternError::NoError, policy.CompletedTask(task, c_completionMessageSize));
 
         CompleteServerAckExchange(policy, requireAck);
-        Assert::AreEqual(ctsIoPatternType::RequestFin, policy.GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::RequestFin, policy.AdvanceToNextPatternType());
         task.m_ioAction = ctsTaskAction::Recv;
         task.m_bufferType = ctsTask::BufferType::Static;
         policy.NotifyNextTask(task);
@@ -1383,32 +1383,32 @@ public:
         ctsTask task;
         task.m_buffer = message;
 
-        Assert::AreEqual(ctsIoPatternType::RecvConnectionGuid, policy.GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::RecvConnectionGuid, policy.AdvanceToNextPatternType());
         task.m_ioAction = ctsTaskAction::Recv;
         task.m_trackIo = false;
         task.m_bufferLength = ctsStatistics::ConnectionIdLength;
         policy.NotifyNextTask(task);
         Assert::AreEqual(ctsIoPatternError::NoError, policy.CompletedTask(task, ctsStatistics::ConnectionIdLength));
 
-        Assert::AreEqual(ctsIoPatternType::MoreIo, policy.GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::MoreIo, policy.AdvanceToNextPatternType());
         task.m_trackIo = true;
         task.m_bufferLength = 100;
         policy.NotifyNextTask(task);
         Assert::AreEqual(ctsIoPatternError::NoError, policy.CompletedTask(task, 100));
 
-        Assert::AreEqual(ctsIoPatternType::RecvCompletion, policy.GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::RecvCompletion, policy.AdvanceToNextPatternType());
         task.m_trackIo = false;
         task.m_bufferLength = c_completionMessageSize;
         policy.NotifyNextTask(task);
         Assert::AreEqual(ctsIoPatternError::NoError, policy.CompletedTask(task, c_completionMessageSize));
 
-        Assert::AreEqual(ctsIoPatternType::GracefulShutdown, policy.GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::GracefulShutdown, policy.AdvanceToNextPatternType());
         task.m_ioAction = ctsTaskAction::GracefulShutdown;
         task.m_bufferLength = 0;
         policy.NotifyNextTask(task);
         Assert::AreEqual(ctsIoPatternError::NoError, policy.CompletedTask(task, 0));
 
-        Assert::AreEqual(ctsIoPatternType::RequestFin, policy.GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::RequestFin, policy.AdvanceToNextPatternType());
         task.m_ioAction = ctsTaskAction::Recv;
         task.m_bufferLength = c_completionMessageSize;
         policy.NotifyNextTask(task);
@@ -1458,7 +1458,7 @@ public:
         Assert::AreEqual(0u, policy.UpdateLastError(WSAECONNABORTED), L"after a late failed payload Send");
         Assert::AreEqual(0u, policy.GetLastError());
         Assert::IsTrue(policy.IsCompleted(), L"still completed");
-        Assert::AreEqual(ctsIoPatternType::NoIo, policy.GetNextPatternType(), L"no IO after completion");
+        Assert::AreEqual(ctsIoPatternType::NoIo, policy.AdvanceToNextPatternType(), L"no IO after completion");
     }
 
     // T10: a canceled payload IO fails the transfer with ERROR_OPERATION_ABORTED (S:287-289, Eh:358-361)
@@ -1862,7 +1862,7 @@ public:
         auto testPattern = InitClientGracefulShutdownTest(100);
         RequestAndCompleteConnectionGuid(testPattern);
         FailIoAndVerify(testPattern);
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
     }
 
     TEST_METHOD(HardShutdownContinueIoAfterFailure)
@@ -1870,7 +1870,7 @@ public:
         auto testPattern = InitClientHardShutdownTest(100);
         RequestAndCompleteConnectionGuid(testPattern);
         FailIoAndVerify(testPattern);
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
     }
 
     TEST_METHOD(GracefulShutdownReceivedTooFewBytesForConnectionGuid)
@@ -2328,10 +2328,10 @@ public:
         Assert::AreEqual(0u, policy->UpdateLastError(NO_ERROR));
         Assert::AreEqual(0u, policy->GetLastError());
         Assert::IsFalse(policy->IsCompleted());
-        Assert::AreEqual(ctsIoPatternType::NoIo, policy->GetNextPatternType(), L"zero status does not clear pending DONE");
+        Assert::AreEqual(ctsIoPatternType::NoIo, policy->AdvanceToNextPatternType(), L"zero status does not clear pending DONE");
         Assert::AreEqual(ctsIoPatternError::NoError, policy->CompletedTask(done, c_completionMessageSize));
         Assert::AreEqual(requireAck ? ctsIoPatternType::RecvCompletionAck : ctsIoPatternType::RequestFin,
-            policy->GetNextPatternType(), L"DONE completion clears pending and advances");
+            policy->AdvanceToNextPatternType(), L"DONE completion clears pending and advances");
         Assert::IsFalse(policy->IsCompleted());
         Assert::AreEqual(0u, policy->GetLastError());
     }
@@ -2772,7 +2772,7 @@ public:
         CompleteIoAndVerifySuccess(testPattern, testTask1, 100);
         Assert::IsFalse(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // should return NoIO while IO is still pended
         //
@@ -2783,7 +2783,7 @@ public:
         CompleteIoAndVerifySuccess(testPattern, testTask2, 100);
         Assert::IsFalse(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // should return NoIO while IO is still pended
         //
@@ -2844,7 +2844,7 @@ public:
         CompleteIoAndVerifySuccess(testPattern, testTask1, 100);
         Assert::IsFalse(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // should return NoIO while IO is still pended
         //
@@ -2855,7 +2855,7 @@ public:
         CompleteIoAndVerifySuccess(testPattern, testTask2, 100);
         Assert::IsFalse(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // should return NoIO while IO is still pended
         //
@@ -2909,7 +2909,7 @@ public:
         CompleteIoAndVerifySuccess(testPattern, testTask1, 100);
         Assert::IsFalse(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // should return NoIO while IO is still pended
         //
@@ -2920,7 +2920,7 @@ public:
         CompleteIoAndVerifySuccess(testPattern, testTask2, 100);
         Assert::IsFalse(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // should return NoIO while IO is still pended
         //
@@ -2975,7 +2975,7 @@ public:
         FailIoAndVerify(testPattern);
         Assert::IsTrue(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // should return NoIO while IO is still pended
         //
@@ -2988,7 +2988,7 @@ public:
         Assert::AreEqual(g_TestErrorCode, testPattern->GetLastError());
         Assert::IsTrue(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // should return NoIO while IO is still pended
         //
@@ -3001,7 +3001,7 @@ public:
         Assert::AreEqual(g_TestErrorCode, testPattern->GetLastError());
         Assert::IsTrue(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // Since failed should be no more IO
         //
@@ -3032,7 +3032,7 @@ public:
         FailIoAndVerify(testPattern);
         Assert::IsTrue(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // should return NoIO while IO is still pended
         //
@@ -3045,7 +3045,7 @@ public:
         Assert::AreEqual(g_TestErrorCode, testPattern->GetLastError());
         Assert::IsTrue(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // should return NoIO while IO is still pended
         //
@@ -3058,7 +3058,7 @@ public:
         Assert::AreEqual(g_TestErrorCode, testPattern->GetLastError());
         Assert::IsTrue(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // Since failed should be no more IO
         //
@@ -3089,7 +3089,7 @@ public:
         FailIoAndVerify(testPattern);
         Assert::IsTrue(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // should return NoIO while IO is still pended
         //
@@ -3102,7 +3102,7 @@ public:
         Assert::AreEqual(g_TestErrorCode, testPattern->GetLastError());
         Assert::IsTrue(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // should return NoIO while IO is still pended
         //
@@ -3115,7 +3115,7 @@ public:
         Assert::AreEqual(g_TestErrorCode, testPattern->GetLastError());
         Assert::IsTrue(testPattern->IsCompleted());
         Assert::AreEqual(static_cast<uint64_t>(m_zero), testPattern->GetRemainingTransfer());
-        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->GetNextPatternType());
+        Assert::AreEqual(ctsIoPatternType::NoIo, testPattern->AdvanceToNextPatternType());
         //
         // Since failed should be no more IO
         //

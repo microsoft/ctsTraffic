@@ -287,12 +287,11 @@ namespace ctsTraffic
                             .ShardIndex = shardIndex++
                         });
                     }
-                    std::vector<ListenerInfo> previousInfos;
                     {
                         const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
-                        previousInfos = std::move(g_finalListenerInfos);
-                        g_finalListenerInfos = std::move(finalInfos);
+                        finalInfos.swap(g_finalListenerInfos);
                     }
+                    // finalInfos now holds the superseded infos and is freed at the end of this scope, outside g_lifecycleLock
                 }
                 catch (...)
                 {
@@ -403,13 +402,13 @@ namespace ctsTraffic
                             unsigned int localIndex = 0;
                             const KAFFINITY mask = ga.Mask;
                             unsigned long idx = 0;
-#if defined(__MACHINEX86)
-							if (_BitScanForward(&idx, static_cast<unsigned long>(mask)))
-							{
-								localIndex = static_cast<unsigned int>(idx);
-							}
-#else
+#if defined(_WIN64)
                             if (_BitScanForward64(&idx, static_cast<unsigned long long>(mask)))
+                            {
+                                localIndex = static_cast<unsigned int>(idx);
+                            }
+#else
+                            if (_BitScanForward(&idx, static_cast<unsigned long>(mask)))
                             {
                                 localIndex = static_cast<unsigned int>(idx);
                             }
@@ -446,14 +445,14 @@ namespace ctsTraffic
                             workerAffinities.push_back((*maybeAffinities)[shard]);
                         }
 
-                        const auto threadIocp = std::make_shared<ctl::ctThreadIocp_shard>(
+                        auto threadIocp = std::make_unique<ctl::ctThreadIocp_shard>(
                             listening.get(),
                             static_cast<size_t>(g_configSettings->ShardWorkerCount),
                             std::move(workerAffinities),
                             static_cast<size_t>(g_configSettings->IocpBatchSize));
 
                         tempListeners.emplace_back(
-                            std::make_unique<ctsMediaStreamServerListeningSocket>(std::move(listening), addr, threadIocp));
+                            std::make_unique<ctsMediaStreamServerListeningSocket>(std::move(listening), addr, std::move(threadIocp)));
 
                         PRINT_DEBUG_INFO(
                             L"\t\tctsMediaStreamServer - Receiving datagrams on %ws (shard %d, %Iu)\n",
@@ -484,10 +483,10 @@ namespace ctsTraffic
                     const SOCKET listeningSocketToPrint(listening.get());
 
                     // non-sharded: original behavior (threadpool IO manager)
-                    const auto threadIocp = std::make_shared<ctl::ctThreadIocp>(listening.get(), g_configSettings->pTpEnvironment);
+                    auto threadIocp = std::make_unique<ctl::ctThreadIocp>(listening.get(), g_configSettings->pTpEnvironment);
 
                     tempListeners.emplace_back(
-                        std::make_unique<ctsMediaStreamServerListeningSocket>(std::move(listening), addr, threadIocp));
+                        std::make_unique<ctsMediaStreamServerListeningSocket>(std::move(listening), addr, std::move(threadIocp)));
 
                     PRINT_DEBUG_INFO(
                         L"\t\tctsMediaStreamServer - Receiving datagrams on %ws (%Iu)\n",
@@ -509,10 +508,9 @@ namespace ctsTraffic
 
             // Publish fresh ServerState while still in LifecycleState::Initializing so early START
             // packets arriving on RecvCompletion are admitted by Start() while Initialize/Shutdown remain serialized.
-            std::vector<ListenerInfo> previousInfos;
             {
                 const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
-                previousInfos = std::move(g_finalListenerInfos);
+                g_finalListenerInfos.clear(); // trivially destructible entries; the previous epoch's stats are discarded
                 g_state = newState;
                 published = true;
             }
@@ -785,7 +783,7 @@ namespace ctsTraffic
                     return;
                 }
 
-                removedSocket = std::move(*foundSocket);
+                removedSocket.swap(*foundSocket);
                 state.m_connectedSockets.erase(foundSocket);
             }
         }

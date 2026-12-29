@@ -60,7 +60,7 @@ template <
     // test seam: lets tests inject a protocol double to reach states the real protocol cannot
     // (PP15: test scaffolding; keep while tests use it)
     typename ProtocolPolicy = ctsIoPatternProtocolPolicy<ProtocolTag>>
-class ctsIoPatternTcp final : public ctsIoPatternInterface
+class ctsIoPatternTcp final : public ctsIoPatternInterface // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
     static_assert(
         ctsIoPatternIsValidBufferVerification<BufferPolicy, Verification>,
@@ -126,13 +126,15 @@ private:
     // - the Pattern needs the Protocol's total; the Buffer needs the Pattern's receive-slot count
     //   and borrows the connection ID from the statistics
     Stats m_stats;
-    // D1: true from returning a delayed Send until CompleteIo for it (legacy ctsIoPattern::m_delayedSendPending)
-    bool m_delayedSendPending = false;
     ProtocolPolicy m_protocol;
     ctsIoPatternPatternPolicy<PatternTag, ProtocolTag> m_pattern;
     BufferPolicy m_buffer;
-    Verification m_verification;
+    // the verification policy is an empty type when no verification is requested: it takes no space then
+    [[msvc::no_unique_address]] Verification m_verification;
     ctsIOPatternRateLimitPolicy<RateLimitTag> m_pacing;
+    // D1: true from returning a delayed Send until CompleteIo for it (legacy ctsIoPattern::m_delayedSendPending)
+    // declared last (not in the load-bearing order above) so the 1-byte member does not pad ahead of an 8-byte-aligned member
+    bool m_delayedSendPending = false;
 
     // receive slots to allocate for 'postingSlots' concurrent receives: a verifier that holds receives (queued
     // -Verify:data) keeps a receive that completes ahead of an earlier one in its slot until it is verified, so the
@@ -196,7 +198,7 @@ ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verificati
     StartStatistics();
 
     ctsTask task;
-    switch (m_protocol.GetNextPatternType())
+    switch (m_protocol.AdvanceToNextPatternType())
     {
         case details::pattern::ctsIoPatternType::MoreIo:
             task = NextPayloadTask();

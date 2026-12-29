@@ -129,27 +129,26 @@ namespace ctsTraffic
 				"VirtualProtect(senderSharedBuffer, PAGE_READONLY) failed");
 		}
 
-		UniqueVirtualBuffer oldReceiver;
-		UniqueVirtualBuffer oldSender;
 		{
 			const auto lock = g_sharedBuffersLock.lock_exclusive();
-			oldReceiver = std::move(g_receiverSharedBuffer);
-			oldSender = std::move(g_senderSharedBuffer);
-			g_receiverSharedBuffer = std::move(receiverBuffer);
-			g_senderSharedBuffer = std::move(senderBuffer);
+			g_receiverSharedBuffer.swap(receiverBuffer);
+			g_senderSharedBuffer.swap(senderBuffer);
 			g_maximumBufferSize = sharedBufferSize;
 		}
-		// Any superseded buffers from an earlier epoch are freed outside g_sharedBuffersLock.
+		// receiverBuffer/senderBuffer now own any buffers superseded from an earlier epoch
+		// they are freed on scope exit, outside g_sharedBuffersLock.
 	}
 
 	void ShutdownIoPatternSharedBuffers() noexcept
 	{
+		// ReSharper disable once CppTooWideScope
 		UniqueVirtualBuffer oldReceiver;
+		// ReSharper disable once CppTooWideScope
 		UniqueVirtualBuffer oldSender;
 		{
 			const auto lock = g_sharedBuffersLock.lock_exclusive();
-			oldReceiver = std::move(g_receiverSharedBuffer);
-			oldSender = std::move(g_senderSharedBuffer);
+			oldReceiver.swap(g_receiverSharedBuffer);
+			oldSender.swap(g_senderSharedBuffer);
 			g_maximumBufferSize = 0;
 		}
 		// Freed outside g_sharedBuffersLock via ~UniqueVirtualBuffer(); idempotent when already uninitialized.
@@ -1117,7 +1116,12 @@ namespace ctsTraffic
 			SetTotalTransfer(++currentMaxTransfer);
 		}
 
-		// TODO: validate with copilot if there are additional races if PrePostRecvs > 1
+		// PrePostRecvs > 1 needs no extra synchronization here: every call into this pattern is serialized by the
+		// pattern lock, and the byte accounting is commutative (reserve at post, restore the shortfall at completion),
+		// so recvs completing in any order or short leave the same totals. Posted recv lengths never sum to more than
+		// m_remainingRecvBytes, so the stream cannot be over-read. Deep data verification with more than one pended
+		// recv is not supported by -PatternEngine:legacy (ctsConfig rejects it); -PatternEngine:template resolves
+		// out-of-order completions in posting order (ctsIoPatternVerifyData).
 
 		m_remainingSendBytes = currentMaxTransfer / 2;
 		m_remainingRecvBytes = m_remainingSendBytes;

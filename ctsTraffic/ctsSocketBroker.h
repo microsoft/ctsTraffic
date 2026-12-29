@@ -149,7 +149,7 @@ public:
 private:
     _Requires_lock_held_(m_lock) void AddSocketLocked();
     _Requires_lock_held_(m_lock) void ScheduleRefreshLocked() noexcept;
-    _Requires_lock_held_(m_lock) void EndRunIfStalledLocked() noexcept;
+    _Requires_lock_held_(m_lock) void EndRunIfStalledLocked() const noexcept;
     bool SubmitRefreshWork() noexcept;
     void RefreshSockets() noexcept;
 
@@ -184,6 +184,6 @@ private:
     _Guarded_by_(m_lock) bool m_started = false;
     _Guarded_by_(m_lock) bool m_shutdown = false;
 
-    ctl::ctThreadpoolQueue<ctl::ctThreadpoolGrowthPolicy::Flat> m_tpFlatQueue;
+    ctl::ctThreadpoolQueue<ctl::ctThreadpoolGrowthPolicy::Flat> m_tpFlatQueue; // NOLINT(clang-diagnostic-padded): padding is the minimum for this member order
 };
 } // namespace

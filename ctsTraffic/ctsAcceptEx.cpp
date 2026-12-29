@@ -104,7 +104,7 @@ namespace ctsTraffic
 
         namespace
         {
-            enum class PostResult : uint8_t
+            enum class PostResult : uint32_t // 32-bit so PostOutcome has no padding between its members
             {
                 Pending,          // AcceptEx is pending; its completion callback owns the reservation
                 InlineCompleted,  // AcceptEx completed inline (HandleInlineIocp); connection delivered here
@@ -150,7 +150,7 @@ namespace ctsTraffic
         namespace
         {
             // struct to capture relevant details of an accepted connection
-            struct ctsAcceptedConnection
+            struct ctsAcceptedConnection // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
             {
                 wil::unique_socket m_acceptSocket;
                 wil::network::socket_address m_localAddr;
@@ -192,7 +192,7 @@ namespace ctsTraffic
 
             // Struct to track listening sockets
             // - must have a unique IOCP class for each listener
-            struct ctsListenSocketInfo
+            struct ctsListenSocketInfo // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
             {
                 // constructor throws a wil::ResultException or bad_alloc on failure
                 explicit ctsListenSocketInfo(const ctsConfig::ListenEndpoint& endpoint) :
@@ -234,12 +234,13 @@ namespace ctsTraffic
                 {
                     // localIocp is the sole owner (std::unique_ptr); letting it destroy outside
                     // m_ioLock invokes ~ctThreadIocp() -> drain() once without holding the lock.
+                    // ReSharper disable once CppTooWideScope
                     std::unique_ptr<ctl::ctThreadIocp> localIocp;
                     {
                         const auto lock = wil::AcquireSRWLockExclusive(&m_ioLock);
                         m_shuttingDown = true;
                         m_listenSocket.reset();
-                        localIocp = std::move(m_iocp);
+                        localIocp.swap(m_iocp);
                     }
                 }
 
@@ -254,18 +255,23 @@ namespace ctsTraffic
                 ctsListenSocketInfo& operator=(ctsListenSocketInfo&&) = delete;
 
                 // guards m_shuttingDown / m_listenSocket / m_iocp against Shutdown() while posting or completing
+                // (members are ordered by alignment so none pads ahead of another)
                 SRWLOCK m_ioLock = SRWLOCK_INIT;
-                bool m_shuttingDown = false;
                 wil::unique_socket m_listenSocket;
                 std::unique_ptr<ctl::ctThreadIocp> m_iocp;
-                wil::network::socket_address m_sockaddr;
-                const bool m_requireAck;
 
                 // replenishment state - guarded by ctsAcceptExImpl::m_lock (NOT m_ioLock)
-                uint32_t m_outstanding = 0;
                 ULONGLONG m_retryDueTick = 0; // 0 == not blocked; otherwise posting resumes at this tick
+
+                wil::network::socket_address m_sockaddr;
+
+                // 4-byte replenishment state - also guarded by ctsAcceptExImpl::m_lock (NOT m_ioLock)
+                uint32_t m_outstanding = 0;
                 DWORD m_retryDelayMs = c_retryInitialDelayMs;
                 uint32_t m_consecutiveFailures = 0; // reset only by a usable accepted connection
+
+                bool m_shuttingDown = false; // guarded by m_ioLock
+                const bool m_requireAck;
             };
         }
 
@@ -334,7 +340,7 @@ namespace ctsTraffic
         // Impl object to carry around the real member data of ctsAcceptEx
         // - explicitly initialized and shut down through InitializeAcceptEx / ShutdownAcceptEx
         //
-        struct ctsAcceptExImpl : std::enable_shared_from_this<ctsAcceptExImpl>
+        struct ctsAcceptExImpl : std::enable_shared_from_this<ctsAcceptExImpl> // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
         {
             SRWLOCK m_lock = SRWLOCK_INIT;
             _Guarded_by_(m_lock) std::vector<std::shared_ptr<ctsListenSocketInfo>> m_listeners;
@@ -464,7 +470,8 @@ namespace ctsTraffic
                     }
                 }
 
-                // 3. Close any unconsumed queued accepted sockets outside m_lock.
+                // 3. Close any unconsumed queued accepted sockets outside m_lock, one at a time. (Swapping the
+                //    whole queue into a local would allocate: even an empty std::queue allocates its deque map.)
                 for (;;)
                 {
                     ctsAcceptedConnection connection;
@@ -474,10 +481,10 @@ namespace ctsTraffic
                         {
                             break;
                         }
-                        connection = std::move(m_acceptedConnections.front());
+                        std::swap(connection, m_acceptedConnections.front());
                         m_acceptedConnections.pop();
                     }
-                }
+                } // connection (and its socket) is destroyed here, outside m_lock
 
                 // 4. Fail all waiting accept callers outside m_lock.
                 for (;;)
@@ -523,7 +530,7 @@ namespace ctsTraffic
 
             // Reserves one post on the given listener (completion fast path).
             _Requires_exclusive_lock_held_(m_lock)
-            [[nodiscard]] bool TryReserveLocked(ctsListenSocketInfo& listener) noexcept
+            [[nodiscard]] bool TryReserveLocked(ctsListenSocketInfo& listener) const noexcept
             {
                 if (!HasHeadroomLocked() || !CanPostLocked(listener))
                 {
@@ -731,7 +738,7 @@ namespace ctsTraffic
             const auto listener = self->m_listener.lock();
             if (!listener)
             {
-                return {PostResult::ListenerClosed, NO_ERROR};
+                return {.m_result = PostResult::ListenerClosed, .m_error = NO_ERROR};
             }
 
             wil::unique_socket newAcceptSocket(
@@ -753,7 +760,7 @@ namespace ctsTraffic
             const auto ioLock = wil::AcquireSRWLockShared(&listener->m_ioLock);
             if (listener->m_shuttingDown || !listener->m_listenSocket || !listener->m_iocp)
             {
-                return {PostResult::ListenerClosed, NO_ERROR};
+                return {.m_result = PostResult::ListenerClosed, .m_error = NO_ERROR};
             }
 
             OVERLAPPED* const pOverlapped = listener->m_iocp->new_request(
@@ -776,13 +783,13 @@ namespace ctsTraffic
                 const auto wsaError = static_cast<DWORD>(WSAGetLastError());
                 if (ERROR_IO_PENDING == wsaError)
                 {
-                    return {PostResult::Pending, NO_ERROR};
+                    return {.m_result = PostResult::Pending, .m_error = NO_ERROR};
                 }
 
                 listener->m_iocp->cancel_request(pOverlapped);
                 self->m_pOverlapped = nullptr;
                 self->m_acceptSocket.reset();
-                return {IsTransientAcceptExError(wsaError) ? PostResult::TransientError : PostResult::Failed, wsaError};
+                return {.m_result = IsTransientAcceptExError(wsaError) ? PostResult::TransientError : PostResult::Failed, .m_error = wsaError};
             }
 
             if (g_configSettings->Options & ctsConfig::OptionType::HandleInlineIocp)
@@ -790,11 +797,11 @@ namespace ctsTraffic
                 // completed inline and no IOCP completion will be queued: the caller handles it
                 listener->m_iocp->cancel_request(pOverlapped);
                 self->m_pOverlapped = nullptr;
-                return {PostResult::InlineCompleted, NO_ERROR};
+                return {.m_result = PostResult::InlineCompleted, .m_error = NO_ERROR};
             }
 
             // completed inline, but the IOCP completion will still be queued
-            return {PostResult::Pending, NO_ERROR};
+            return {.m_result = PostResult::Pending, .m_error = NO_ERROR};
         }
 
         std::optional<ctsAcceptedConnection> ctsAcceptContext::GetAcceptedSocket() noexcept
@@ -978,7 +985,7 @@ namespace ctsTraffic
                 // exceptions (CreateSocket, SetPreBindOptions, allocation) are logged here and treated
                 // as a failed post: retried after backoff rather than reported to a waiting ctsSocket
                 std::ignore = ctsConfig::PrintThrownException();
-                outcome = {PostResult::Failed, NO_ERROR};
+                outcome = {.m_result = PostResult::Failed, .m_error = NO_ERROR};
             }
 
             if (outcome.m_result == PostResult::Pending)
@@ -1197,7 +1204,7 @@ namespace ctsTraffic
             return;
         }
 
-        details::ctsAcceptedConnection acceptedConnection;
+        details::ctsAcceptedConnection acceptedConnection{};
         DWORD error = 0;
         {
             const auto lock = wil::AcquireSRWLockExclusive(&impl->m_lock);

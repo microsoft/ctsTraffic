@@ -85,8 +85,10 @@ quirks for `ctsTraffic`, `ctsPerf`, `ctl`, and `MSTest`.
   `SetConsoleCtrlHandler(..., FALSE)` provides no context pointer or kernel
   dispatch-to-entry barrier across in-process re-registration.
 - **Pure-virtual interfaces, `noexcept`, RNG & DoS bounds:**
-  - Keep `ctsIoPatternInterface` and `ctsIoPatternUdpTimer` methods pure virtual
-    (`= 0`) — no silent empty stubs.
+  - Keep `ctsIoPatternInterface` methods pure virtual
+    (`= 0`) — no silent empty stubs. The UDP seams (timer, sink, observer,
+    services) are C++20 concepts (`ctsIoPatternUdp*Type`) satisfied by
+    non-virtual classes, not virtual interfaces.
   - Keep Win32/threadpool callbacks `noexcept` (`FAIL_FAST_CAUGHT_EXCEPTION` at
     boundaries).
   - Access `g_randomTwister` only through `SampleUniformInt()` under

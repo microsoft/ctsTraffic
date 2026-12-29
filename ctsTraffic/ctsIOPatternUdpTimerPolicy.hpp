@@ -82,7 +82,7 @@ struct ctsIoPatternUdpRendererTick
 
 // The client's renderer and START-resend timing (legacy ctsIoPatternMediaStreamClient).
 template <ctsIoPatternUdpClock Clock>
-class ctsIoPatternUdpClientSchedule
+class ctsIoPatternUdpClientSchedule // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     ctsIoPatternUdpClientSchedule(Clock clock, uint32_t framesPerSecond, int64_t initialBufferFrames) :
@@ -147,7 +147,8 @@ public:
     }
 
 private:
-    Clock m_clock;
+    // empty for the production clock, so it takes no space; a test clock may carry state
+    [[msvc::no_unique_address]] Clock m_clock;
     double m_frameRateMsPerFrame;
     int64_t m_initialBufferFrames;
     int64_t m_timerWheelOffsetFrames;
@@ -187,7 +188,7 @@ public:
 
 private:
     Clock m_clock;
-    uint32_t m_framesPerSecond;
+    uint32_t m_framesPerSecond; // NOLINT(clang-diagnostic-padded): padding is the minimum for this member order
     int64_t m_baseTimeMs{0};
 };
 } // namespace ctsTraffic::details::pattern

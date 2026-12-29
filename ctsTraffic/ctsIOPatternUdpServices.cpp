@@ -74,6 +74,13 @@ namespace
     }
 } // namespace
 
+ctsIoPatternUdpThreadpoolTimer::ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpTimerCallback_t timerCallback) :
+    ctsIoPatternUdpThreadpoolTimer(
+        std::move(timerCallback),
+        ctsConfig::g_configSettings ? ctsConfig::g_configSettings->pTpEnvironment : nullptr)
+{
+}
+
 ctsIoPatternUdpThreadpoolTimer::ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpTimerCallback_t timerCallback, _In_opt_ PTP_CALLBACK_ENVIRON tpEnvironment) :
     m_lock(ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock),
     m_timerCallback(std::move(timerCallback))
@@ -109,7 +116,7 @@ void ctsIoPatternUdpThreadpoolTimer::Arm(int64_t delayMs) noexcept
     SetThreadpoolTimer(m_timer.get(), &dueTime, 0, 0);
 }
 
-void ctsIoPatternUdpThreadpoolTimer::Disarm() noexcept
+void ctsIoPatternUdpThreadpoolTimer::DisarmPermanently() noexcept
 {
     const auto lock = m_lock.lock();
     m_canceled = true;
@@ -127,7 +134,7 @@ void ctsIoPatternUdpThreadpoolTimer::CancelAndWait() noexcept
         "ctsIoPatternUdpThreadpoolTimer::CancelAndWait called from inside a UDP timer callback");
 #endif
 
-    Disarm();
+    DisarmPermanently();
     if (m_timer)
     {
         WaitForThreadpoolTimerCallbacks(m_timer.get(), TRUE);
@@ -217,13 +224,6 @@ void ctsIoPatternUdpProductionServices::PrintError(_In_opt_z_ const wchar_t* tex
     ctsConfig::PrintErrorInfo(L"%ws", text ? text : L"");
 }
 
-std::unique_ptr<ctsIoPatternUdpTimer> ctsIoPatternUdpProductionServices::CreateTimer(ctsIoPatternUdpTimerCallback_t timerCallback)
-{
-    THROW_WIN32_IF(ERROR_INVALID_PARAMETER, !timerCallback);
-    const auto tpEnvironment = ctsConfig::g_configSettings ? ctsConfig::g_configSettings->pTpEnvironment : nullptr;
-    return std::make_unique<ctsIoPatternUdpThreadpoolTimer>(std::move(timerCallback), tpEnvironment);
-}
-
 ctsIoPatternUdpSocketLock ctsIoPatternUdpProductionServices::AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept
 {
     if (auto shared = parent.lock())
@@ -241,11 +241,5 @@ void ctsIoPatternUdpProductionServices::PrintConnectionResults(
     const ctsUdpStatistics& stats) noexcept
 {
     ctsConfig::PrintConnectionResults(localAddr, remoteAddr, error, stats);
-}
-
-ctsIoPatternUdpServices& ctsIoPatternUdpDefaultServices() noexcept
-{
-    static ctsIoPatternUdpProductionServices s_services;
-    return s_services;
 }
 } // namespace ctsTraffic::details::pattern

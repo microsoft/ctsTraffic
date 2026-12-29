@@ -35,7 +35,7 @@ namespace ctsTraffic
 {
     namespace
     {
-        struct IoImplStatus
+        struct IoImplStatus // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
         {
             int m_errorCode = 0;
             bool m_continueIo = false;
@@ -220,7 +220,7 @@ namespace ctsTraffic
                         sharedSocket,
                         lockedSocket.GetSocket(),
                         startTask,
-                        [weakSocket, targetAddress](OVERLAPPED* ov) noexcept
+                        [weakSocket, targetAddress](OVERLAPPED* ov) noexcept // NOLINT(clang-diagnostic-padded): compiler-generated closure layout
                         {
                             ctsMediaStreamClientConnectionCompletionCallback(ov, weakSocket, targetAddress);
                         });

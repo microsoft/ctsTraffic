@@ -36,7 +36,7 @@ namespace ctsTraffic
 //   Note: all logging functions are no-throw
 //         only the constructor can throw
 //
-class ctsLogger
+class ctsLogger // NOLINT(clang-diagnostic-padded): interface type; the vptr is reported as padding
 {
 public:
     explicit ctsLogger(ctsConfig::StatusFormatting format) noexcept :

@@ -23,7 +23,7 @@ Key Components
   - Creates an IO Completion Port and associates a user-provided HANDLE or SOCKET with it.
   - Spawns a configurable number of `std::thread` workers.
   - Exposes `new_request(std::function<void(OVERLAPPED*)>)` and `cancel_request(const OVERLAPPED*)` for callers to allocate and cancel overlapped-backed callback objects.
-  - Exposes `post_completion(...)` for posting custom completion packets (useful for tests).
+  - Posting of shutdown sentinels is internal (private `PostShutdownSentinel()`); there is no public API for posting custom completion packets.
 
 - `ctThreadIocpCallbackInfo`
   - Small wrapper that contains an `OVERLAPPED` plus a `std::function<void(OVERLAPPED*)>` callback.

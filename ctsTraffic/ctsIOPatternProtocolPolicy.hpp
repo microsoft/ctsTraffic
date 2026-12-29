@@ -57,7 +57,7 @@ using ctsIoPatternProtocolTcpClient = struct ctsIOPatternProtocolTcpClient_t;
 using ctsIoPatternProtocolTcpServer = struct ctsIOPatternProtocolTcpServer_t;
 
 template <typename Protocol>
-class ctsIoPatternProtocolPolicy
+class ctsIoPatternProtocolPolicy // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
     static_assert(std::is_same_v<Protocol, ctsIoPatternProtocolTcpClient> || std::is_same_v<Protocol, ctsIoPatternProtocolTcpServer>,
         "ctsIoPatternProtocolPolicy supports only ctsIoPatternProtocolTcpClient and ctsIoPatternProtocolTcpServer");
@@ -89,14 +89,14 @@ private:
     uint64_t m_maxTransfer = 0;
     // need to know in-flight bytes
     uint64_t m_inFlightBytes = 0;
-    // tracking the pattern state
-    mutable InternalPatternState m_internalState = InternalPatternState::Initialized;
     // tracking the specific error for this connection
-    mutable uint32_t m_lastError = c_statusIoRunning;
-    // track if waiting for the prior state to complete
-    mutable bool m_pendedState = false;
-    const bool m_requireAck;
+    uint32_t m_lastError = c_statusIoRunning;
     uint32_t m_completionReceiveOffset = 0;
+    // tracking the pattern state
+    InternalPatternState m_internalState = InternalPatternState::Initialized;
+    // track if waiting for the prior state to complete
+    bool m_pendedState = false;
+    const bool m_requireAck;
 
     ctsIoPatternError ReceiveCompletion(const ctsTask& task, uint32_t bytes, const char* expected) noexcept
     {
@@ -262,11 +262,14 @@ public:
 
     // callers are expected to follow this pattern when working with tasks:
     //
-    // GetNextPatternType() : returns what is expected next in the protocol
+    // AdvanceToNextPatternType() : returns what is expected next in the protocol
     // NotifyNextTask() : updates the state machine with what task is about to be processed
     // CompletedTask() : updates the state machine with the result of the processed task
+    //
+    // AdvanceToNextPatternType() ADVANCES the state machine (it is not a query): a protocol step it returns is marked
+    // pended, so calling it again before that step's CompletedTask() returns NoIo. Call it once per task.
 
-    details::pattern::ctsIoPatternType GetNextPatternType() const noexcept;
+    details::pattern::ctsIoPatternType AdvanceToNextPatternType() noexcept;
     void NotifyNextTask(const ctsTask& nextTask) noexcept;
     // returns the legacy ctsIoPatternState::CompletedTask result and records it with UpdateLastPatternError
     ctsIoPatternError CompletedTask(const ctsTask& completedTask, uint32_t completedTransferredBytes) noexcept;
@@ -275,13 +278,13 @@ private:
     //
     // these private methods are specialized by the Protocol specified in the class template
     //
-    details::pattern::ctsIoPatternType GetNextPatternTypePerProtocol() const noexcept;
+    details::pattern::ctsIoPatternType GetNextPatternTypePerProtocol() noexcept;
     ctsIoPatternError CompletedTaskPerProtocol(const ctsTask& completedTask, uint32_t completedTransferredBytes) noexcept;
-    void UpdateErrorPerProtocol(DWORD errorCode) const noexcept;
+    void UpdateErrorPerProtocol(DWORD errorCode) noexcept;
 };
 
 template <typename Protocol>
-details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<Protocol>::GetNextPatternType() const noexcept
+details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<Protocol>::AdvanceToNextPatternType() noexcept
 {
     //
     // If already indicated the next state, wait for it to complete before giving another task
@@ -316,14 +319,14 @@ details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<Protocol>::GetNext
             // the role is fixed at compile time by the Protocol tag (Q6)
             if constexpr (std::is_same_v<Protocol, ctsIoPatternProtocolTcpServer>)
             {
-                PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::GetNextPatternType : ServerSendConnectionGuid\n");
+                PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::AdvanceToNextPatternType : ServerSendConnectionGuid\n");
                 m_pendedState = true;
                 m_internalState = InternalPatternState::ServerSendConnectionGuid;
                 nextType = details::pattern::ctsIoPatternType::SendConnectionGuid;
             }
             else
             {
-                PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::GetNextPatternType : RecvConnectionGuid\n");
+                PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::AdvanceToNextPatternType : RecvConnectionGuid\n");
                 m_pendedState = true;
                 m_internalState = InternalPatternState::ClientRecvConnectionGuid;
                 nextType = details::pattern::ctsIoPatternType::RecvConnectionGuid;
@@ -332,7 +335,7 @@ details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<Protocol>::GetNext
 
         case InternalPatternState::ServerSendConnectionGuid: // both client and server start IO after the connection ID is shared
         case InternalPatternState::ClientRecvConnectionGuid:
-            PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::GetNextPatternType : MoreIo\n");
+            PRINT_DEBUG_INFO(L"\t\tctsIOPatternState::AdvanceToNextPatternType : MoreIo\n");
             m_internalState = InternalPatternState::MoreIo;
             nextType = details::pattern::ctsIoPatternType::MoreIo;
             break;
@@ -415,7 +418,7 @@ ctsIoPatternError ctsIoPatternProtocolPolicy<Protocol>::CompletedTask(const ctsT
 }
 
 template <>
-inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient>::UpdateErrorPerProtocol(DWORD errorCode) const noexcept
+inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient>::UpdateErrorPerProtocol(DWORD errorCode) noexcept
 {
     if (errorCode != 0 && !IsCompleted())
     {
@@ -425,7 +428,7 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient>::UpdateErr
 }
 
 template <>
-inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::UpdateErrorPerProtocol(DWORD errorCode) const noexcept
+inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::UpdateErrorPerProtocol(DWORD errorCode) noexcept
 {
     if (errorCode != 0 && !IsCompleted())
     {
@@ -462,7 +465,7 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::UpdateErr
 }
 
 template <>
-inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient>::GetNextPatternTypePerProtocol() const noexcept
+inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient>::GetNextPatternTypePerProtocol() noexcept
 {
     switch (m_internalState)
     {
@@ -504,7 +507,7 @@ inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatter
 }
 
 template <>
-inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::GetNextPatternTypePerProtocol() const noexcept
+inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::GetNextPatternTypePerProtocol() noexcept
 {
     switch (m_internalState)
     {

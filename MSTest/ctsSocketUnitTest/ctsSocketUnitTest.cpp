@@ -344,6 +344,65 @@ using namespace ctsTraffic;
 
 namespace ctsUnitTest
 {
+struct UdpTeardownState
+{
+    std::atomic<uint32_t> m_timerLockAcquisitions{0};
+    std::atomic<uint32_t> m_activityAfterShutdown{0};
+    std::atomic<bool> m_shutdownReturned{false};
+    wil::unique_event m_timerActive{wil::EventOptions::ManualReset};
+    wil::unique_event m_lateActivity{wil::EventOptions::ManualReset};
+};
+
+// Delegates every call to ctsIoPatternUdpProductionServices (real threadpool timers and real ctsSocket::AcquireLock)
+// while observing timer entry and post-shutdown quietness. Like every UDP Services type it is static-only: the
+// observed state is process-wide, and the one test that uses it installs the current round's state in s_state.
+class ObservingProductionServices final
+{
+public:
+    ObservingProductionServices() = delete;
+
+    using Timer = details::pattern::ctsIoPatternUdpThreadpoolTimer;
+
+    static inline std::atomic<std::shared_ptr<UdpTeardownState>> s_state;
+
+    static void AddBitsReceived(int64_t bits) noexcept { details::pattern::ctsIoPatternUdpProductionServices::AddBitsReceived(bits); }
+    static void IncrementFrames(details::pattern::ctsIoPatternUdpFrameCounter counter) noexcept
+    {
+        details::pattern::ctsIoPatternUdpProductionServices::IncrementFrames(counter);
+    }
+    static void AddDroppedFrames(int64_t frames) noexcept { details::pattern::ctsIoPatternUdpProductionServices::AddDroppedFrames(frames); }
+    static void PrintJitter(
+        const details::pattern::ctsIoPatternUdpFrameEntry& current,
+        const details::pattern::ctsIoPatternUdpFrameEntry& previous) noexcept
+    {
+        details::pattern::ctsIoPatternUdpProductionServices::PrintJitter(current, previous);
+    }
+    static void PrintError(const wchar_t* text) noexcept { details::pattern::ctsIoPatternUdpProductionServices::PrintError(text); }
+    static details::pattern::ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept
+    {
+        const auto state = s_state.load();
+        if (state->m_shutdownReturned.load(std::memory_order_acquire))
+        {
+            state->m_activityAfterShutdown.fetch_add(1, std::memory_order_acq_rel);
+            state->m_lateActivity.SetEvent();
+        }
+        auto guard = details::pattern::ctsIoPatternUdpProductionServices::AcquireSocketLock(parent);
+        if (guard && state->m_timerLockAcquisitions.fetch_add(1, std::memory_order_acq_rel) == 0)
+        {
+            state->m_timerActive.SetEvent();
+        }
+        return guard;
+    }
+    static void PrintConnectionResults(
+        const wil::network::socket_address& localAddr,
+        const wil::network::socket_address& remoteAddr,
+        uint32_t error,
+        const ctsUdpStatistics& stats) noexcept
+    {
+        details::pattern::ctsIoPatternUdpProductionServices::PrintConnectionResults(localAddr, remoteAddr, error, stats);
+    }
+};
+
 TEST_CLASS(ctsSocketUnitTest)
 {
 public:
@@ -1276,83 +1335,20 @@ public:
         };
 
         const details::pattern::ctsIoPatternUdpClientSettings settings{
-            .m_framesPerSecond = 200,
             .m_finalFrame = 200,
             .m_bufferedFrames = 2,
+            .m_framesPerSecond = 200,
             .m_frameSizeBytes = c_frameBytes,
             .m_maxDatagramBytes = c_maxDatagram,
             .m_receivesToPost = 2
         };
 
-        struct TeardownState
-        {
-            std::atomic<uint32_t> m_timerLockAcquisitions{0};
-            std::atomic<uint32_t> m_activityAfterShutdown{0};
-            std::atomic<bool> m_shutdownReturned{false};
-            wil::unique_event m_timerActive{wil::EventOptions::ManualReset};
-            wil::unique_event m_lateActivity{wil::EventOptions::ManualReset};
-        };
-
-        // Delegates every call to production ctsIoPatternUdpDefaultServices() (real threadpool timers
-        // and real ctsSocket::AcquireLock) while observing timer entry and post-shutdown quietness.
-        class ObservingProductionServices final : public details::pattern::ctsIoPatternUdpServices
-        {
-        public:
-            explicit ObservingProductionServices(std::shared_ptr<TeardownState> state) noexcept :
-                m_inner(details::pattern::ctsIoPatternUdpDefaultServices()),
-                m_state(std::move(state))
-            {
-            }
-
-            void AddBitsReceived(int64_t bits) noexcept override { m_inner.AddBitsReceived(bits); }
-            void IncrementFrames(details::pattern::ctsIoPatternUdpFrameCounter counter) noexcept override { m_inner.IncrementFrames(counter); }
-            void AddDroppedFrames(int64_t frames) noexcept override { m_inner.AddDroppedFrames(frames); }
-            void PrintJitter(
-                const details::pattern::ctsIoPatternUdpFrameEntry& current,
-                const details::pattern::ctsIoPatternUdpFrameEntry& previous) noexcept override
-            {
-                m_inner.PrintJitter(current, previous);
-            }
-            void PrintError(const wchar_t* text) noexcept override { m_inner.PrintError(text); }
-            std::unique_ptr<details::pattern::ctsIoPatternUdpTimer> CreateTimer(details::pattern::ctsIoPatternUdpTimerCallback_t timerCallback) override
-            {
-                return m_inner.CreateTimer(std::move(timerCallback));
-            }
-            details::pattern::ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept override
-            {
-                if (m_state->m_shutdownReturned.load(std::memory_order_acquire))
-                {
-                    m_state->m_activityAfterShutdown.fetch_add(1, std::memory_order_acq_rel);
-                    m_state->m_lateActivity.SetEvent();
-                }
-                auto guard = m_inner.AcquireSocketLock(parent);
-                if (guard && m_state->m_timerLockAcquisitions.fetch_add(1, std::memory_order_acq_rel) == 0)
-                {
-                    m_state->m_timerActive.SetEvent();
-                }
-                return guard;
-            }
-            void PrintConnectionResults(
-                const wil::network::socket_address& localAddr,
-                const wil::network::socket_address& remoteAddr,
-                uint32_t error,
-                const ctsUdpStatistics& stats) noexcept override
-            {
-                m_inner.PrintConnectionResults(localAddr, remoteAddr, error, stats);
-            }
-
-        private:
-            details::pattern::ctsIoPatternUdpServices& m_inner;
-            std::shared_ptr<TeardownState> m_state;
-        };
-
         for (uint32_t round = 0; round < rounds; ++round)
         {
-            auto state = std::make_shared<TeardownState>();
-            ObservingProductionServices services(state);
+            auto state = std::make_shared<UdpTeardownState>();
+            ObservingProductionServices::s_state.store(state);
 
-            auto client = std::make_shared<ctsIoPatternUdpClient<>>(
-                services,
+            auto client = std::make_shared<ctsIoPatternUdpClient<ObservingProductionServices>>(
                 sharedBuffers,
                 settings,
                 false);
@@ -2188,7 +2184,7 @@ public:
             SpinningTimerPattern(SpinningTimerPattern&&) = delete;
             SpinningTimerPattern& operator=(SpinningTimerPattern&&) = delete;
 
-            void Start() noexcept
+            void Start() const noexcept
             {
                 FILETIME dueNow{};
                 SetThreadpoolTimer(m_timer, &dueNow, 1, 0);

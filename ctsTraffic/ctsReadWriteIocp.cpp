@@ -27,6 +27,32 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctsTraffic
 {
+// A synchronous ReadFile/WriteFile failure reports a Win32 code through GetLastError(), and records no
+// NTSTATUS in the OVERLAPPED (WSAGetOverlappedResult returns WSA_IO_INCOMPLETE). Translate the codes a
+// socket produces into the Winsock status WSAGetOverlappedResult reports for the same failure on the
+// overlapped completion path; the IO pattern recognizes only the Winsock form (e.g. WSAECONNRESET).
+// Any other code is returned unchanged.
+static DWORD ctsReadWriteIocpWin32ToWinsockError(DWORD win32Error) noexcept
+{
+    switch (win32Error)
+    {
+        case ERROR_NETNAME_DELETED:
+            return WSAECONNRESET;
+        case ERROR_CONNECTION_ABORTED:
+            return WSAECONNABORTED;
+        case ERROR_CONNECTION_REFUSED:
+            return WSAECONNREFUSED;
+        case ERROR_NETWORK_UNREACHABLE:
+            return WSAENETUNREACH;
+        case ERROR_HOST_UNREACHABLE:
+            return WSAEHOSTUNREACH;
+        case ERROR_SEM_TIMEOUT:
+            return WSAETIMEDOUT;
+        default:
+            return win32Error;
+    }
+}
+
 static uint32_t ctsReadWriteIocpInitiateIo(
     const std::shared_ptr<ctsSocket>& sharedSocket,
     const ctsSocket::SocketReference& lockedSocket,
@@ -289,6 +315,10 @@ static uint32_t ctsReadWriteIocpInitiateIo(
                     {
                         ioError = WSAGetLastError();
                     }
+                }
+                else
+                {
+                    ioError = ctsReadWriteIocpWin32ToWinsockError(ioError);
                 }
 
                 // must cancel the IOCP TP since IO is not pended

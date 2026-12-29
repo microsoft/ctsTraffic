@@ -48,7 +48,7 @@ class ctsSocketState;
 // A safe socket container
 // - ensures has a lock on the socket while in scope
 //
-class ctsSocket : public std::enable_shared_from_this<ctsSocket>
+class ctsSocket : public std::enable_shared_from_this<ctsSocket> // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     class SocketReference
@@ -169,6 +169,10 @@ public:
     // - The count is a functor-side completion protocol ("last IO out calls CompleteState", enforced by
     //   CompleteState's fail-fast); teardown does NOT wait on it - ctThreadIocp rundown is what
     //   guarantees IOCP callbacks have drained.
+    // - Each accessor takes the (recursive) socket lock itself, so it is safe to call with or without
+    //   the lock held. Functors normally already hold it (AcquireSocketLock) across "check the count and
+    //   call CompleteState", which is what keeps the count and the decision atomic.
+    // - DecrementIo() fails fast if the count would fall below zero.
     //
     uint32_t IncrementIo() noexcept;
     uint32_t DecrementIo() noexcept;
@@ -274,16 +278,18 @@ private:
     _Guarded_by_(m_lock) wil::unique_threadpool_timer m_tpTimer;
     _Guarded_by_(m_lock) std::optional<TimerTask> m_timerTask;
 
+    // The members below are ordered by alignment (8-byte, then 4-byte, then 1-byte) so none pads ahead of another.
+    wil::condition_variable m_shutdownCv;
+
     wil::network::socket_address m_localSockaddr;
     wil::network::socket_address m_targetSockaddr;
 
-    uint32_t m_ioCount = 0L;
-
-    wil::condition_variable m_shutdownCv;
-    _Guarded_by_(m_lock) ShutdownState m_shutdownState{ ShutdownState::Open };
     // Engaged on ShutdownAsync() even when the callback is empty so .has_value() detects
     // concurrent duplicate ShutdownAsync() calls.
     _Guarded_by_(m_lock) std::optional<ShutdownCallbackFn> m_shutdownDoneCallback;
+
+    _Guarded_by_(m_lock) uint32_t m_ioCount = 0L;
+    _Guarded_by_(m_lock) ShutdownState m_shutdownState{ ShutdownState::Open };
     _Guarded_by_(m_lock) bool m_requireAck = true;
 
     // m_lock must be held; closes m_socket if open

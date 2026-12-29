@@ -27,7 +27,7 @@ enum class ctsIoPatternUdpResult : uint8_t
     SuccessfullyCompleted
 };
 
-class ctsIoPatternUdpStatus
+class ctsIoPatternUdpStatus // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     // legacy m_lastError: running until the first error or the first success

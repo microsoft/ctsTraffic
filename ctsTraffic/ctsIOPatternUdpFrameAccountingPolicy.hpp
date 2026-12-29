@@ -71,11 +71,11 @@ struct ctsIoPatternUdpRenderResult
     ctsIoPatternUdpRenderOutcome m_outcome{ctsIoPatternUdpRenderOutcome::Dropped};
     // true when the caller prints a jitter update for (m_current, m_previous); false for a duplicate
     bool m_printJitter{false};
-    ctsIoPatternUdpFrameEntry m_current{};
+    ctsIoPatternUdpFrameEntry m_current{}; // NOLINT(clang-diagnostic-padded): padding is the minimum for this member order
     ctsIoPatternUdpFrameEntry m_previous{};
 };
 
-class ctsIoPatternUdpFrameQueue
+class ctsIoPatternUdpFrameQueue // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     // Legacy constructor: the queue holds 2 x min(finalFrame, bufferedFrames) entries, with sequence numbers 1..N.

@@ -188,7 +188,9 @@ public:
 
     // Preconditions:
     // - Single-call invariant: must be called at most once per live ctThreadIocp instance
-    //   (a second call fails fast via m_closeAsyncArmed).
+    //   (a second call fails fast via m_closeAsyncArmed). This guard is deliberately separate from
+    //   ctRundownCounter's own once-only check: it fires BEFORE m_drainedCallback / m_asyncKeepAlive are
+    //   overwritten below, which the rundown counter's check (inside CloseAsync) would be too late to prevent.
     // - Caller must not touch `this` after calling close_async() if onDrained may destroy *this.
     // Postconditions:
     // - Permanently closes admission for new_request() without blocking the calling thread.

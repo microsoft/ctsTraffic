@@ -139,7 +139,7 @@ constexpr const wchar_t* ctsIoPatternTryBuildProtocolErrorString(uint32_t status
 // The common runtime interface of every IO pattern engine (legacy ctsIoPattern, ctsIoPatternTcp, and template UDP engines)
 // - held by ctsSocket and the IO executors
 // - every method requires the caller to hold the parent socket's lock, except DrainShutdown (called strictly outside the lock)
-class ctsIoPatternInterface
+class ctsIoPatternInterface // NOLINT(clang-diagnostic-padded): interface type; the vptr is reported as padding
 {
 public:
     constexpr static bool IsProtocolError(uint32_t status) noexcept

@@ -46,7 +46,7 @@ namespace ctsTraffic
 {
 // Borrowed description of the process-wide shared buffers.
 // The policies never allocate, free or write the buffers it points to.
-struct ctsIoPatternSharedBuffers
+struct ctsIoPatternSharedBuffers // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
     static constexpr uint32_t c_patternOffsetLimit = 0x10000; // c_bufferPatternSize, ctsIOPattern.cpp:35
 
@@ -105,7 +105,7 @@ enum class ctsIoPatternBufferRole : uint8_t
 };
 
 template <typename ReceiveStorage, typename Registration>
-class ctsIoPatternBufferPolicy
+class ctsIoPatternBufferPolicy // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     static constexpr bool c_sharedReceive = ReceiveStorage::c_shared;
@@ -374,7 +374,7 @@ private:
     static constexpr size_t c_npos = (std::numeric_limits<size_t>::max)();
     static constexpr uint32_t c_bitsPerWord = 64;
 
-    struct ReceiveSlot
+    struct ReceiveSlot // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
     {
         char* m_buffer = nullptr; // the shared receive sink, or this slot's span of m_rawRecvBuffer
         mutable bool m_leased = false; // lease bookkeeping only: flipped through the const slot table
@@ -486,7 +486,7 @@ private:
 
         std::vector<uint64_t> m_sendLeased; // 1 bit per send-pool ID: set while leased
         uint32_t m_sendFree = 0;
-        size_t m_sendCursor = 0; // word index where the next search starts
+        size_t m_sendCursor = 0; // word index where the next search starts // NOLINT(clang-diagnostic-padded): padding is the minimum for this member order
         RioRegistrations m_ids;  // declared last: deregisters before the bitmap is freed
     };
 
@@ -651,18 +651,19 @@ private:
     }
 
     // declaration order is destruction order in reverse: m_rio must stay last
+    // (members are otherwise ordered by alignment so none pads ahead of another)
     ctsIoPatternSharedBuffers m_shared;
     char* m_connectionId = nullptr;
-    // "DONE" (ctsIOPattern.cpp:197); writable: the client "DONE" receive and the FIN receive write into it
-    std::array<char, c_completionMessageSize> m_completionMessage{'D', 'O', 'N', 'E'};
     // receive only: one contiguous block, every private ReceiveSlot::m_buffer points into it
     std::vector<char> m_rawRecvBuffer;
     // sized once at construction, never resized: acquire and return only flip m_leased
     const std::vector<ReceiveSlot> m_receiveSlots;
+    // "DONE" (ctsIOPattern.cpp:197); writable: the client "DONE" receive and the FIN receive write into it
+    std::array<char, c_completionMessageSize> m_completionMessage{'D', 'O', 'N', 'E'};
     uint32_t m_sendOffset = 0;
     bool m_connectionIdLeased = false;
     bool m_finCompletionLeased = false;
     // this must be last: every RIO registration must be deregistered before any registered storage is freed
-    std::conditional_t<c_rio, RioState, NoRioState> m_rio;
+    std::conditional_t<c_rio, RioState, NoRioState> m_rio; // NOLINT(clang-diagnostic-padded): padding is the minimum for this member order
 };
 } // namespace ctsTraffic

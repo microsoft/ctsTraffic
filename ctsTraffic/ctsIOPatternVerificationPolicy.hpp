@@ -219,13 +219,13 @@ public:
 private:
     static constexpr uint32_t c_defaultPendingCapacity = 16;
 
-    struct PendingReceive
+    struct PendingReceive // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
     {
         ctsTask m_task{}; // returned to the caller's release callback when resolved
         const char* m_key = nullptr;
         uint32_t m_length = 0;
-        bool m_completed = false;
         uint32_t m_bytes = 0;
+        bool m_completed = false;
     };
 
     // ring position of the index'th oldest unresolved receive
@@ -315,7 +315,7 @@ private:
     uint64_t m_postedAhead = 0;
     bool m_abandoned = false;
     // fixed-capacity ring of unresolved receives, oldest at m_head: sized once, never reallocated
-    std::vector<PendingReceive> m_ring;
+    std::vector<PendingReceive> m_ring; // NOLINT(clang-diagnostic-padded): padding is the minimum for this member order
     size_t m_head = 0;
     size_t m_count = 0;
 };
@@ -327,7 +327,7 @@ private:
 // - a completion shorter than its posted length (the stream ended or the connection failed) is verified for the bytes
 //   it has; nothing can arrive after it, so later stamps are never used. A zero-byte completion verifies trivially.
 // - the ReadWrite executor cannot pass MSG_WAITALL, so the configuration rejects that combination
-class ctsIoPatternVerifyDataWaitAll
+class ctsIoPatternVerifyDataWaitAll // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     static constexpr bool c_verifiesData = true;

@@ -124,7 +124,7 @@ void ctsConnectEx(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
             else
             {
                 OVERLAPPED* const pOverlapped = connectIocp->new_request(
-                    [weakSocket, targetAddress](OVERLAPPED* pCallbackOverlapped) noexcept
+                    [weakSocket, targetAddress](OVERLAPPED* pCallbackOverlapped) noexcept // NOLINT(clang-diagnostic-padded): compiler-generated closure layout
                     {
                         ctsConnectExIoCompletionCallback(pCallbackOverlapped, weakSocket, targetAddress);
                     });

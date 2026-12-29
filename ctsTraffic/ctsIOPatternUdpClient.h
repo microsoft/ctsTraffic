@@ -25,27 +25,85 @@ namespace ctsTraffic
 // ctsIoPatternMediaStreamClient.
 //
 // It receives the server's frames, accounts for them in the frame queue and renders them on the renderer timer. Its timers
-// reach the socket lock through ctsIoPatternUdpServices::AcquireSocketLock, one lock per timer iteration, and invoke the
+// reach the socket lock through Services::AcquireSocketLock, one lock per timer iteration, and invoke the
 // registered out-of-band callback strictly outside ctsSocket::m_lock.
 //
-template <details::pattern::ctsIoPatternUdpTimestampClock Clock = details::pattern::ctsIoPatternUdpQpcClock>
-class ctsIoPatternUdpClient final : public details::pattern::ctsIoPatternUdpBase
+// Services supplies the Timer type, the observer methods and the socket lock; Clock supplies the timestamps. Both are
+// template parameters, so no per-frame or per-timer call is virtual.
+//
+template <
+    details::pattern::ctsIoPatternUdpServicesType Services,
+    details::pattern::ctsIoPatternUdpTimestampClock Clock = details::pattern::ctsIoPatternUdpQpcClock>
+class ctsIoPatternUdpClient final : public details::pattern::ctsIoPatternUdpBase<Services>
 {
+    using Base = details::pattern::ctsIoPatternUdpBase<Services>;
+    using Timer = typename Services::Timer;
+
+    // the out-of-band actions the media policy requests; each queues a task that the timer callback delivers outside the lock
+    class Sink final
+    {
+    public:
+        explicit Sink(ctsIoPatternUdpClient& engine) noexcept :
+            m_engine(engine)
+        {
+        }
+
+        void SendStart() const noexcept
+        {
+            ctsTask task;
+            task.m_ioAction = ctsTaskAction::Send;
+            task.m_bufferType = ctsTask::BufferType::Static;
+            task.SetSendBuffer("START");
+            task.m_bufferLength = details::pattern::c_udpFramingStartBytes;
+            task.m_trackIo = false;
+            m_engine.QueueCallbackTask(task);
+        }
+
+        void SendAbort() const noexcept
+        {
+            ctsTask task;
+            task.m_ioAction = ctsTaskAction::Abort;
+            m_engine.QueueCallbackTask(task);
+        }
+
+        void SendFatalAbort() const noexcept
+        {
+            ctsTask task;
+            task.m_ioAction = ctsTaskAction::FatalAbort;
+            m_engine.QueueCallbackTask(task);
+        }
+
+    private:
+        ctsIoPatternUdpClient& m_engine;
+    };
+
+    using MediaPolicy = details::pattern::ctsIoPatternUdpClientMedia<Clock, Timer, Sink, typename Base::StatsObserver>;
+
+    using Base::m_buffer;
+    using Base::m_callback;
+    using Base::m_observer;
+    using Base::m_statistics;
+    using Base::m_status;
+    using Base::AcquireIoPatternLock;
+    using Base::AnyBytesTransferred;
+    using Base::BeginCompletion;
+    using Base::EndCompletion;
+    using Base::EndStatistics;
+    using Base::StartStatistics;
+
 public:
     // verifyPayload: legacy ShouldVerifyBuffers: compare every received payload with the send pattern at offset 0
     // Throws ERROR_INVALID_DATA when the frame queue cannot hold the buffered frames.
     ctsIoPatternUdpClient(
-        details::pattern::ctsIoPatternUdpServices& services,
         const ctsIoPatternSharedBuffers& shared,
         const details::pattern::ctsIoPatternUdpClientSettings& settings,
         bool verifyPayload,
         Clock clock = Clock{}) :
-        ctsIoPatternUdpBase(
-            services, shared, settings.m_receivesToPost, static_cast<uint64_t>(settings.m_finalFrame) * settings.m_frameSizeBytes),
+        Base(shared, settings.m_receivesToPost, static_cast<uint64_t>(settings.m_finalFrame) * settings.m_frameSizeBytes),
         m_sink(*this),
-        m_rendererTimer(services.CreateTimer([this]() noexcept { RendererTimerCallback(); })),
-        m_startTimer(services.CreateTimer([this]() noexcept { StartTimerCallback(); })),
-        m_media(clock, settings, *m_rendererTimer, *m_startTimer, m_sink, m_observer),
+        m_rendererTimer([this]() noexcept { RendererTimerCallback(); }),
+        m_startTimer([this]() noexcept { StartTimerCallback(); }),
+        m_media(clock, settings, m_rendererTimer, m_startTimer, m_sink, m_observer),
         m_sendPattern(shared.m_sendBuffer),
         m_sendPatternBytes(shared.m_sharedBufferSize),
         m_verifyPayload(verifyPayload)
@@ -55,15 +113,15 @@ public:
     void StopUnderLock() noexcept override
     {
         m_media.Stop();
-        m_rendererTimer->Disarm();
-        m_startTimer->Disarm();
+        m_rendererTimer.DisarmPermanently();
+        m_startTimer.DisarmPermanently();
     }
 
     void DrainShutdown() noexcept override
     {
         m_media.Stop();
-        m_rendererTimer->CancelAndWait();
-        m_startTimer->CancelAndWait();
+        m_rendererTimer.CancelAndWait();
+        m_startTimer.CancelAndWait();
     }
 
     // legacy: the timers are cancelled and drained, so no callback can reach this engine afterwards (Q20)
@@ -78,7 +136,7 @@ public:
     ctsIoPatternUdpClient(ctsIoPatternUdpClient&&) = delete;
     ctsIoPatternUdpClient& operator=(ctsIoPatternUdpClient&&) = delete;
 
-    [[nodiscard]] const details::pattern::ctsIoPatternUdpClientMedia<Clock>& Media() const noexcept
+    [[nodiscard]] const MediaPolicy& Media() const noexcept
     {
         return m_media;
     }
@@ -119,43 +177,6 @@ public:
 
 private:
     using Result = details::pattern::ctsIoPatternUdpResult;
-
-    class Sink final : public details::pattern::ctsIoPatternUdpCallbackSink
-    {
-    public:
-        explicit Sink(ctsIoPatternUdpClient& engine) noexcept :
-            m_engine(engine)
-        {
-        }
-
-        void SendStart() noexcept override
-        {
-            ctsTask task;
-            task.m_ioAction = ctsTaskAction::Send;
-            task.m_bufferType = ctsTask::BufferType::Static;
-            task.SetSendBuffer("START");
-            task.m_bufferLength = details::pattern::c_udpFramingStartBytes;
-            task.m_trackIo = false;
-            m_engine.QueueCallbackTask(task);
-        }
-
-        void SendAbort() noexcept override
-        {
-            ctsTask task;
-            task.m_ioAction = ctsTaskAction::Abort;
-            m_engine.QueueCallbackTask(task);
-        }
-
-        void SendFatalAbort() noexcept override
-        {
-            ctsTask task;
-            task.m_ioAction = ctsTaskAction::FatalAbort;
-            m_engine.QueueCallbackTask(task);
-        }
-
-    private:
-        ctsIoPatternUdpClient& m_engine;
-    };
 
     void QueueCallbackTask(const ctsTask& task) noexcept
     {
@@ -294,14 +315,15 @@ private:
             return true;
         }
 
-        m_services.PrintError(L"ctsIoPatternUdpClient: the received payload did not match the expected bit pattern");
+        Services::PrintError(L"ctsIoPatternUdpClient: the received payload did not match the expected bit pattern");
         return false;
     }
 
     Sink m_sink;
-    std::unique_ptr<details::pattern::ctsIoPatternUdpTimer> m_rendererTimer;
-    std::unique_ptr<details::pattern::ctsIoPatternUdpTimer> m_startTimer;
-    details::pattern::ctsIoPatternUdpClientMedia<Clock> m_media;
+    // the timers are engine members (no allocation); each is non-movable and is cancelled by DrainShutdown before destruction
+    Timer m_rendererTimer;
+    Timer m_startTimer;
+    MediaPolicy m_media;
     std::optional<ctsTask> m_pendingCallbackTask;
     const char* m_sendPattern;
     size_t m_sendPatternBytes;

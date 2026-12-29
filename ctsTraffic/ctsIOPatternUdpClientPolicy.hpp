@@ -25,9 +25,10 @@ namespace ctsTraffic::details::pattern
 //
 struct ctsIoPatternUdpClientSettings
 {
-    uint32_t m_framesPerSecond{0};
+    // the 8-byte members precede the 4-byte members so none pads ahead of another
     int64_t m_finalFrame{0};
     int64_t m_bufferedFrames{0};
+    uint32_t m_framesPerSecond{0};
     uint32_t m_frameSizeBytes{0};
     uint32_t m_maxDatagramBytes{0};
     // the number of receives the client keeps posted (legacy PrePostRecvs)
@@ -48,17 +49,21 @@ enum class ctsIoPatternUdpReceiveKind : uint8_t
     Data
 };
 
-template <ctsIoPatternUdpTimestampClock Clock>
+template <
+    ctsIoPatternUdpTimestampClock Clock,
+    ctsIoPatternUdpTimerType Timer,
+    ctsIoPatternUdpCallbackSinkType Sink,
+    ctsIoPatternUdpFrameObserverType Observer>
 class ctsIoPatternUdpClientMedia
 {
 public:
     ctsIoPatternUdpClientMedia(
         Clock clock,
         const ctsIoPatternUdpClientSettings& settings,
-        ctsIoPatternUdpTimer& rendererTimer,
-        ctsIoPatternUdpTimer& startTimer,
-        ctsIoPatternUdpCallbackSink& sink,
-        ctsIoPatternUdpFrameObserver& observer) :
+        Timer& rendererTimer,
+        Timer& startTimer,
+        Sink& sink,
+        Observer& observer) :
         m_clock(clock),
         m_queue(settings.m_finalFrame, settings.m_bufferedFrames, settings.m_frameSizeBytes),
         m_schedule(clock, settings.m_framesPerSecond, m_queue.InitialBufferFrames()),
@@ -307,13 +312,14 @@ private:
         }
     }
 
-    Clock m_clock;
+    // empty for the production clock, so it takes no space; a test clock may carry state
+    [[msvc::no_unique_address]] Clock m_clock;
     ctsIoPatternUdpFrameQueue m_queue;
     ctsIoPatternUdpClientSchedule<Clock> m_schedule;
-    ctsIoPatternUdpTimer& m_rendererTimer;
-    ctsIoPatternUdpTimer& m_startTimer;
-    ctsIoPatternUdpCallbackSink& m_sink;
-    ctsIoPatternUdpFrameObserver& m_observer;
+    Timer& m_rendererTimer;
+    Timer& m_startTimer;
+    Sink& m_sink;
+    Observer& m_observer;
     uint32_t m_recvLength;
     uint32_t m_recvNeeded;
     bool m_finished{false};

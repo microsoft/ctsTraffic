@@ -94,7 +94,15 @@ namespace ctsTraffic
                 sharedSocket->SetRemoteSockaddr(remoteAddr);
                 ctsConfig::PrintNewConnection(localAddr, remoteAddr);
             }
-            CATCH_LOG()
+            catch (...)
+            {
+                // an exception before 'error' is set must not be reported to CompleteState as success
+                const auto hr = LOG_CAUGHT_EXCEPTION();
+                if (0 == error)
+                {
+                    error = static_cast<DWORD>(hr);
+                }
+            }
         }
         else
         {

@@ -1607,7 +1607,8 @@ this also changes legacy.
   picks the role from `IsListening()` at construction.
 - **Q7. Decided 2026-12-06:** UDP is excluded from the first milestone
   (legacy-only; template selection rejected). The common interface must still
-  carry out-of-band callbacks, Abort and FatalAbort.
+  carry out-of-band callbacks, Abort and FatalAbort. **Superseded (OW-33b):** the
+  template UDP engines now exist and the factory builds them; template selection is not rejected for UDP.
 - **U1. Decided 2026-12-09:** the template Protocol policy uses the legacy
   error codes directly (legacy `ctsIoPatternError`, values and text, from
   `ctsIOPattern.h`); this replaces Q3's "map at the engine boundary", and the
@@ -1761,7 +1762,7 @@ decided; the UDP engine reproduces legacy until each is decided):
   way the TCP engine does. Every call from the executors and from
   `ctsSocket` arrives with the lock held (`ctsSocket::AcquireSocketLock`, the
   `m_lock` guard). The UDP client's two timer callbacks run on timer threads,
-  take the lock through `ctsIoPatternUdpServices::AcquireSocketLock` with the
+  take the lock through `Services::AcquireSocketLock` with the
   weak parent stored by `SetParent`, and proceed with an empty guard when the
   parent has expired (as legacy, `ctsIOPattern.cpp:808-818`). The server has no
   timers. Legacy avoids the timer-versus-destructor deadlock by construction:
@@ -1771,11 +1772,13 @@ decided; the UDP engine reproduces legacy until each is decided):
   callback waiting for the socket lock while the destructor runs under that
   lock would deadlock. Hookup must guarantee that the engine is destroyed
   outside the socket lock (preferably from `~ctsSocket`, as legacy), or use a
-  timer cancel that does not block the calling thread.
+  timer cancel that does not block the calling thread. **Superseded (OW-33b):** resolved by the
+  `StopUnderLock()` (under `m_lock`, timers `DisarmPermanently()`) / `DrainShutdown()` (outside it, timers
+  `CancelAndWait()`) pair that `ctsSocket` drives; the engine is destroyed only after the drain.
 - **Q26.** Legacy verified payloads with `ComparePatternBytes`
   (`ctsConfig`-dependent). The UDP client engine compares `bytes - 26`
   payload bytes with the send pattern at offset 0 itself and reports through
-  `ctsIoPatternUdpFrameObserver::PrintError`, so it needs no configuration
+  the `Services` observer's `PrintError`, so it needs no configuration
   access.
 
 **Recommended decision timing** (a recommendation, not a decision):

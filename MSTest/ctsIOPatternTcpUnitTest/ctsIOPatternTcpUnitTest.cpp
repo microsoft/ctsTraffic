@@ -390,7 +390,7 @@ public:
 
     [[nodiscard]] uint32_t GetCompletionReceiveOffset() const noexcept { return 0; }
 
-    [[nodiscard]] PType GetNextPatternType() const noexcept
+    [[nodiscard]] PType AdvanceToNextPatternType() const noexcept
     {
         return g_script.m_nextType;
     }

@@ -150,13 +150,11 @@ InterfacePtr SelectPattern(const Selection& s)
 InterfacePtr MakeTemplateMediaStreamPattern(bool listening)
 {
     const auto& media = ctsConfig::GetMediaStream();
-    auto& services = details::pattern::ctsIoPatternUdpDefaultServices();
     const auto shared = ctsIoPatternAccessSharedBuffers();
 
     if (listening)
     {
-        return std::make_shared<ctsIoPatternUdpServer<>>(
-            services,
+        return std::make_shared<ctsIoPatternUdpServer<details::pattern::ctsIoPatternUdpProductionServices>>(
             shared,
             media.FramesPerSecond,
             media.FrameSizeBytes,
@@ -171,8 +169,7 @@ InterfacePtr MakeTemplateMediaStreamPattern(bool listening)
     settings.m_maxDatagramBytes = media.DatagramMaxSize;
     settings.m_receivesToPost = ctsConfig::g_configSettings->PrePostRecvs;
 
-    return std::make_shared<ctsIoPatternUdpClient<>>(
-        services,
+    return std::make_shared<ctsIoPatternUdpClient<details::pattern::ctsIoPatternUdpProductionServices>>(
         shared,
         settings,
         ctsConfig::g_configSettings->ShouldVerifyBuffers);

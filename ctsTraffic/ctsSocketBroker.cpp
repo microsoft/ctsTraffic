@@ -217,7 +217,7 @@ void ctsSocketBroker::ScheduleRefreshLocked() noexcept
 // their next InitiatingIo()/Closing() schedules a retry. With none, nothing ever will, so end the
 // run (signal m_doneEvent) rather than leave the owner waiting in Wait() forever.
 _Requires_lock_held_(m_lock)
-void ctsSocketBroker::EndRunIfStalledLocked() noexcept
+void ctsSocketBroker::EndRunIfStalledLocked() const noexcept
 {
     if (!m_shutdown && m_socketCounts.Live() == 0 && !m_doneEvent.is_signaled())
     {

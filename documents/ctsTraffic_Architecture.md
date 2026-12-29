@@ -196,7 +196,7 @@ async engine.
 runtime boundary deciding **what** IO to perform and validating results,
 independent of **how** bytes move (the IO functors). All lifecycle and callback
 hooks (`RegisterCallback`, `ClearCallback`, `SetParent`, `StopUnderLock`,
-`DrainShutdown`, plus `ctsIoPatternUdpTimer::Disarm`) are
+`DrainShutdown`) are
 pure virtual (`= 0`) so every engine and test fake implements them explicitly:
 - `InitiateIo()` returns the next `ctsTask` (buffer + action + offsets).
 - `CompleteIo(task, bytesTransferred, statusCode)` reports a completion and

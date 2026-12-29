@@ -25,7 +25,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 namespace ctsTraffic
 {
 	// Abstract base class for status - printing classes
-	class ctsStatusInformation
+	class ctsStatusInformation // NOLINT(clang-diagnostic-padded): interface type; the vptr is reported as padding
 	{
 	protected:
 		enum class PrintingStatus : std::uint8_t
