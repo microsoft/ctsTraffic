@@ -1308,7 +1308,7 @@ public:
                 }
 
                 void Arm(int64_t delayMs) noexcept { m_timer.Arm(delayMs); }
-                void Disarm() noexcept { m_timer.Disarm(); }
+                void DisarmPermanently() noexcept { m_timer.DisarmPermanently(); }
                 void CancelAndWait() noexcept { m_timer.CancelAndWait(); }
 
             private:

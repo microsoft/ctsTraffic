@@ -43,7 +43,7 @@ public:
     ctsIoPatternUdpThreadpoolTimer& operator=(ctsIoPatternUdpThreadpoolTimer&&) = delete;
 
     void Arm(int64_t delayMs) noexcept;
-    void Disarm() noexcept;
+    void DisarmPermanently() noexcept;
     void CancelAndWait() noexcept;
 
 private:
@@ -61,14 +61,14 @@ class ctsIoPatternUdpProductionServices final
 public:
     using Timer = ctsIoPatternUdpThreadpoolTimer;
 
-    void AddBitsReceived(int64_t bits) noexcept;
-    void IncrementFrames(ctsIoPatternUdpFrameCounter counter) noexcept;
-    void AddDroppedFrames(int64_t frames) noexcept;
-    void PrintJitter(const ctsIoPatternUdpFrameEntry& current, const ctsIoPatternUdpFrameEntry& previous) noexcept;
-    void PrintError(_In_opt_z_ const wchar_t* text) noexcept;
+    static void AddBitsReceived(int64_t bits) noexcept;
+    static void IncrementFrames(ctsIoPatternUdpFrameCounter counter) noexcept;
+    static void AddDroppedFrames(int64_t frames) noexcept;
+    static void PrintJitter(const ctsIoPatternUdpFrameEntry& current, const ctsIoPatternUdpFrameEntry& previous) noexcept;
+    static void PrintError(_In_opt_z_ const wchar_t* text) noexcept;
 
-    [[nodiscard]] ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept;
-    void PrintConnectionResults(
+    [[nodiscard]] static ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept;
+    static void PrintConnectionResults(
         const wil::network::socket_address& localAddr,
         const wil::network::socket_address& remoteAddr,
         uint32_t error,

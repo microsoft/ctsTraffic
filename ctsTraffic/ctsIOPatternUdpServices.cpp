@@ -116,7 +116,7 @@ void ctsIoPatternUdpThreadpoolTimer::Arm(int64_t delayMs) noexcept
     SetThreadpoolTimer(m_timer.get(), &dueTime, 0, 0);
 }
 
-void ctsIoPatternUdpThreadpoolTimer::Disarm() noexcept
+void ctsIoPatternUdpThreadpoolTimer::DisarmPermanently() noexcept
 {
     const auto lock = m_lock.lock();
     m_canceled = true;
@@ -134,7 +134,7 @@ void ctsIoPatternUdpThreadpoolTimer::CancelAndWait() noexcept
         "ctsIoPatternUdpThreadpoolTimer::CancelAndWait called from inside a UDP timer callback");
 #endif
 
-    Disarm();
+    DisarmPermanently();
     if (m_timer)
     {
         WaitForThreadpoolTimerCallbacks(m_timer.get(), TRUE);

@@ -66,6 +66,15 @@ public:
         return m_media;
     }
 
+    // the server owns no timers: each frame's delay is carried by its task (ctsTask::m_timeOffsetMilliseconds)
+    void StopUnderLock() noexcept override
+    {
+    }
+
+    void DrainShutdown() noexcept override
+    {
+    }
+
     [[nodiscard]] ctsTask InitiateIo() noexcept override
     {
         StartStatistics();

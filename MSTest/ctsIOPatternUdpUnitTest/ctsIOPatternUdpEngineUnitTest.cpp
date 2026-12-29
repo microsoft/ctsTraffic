@@ -308,7 +308,7 @@ public:
         m_pendingDelay = delayMs;
     }
 
-    void Disarm() noexcept
+    void DisarmPermanently() noexcept
     {
         m_canceled = true;
         m_pendingDelay.reset();
@@ -320,7 +320,7 @@ public:
 
     void CancelAndWait() noexcept
     {
-        Disarm();
+        DisarmPermanently();
         if (m_cancelCounter != nullptr)
         {
             ++*m_cancelCounter;
@@ -1891,7 +1891,7 @@ public:
             });
 
             timer.Arm(60'000);
-            timer.Disarm();
+            timer.DisarmPermanently();
             timer.Arm(1);
 
             Assert::IsFalse(state->m_fired.wait(80), L"timer fired after Disarm");
@@ -1921,7 +1921,7 @@ public:
             Assert::IsTrue(state->m_entered.wait(5000), L"active callback did not start");
 
             const auto start = std::chrono::steady_clock::now();
-            timer.Disarm();
+            timer.DisarmPermanently();
             const auto disarmMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - start).count();
             Assert::IsTrue(disarmMs < 500, L"Disarm blocked while callback was active");
@@ -2034,7 +2034,7 @@ public:
             });
             timer.Arm(1);
             Assert::IsTrue(state->m_fired.wait(5000), L"timer did not fire");
-            timer.Disarm();
+            timer.DisarmPermanently();
             timer.CancelAndWait();
             timer.CancelAndWait();
             Assert::AreEqual(1, state->m_fires.load(std::memory_order_acquire));

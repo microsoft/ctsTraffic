@@ -84,17 +84,11 @@ public:
         return m_status.LastError();
     }
 
+    // StopUnderLock() and DrainShutdown() are deliberately not defined here: whether an engine owns timers is the
+    // engine's decision, so each derived engine states it (a silent default could hide a missing timer teardown)
     void SetParent(const std::shared_ptr<ctsSocket>& parentSocket) noexcept override
     {
         m_parentSocket = parentSocket;
-    }
-
-    void StopUnderLock() noexcept override
-    {
-    }
-
-    void DrainShutdown() noexcept override
-    {
     }
 
     // the UDP sender is paced by the frame rate, not by the ideal send backlog

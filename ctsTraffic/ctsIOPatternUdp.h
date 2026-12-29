@@ -82,7 +82,8 @@ private:
 using ctsIoPatternUdpTimerCallback_t = std::move_only_function<void() const noexcept>;
 
 // A one-shot timer owned by a UDP engine (legacy: a threadpool timer created in the client constructor).
-// Disarm prevents future callbacks from firing without waiting and is safe under ctsSocket::m_lock.
+// DisarmPermanently cancels any pending callback and makes every later Arm a no-op (it cannot be undone), without
+// waiting for a running callback: it is safe under ctsSocket::m_lock. It does NOT guarantee that no callback is running.
 // CancelAndWait must leave no callback running or pending: after it returns, Arm is a no-op. It is the policy that
 // closes legacy's teardown race (P6, Q20). The production implementation wraps a threadpool timer.
 // A Timer is constructed in place by its engine from (Services&, ctsIoPatternUdpTimerCallback_t): it is never moved.
@@ -90,7 +91,7 @@ template <typename T>
 concept ctsIoPatternUdpTimerType = requires(T& timer, int64_t delayMs) {
     // arm to fire once after delayMs (a negative delay fires at once)
     { timer.Arm(delayMs) } noexcept;
-    { timer.Disarm() } noexcept;
+    { timer.DisarmPermanently() } noexcept;
     { timer.CancelAndWait() } noexcept;
 };
 

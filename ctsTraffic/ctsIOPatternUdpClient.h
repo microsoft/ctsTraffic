@@ -48,7 +48,7 @@ class ctsIoPatternUdpClient final : public details::pattern::ctsIoPatternUdpBase
         {
         }
 
-        void SendStart() noexcept
+        void SendStart() const noexcept
         {
             ctsTask task;
             task.m_ioAction = ctsTaskAction::Send;
@@ -59,14 +59,14 @@ class ctsIoPatternUdpClient final : public details::pattern::ctsIoPatternUdpBase
             m_engine.QueueCallbackTask(task);
         }
 
-        void SendAbort() noexcept
+        void SendAbort() const noexcept
         {
             ctsTask task;
             task.m_ioAction = ctsTaskAction::Abort;
             m_engine.QueueCallbackTask(task);
         }
 
-        void SendFatalAbort() noexcept
+        void SendFatalAbort() const noexcept
         {
             ctsTask task;
             task.m_ioAction = ctsTaskAction::FatalAbort;
@@ -115,8 +115,8 @@ public:
     void StopUnderLock() noexcept override
     {
         m_media.Stop();
-        m_rendererTimer.Disarm();
-        m_startTimer.Disarm();
+        m_rendererTimer.DisarmPermanently();
+        m_startTimer.DisarmPermanently();
     }
 
     void DrainShutdown() noexcept override
