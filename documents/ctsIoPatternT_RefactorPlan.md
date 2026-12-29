@@ -1223,7 +1223,7 @@ answer before work), **Lab** (needs the two-VM lab or authorization),
 | OW-1 | Fixed on `confirmed_bugfixes` (test added) | `CalculateTransferSize`: `StreamLengthSeconds * FramesPerSecond` and `BufferDepthSeconds * FramesPerSecond` are `uint32 × uint32`, so the `> MAXULONG32` check can never fire; a wrap to 0 divides by zero at `totalStreamLengthBytes % totalStreamLengthFrames`. | `ctsConfig.h` (`CalculateTransferSize`) | Widen to `uint64_t` before multiplying; check the widened value; unit test with values that wrap. |
 | OW-2 | Fixed on `confirmed_bugfixes` (`_WIN64`; no test) | `#if defined(__MACHINEX86)` is true on every architecture (an `intrin.h` macro), so x64 uses the 32-bit `_BitScanForward` and CPUs ≥ 32 map to index 0 for `SIO_CPU_AFFINITY`. The `#if` branch is also tab-indented. Pre-existing. | `ctsMediaStreamServer.cpp` (~405) | `#if defined(_M_IX86)`, or `_BitScanForward64` under `_WIN64`. |
 | OW-3 | Fixed on `confirmed_bugfixes` (no test; only `bad_alloc` reaches it) | `ConnectByName`: `CATCH_LOG()` leaves `error == 0`, so an exception before `error` is set is reported as success (`CompleteState(0)`). | `ctsConnectByName.cpp` (~97-104) | `catch` sets `error = wil::ResultFromCaughtException()` (mapped to a status) and still logs. |
-| OW-4 | Fixed on `confirmed_bugfixes` (test added; re-run the OW-30 repro) | `ReadWriteIocp`: a synchronous `ReadFile`/`WriteFile` failure stores the raw `GetLastError()` (e.g. `ERROR_NETNAME_DELETED`, 64) as `ioError`; the overlapped path uses `WSAGetOverlappedResult`. The pattern tolerates only `WSAECONNRESET`. Probable root cause of the known `ReadWriteFile` rude-shutdown failure (OW-30). | `ctsReadWriteIocp.cpp` (~262-300) | Normalize the synchronous failure through `WSAGetOverlappedResult` (or a Win32→WSA map) before `CompleteIo`; test with an injected sync failure; re-run the OW-30 repro. |
+| OW-4 | Fixed on `confirmed_bugfixes` (test added; OW-30 repro verified 2026-12-28) | `ReadWriteIocp`: a synchronous `ReadFile`/`WriteFile` failure stores the raw `GetLastError()` (e.g. `ERROR_NETNAME_DELETED`, 64) as `ioError`; the overlapped path uses `WSAGetOverlappedResult`. The pattern tolerates only `WSAECONNRESET`. Probable root cause of the known `ReadWriteFile` rude-shutdown failure (OW-30). | `ctsReadWriteIocp.cpp` (~262-300) | Normalize the synchronous failure through `WSAGetOverlappedResult` (or a Win32→WSA map) before `CompleteIo`; test with an injected sync failure; re-run the OW-30 repro. |
 | OW-5 | Fixed on `confirmed_bugfixes` | `ctThreadpoolQueue::cancel()` and `submit_and_wait()` do not fail fast when called from the queue's own callback (`IsRunningInQueue()` exists but only comments reference it): silent self-deadlock. | `ctl\ctThreadpoolQueue.hpp` | `FAIL_FAST_IF(IsRunningInQueue())` in both; a fail-fast cannot be unit tested; the precondition is documented on both methods. |
 | OW-6 | Fixed on `confirmed_bugfixes` | Shard worker `break`s after `LOG_WIN32` on a non-timeout dequeue error, so `shutdown()` can wait forever for a worker that has exited early. | `ctl\ctThreadIocp_shard.hpp` (~435-444) | Fail fast, as the RIO worker does. |
 | OW-7 | Fixed on `confirmed_bugfixes` | `ctThreadIocp_shard::post_completion` is public although the contract is internal-only (workers `delete` any non-null `OVERLAPPED*`). | `ctl\ctThreadIocp_shard.hpp` (~264) | Replaced by private no-argument `PostShutdownSentinel()` (its only caller always passed the shutdown key, 0 bytes, null `OVERLAPPED*`). |
@@ -1270,7 +1270,7 @@ answer before work), **Lab** (needs the two-VM lab or authorization),
 
 | ID | Status | Item |
 | --- | --- | --- |
-| OW-30 | Open | `ReadWriteFile` server intermittently reports `ERROR_NETNAME_DELETED` (64) on client rude shutdown after the full payload; likely fixed by OW-4. Re-run the documented repro (five batches, `N=10`) after OW-4. |
+| OW-30 | Fixed (verified 2026-12-28) | `ReadWriteFile` server intermittently reported `ERROR_NETNAME_DELETED` (64) on client rude shutdown after the full payload; fixed by OW-4. Loopback repro, 10 batches × `N=10`: pre-fix binary 58/100 server errors (non-zero server exit in 10/10 batches); fixed x64 Release and x64 Debug 0/100 errors each, 0 client errors. Loopback only; not yet re-run in the two-VM lab. |
 | OW-30b | Open | RIO small-buffer automatic-depth `WSAEFAULT` (`-io:rioiocp -Buffer:127 -Transfer:1026`, no `-PrePostSends`); the failing call is not yet identified. Add a small-buffer RIO case to the overnight runner. |
 | OW-30c | Open | Intermittent `ctsSocketBrokerUnitTest` Release failure (pre-existing); not reproduced since the broker changes. Loop the test 100 times on x64 Release to close or capture. |
 
@@ -1473,6 +1473,11 @@ and `-ServerExitLimit:<N>`. Start the client with `-Target:127.0.0.1`,
   binary on Windows build `26300.9457`, versus 9 and 18 on `29728.1000`.
   ReadWriteFile with graceful shutdown and IOCP with rude shutdown passed.
   The exact failing teardown operation is not yet known.
+  **Resolved 2026-12-28:** the cause was the synchronous `ReadFile`/`WriteFile`
+  failure after the peer's RST being reported as the raw Win32 `64` instead of
+  `WSAECONNRESET`, which the pattern does not recognize (OW-4). Re-run on loopback
+  (10 batches × 10 connections): the pre-fix binary had 58/100 server errors; the fixed
+  x64 Release and Debug binaries had 0/100.
 - **Coverage gap:** The overnight runner exercises ReadWriteFile Duplex with
   data verification (including `normal-readwritefile-duplex`), but uses the
   default graceful shutdown.
