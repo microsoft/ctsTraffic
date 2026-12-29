@@ -2,14 +2,13 @@
 
 <#
 .SYNOPSIS
-    Offline regression tests for Read-StressTail in TestScripts\ctsTraffic_DuplexStress.ps1.
+    Offline regression tests for Read-StressTail and Get-ErrorKind/$abortCode in TestScripts\ctsTraffic_DuplexStress.ps1.
 
 .DESCRIPTION
     Purpose:
-        Standalone offline regression test suite for Read-StressTail in
-        TestScripts\ctsTraffic_DuplexStress.ps1. Dot-sources the target script with
-        -WorkerLibrary and verifies multi-chunk draining, encoding alignment, truncation
-        detection, line-cap enforcement, and missing-file behavior:
+        Standalone offline regression test suite for Read-StressTail, Get-ErrorKind,
+        and $abortCode in TestScripts\ctsTraffic_DuplexStress.ps1. Dot-sources the
+        target script with -WorkerLibrary and verifies:
         1. >64 KB multi-chunk UTF-16LE drain (Width = 2): drains a ~200 KB
            client-connections.log in one poll across multiple 64 KB chunks, including a
            line split across the 65,536-byte chunk boundary and a final
@@ -30,6 +29,16 @@
            poll of a ~4.5 MiB ASCII log at 4,194,304 bytes (4 MiB) with AtEnd=$false and
            the split-line prefix buffered in Fragment, then drains the remaining ~0.5 MiB
            lines on the second poll in exact sequence with AtEnd=$true and Fragment=''.
+        8. Get-ErrorKind and $abortCode in Failure mode ($Baseline = $false): accepts
+           10060 (WSAETIMEDOUT) for RIOSend/RIOReceive failed (10060) as 'Anonymous'
+           (preserving existing abort codes 995/10053/10054) and matches
+           "failed with the error 10060: ..." against "^failed with the error ${abortCode}:\s".
+        9. Get-ErrorKind in Baseline mode ($Baseline = $true): preserves strict
+           Baseline enforcement by returning 'Unexpected' for 10060.
+        10. Discriminating failure - non-abort error codes in Failure mode
+            ($Baseline = $false): returns 'Unexpected' for 10061 (WSAECONNREFUSED),
+            10014 (WSAEFAULT), and prefix lookalikes (100600), and rejects 10061 in
+            "^failed with the error ${abortCode}:\s".
 
     Preconditions:
         - Windows PowerShell 5.1 (powershell.exe) or PowerShell 7+ (pwsh.exe) on
@@ -347,6 +356,40 @@ try {
                 throw "Second poll line $j (global $expectedIdx) mismatch: expected '$($expectedLines[$expectedIdx])', actual '$($secondRead[$j])'"
             }
         }
+    }
+
+    Invoke-TestCase 'GetErrorKind_Accepts10060InFailureMode' {
+        $case = $matrix[0]
+        Assert-Equal 'Anonymous' (Get-ErrorKind '[31.159] RIOSend failed (10060) [ctsIoPatternProtocolError]' $case $false) `
+            'RIOSend failed (10060) must classify as Anonymous in Failure mode'
+        Assert-Equal 'Anonymous' (Get-ErrorKind '[31.159] RIOReceive failed (10060)' $case $false) `
+            'RIOReceive failed (10060) must classify as Anonymous in Failure mode'
+        foreach ($existingCode in '995', '10053', '10054') {
+            Assert-Equal 'Anonymous' (Get-ErrorKind "[12.345] RIOSend failed ($existingCode)" $case $false) `
+                "Existing abort code $existingCode must remain Anonymous in Failure mode"
+        }
+        Assert-True ('failed with the error 10060: WSAETIMEDOUT' -match "^failed with the error ${abortCode}:\s") `
+            'Connection error pattern must match failed with the error 10060:'
+    }
+
+    Invoke-TestCase 'GetErrorKind_Rejects10060InBaselineMode' {
+        $case = $matrix[0]
+        Assert-Equal 'Unexpected' (Get-ErrorKind '[31.159] RIOSend failed (10060) [ctsIoPatternProtocolError]' $case $true) `
+            'Baseline mode must reject RIOSend failed (10060) as Unexpected'
+        Assert-Equal 'Unexpected' (Get-ErrorKind '[31.159] RIOReceive failed (10060)' $case $true) `
+            'Baseline mode must reject RIOReceive failed (10060) as Unexpected'
+    }
+
+    Invoke-TestCase 'GetErrorKind_RejectsNonAbortCodesInFailureMode' {
+        $case = $matrix[0]
+        Assert-Equal 'Unexpected' (Get-ErrorKind '[31.159] RIOSend failed (10061) [WSAECONNREFUSED]' $case $false) `
+            'WSAECONNREFUSED (10061) must classify as Unexpected even in Failure mode'
+        Assert-Equal 'Unexpected' (Get-ErrorKind '[31.159] RIOReceive failed (10014)' $case $false) `
+            'WSAEFAULT (10014) must classify as Unexpected even in Failure mode'
+        Assert-Equal 'Unexpected' (Get-ErrorKind '[31.159] RIOSend failed (100600)' $case $false) `
+            'Prefix-matching code 100600 must classify as Unexpected'
+        Assert-True ('failed with the error 10061: Connection refused' -notmatch "^failed with the error ${abortCode}:\s") `
+            'Connection error pattern must reject non-abort code 10061'
     }
 }
 finally {
