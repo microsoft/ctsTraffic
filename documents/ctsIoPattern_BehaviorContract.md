@@ -1607,7 +1607,8 @@ this also changes legacy.
   picks the role from `IsListening()` at construction.
 - **Q7. Decided 2026-12-06:** UDP is excluded from the first milestone
   (legacy-only; template selection rejected). The common interface must still
-  carry out-of-band callbacks, Abort and FatalAbort.
+  carry out-of-band callbacks, Abort and FatalAbort. **Superseded (OW-33b):** the
+  template UDP engines now exist and the factory builds them; template selection is not rejected for UDP.
 - **U1. Decided 2026-12-09:** the template Protocol policy uses the legacy
   error codes directly (legacy `ctsIoPatternError`, values and text, from
   `ctsIOPattern.h`); this replaces Q3's "map at the engine boundary", and the
@@ -1771,7 +1772,9 @@ decided; the UDP engine reproduces legacy until each is decided):
   callback waiting for the socket lock while the destructor runs under that
   lock would deadlock. Hookup must guarantee that the engine is destroyed
   outside the socket lock (preferably from `~ctsSocket`, as legacy), or use a
-  timer cancel that does not block the calling thread.
+  timer cancel that does not block the calling thread. **Superseded (OW-33b):** resolved by the
+  `StopUnderLock()` (under `m_lock`, timers `DisarmPermanently()`) / `DrainShutdown()` (outside it, timers
+  `CancelAndWait()`) pair that `ctsSocket` drives; the engine is destroyed only after the drain.
 - **Q26.** Legacy verified payloads with `ComparePatternBytes`
   (`ctsConfig`-dependent). The UDP client engine compares `bytes - 26`
   payload bytes with the send pattern at offset 0 itself and reports through

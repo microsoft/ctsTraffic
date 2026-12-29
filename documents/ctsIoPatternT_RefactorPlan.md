@@ -216,7 +216,8 @@ Important starting constraints:
   receive storage, task leasing, control buffers, RIO registration and cleanup)
   and the verification policy (`ctsIOPatternVerificationPolicy.hpp`), per
   contract §9.3-§9.4. The shared-buffer INIT_ONCE accessor stays in legacy until
-  batch 4. Legacy rules reproduced: the shared send buffer is created once per
+  batch 4. **Superseded (OW-33b):** the shared buffers no longer use `INIT_ONCE`; they use the explicit per-epoch
+  `InitializeIoPatternSharedBuffers()` / `ShutdownIoPatternSharedBuffers()` lifecycle (see the Workstream summary above). Legacy rules reproduced: the shared send buffer is created once per
   process (`INIT_ONCE`); shared buffers with verification is a FAIL_FAST
   (`ctsIOPattern.cpp:226-228`); receive free-list exhaustion is a FAIL_FAST
   (`:716-718`); the original RIO send-ID pool was sized
@@ -791,7 +792,7 @@ decision.
 
 | Not in scope | Detail |
 | --- | --- |
-| UDP | The script has no UDP case (`ctsTraffic_test_max_udp_tput.cmd` is separate). UDP with `-PatternEngine:template` is rejected at config, so no UDP case may be added to the template run; it must be run on legacy only. |
+| UDP | The script has no UDP case (`ctsTraffic_test_max_udp_tput.cmd` is separate). **Superseded (OW-33b):** UDP with `-PatternEngine:template` is no longer rejected at config; the factory builds the template UDP client and server (`ctsIOPatternFactory.cpp`), so a UDP case can be added to the template run. |
 | RIO | The `rioiocp` block follows a `goto :eof` and never runs, so RIO is **not covered** by this gate under either engine. RIO functional coverage needs its own run (enable the block or a copy of it); record the decision in the results table. |
 | `-io:readwritefile` | Not in the script (it is not covered by this gate; `-MsgWaitAll:on` with it is rejected by the template at config). |
 | Engine-specific edge cases | Hung or pending teardown (row T) and performance. |
@@ -1019,7 +1020,7 @@ both modes; check both peers' counts and exit codes.
 | Item | Proposed disposition / decision point |
 | --- | --- |
 | AddressSanitizer (ASan) validation | After the Release x64 + Application Verifier Duplex stress pass, build a separate x64 `ctsTraffic` configuration with AddressSanitizer enabled. Run the template-to-template Duplex controls and teardown fault cases with Application Verifier disabled on both peers. Keep ASan reports and run logs separate from the Application Verifier results. This is a follow-up check for memory errors, not a performance baseline. |
-| First milestone boundary | **Decided 2026-12-06:** TCP-first as defined above. UDP stays legacy-only, with template selection rejected; the common interface still carries UDP's out-of-band callbacks, Abort and FatalAbort. UDP migration remains part of the eventual replacement effort. |
+| First milestone boundary | **Decided 2026-12-06:** TCP-first as defined above. UDP stays legacy-only, with template selection rejected; the common interface still carries UDP's out-of-band callbacks, Abort and FatalAbort. UDP migration remains part of the eventual replacement effort. **Superseded (OW-33b):** the template UDP engines (`ctsIoPatternUdpClient`/`Server`, built on the UDP services concept) now exist and the factory builds them; template selection is not rejected for UDP. |
 | Template API and concrete policy names | Finalize narrow signatures and constructor/lifetime ordering as each policy batch lands; retain existing naming conventions where practical. |
 | Pacing and protocol differences in the draft headers | Preserve legacy observable behavior for comparison; make any intentional behavior correction a separately decided change. |
 | Performance acceptance limits | Agree on representative hardware/workloads and tolerances before live performance validation. No measurements have been taken. |
@@ -1199,6 +1200,10 @@ config. The test project builds and passes in Debug and Release, x64 and Win32.
   only in `~ctsSocket`, after the weak parent expired). The hookup must
   destroy a UDP engine outside the socket lock, preferably from `~ctsSocket`,
   or use a timer cancel that does not block the calling thread.
+  **Superseded (OW-33b):** the template UDP engines resolved this with the
+  `StopUnderLock()` / `DrainShutdown()` pair: `ctsSocket` calls `StopUnderLock()` under
+  `m_lock` (timers `DisarmPermanently()`, non-blocking) and `DrainShutdown()` outside it
+  (timers `CancelAndWait()`); the engine's destructor then runs only after the drain.
 
 ## Consolidated open-work backlog (2026-12-28)
 
@@ -1247,12 +1252,12 @@ answer before work), **Lab** (needs the two-VM lab or authorization),
 | ID | Status | Item | Notes |
 | --- | --- | --- | --- |
 | OW-22 | Decision | Shared functor lifecycle helper for `Inactive → [Initializing →] Running → ShuttingDown → Inactive`; it is hand-rolled in `ctsAcceptEx`, `ctsSimpleAccept`, `ctsRioIocp`, `ctsMediaStreamServer` (~50-line helper). Depends on the owner answer to OW-45 (Q7): if concurrent Init/Shutdown is not required, the state machines shrink a lot (Q7-B). | |
-| OW-23 | Open | Shard shutdown: drop `m_activeWorkers`, the backoff and the re-post loop; the 250 ms `GetQueuedCompletionStatusEx` timeout already bounds worker exit, so the join is sufficient. | `ctThreadIocp_shard.hpp` |
-| OW-24 | Open | `ctsSocketState`: collapse `m_workerActive`/`m_workPending` into one enum; `m_shutdown` and an empty worker are redundant. `m_asyncClosingPending` is only ever 0/1: a `bool` plus CV is clearer. | `ctsSocketState.h/.cpp` |
+| OW-23 | Decision | Shard shutdown: dropping `m_activeWorkers`, the backoff and the PQCS re-post loop would make every shutdown wait up to the 250 ms `GetQueuedCompletionStatusEx` timeout (the sentinel wakes workers immediately today) and slow the shard unit tests. Triaged 2026-12-28: not changed; owner to decide whether up to 250 ms of shutdown latency per listener is acceptable. | `ctThreadIocp_shard.hpp` |
+| OW-24 | Fixed (partly) | `ctsSocketState`: `m_workerActive`/`m_workPending` collapsed into one `WorkState` enum (`Idle`/`Running`/`RunPending`) with a single `RequestWorkUnderLock()`; `m_shutdown` removed (shutdown is the moved-out `m_threadPoolWorker`, tested by `IsShutdownUnderLock()`). Not changed: `m_asyncClosingPending` stays a `ctPendingCounter` (a hand-written bool plus CV would add code, not remove it). | `ctsSocketState.h/.cpp` |
 | OW-25 | Open | Broker refresh: replace `ctThreadpoolQueue<Flat>` (its only product use) with one `PTP_WORK` plus a dirty flag. | `ctsSocketBroker.cpp` (coordinate with the owner's pending broker edits) |
-| OW-26 | Open | Merge `ctPendingCounter` and `ctRundownCounter::ScopedRef`; `m_closeAsyncArmed` duplicates `m_closeAsyncCalled`. | `ctl\` |
+| OW-26 | Closed (documented) | `m_closeAsyncArmed` is NOT a duplicate of `ctRundownCounter::m_closeAsyncCalled`: it fails fast before `m_drainedCallback`/`m_asyncKeepAlive` are overwritten, which the rundown counter's check (inside `CloseAsync`, after the overwrite) cannot prevent; the `close_async` comment now says so. The `ctPendingCounter`/`ctRundownCounter` `ScopedRef` classes remain two near-identical copies; a shared template would need a new header plus project-file edits for about 50 lines, so it is left as a cosmetic follow-up. | `ctl\` |
 | OW-27 | Open | `ctThreadIocp` active-callback list is diagnostic only (2 extra SRW acquisitions per IO); consider `#ifdef _DEBUG`. Conflicts with the always-on fail-fast guard decision: owner call. | `ctThreadIocp.hpp` |
-| OW-28 | Open | Delete dead code: commented-out RIO wait in `~ctsSocket`, dead state in AcceptEx/SimpleAccept/MediaStream, unreachable MediaStream post-publish rollback. `g_ctrlHandlerRundown` is mostly redundant with `g_shutdownLock` (cannot be epoch-isolated: Win32 limitation). MediaStream `m_activeCallers` could use the shared lifecycle lock instead. | |
+| OW-28 | Partly fixed | The commented-out RIO wait in `~ctsSocket` is deleted. Still open: dead state in AcceptEx/SimpleAccept/MediaStream and the unreachable MediaStream post-publish rollback need a per-file audit. `g_ctrlHandlerRundown` is mostly redundant with `g_shutdownLock` (cannot be epoch-isolated: Win32 limitation). MediaStream `m_activeCallers` could use the shared lifecycle lock instead. | |
 | OW-29 | Open | Factory: 192 TCP template instantiations; make rate-limit, verification and registration runtime choices. Needs a binary-size and hot-path measurement first (OW-36). | `ctsIOPatternFactory.cpp` |
 | OW-30a | Open | One control-record reader and one production UDP splitter (remove duplicates). Define the exit criterion for the legacy engine (OW-46). | |
 
@@ -1260,11 +1265,11 @@ answer before work), **Lab** (needs the two-VM lab or authorization),
 
 | ID | Status | Item |
 | --- | --- | --- |
-| OW-31 | Open | Intermediate pattern bases supply silent no-op `StopUnderLock`/`DrainShutdown`, undermining the pure-virtual rule. Make them pure at the interface and force each engine to say so. |
-| OW-32 | Open | `Disarm()` is permanent (undocumented in the name); `GetNextPatternType() const` mutates; duplicate status/error enums. Rename or document; make `GetNextPatternType` non-const. |
+| OW-31 | Fixed | `ctsIoPatternUdpBase` no longer supplies silent no-op `StopUnderLock`/`DrainShutdown`; each engine (`Tcp`, `UdpClient`, `UdpServer`) now defines them explicitly (the server's are documented no-ops: it owns no timers). |
+| OW-32 | Fixed (partly) | `Disarm()` renamed `DisarmPermanently()` (concept, production timer, client, test fakes) and documented as permanent, non-waiting, not a "no callback running" guarantee. `ctsIoPatternProtocolPolicy::GetNextPatternType()` is now non-const (its three `mutable` members are plain members; `UpdateErrorPerProtocol`/`GetNextPatternTypePerProtocol` likewise) and documented as advancing the state machine. Not changed: the duplicate status/error enums (legacy `ctsIoPatternError` is shared by design, U1). |
 | OW-33 | Open | `ClearCallback` is not a drain barrier (template UDP invokes a snapshot outside the lock; legacy under the lock). `drain()`/`ShutdownAndWait`/`WaitUntilZero` do not join the `CloseAsync` continuation. Documented; consider a single documented barrier. |
-| OW-33a | Open | MediaStream listening socket drains by resetting a `shared_ptr<ctThreadIocp_base>`, correct only while sole owner. Use `unique_ptr` or a virtual `drain()`. |
-| OW-33b | Open | Docs diverge from code: template UDP described as "rejected" though the factory builds it; INIT_ONCE shared buffers; teardown "from `~ctsSocket`"; stale line citations (see the documentation list below). |
+| OW-33a | Fixed | The MediaStream listening socket now owns its IOCP through `unique_ptr<ctThreadIocp_base>`; `Shutdown()` destroys it outside the lock, so the destructor drain cannot be deferred by another owner. |
+| OW-33b | Fixed (partly) | Corrected in the plan and the behavior contract: UDP template "rejected" (superseded notes), shared-buffer `INIT_ONCE`, and "destroy from `~ctsSocket`" (now `StopUnderLock`/`DrainShutdown`). Stale line citations remain throughout the historical decision log; they are left as dated records. |
 
 ### D. Known runtime issues needing repro
 
