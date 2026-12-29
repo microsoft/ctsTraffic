@@ -254,24 +254,21 @@ namespace ctl
             }
         }
 
+    private:
         // Locking / Threading: acquires m_lock shared so m_iocp cannot close concurrently.
         // Postconditions: returns false if m_iocp is already closed (post-shutdown) or if
-        // PostQueuedCompletionStatus fails; otherwise queues the custom completion packet.
-        // Preconditions (internal-only contract despite public visibility): a non-null `ov`
-        // MUST be an OVERLAPPED* previously returned by new_request() on this instance whose
-        // IO will never complete through the port; workers treat every non-null OVERLAPPED*
-        // as an owned request and delete it. Posting any other pointer is undefined behavior.
-        bool post_completion(ULONG_PTR key = 0, DWORD bytes = 0, OVERLAPPED* ov = nullptr) const noexcept
+        // PostQueuedCompletionStatus fails; otherwise queues one shutdown sentinel
+        // (key == c_shutdownCompletionKey, no OVERLAPPED*, so no request is ever owned or deleted by it).
+        bool PostShutdownSentinel() const noexcept
         {
             const auto lock = wil::AcquireSRWLockShared(&m_lock);
             if (!m_iocp)
             {
                 return false;
             }
-            return !!PostQueuedCompletionStatus(m_iocp.get(), bytes, key, ov);
+            return !!PostQueuedCompletionStatus(m_iocp.get(), 0, c_shutdownCompletionKey, nullptr);
         }
 
-    private:
         static constexpr ULONG_PTR c_shutdownCompletionKey = (std::numeric_limits<ULONG_PTR>::max)();
         static constexpr DWORD c_workerWaitTimeoutMs = 250UL;
 
@@ -439,8 +436,11 @@ namespace ctl
                     {
                         continue;
                     }
-                    LOG_WIN32(gle);
-                    break;
+                    // an unexpected dequeue failure would leave this worker gone while
+                    // shutdown() waits for it (and the requests it owns): fail fast instead
+                    CTS_FAIL_FAST_MSG(
+                        "ctThreadIocp_shard::WorkerLoop: GetQueuedCompletionStatusEx failed (%lu)",
+                        gle);
                 }
 
                 size_t shutdownSentinelCount = 0;
@@ -479,7 +479,7 @@ namespace ctl
                         // Re-post extra shutdown sentinels consumed in this batch so sibling workers are not starved.
                         for (size_t extra = 1; extra < shutdownSentinelCount; ++extra)
                         {
-                            if (!post_completion(c_shutdownCompletionKey, 0, nullptr))
+                            if (!PostShutdownSentinel())
                             {
                                 break;
                             }

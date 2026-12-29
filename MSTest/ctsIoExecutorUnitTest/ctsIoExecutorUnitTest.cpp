@@ -1478,6 +1478,49 @@ public:
         DrainConnectionIocp(connection);
     }
 
+    TEST_METHOD(ReadWriteSynchronousFailureAfterPeerResetIsReportedAsWinsockConnReset)
+    {
+        for (const auto action : {ctsTaskAction::Recv, ctsTaskAction::Send})
+        {
+            // the script records completions for the whole test method: start each pass clean
+            delete g_script;
+            g_script = new ExecutorScript;
+
+            Connection connection(0, true);
+            const linger rudeClose{.l_onoff = 1, .l_linger = 0};
+            Assert::AreEqual(0, setsockopt(connection.m_peer.get(), SOL_SOCKET, SO_LINGER,
+                reinterpret_cast<const char*>(&rudeClose), sizeof rudeClose), L"fixture: SO_LINGER 0");
+            connection.m_peer.reset();
+            {
+                // the RST makes the socket readable (the receive fails)
+                const auto locked = connection.m_socket->AcquireSocketLock();
+                WaitUntilReadable(locked.GetSocket());
+            }
+
+            char buffer[16]{};
+            const ctsTask task{
+                .m_buffer = buffer,
+                .m_bufferLength = sizeof buffer,
+                .m_bufferOffset = 0,
+                .m_ioAction = action,
+                .m_bufferType = ctsTask::BufferType::Static,
+                .m_trackIo = true
+            };
+            Script({task}, ctsIoStatus::CompletedIo, false);
+
+            ctsReadWriteIocp(connection.m_socket);
+
+            // ReadFile/WriteFile fail synchronously with ERROR_NETNAME_DELETED (64): the pattern only
+            // recognizes the Winsock form, exactly as the overlapped completion path reports it
+            Assert::AreEqual(size_t{1}, CompletionCount());
+            Assert::AreEqual(static_cast<uint32_t>(WSAECONNRESET), CompletionAt(0).m_status,
+                action == ctsTaskAction::Recv ? L"ReadFile" : L"WriteFile");
+            Assert::AreEqual(0u, connection.m_socket->GetPendedIoCount());
+            AssertCompleteStateOnce();
+            DrainConnectionIocp(connection);
+        }
+    }
+
     TEST_METHOD(ReadWriteInlineIocp_ChainedSendAndRecvContinueIoCompletesAndDrains)
     {
         const auto savedOptions = ctsConfig::g_configSettings->Options;

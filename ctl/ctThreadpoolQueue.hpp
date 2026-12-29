@@ -222,6 +222,8 @@ namespace ctl
 		{
 			if constexpr (GrowthPolicy == ctThreadpoolGrowthPolicy::Growable)
 			{
+				FAIL_FAST_IF_MSG(IsRunningInQueue(), "ctThreadpoolQueue::submit_and_wait() called from inside its own callback: it would wait for itself");
+
 				HRESULT hr = HRESULT_FROM_WIN32(ERROR_OUTOFMEMORY);
 				if (const auto waitableResult = submit_with_results<HRESULT>(std::forward<FunctorType>(functor)))
 				{
@@ -253,6 +255,8 @@ namespace ctl
 		//   an active WorkCallback acquiring m_lock cannot lock-order deadlock.
 		void cancel() noexcept
 		{
+			FAIL_FAST_IF_MSG(IsRunningInQueue(), "ctThreadpoolQueue::cancel() called from inside its own callback: it would wait for itself");
+
 			std::deque<FunctionVariantT> itemsToAbort;
 			wil::unique_threadpool_work tpHandleToClose;
 			{

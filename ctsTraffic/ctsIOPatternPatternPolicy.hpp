@@ -261,9 +261,11 @@ private:
     static uint32_t InitialIdealSendBacklog() noexcept
     {
         // ctsIOPatternState.hpp:78-80
-        return ctsConfig::g_configSettings->PrePostSends == 0 ?
-                   ctsConfig::GetMaxBufferSize() :
-                   ctsConfig::GetMaxBufferSize() * ctsConfig::g_configSettings->PrePostSends;
+        // widened before multiplying: a uint32 product could wrap to a tiny (or zero) backlog
+        const uint64_t backlog = ctsConfig::g_configSettings->PrePostSends == 0 ?
+                                     ctsConfig::GetMaxBufferSize() :
+                                     static_cast<uint64_t>(ctsConfig::GetMaxBufferSize()) * ctsConfig::g_configSettings->PrePostSends;
+        return CapAtMaxLong(backlog);
     }
 
     static uint32_t InitialReceiveSlotCount() noexcept

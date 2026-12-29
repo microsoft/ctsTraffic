@@ -550,15 +550,18 @@ namespace ctsTraffic
                         0 == BufferDepthSeconds,
                         "BufferDepthSeconds cannot be set to zero");
 
-                    BufferedFrames = BufferDepthSeconds * FramesPerSecond;
-                    if (BufferedFrames < BufferDepthSeconds || BufferedFrames < FramesPerSecond)
+                    // widen before multiplying: a uint32 product silently wraps
+                    const uint64_t totalBufferedFrames = static_cast<uint64_t>(BufferDepthSeconds) * FramesPerSecond;
+                    if (totalBufferedFrames > MAXULONG32)
                     {
                         throw std::invalid_argument(
                             "The total buffered frames exceed the maximum allowed : review -BufferDepth and -FrameRate");
                     }
+                    BufferedFrames = static_cast<uint32_t>(totalBufferedFrames);
                 }
 
-                const auto totalStreamLengthFrames = StreamLengthSeconds * FramesPerSecond;
+                // widen before multiplying: a uint32 product silently wraps (and could wrap to zero)
+                const uint64_t totalStreamLengthFrames = static_cast<uint64_t>(StreamLengthSeconds) * FramesPerSecond;
                 if (totalStreamLengthFrames > MAXULONG32)
                 {
                     throw std::invalid_argument(
@@ -586,7 +589,7 @@ namespace ctsTraffic
                 {
                     throw std::invalid_argument("The frame size is too small - it must be at least 40 bytes");
                 }
-                StreamLengthFrames = totalStreamLengthFrames;
+                StreamLengthFrames = static_cast<uint32_t>(totalStreamLengthFrames);
 
                 // guarantee frame alignment
                 CTS_FAIL_FAST_IF_MSG(

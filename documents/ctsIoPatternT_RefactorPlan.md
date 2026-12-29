@@ -1200,6 +1200,125 @@ config. The test project builds and passes in Debug and Release, x64 and Win32.
   destroy a UDP engine outside the socket lock, preferably from `~ctsSocket`,
   or use a timer cancel that does not block the calling thread.
 
+## Consolidated open-work backlog (2026-12-28)
+
+This section is the single list of all work that remains: the outside
+lifecycle/rundown review of the `user/khorton/iopattern_refactor` branch
+(findings 1-23, rundown verdicts, simplification and contract proposals,
+owner questions), the static-analysis follow-ups, the staged lab/performance
+workstreams and the older open issues below. Status was checked against the
+source at `26959c1` (branch `user/khorton/udp_services_template`). IDs (`OW-n`)
+are stable references for commits and reviews; line numbers drift, so search
+by symbol.
+
+Status values: **Open** (confirmed present in the source), **Unverified**
+(reported by a reviewer, not re-checked since), **Decision** (needs an owner
+answer before work), **Lab** (needs the two-VM lab or authorization),
+**Done** (kept for traceability only).
+
+### A. Confirmed bugs and hardening (no lab needed)
+
+| ID | Status | Item | Where | Fix |
+| --- | --- | --- | --- | --- |
+| OW-1 | Fixed on `confirmed_bugfixes` (test added) | `CalculateTransferSize`: `StreamLengthSeconds * FramesPerSecond` and `BufferDepthSeconds * FramesPerSecond` are `uint32 × uint32`, so the `> MAXULONG32` check can never fire; a wrap to 0 divides by zero at `totalStreamLengthBytes % totalStreamLengthFrames`. | `ctsConfig.h` (`CalculateTransferSize`) | Widen to `uint64_t` before multiplying; check the widened value; unit test with values that wrap. |
+| OW-2 | Fixed on `confirmed_bugfixes` (`_WIN64`; no test) | `#if defined(__MACHINEX86)` is true on every architecture (an `intrin.h` macro), so x64 uses the 32-bit `_BitScanForward` and CPUs ≥ 32 map to index 0 for `SIO_CPU_AFFINITY`. The `#if` branch is also tab-indented. Pre-existing. | `ctsMediaStreamServer.cpp` (~405) | `#if defined(_M_IX86)`, or `_BitScanForward64` under `_WIN64`. |
+| OW-3 | Fixed on `confirmed_bugfixes` (no test; only `bad_alloc` reaches it) | `ConnectByName`: `CATCH_LOG()` leaves `error == 0`, so an exception before `error` is set is reported as success (`CompleteState(0)`). | `ctsConnectByName.cpp` (~97-104) | `catch` sets `error = wil::ResultFromCaughtException()` (mapped to a status) and still logs. |
+| OW-4 | Fixed on `confirmed_bugfixes` (test added; re-run the OW-30 repro) | `ReadWriteIocp`: a synchronous `ReadFile`/`WriteFile` failure stores the raw `GetLastError()` (e.g. `ERROR_NETNAME_DELETED`, 64) as `ioError`; the overlapped path uses `WSAGetOverlappedResult`. The pattern tolerates only `WSAECONNRESET`. Probable root cause of the known `ReadWriteFile` rude-shutdown failure (OW-30). | `ctsReadWriteIocp.cpp` (~262-300) | Normalize the synchronous failure through `WSAGetOverlappedResult` (or a Win32→WSA map) before `CompleteIo`; test with an injected sync failure; re-run the OW-30 repro. |
+| OW-5 | Fixed on `confirmed_bugfixes` | `ctThreadpoolQueue::cancel()` and `submit_and_wait()` do not fail fast when called from the queue's own callback (`IsRunningInQueue()` exists but only comments reference it): silent self-deadlock. | `ctl\ctThreadpoolQueue.hpp` | `FAIL_FAST_IF(IsRunningInQueue())` in both; a fail-fast cannot be unit tested; the precondition is documented on both methods. |
+| OW-6 | Fixed on `confirmed_bugfixes` | Shard worker `break`s after `LOG_WIN32` on a non-timeout dequeue error, so `shutdown()` can wait forever for a worker that has exited early. | `ctl\ctThreadIocp_shard.hpp` (~435-444) | Fail fast, as the RIO worker does. |
+| OW-7 | Fixed on `confirmed_bugfixes` | `ctThreadIocp_shard::post_completion` is public although the contract is internal-only (workers `delete` any non-null `OVERLAPPED*`). | `ctl\ctThreadIocp_shard.hpp` (~264) | Replaced by private no-argument `PostShutdownSentinel()` (its only caller always passed the shutdown key, 0 bytes, null `OVERLAPPED*`). |
+| OW-8 | Fixed on `confirmed_bugfixes` (template policy; test added) | `GetMaxBufferSize() * PrePostSends` is a `uint32` product that can wrap to a 0 backlog. Template engine and legacy. | `ctsIOPatternPatternPolicy.hpp` (~266); legacy `ctsIOPatternState.hpp:86`, `ctsIOPattern.cpp:243` | Widen (and bound by the configured limit) in the template policy; legacy is deleted, not fixed. |
+| OW-9 | Unverified | `ctsSocketState` `InitiatingIo` case: the unconditional `m_state = InitiatedIo` after `SetIoPattern()` can overwrite a racing `Closing` (needs an early or duplicate `CompleteState`). Speculative. | `ctsSocketState.cpp` | Advance only if `m_state == InitiatingIo`; add a race test. |
+| OW-10 | Unverified | UDP datagram limit 0 or too small gives a non-progressing splitter. | `ctsMediaStreamProtocol.hpp` (~172-202) | Validate at config parse. |
+| OW-11 | Unverified | `InitializeIoPatternSharedBuffers()` called twice frees live buffers; `ctsIoPatternSharedBuffersGuard` owns nothing. | `ctsIOPattern.h/.cpp` | Fail fast if already initialized. (Moves with the Workstream 4 `.cpp` split.) |
+| OW-12 | Unverified | Forced shutdown leaks `m_activeConnectionCount` (`Closing` never runs). Cosmetic. | `ctsSocketState` | Decrement in `Shutdown()` when the state was active. |
+| OW-13 | Unverified | Status-timer lambda is not `noexcept`; the `ctsConfig` `INIT_ONCE` callback allocates and is not `noexcept`; `-RudeExit` is disarmed once `Wait()` returns, so teardown hangs are not covered (documented as intended). | `ctsTraffic.cpp` (~132), `ctsConfig.cpp` (~183) | Mark `noexcept` with `FAIL_FAST_CAUGHT_EXCEPTION`; keep the `-RudeExit` documentation. |
+| OW-14 | Unverified | The MediaStream connected-socket timer can send after its `ctsSocket` shut down; `-InlineCompletions:on` with a UDP listener is accepted by config but fails fast in the constructor. | `ctsMediaStream*` | Reproduce first; reject the combination at config validation. |
+| OW-15 | Open | `ctsIOPatternMediaStream.cpp:200`: `TODO: verify on non-loopback`. | `ctsIOPatternMediaStream.cpp` | Verify during the two-VM UDP runs (OW-34), then remove the comment. |
+| OW-16 | Open | Blocking connectors hold the socket lock across `connect`/`WSAConnectByNameW`, so `ctsSocket::Shutdown` can stall for the OS connect timeout. Pre-existing; documented. | `ctsSimpleConnect.cpp` (~45), `ctsConnectByName.cpp` (~49) | Connect outside the lock and re-check the closed state afterward (needs a closed-socket race test), or accept and keep the documentation. Decision. |
+| OW-17 | Open | `ctsIOPatternTcp.h:324-329` latent Q24 zero-byte success path: `CompletedTask` has already recorded `NO_ERROR`, so `TooFewBytesNoData` only changes internal state; the Q24 tests use a scripted protocol and miss it; the comment at `:322-323` overclaims. Not reachable (`-transfer 0` is rejected). | `ctsIOPatternTcp.h`, `ctsIOPatternProtocolPolicy.hpp` | Fix the path with the real protocol policy and add a test, or correct the comment. |
+| OW-18 | Open | UDP server never calls `EndStatistics()` on success (`BH-W1-02`): `m_endTime == 0` and `BitsPerSecond [0]` in the final status line (legacy and template). | UDP server engine and legacy MediaStream server | Call `EndStatistics()` on successful completion; test asserts non-zero end time. |
+| OW-19 | Open | `-MsgWaitAll:off` with the template engine can fail a good connection: control receives (4-byte DONE, 37-byte connection ID) are short-receive-fatal and can straddle a segment. Likelihood not measured. | `ctsConfig.cpp` (~859-909), `ctsSendRecvIocp.cpp`, `ctsRioIocp.cpp`, `ctsIOPatternProtocolPolicy.hpp` | Force wait-all for control receives, or make the policy re-post the remainder. |
+| OW-20 | Open | `ctsIOTask` typed-accessor adoption and SAL cleanup (`_Field_size_full_` vs offset; `SetSendBuffer` casts away `const`). | `ctsIOTask.hpp` | See the 2026-12-13 list below. |
+| OW-21 | Done | Verified closed since the review: broker last-ref self-deadlock (explicit `Shutdown()` enforced), AcceptEx permanent slot loss (pump rewrite), broker refresh failure (counts refactor), short DONE send (`TooFewBytes`), SimpleAccept FD_ACCEPT error handling, MediaStream QoS socket argument, off-pool timer drain (removed), Duplex `PrePostRecvs > 1` TODO (the constructor no longer carries it), `m_ioCount` `_Guarded_by_(m_lock)`. | — | None. Keep the regression tests. |
+
+### B. Simplification candidates
+
+| ID | Status | Item | Notes |
+| --- | --- | --- | --- |
+| OW-22 | Decision | Shared functor lifecycle helper for `Inactive → [Initializing →] Running → ShuttingDown → Inactive`; it is hand-rolled in `ctsAcceptEx`, `ctsSimpleAccept`, `ctsRioIocp`, `ctsMediaStreamServer` (~50-line helper). Depends on the owner answer to OW-45 (Q7): if concurrent Init/Shutdown is not required, the state machines shrink a lot (Q7-B). | |
+| OW-23 | Open | Shard shutdown: drop `m_activeWorkers`, the backoff and the re-post loop; the 250 ms `GetQueuedCompletionStatusEx` timeout already bounds worker exit, so the join is sufficient. | `ctThreadIocp_shard.hpp` |
+| OW-24 | Open | `ctsSocketState`: collapse `m_workerActive`/`m_workPending` into one enum; `m_shutdown` and an empty worker are redundant. `m_asyncClosingPending` is only ever 0/1: a `bool` plus CV is clearer. | `ctsSocketState.h/.cpp` |
+| OW-25 | Open | Broker refresh: replace `ctThreadpoolQueue<Flat>` (its only product use) with one `PTP_WORK` plus a dirty flag. | `ctsSocketBroker.cpp` (coordinate with the owner's pending broker edits) |
+| OW-26 | Open | Merge `ctPendingCounter` and `ctRundownCounter::ScopedRef`; `m_closeAsyncArmed` duplicates `m_closeAsyncCalled`. | `ctl\` |
+| OW-27 | Open | `ctThreadIocp` active-callback list is diagnostic only (2 extra SRW acquisitions per IO); consider `#ifdef _DEBUG`. Conflicts with the always-on fail-fast guard decision: owner call. | `ctThreadIocp.hpp` |
+| OW-28 | Open | Delete dead code: commented-out RIO wait in `~ctsSocket`, dead state in AcceptEx/SimpleAccept/MediaStream, unreachable MediaStream post-publish rollback. `g_ctrlHandlerRundown` is mostly redundant with `g_shutdownLock` (cannot be epoch-isolated: Win32 limitation). MediaStream `m_activeCallers` could use the shared lifecycle lock instead. | |
+| OW-29 | Open | Factory: 192 TCP template instantiations; make rate-limit, verification and registration runtime choices. Needs a binary-size and hot-path measurement first (OW-36). | `ctsIOPatternFactory.cpp` |
+| OW-30a | Open | One control-record reader and one production UDP splitter (remove duplicates). Define the exit criterion for the legacy engine (OW-46). | |
+
+### C. Contract and consistency items
+
+| ID | Status | Item |
+| --- | --- | --- |
+| OW-31 | Open | Intermediate pattern bases supply silent no-op `StopUnderLock`/`DrainShutdown`, undermining the pure-virtual rule. Make them pure at the interface and force each engine to say so. |
+| OW-32 | Open | `Disarm()` is permanent (undocumented in the name); `GetNextPatternType() const` mutates; duplicate status/error enums. Rename or document; make `GetNextPatternType` non-const. |
+| OW-33 | Open | `ClearCallback` is not a drain barrier (template UDP invokes a snapshot outside the lock; legacy under the lock). `drain()`/`ShutdownAndWait`/`WaitUntilZero` do not join the `CloseAsync` continuation. Documented; consider a single documented barrier. |
+| OW-33a | Open | MediaStream listening socket drains by resetting a `shared_ptr<ctThreadIocp_base>`, correct only while sole owner. Use `unique_ptr` or a virtual `drain()`. |
+| OW-33b | Open | Docs diverge from code: template UDP described as "rejected" though the factory builds it; INIT_ONCE shared buffers; teardown "from `~ctsSocket`"; stale line citations (see the documentation list below). |
+
+### D. Known runtime issues needing repro
+
+| ID | Status | Item |
+| --- | --- | --- |
+| OW-30 | Open | `ReadWriteFile` server intermittently reports `ERROR_NETNAME_DELETED` (64) on client rude shutdown after the full payload; likely fixed by OW-4. Re-run the documented repro (five batches, `N=10`) after OW-4. |
+| OW-30b | Open | RIO small-buffer automatic-depth `WSAEFAULT` (`-io:rioiocp -Buffer:127 -Transfer:1026`, no `-PrePostSends`); the failing call is not yet identified. Add a small-buffer RIO case to the overnight runner. |
+| OW-30c | Open | Intermittent `ctsSocketBrokerUnitTest` Release failure (pre-existing); not reproduced since the broker changes. Loop the test 100 times on x64 Release to close or capture. |
+
+### E. Static-analysis and tooling follow-ups
+
+| ID | Status | Item |
+| --- | --- | --- |
+| OW-35 | Open | The user to confirm ReSharper honors the `// NOLINT(clang-diagnostic-padded): reason` suppressions; fallback is `// ReSharper disable once CppClangTidyClangDiagnosticPadded`. |
+| OW-35a | Open | x86 clang-padded findings deliberately not chased: `ctsAcceptEx.cpp:263`, `ctsIOPattern.h:222`, `ctsIOPatternTcp.h` 128/133/134, `ctsIOPatternUdpFrameAccountingPolicy.hpp:269`, `ctsIOPatternVerificationPolicy.hpp:315`, `ctsMediaStreamServer.cpp:163`, `ctsSocket.h:285`. Layout is correct on x64; decide whether x86 padding matters. |
+| OW-35b | Open | Update the repository custom instructions that still say `ctsIoPatternUdpTimer` is pure virtual: the UDP timer, callback sink, frame observer and services are now C++20 concepts with template parameters (`.github\copilot-instructions.md` already updated; the user-level instructions are not). |
+| OW-35c | Open | Squad C++ rules supplied separately: swap-to-destroy-outside-lock, const-correctness, designated initializers; the user to confirm they were added. |
+| OW-35d | Open | Test-side config resets (OW-2 of the review, resolved as a documentation fix): optionally move the manual resets into one shared test helper. |
+
+### F. Test and lab work
+
+| ID | Status | Item |
+| --- | --- | --- |
+| OW-36 | Lab | Workstream 2b: two-VM lab, ISB verification, high-CPS AcceptEx churn and randomized shutdown chaos (see the workstream table). The VMs are in use by another agent's two-VM run; do not start until released. |
+| OW-37 | Lab | Workstream 3b performance benchmarks, including legacy-vs-template UDP throughput and CPU after the template-services change (estimated saving about 5 ns per frame; the remaining `ctsIoPatternInterface` virtual call is about 1.3 ns and is kept by design). |
+| OW-38 | Open | Win32 (x86) MSTest has not been run for any commit since `589a932`; run `runtests.ps1 -Dirs Win32\Release,Win32\Debug`. |
+| OW-39 | Open | Full four-flavor build plus x64 and x86 MSTest sweep and the overnight acceptance run on the merged result. On hold until the owner's `ctsSocketBroker` work lands. |
+| OW-40 | Open | Q2 test-guard placement: move the broker unit tests' `scope_exit` Shutdown guards above `Start()` so a failing `Start()` cannot trip the destructor fail-fast. |
+| OW-41 | Open | Test gaps: RIO timer paths (`ctsRioIocp.cpp` scheduling failure, expired socket, shutdown drain, context delete); `TestScripts` `-CaseId` comma splitting; KeepAlive idle-timing check; `KeepAlivePeer.ps1` loopback bind. |
+
+### G. Integration and branch state
+
+| ID | Status | Item |
+| --- | --- | --- |
+| OW-42 | Open | Branches in the `ctsTraffic_padding` worktree, nothing pushed: `user/khorton/padding_cleanup` (`589a932` padding, swaps, const, designated initializers; `d00adad` `m_ioCount` guard) and `user/khorton/udp_services_template` (`26959c1`, stacked on `d00adad`). Review and merge order: `padding_cleanup` first. |
+| OW-43 | Open | Expect a merge conflict between the `const` changes in `ctsSocketBroker.h/.cpp` and the owner's separate broker edits; resolve at merge time. |
+| OW-44 | Decision | Workstream 4: retire legacy `ctsIoPattern`/`ctsIoPatternState`/`ctsIOPatternMediaStream` (no new tests or fixes for legacy code in the meantime); decide the `-PatternEngine` disposition; move the shared-buffer lifecycle into its own `.cpp`. Post-parity cleanup PP3-PP9 and PP12-PP15 are revisited after retirement. |
+
+### H. Owner decisions outstanding
+
+| ID | Question | Effect |
+| --- | --- | --- |
+| OW-45 | Q7: Is concurrent functor `Init`/`Shutdown` required? | If not, the lifecycle state machines in OW-22 shrink considerably (Q7-B for `ctsSimpleAccept`, `ctsRioIocp`, `ctsMediaStreamServer`, as already done for `ctsAcceptEx`). |
+| OW-46 | Q8: Legacy engine retirement plan and exit criterion. | Unblocks OW-44, OW-30a and several simplifications. |
+| OW-47 | Q6: Should `ShutdownRioIocp` cancel its own IO instead of requiring the broker to drain first? | Today `WaitUntilZero` hangs if any RIO socket is alive; the ordering is documented only. |
+| OW-48 | Q9: Is AcceptEx partial-listener success (some listeners fail to start) intentional? | Decide fail-`Start()` versus continue with the live listeners. |
+| OW-49 | OW-16 and OW-27 trade-offs (connect outside the lock; `_DEBUG`-only active-callback list). | |
+
+Suggested order: A (OW-1 to OW-8 as one reviewed change with focused tests,
+then OW-4 with the OW-30 re-run), then OW-18/OW-19/OW-17, then the unverified
+items (OW-9 to OW-14, each reproduced before changing), then B and C after the
+Q7/Q8 answers, with D, E and F validated in the next full sweep. Lab items
+(OW-36, OW-37) run when the VMs are free.
+
 ## Open issues from the 2026-12-13 review
 
 Open issues found in the review of `4468b80..4b32f04` and left for later.

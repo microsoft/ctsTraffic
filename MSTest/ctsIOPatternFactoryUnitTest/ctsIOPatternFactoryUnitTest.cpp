@@ -672,6 +672,31 @@ public:
         ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::MediaStream;
     }
 
+    TEST_METHOD(MediaStreamSettings_FrameCountProductsAreWidenedBeforeTheOverflowChecks)
+    {
+        // 2^16 * 2^16 wraps to 0 in uint32 arithmetic: it used to bypass the check and divide by zero
+        g_isListening = false;
+        g_mediaStreamSettings = {};
+        g_mediaStreamSettings.BitsPerSecond = 8000;
+        g_mediaStreamSettings.FramesPerSecond = 0x10000;
+        g_mediaStreamSettings.BufferDepthSeconds = 1;
+        g_mediaStreamSettings.StreamLengthSeconds = 0x10000;
+        Assert::ExpectException<std::invalid_argument>([]() { (void)g_mediaStreamSettings.CalculateTransferSize(); }, L"stream length frames");
+
+        // the buffered-frame product wraps the same way: 65537 * 65537 mod 2^32 == 131073 passed the old comparisons
+        g_mediaStreamSettings = {};
+        g_mediaStreamSettings.BitsPerSecond = 8LL * 65537 * 40;
+        g_mediaStreamSettings.FramesPerSecond = 65537;
+        g_mediaStreamSettings.BufferDepthSeconds = 65537;
+        g_mediaStreamSettings.StreamLengthSeconds = 1;
+        Assert::ExpectException<std::invalid_argument>([]() { (void)g_mediaStreamSettings.CalculateTransferSize(); }, L"buffered frames");
+
+        // in-range values still succeed and report the exact buffered-frame count
+        ConfigureMediaStream(120, 10, 2, 5, 1400);
+        Assert::AreEqual(20u, g_mediaStreamSettings.BufferedFrames);
+        Assert::AreEqual(50u, g_mediaStreamSettings.StreamLengthFrames);
+    }
+
     TEST_METHOD(Factory_TemplateMediaStreamServerReturnsUdpServerEngine)
     {
         ConfigureMediaStream(120, 10, 2, 5, 1400);

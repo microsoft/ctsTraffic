@@ -402,13 +402,13 @@ namespace ctsTraffic
                             unsigned int localIndex = 0;
                             const KAFFINITY mask = ga.Mask;
                             unsigned long idx = 0;
-#if defined(__MACHINEX86)
-							if (_BitScanForward(&idx, static_cast<unsigned long>(mask)))
-							{
-								localIndex = static_cast<unsigned int>(idx);
-							}
-#else
+#if defined(_WIN64)
                             if (_BitScanForward64(&idx, static_cast<unsigned long long>(mask)))
+                            {
+                                localIndex = static_cast<unsigned int>(idx);
+                            }
+#else
+                            if (_BitScanForward(&idx, static_cast<unsigned long>(mask)))
                             {
                                 localIndex = static_cast<unsigned int>(idx);
                             }
