@@ -232,21 +232,27 @@ function Read-StressTail {
     if (-not [IO.File]::Exists($Path)) { return }
     $stream = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
     try {
-        $remaining = $stream.Length - $Tail.Offset
-        if ($remaining -lt 0 -or $remaining -gt 65536) { throw "Evidence stream truncated or exceeded the polling cap: $Path" }
-        $length = [int]($remaining - ($remaining % $Width))
-        $Tail.AtEnd = $remaining -eq $length
-        if (-not $length) { return }
-        $bytes = [byte[]]::new($length)
-        $stream.Position = $Tail.Offset
-        $read = $stream.Read($bytes, 0, $length)
-        $read -= $read % $Width
-        $Tail.AtEnd = $Tail.AtEnd -and $read -eq $length
-        $Tail.Offset += $read
-        $lines = ($Tail.Fragment + $Encoding.GetString($bytes, 0, $read)).Split("`n")
-        $Tail.Fragment = $lines[-1]
-        if ($Tail.Fragment.Length -gt 8192) { throw "Evidence line exceeded the polling cap: $Path" }
-        for ($i = 0; $i -lt $lines.Count - 1; $i++) { $lines[$i].Trim() }
+        $bytes = $null
+        $totalRead = 0L
+        while ($totalRead -lt 4194304L) {
+            $remaining = $stream.Length - $Tail.Offset
+            if ($remaining -lt 0) { throw "Evidence stream truncated: $Path" }
+            $maxChunk = [Math]::Min($remaining, [Math]::Min(65536L, 4194304L - $totalRead))
+            $length = [int]($maxChunk - ($maxChunk % $Width))
+            if ($length -lt $Width) { break }
+            if ($null -eq $bytes) { $bytes = [byte[]]::new(65536) }
+            $stream.Position = $Tail.Offset
+            $read = $stream.Read($bytes, 0, $length)
+            $read -= $read % $Width
+            if ($read -le 0) { break }
+            $Tail.Offset += $read
+            $totalRead += $read
+            $lines = ($Tail.Fragment + $Encoding.GetString($bytes, 0, $read)).Split("`n")
+            $Tail.Fragment = $lines[-1]
+            if ($Tail.Fragment.Length -gt 8192) { throw "Evidence line exceeded the polling cap: $Path" }
+            for ($i = 0; $i -lt $lines.Count - 1; $i++) { $lines[$i].Trim() }
+        }
+        $Tail.AtEnd = $stream.Length -eq $Tail.Offset
     }
     finally { $stream.Dispose() }
 }
