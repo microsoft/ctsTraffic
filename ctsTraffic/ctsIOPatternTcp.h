@@ -198,7 +198,7 @@ ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verificati
     StartStatistics();
 
     ctsTask task;
-    switch (m_protocol.GetNextPatternType())
+    switch (m_protocol.AdvanceToNextPatternType())
     {
         case details::pattern::ctsIoPatternType::MoreIo:
             task = NextPayloadTask();
