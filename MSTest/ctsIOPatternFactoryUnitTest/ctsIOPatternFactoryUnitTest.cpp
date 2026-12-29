@@ -34,6 +34,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsIOPatternTcp.h"
 #include "ctsIOPatternUdpClient.h"
 #include "ctsIOPatternUdpServer.h"
+#include "ctsIOPatternUdpServices.h"
 #include "ctsIOPattern.h"
 // wil headers always included last
 #include <wil/stl.h>
@@ -222,6 +223,8 @@ using namespace ctsTraffic;
 
 namespace ctsUnitTest
 {
+using UdpClient = ctsIoPatternUdpClient<details::pattern::ctsIoPatternUdpProductionServices>;
+using UdpServer = ctsIoPatternUdpServer<details::pattern::ctsIoPatternUdpProductionServices>;
 using Client = ctsIoPatternProtocolTcpClient;
 using Server = ctsIoPatternProtocolTcpServer;
 using Push = ctsIoPatternPatternPush;
@@ -356,7 +359,7 @@ public:
         static_assert(std::is_same_v<DWORD, decltype(std::declval<ctsIoPatternInterface&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>()))>);
         static_assert(noexcept(std::declval<ctsIoPattern&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
         static_assert(noexcept(std::declval<Engine<Client, Push>&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
-        static_assert(noexcept(std::declval<ctsIoPatternUdpClient<>&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
+        static_assert(noexcept(std::declval<UdpClient&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
     }
 
     ///
@@ -676,7 +679,7 @@ public:
         ctsConfig::g_configSettings->Protocol = ctsConfig::ProtocolType::UDP;
 
         const auto pattern = ctsIoPatternInterface::MakeIoPattern();
-        Assert::IsTrue(Is<ctsIoPatternUdpServer<>>(pattern), L"Template + MediaStream + listening must return ctsIoPatternUdpServer<>");
+        Assert::IsTrue(Is<UdpServer>(pattern), L"Template + MediaStream + listening must return UdpServer");
         Assert::IsFalse(Is<ctsIoPattern>(pattern), L"Template + MediaStream server must not be legacy ctsIoPattern");
 
         // Confirm MediaStreamSettings FrameSizeBytes is wired into server framing.
@@ -698,7 +701,7 @@ public:
         ctsConfig::g_configSettings->ShouldVerifyBuffers = true;
 
         const auto verifyingClient = ctsIoPatternInterface::MakeIoPattern();
-        Assert::IsTrue(Is<ctsIoPatternUdpClient<>>(verifyingClient), L"Template + MediaStream + client must return ctsIoPatternUdpClient<>");
+        Assert::IsTrue(Is<UdpClient>(verifyingClient), L"Template + MediaStream + client must return UdpClient");
         Assert::IsFalse(Is<ctsIoPattern>(verifyingClient), L"Template + MediaStream client must not be legacy ctsIoPattern");
 
         auto firstRecv = verifyingClient->InitiateIo();
@@ -733,7 +736,7 @@ public:
         // Same corrupted payload with ShouldVerifyBuffers = false must continue cleanly.
         ctsConfig::g_configSettings->ShouldVerifyBuffers = false;
         const auto nonVerifyingClient = ctsIoPatternInterface::MakeIoPattern();
-        Assert::IsTrue(Is<ctsIoPatternUdpClient<>>(nonVerifyingClient));
+        Assert::IsTrue(Is<UdpClient>(nonVerifyingClient));
         auto unverifiedRecv = nonVerifyingClient->InitiateIo();
         Assert::IsTrue(unverifiedRecv.m_ioAction == ctsTaskAction::Recv);
         fillCorruptFrame(unverifiedRecv);
@@ -750,14 +753,14 @@ public:
         const auto legacyServer = ctsIoPatternInterface::MakeIoPattern();
         Assert::IsTrue(Is<ctsIoPatternMediaStreamServer>(legacyServer), L"Legacy + MediaStream + listening must return legacy server");
         Assert::IsTrue(Is<ctsIoPattern>(legacyServer));
-        Assert::IsFalse(Is<ctsIoPatternUdpServer<>>(legacyServer));
+        Assert::IsFalse(Is<UdpServer>(legacyServer));
 
         g_isListening = false;
         ctsConfig::g_configSettings->PrePostRecvs = 2;
         const auto legacyClient = ctsIoPatternInterface::MakeIoPattern();
         Assert::IsTrue(Is<ctsIoPatternMediaStreamClient>(legacyClient), L"Legacy + MediaStream + client must return legacy client");
         Assert::IsTrue(Is<ctsIoPattern>(legacyClient));
-        Assert::IsFalse(Is<ctsIoPatternUdpClient<>>(legacyClient));
+        Assert::IsFalse(Is<UdpClient>(legacyClient));
     }
 };
 

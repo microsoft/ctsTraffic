@@ -1761,7 +1761,7 @@ decided; the UDP engine reproduces legacy until each is decided):
   way the TCP engine does. Every call from the executors and from
   `ctsSocket` arrives with the lock held (`ctsSocket::AcquireSocketLock`, the
   `m_lock` guard). The UDP client's two timer callbacks run on timer threads,
-  take the lock through `ctsIoPatternUdpServices::AcquireSocketLock` with the
+  take the lock through `Services::AcquireSocketLock` with the
   weak parent stored by `SetParent`, and proceed with an empty guard when the
   parent has expired (as legacy, `ctsIOPattern.cpp:808-818`). The server has no
   timers. Legacy avoids the timer-versus-destructor deadlock by construction:
@@ -1775,7 +1775,7 @@ decided; the UDP engine reproduces legacy until each is decided):
 - **Q26.** Legacy verified payloads with `ComparePatternBytes`
   (`ctsConfig`-dependent). The UDP client engine compares `bytes - 26`
   payload bytes with the send pattern at offset 0 itself and reports through
-  `ctsIoPatternUdpFrameObserver::PrintError`, so it needs no configuration
+  the `Services` observer's `PrintError`, so it needs no configuration
   access.
 
 **Recommended decision timing** (a recommendation, not a decision):

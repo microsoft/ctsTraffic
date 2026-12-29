@@ -83,6 +83,13 @@ ctsIoPatternUdpThreadpoolTimer::ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpTi
     THROW_LAST_ERROR_IF(!m_timer);
 }
 
+ctsIoPatternUdpThreadpoolTimer::ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpProductionServices&, ctsIoPatternUdpTimerCallback_t timerCallback) :
+    ctsIoPatternUdpThreadpoolTimer(
+        std::move(timerCallback),
+        ctsConfig::g_configSettings ? ctsConfig::g_configSettings->pTpEnvironment : nullptr)
+{
+}
+
 ctsIoPatternUdpThreadpoolTimer::~ctsIoPatternUdpThreadpoolTimer() noexcept
 {
     CancelAndWait();
@@ -217,13 +224,6 @@ void ctsIoPatternUdpProductionServices::PrintError(_In_opt_z_ const wchar_t* tex
     ctsConfig::PrintErrorInfo(L"%ws", text ? text : L"");
 }
 
-std::unique_ptr<ctsIoPatternUdpTimer> ctsIoPatternUdpProductionServices::CreateTimer(ctsIoPatternUdpTimerCallback_t timerCallback)
-{
-    THROW_WIN32_IF(ERROR_INVALID_PARAMETER, !timerCallback);
-    const auto tpEnvironment = ctsConfig::g_configSettings ? ctsConfig::g_configSettings->pTpEnvironment : nullptr;
-    return std::make_unique<ctsIoPatternUdpThreadpoolTimer>(std::move(timerCallback), tpEnvironment);
-}
-
 ctsIoPatternUdpSocketLock ctsIoPatternUdpProductionServices::AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept
 {
     if (auto shared = parent.lock())
@@ -243,7 +243,7 @@ void ctsIoPatternUdpProductionServices::PrintConnectionResults(
     ctsConfig::PrintConnectionResults(localAddr, remoteAddr, error, stats);
 }
 
-ctsIoPatternUdpServices& ctsIoPatternUdpDefaultServices() noexcept
+ctsIoPatternUdpProductionServices& ctsIoPatternUdpDefaultServices() noexcept
 {
     static ctsIoPatternUdpProductionServices s_services;
     return s_services;

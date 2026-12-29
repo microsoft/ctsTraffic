@@ -155,7 +155,7 @@ InterfacePtr MakeTemplateMediaStreamPattern(bool listening)
 
     if (listening)
     {
-        return std::make_shared<ctsIoPatternUdpServer<>>(
+        return std::make_shared<ctsIoPatternUdpServer<details::pattern::ctsIoPatternUdpProductionServices>>(
             services,
             shared,
             media.FramesPerSecond,
@@ -171,7 +171,7 @@ InterfacePtr MakeTemplateMediaStreamPattern(bool listening)
     settings.m_maxDatagramBytes = media.DatagramMaxSize;
     settings.m_receivesToPost = ctsConfig::g_configSettings->PrePostRecvs;
 
-    return std::make_shared<ctsIoPatternUdpClient<>>(
+    return std::make_shared<ctsIoPatternUdpClient<details::pattern::ctsIoPatternUdpProductionServices>>(
         services,
         shared,
         settings,

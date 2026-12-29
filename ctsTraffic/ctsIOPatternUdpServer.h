@@ -22,18 +22,32 @@ namespace ctsTraffic
 // The server posts no receives; its one receive slot carries the connection-ID datagram and is never returned (legacy).
 // It applies no rate limit or burst: the configuration rejects both for UDP (behavior contract Q13).
 //
-template <details::pattern::ctsIoPatternUdpClock Clock = details::pattern::ctsIoPatternUdpQpcClock>
-class ctsIoPatternUdpServer final : public details::pattern::ctsIoPatternUdpBase // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
+template <
+    details::pattern::ctsIoPatternUdpServicesType Services,
+    details::pattern::ctsIoPatternUdpClock Clock = details::pattern::ctsIoPatternUdpQpcClock>
+class ctsIoPatternUdpServer final : public details::pattern::ctsIoPatternUdpBase<Services> // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
+    using Base = details::pattern::ctsIoPatternUdpBase<Services>;
+    using MediaPolicy = details::pattern::ctsIoPatternUdpServerMedia<Clock, typename Base::StatsObserver>;
+
+    using Base::m_buffer;
+    using Base::m_observer;
+    using Base::m_statistics;
+    using Base::m_totals;
+    using Base::BeginCompletion;
+    using Base::EndCompletion;
+    using Base::MoreIo;
+    using Base::StartStatistics;
+
 public:
     ctsIoPatternUdpServer(
-        details::pattern::ctsIoPatternUdpServices& services,
+        Services& services,
         const ctsIoPatternSharedBuffers& shared,
         uint32_t framesPerSecond,
         uint32_t frameSizeBytes,
         uint64_t totalTransferBytes,
         Clock clock = Clock{}) :
-        ctsIoPatternUdpBase(services, shared, 1, totalTransferBytes),
+        Base(services, shared, 1, totalTransferBytes),
         m_media(clock, framesPerSecond, frameSizeBytes, m_observer),
         m_frameSizeBytes(frameSizeBytes)
     {
@@ -47,7 +61,7 @@ public:
     ctsIoPatternUdpServer(ctsIoPatternUdpServer&&) = delete;
     ctsIoPatternUdpServer& operator=(ctsIoPatternUdpServer&&) = delete;
 
-    [[nodiscard]] const details::pattern::ctsIoPatternUdpServerMedia<Clock>& Media() const noexcept
+    [[nodiscard]] const MediaPolicy& Media() const noexcept
     {
         return m_media;
     }
@@ -113,7 +127,7 @@ private:
         return *task;
     }
 
-    details::pattern::ctsIoPatternUdpServerMedia<Clock> m_media;
+    MediaPolicy m_media;
     uint32_t m_frameSizeBytes;
 };
 } // namespace ctsTraffic

@@ -1295,30 +1295,43 @@ public:
 
         // Delegates every call to production ctsIoPatternUdpDefaultServices() (real threadpool timers
         // and real ctsSocket::AcquireLock) while observing timer entry and post-shutdown quietness.
-        class ObservingProductionServices final : public details::pattern::ctsIoPatternUdpServices
+        class ObservingProductionServices final
         {
         public:
+            // production threadpool timer, constructed from the services as the engine requires
+            class Timer final
+            {
+            public:
+                Timer(ObservingProductionServices&, details::pattern::ctsIoPatternUdpTimerCallback_t timerCallback) :
+                    m_timer(details::pattern::ctsIoPatternUdpDefaultServices(), std::move(timerCallback))
+                {
+                }
+
+                void Arm(int64_t delayMs) noexcept { m_timer.Arm(delayMs); }
+                void Disarm() noexcept { m_timer.Disarm(); }
+                void CancelAndWait() noexcept { m_timer.CancelAndWait(); }
+
+            private:
+                details::pattern::ctsIoPatternUdpThreadpoolTimer m_timer;
+            };
+
             explicit ObservingProductionServices(std::shared_ptr<TeardownState> state) noexcept :
                 m_inner(details::pattern::ctsIoPatternUdpDefaultServices()),
                 m_state(std::move(state))
             {
             }
 
-            void AddBitsReceived(int64_t bits) noexcept override { m_inner.AddBitsReceived(bits); }
-            void IncrementFrames(details::pattern::ctsIoPatternUdpFrameCounter counter) noexcept override { m_inner.IncrementFrames(counter); }
-            void AddDroppedFrames(int64_t frames) noexcept override { m_inner.AddDroppedFrames(frames); }
+            void AddBitsReceived(int64_t bits) noexcept { m_inner.AddBitsReceived(bits); }
+            void IncrementFrames(details::pattern::ctsIoPatternUdpFrameCounter counter) noexcept { m_inner.IncrementFrames(counter); }
+            void AddDroppedFrames(int64_t frames) noexcept { m_inner.AddDroppedFrames(frames); }
             void PrintJitter(
                 const details::pattern::ctsIoPatternUdpFrameEntry& current,
-                const details::pattern::ctsIoPatternUdpFrameEntry& previous) noexcept override
+                const details::pattern::ctsIoPatternUdpFrameEntry& previous) noexcept
             {
                 m_inner.PrintJitter(current, previous);
             }
-            void PrintError(const wchar_t* text) noexcept override { m_inner.PrintError(text); }
-            std::unique_ptr<details::pattern::ctsIoPatternUdpTimer> CreateTimer(details::pattern::ctsIoPatternUdpTimerCallback_t timerCallback) override
-            {
-                return m_inner.CreateTimer(std::move(timerCallback));
-            }
-            details::pattern::ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept override
+            void PrintError(const wchar_t* text) noexcept { m_inner.PrintError(text); }
+            details::pattern::ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept
             {
                 if (m_state->m_shutdownReturned.load(std::memory_order_acquire))
                 {
@@ -1336,13 +1349,13 @@ public:
                 const wil::network::socket_address& localAddr,
                 const wil::network::socket_address& remoteAddr,
                 uint32_t error,
-                const ctsUdpStatistics& stats) noexcept override
+                const ctsUdpStatistics& stats) noexcept
             {
                 m_inner.PrintConnectionResults(localAddr, remoteAddr, error, stats);
             }
 
         private:
-            details::pattern::ctsIoPatternUdpServices& m_inner;
+            details::pattern::ctsIoPatternUdpProductionServices& m_inner;
             std::shared_ptr<TeardownState> m_state;
         };
 
@@ -1351,7 +1364,7 @@ public:
             auto state = std::make_shared<TeardownState>();
             ObservingProductionServices services(state);
 
-            auto client = std::make_shared<ctsIoPatternUdpClient<>>(
+            auto client = std::make_shared<ctsIoPatternUdpClient<ObservingProductionServices>>(
                 services,
                 sharedBuffers,
                 settings,

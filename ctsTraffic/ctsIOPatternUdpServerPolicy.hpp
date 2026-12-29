@@ -31,11 +31,11 @@ struct ctsIoPatternUdpServerNext
     int64_t m_timeOffsetMs{0}; // NOLINT(clang-diagnostic-padded): padding is the minimum for this member order
 };
 
-template <ctsIoPatternUdpClock Clock>
+template <ctsIoPatternUdpClock Clock, ctsIoPatternUdpFrameObserverType Observer>
 class ctsIoPatternUdpServerMedia // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
-    ctsIoPatternUdpServerMedia(Clock clock, uint32_t framesPerSecond, uint32_t frameSizeBytes, ctsIoPatternUdpFrameObserver& observer) :
+    ctsIoPatternUdpServerMedia(Clock clock, uint32_t framesPerSecond, uint32_t frameSizeBytes, Observer& observer) :
         m_schedule(clock, framesPerSecond),
         m_observer(observer),
         m_frameSizeBytes(frameSizeBytes)
@@ -114,7 +114,7 @@ private:
     };
 
     ctsIoPatternUdpServerSchedule<Clock> m_schedule;
-    ctsIoPatternUdpFrameObserver& m_observer;
+    Observer& m_observer;
     uint32_t m_frameSizeBytes;
     uint32_t m_currentFrameRequested{0};
     uint32_t m_currentFrameCompleted{0};

@@ -27,8 +27,9 @@ namespace ctsTraffic::details::pattern
 // engine; this base is not used by it.
 //
 // Every public method requires the caller to hold the parent socket's lock, except where a timer callback takes it
-// through ctsIoPatternUdpServices::AcquireSocketLock.
+// through Services::AcquireSocketLock.
 //
+template <ctsIoPatternUdpServicesType Services>
 class ctsIoPatternUdpBase : public ctsIoPatternInterface // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
@@ -119,7 +120,7 @@ public:
 
 protected:
     ctsIoPatternUdpBase(
-        ctsIoPatternUdpServices& services,
+        Services& services,
         const ctsIoPatternSharedBuffers& shared,
         uint32_t receiveCount,
         uint64_t maxTransferBytes) :
@@ -191,23 +192,23 @@ protected:
         return m_status.Current();
     }
 
-    // Updates the engine's per-connection counters, then forwards to the process-wide observer (legacy updated both)
-    class StatsObserver final : public ctsIoPatternUdpFrameObserver
+    // Updates the engine's per-connection counters, then forwards to the process-wide Services observer (legacy updated both)
+    class StatsObserver final
     {
     public:
-        StatsObserver(ctsUdpStatistics& statistics, ctsIoPatternUdpFrameObserver& forward) noexcept :
+        StatsObserver(ctsUdpStatistics& statistics, Services& forward) noexcept :
             m_statistics(statistics),
             m_forward(forward)
         {
         }
 
-        void AddBitsReceived(int64_t bits) noexcept override
+        void AddBitsReceived(int64_t bits) noexcept
         {
             m_statistics.m_bitsReceived.Add(bits);
             m_forward.AddBitsReceived(bits);
         }
 
-        void IncrementFrames(ctsIoPatternUdpFrameCounter counter) noexcept override
+        void IncrementFrames(ctsIoPatternUdpFrameCounter counter) noexcept
         {
             switch (counter)
             {
@@ -230,28 +231,30 @@ protected:
             m_forward.IncrementFrames(counter);
         }
 
-        void AddDroppedFrames(int64_t frames) noexcept override
+        void AddDroppedFrames(int64_t frames) noexcept
         {
             m_statistics.m_droppedFrames.Add(frames);
             m_forward.AddDroppedFrames(frames);
         }
 
-        void PrintJitter(const ctsIoPatternUdpFrameEntry& current, const ctsIoPatternUdpFrameEntry& previous) noexcept override
+        void PrintJitter(const ctsIoPatternUdpFrameEntry& current, const ctsIoPatternUdpFrameEntry& previous) noexcept
         {
             m_forward.PrintJitter(current, previous);
         }
 
-        void PrintError(_In_opt_z_ const wchar_t* text) noexcept override
+        void PrintError(_In_opt_z_ const wchar_t* text) noexcept
         {
             m_forward.PrintError(text);
         }
 
     private:
         ctsUdpStatistics& m_statistics;
-        ctsIoPatternUdpFrameObserver& m_forward;
+        Services& m_forward;
     };
 
-    ctsIoPatternUdpServices& m_services;
+    static_assert(ctsIoPatternUdpFrameObserverType<StatsObserver>);
+
+    Services& m_services;
     ctsUdpStatistics m_statistics;
     ctsIoPatternUdpStatus m_status;
     StatsObserver m_observer;

@@ -1056,7 +1056,7 @@ touches the factory or config until its final phase.
   behavior (the client receives, renders and re-sends START; the server paces
   sends), so a role template parameter as in `ctsIoPatternTcp` would add
   branches without sharing code. `Clock` defaults to the production QPC clock;
-  tests inject a fake clock. Constructors take a `ctsIoPatternUdpServices&`
+  tests inject a fake clock. Constructors take a `Services&` (the engines are templated on a `ctsIoPatternUdpServicesType` concept, so there are no virtual calls on the frame path)
   (timers, socket lock, counters, printers) and the shared buffers, so no
   engine code reads `ctsConfig`; the hookup phase supplies the production
   services. Flagged to the user as a design choice.
@@ -1092,12 +1092,12 @@ UDP-only (new headers under `ctsTraffic\`, all in
 | `ctsIOPatternUdpFramingPolicy.hpp` (`ctsIoPatternUdpFraming`) | Header constants; encode and parse of Data and ID headers; datagram validation; START recognition; frame-to-datagram splitter that reproduces `ctsMediaStreamSendRequests` sizing | yes |
 | `ctsIOPatternUdpFrameAccountingPolicy.hpp` (`ctsIoPatternUdpFrameQueue`) | Circular frame queue, `FindSequenceNumber`, per-datagram recording, `RenderHead` outcome (success, dropped, duplicate), time in flight and jitter | yes |
 | `ctsIOPatternUdpTimerPolicy.hpp` (`ctsIoPatternUdpSchedule<Clock>`) | Renderer wheel offset, due-time computation, the "schedule only when more than 2 ms away" rule, start-timer period; injectable clock | yes |
-| `ctsIOPatternUdp.h` | Seams: `ctsIoPatternUdpTimer`, `ctsIoPatternUdpCallbackSink`, `ctsIoPatternUdpFrameObserver`, `ctsIoPatternUdpServices` | declarations |
+| `ctsIOPatternUdp.h` | Seams (C++20 concepts): `ctsIoPatternUdpTimerType`, `ctsIoPatternUdpCallbackSinkType`, `ctsIoPatternUdpFrameObserverType`, `ctsIoPatternUdpServicesType` | declarations |
 | `ctsIOPatternUdpStatusPolicy.hpp` (`ctsIoPatternUdpStatus`, `ctsIoPatternUdpTransferTotals`) | First-status-wins completion state, legacy action-status table, in-flight/confirmed byte totals | yes |
 | `ctsIOPatternUdpClientPolicy.hpp` (`ctsIoPatternUdpClientMedia<Clock>`) | START resend, renderer timer loop, receive classification, frame recording, Abort and FatalAbort generation, `Stop` (closes P6/Q20) | needs seams |
 | `ctsIOPatternUdpServerPolicy.hpp` (`ctsIoPatternUdpServerMedia<Clock>`) | NotStarted/IdSent/IoStarted machine and frame offsets | yes, given a clock |
 | `ctsIOPatternUdpBase.h`, `ctsIOPatternUdpClient.h`, `ctsIOPatternUdpServer.h` | Engine classes composing the policies behind `ctsIoPatternInterface` | needs seams |
-| production `ctsIoPatternUdpServices` and `ctsIoPatternUdpTimer` (hookup phase) | Threadpool timer whose `CancelAndWait` leaves nothing pending; weak-parent lock guard with the legacy empty-guard behavior; `ctsConfig` counters and printers | no |
+| production `ctsIoPatternUdpProductionServices` and `ctsIoPatternUdpThreadpoolTimer` (hookup phase) | Threadpool timer whose `CancelAndWait` leaves nothing pending; weak-parent lock guard with the legacy empty-guard behavior; `ctsConfig` counters and printers | no |
 
 ### Phases
 
@@ -1194,7 +1194,7 @@ config. The test project builds and passes in Debug and Release, x64 and Win32.
   with `TooFewBytesNoData`. Legacy is unchanged (contract §11, Q24).
 - Q25: the UDP engines override `SetParent` (weak parent) and every client
   timer callback takes the socket lock through
-  `ctsIoPatternUdpServices::AcquireSocketLock`. Legacy avoids the
+  `Services::AcquireSocketLock`. Legacy avoids the
   timer-versus-destructor deadlock by construction (the pattern is destroyed
   only in `~ctsSocket`, after the weak parent expired). The hookup must
   destroy a UDP engine outside the socket lock, preferably from `~ctsSocket`,

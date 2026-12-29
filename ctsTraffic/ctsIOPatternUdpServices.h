@@ -27,20 +27,24 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctsTraffic::details::pattern
 {
-class ctsIoPatternUdpThreadpoolTimer final : public ctsIoPatternUdpTimer
+class ctsIoPatternUdpProductionServices;
+
+class ctsIoPatternUdpThreadpoolTimer final
 {
 public:
     explicit ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpTimerCallback_t timerCallback, _In_opt_ PTP_CALLBACK_ENVIRON tpEnvironment = nullptr);
-    ~ctsIoPatternUdpThreadpoolTimer() noexcept override;
+    // the engine-facing form: runs on the process threadpool environment from ctsConfig
+    ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpProductionServices&, ctsIoPatternUdpTimerCallback_t timerCallback);
+    ~ctsIoPatternUdpThreadpoolTimer() noexcept;
 
     ctsIoPatternUdpThreadpoolTimer(const ctsIoPatternUdpThreadpoolTimer&) = delete;
     ctsIoPatternUdpThreadpoolTimer& operator=(const ctsIoPatternUdpThreadpoolTimer&) = delete;
     ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpThreadpoolTimer&&) = delete;
     ctsIoPatternUdpThreadpoolTimer& operator=(ctsIoPatternUdpThreadpoolTimer&&) = delete;
 
-    void Arm(int64_t delayMs) noexcept override;
-    void Disarm() noexcept override;
-    void CancelAndWait() noexcept override;
+    void Arm(int64_t delayMs) noexcept;
+    void Disarm() noexcept;
+    void CancelAndWait() noexcept;
 
 private:
     static void NTAPI TimerCallback(PTP_CALLBACK_INSTANCE, PVOID context, PTP_TIMER) noexcept;
@@ -52,23 +56,26 @@ private:
     _Guarded_by_(m_lock) bool m_canceled{ false };
 };
 
-class ctsIoPatternUdpProductionServices final : public ctsIoPatternUdpServices
+class ctsIoPatternUdpProductionServices final
 {
 public:
-    void AddBitsReceived(int64_t bits) noexcept override;
-    void IncrementFrames(ctsIoPatternUdpFrameCounter counter) noexcept override;
-    void AddDroppedFrames(int64_t frames) noexcept override;
-    void PrintJitter(const ctsIoPatternUdpFrameEntry& current, const ctsIoPatternUdpFrameEntry& previous) noexcept override;
-    void PrintError(_In_opt_z_ const wchar_t* text) noexcept override;
+    using Timer = ctsIoPatternUdpThreadpoolTimer;
 
-    [[nodiscard]] std::unique_ptr<ctsIoPatternUdpTimer> CreateTimer(ctsIoPatternUdpTimerCallback_t timerCallback) override;
-    [[nodiscard]] ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept override;
+    void AddBitsReceived(int64_t bits) noexcept;
+    void IncrementFrames(ctsIoPatternUdpFrameCounter counter) noexcept;
+    void AddDroppedFrames(int64_t frames) noexcept;
+    void PrintJitter(const ctsIoPatternUdpFrameEntry& current, const ctsIoPatternUdpFrameEntry& previous) noexcept;
+    void PrintError(_In_opt_z_ const wchar_t* text) noexcept;
+
+    [[nodiscard]] ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept;
     void PrintConnectionResults(
         const wil::network::socket_address& localAddr,
         const wil::network::socket_address& remoteAddr,
         uint32_t error,
-        const ctsUdpStatistics& stats) noexcept override;
+        const ctsUdpStatistics& stats) noexcept;
 };
 
-[[nodiscard]] ctsIoPatternUdpServices& ctsIoPatternUdpDefaultServices() noexcept;
+static_assert(ctsIoPatternUdpServicesType<ctsIoPatternUdpProductionServices>);
+
+[[nodiscard]] ctsIoPatternUdpProductionServices& ctsIoPatternUdpDefaultServices() noexcept;
 } // namespace ctsTraffic::details::pattern
