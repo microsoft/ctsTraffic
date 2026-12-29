@@ -407,16 +407,16 @@ namespace ctsTraffic
         ctsConfig::PrintThrownException();
     }
 
-    // AcquireSocketLock() must have been called when calling this
     uint32_t ctsSocket::IncrementIo() noexcept
     {
+        const auto lock = m_lock.lock();
         ++m_ioCount;
         return m_ioCount;
     }
 
-    // AcquireSocketLock() must have been called when calling this
     uint32_t ctsSocket::DecrementIo() noexcept
     {
+        const auto lock = m_lock.lock();
         CTS_FAIL_FAST_IF_MSG(
             m_ioCount == 0,
             "ctsSocket: io count fell below zero (%lu)\n", m_ioCount);
@@ -424,9 +424,9 @@ namespace ctsTraffic
         return m_ioCount;
     }
 
-    // AcquireSocketLock() must have been called when calling this
     uint32_t ctsSocket::GetPendedIoCount() const noexcept
     {
+        const auto lock = m_lock.lock();
         return m_ioCount;
     }
 
