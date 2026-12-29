@@ -23,7 +23,7 @@ namespace ctsTraffic
 // It applies no rate limit or burst: the configuration rejects both for UDP (behavior contract Q13).
 //
 template <details::pattern::ctsIoPatternUdpClock Clock = details::pattern::ctsIoPatternUdpQpcClock>
-class ctsIoPatternUdpServer final : public details::pattern::ctsIoPatternUdpBase
+class ctsIoPatternUdpServer final : public details::pattern::ctsIoPatternUdpBase // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     ctsIoPatternUdpServer(

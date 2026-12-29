@@ -71,7 +71,7 @@ namespace details
             ThreadpoolEnvironmentGuard& operator=(ThreadpoolEnvironmentGuard&&) = delete;
         };
 
-        struct ListenerInfo
+        struct ListenerInfo // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
         {
             // Serializes non-blocking WSAEnumNetworkEvents + accept() on this listener (leaf lock).
             wil::critical_section m_acceptLock{ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock};
@@ -99,7 +99,7 @@ namespace details
             std::vector<std::unique_ptr<ListenerInfo>> m_listeners{};
             _Guarded_by_(m_acceptingCs) std::vector<std::weak_ptr<ctsSocket>> m_acceptingSockets{};
             _Guarded_by_(m_acceptingCs) bool m_shuttingDown = false;
-            wil::unique_threadpool_work m_threadPoolWorker;
+            wil::unique_threadpool_work m_threadPoolWorker; // NOLINT(clang-diagnostic-padded): padding is the minimum for this member order
 
         public:
             ctsSimpleAcceptImpl()

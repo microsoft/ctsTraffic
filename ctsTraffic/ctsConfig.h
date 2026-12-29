@@ -57,7 +57,7 @@ namespace ctsTraffic
         using InitFn = std::move_only_function<DWORD() const noexcept>;
         using ShutdownFn = std::move_only_function<void() const noexcept>;
 
-        struct Lifecycle
+        struct Lifecycle // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
         {
             InitFn Initialize;
             ShutdownFn Shutdown;
@@ -228,7 +228,7 @@ namespace ctsTraffic
             Template
         };
 
-        struct ListenEndpoint
+        struct ListenEndpoint // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
         {
             wil::network::socket_address Address;
             bool RequireAck = true;
@@ -515,7 +515,7 @@ namespace ctsTraffic
         int32_t SetPostConnectOptions(SOCKET socket, const wil::network::socket_address& remoteAddress) noexcept;
 
         // for the MediaStream pattern
-        struct MediaStreamSettings
+        struct MediaStreamSettings // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
         {
             // set by ctsConfig from command-line arguments
             int64_t BitsPerSecond = 0;
@@ -680,7 +680,7 @@ namespace ctsTraffic
             // broker->Start(); must run off pTpEnvironment (rollback drains IOCP synchronously).
             // Postconditions: NO_ERROR => every configured functor started; otherwise all functors are
             // stopped again (ShutdownFunctors() via rollback) and the first failing error is returned.
-            [[nodiscard]] DWORD InitializeFunctors() noexcept
+            [[nodiscard]] DWORD InitializeFunctors() const noexcept
             {
                 auto rollback = wil::scope_exit([this]() noexcept {
                     ShutdownFunctors();
@@ -723,12 +723,17 @@ namespace ctsTraffic
                 CreateFunction.Stop();
             }
 
+            // Members from here down are ordered by alignment (8-byte, then 4-byte, then 1-byte) so none pads ahead of another.
             ProtocolType Protocol = ProtocolType::NoProtocolSet;
             TcpShutdownType TcpShutdown = TcpShutdownType::NoShutdownOptionSet;
             IoPatternType IoPattern = IoPatternType::NoIoSet;
             PatternEngineType PatternEngine = PatternEngineType::Legacy;
-            OptionType Options = NoOptionSet;
             WorkaroundType Workarounds = NoWorkaroundSet;
+            OptionType Options = NoOptionSet;
+
+            // Sharded UDP receive configuration (ShardCount, ShardWorkerCount, and IocpBatchSize are below)
+            bool EnableRecvSharding = false;
+            AffinityPolicy ShardAffinityPolicy = AffinityPolicy::PerCpu;
 
             uint32_t SocketFlags = 0;
 
@@ -737,6 +742,7 @@ namespace ctsTraffic
             uint32_t AcceptLimit = 0;
             uint32_t ConnectionLimit = 0;
             uint32_t ConnectionThrottleLimit = 0;
+            uint32_t StatusUpdateFrequencyMilliseconds = 0;
 
             std::vector<ListenEndpoint> ListenAddresses{};
             std::vector<wil::network::socket_address> TargetAddresses{};
@@ -747,8 +753,6 @@ namespace ctsTraffic
             ctsConnectionStatistics ConnectionStatusDetails;
             ctsTcpStatistics TcpStatusDetails;
             ctsUdpStatistics UdpStatusDetails;
-
-            uint32_t StatusUpdateFrequencyMilliseconds = 0;
 
             int64_t TcpBytesPerSecondPeriod = 100LL;
             int64_t StartTimeMilliseconds = 0;
@@ -766,11 +770,8 @@ namespace ctsTraffic
             uint32_t SendBufValue = 0;
             uint32_t KeepAliveValue = 0;
 
-            // Sharded UDP receive configuration
-            bool EnableRecvSharding = false;
             uint32_t ShardCount = 0; // 0 means default to logical processor count
             uint32_t ShardWorkerCount = 1;
-            AffinityPolicy ShardAffinityPolicy = AffinityPolicy::PerCpu;
             uint32_t IocpBatchSize = 64;
 
             uint32_t PushBytes = 0;

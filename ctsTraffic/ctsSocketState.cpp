@@ -369,7 +369,7 @@ VOID NTAPI ctsSocketState::ThreadPoolWorker(PTP_CALLBACK_INSTANCE, PVOID context
 
                 // Asynchronously drain all pattern/socket timers and IOCP callbacks before notifying
                 // the broker via FinishClosing(), returning this threadpool worker immediately.
-                socket->ShutdownAsync([thisPtr, initiatedIo]() noexcept {
+                socket->ShutdownAsync([thisPtr, initiatedIo]() noexcept { // NOLINT(clang-diagnostic-padded): compiler-generated closure layout
                     thisPtr->FinishClosing(initiatedIo);
                 });
                 socket.reset();

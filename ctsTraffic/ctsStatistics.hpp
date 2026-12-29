@@ -247,7 +247,7 @@ namespace ctsTraffic {
 		}
 	};
 
-	struct ctsUdpStatistics
+	struct ctsUdpStatistics // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 	{
 		ctsStatsTracking m_startTime;
 		ctsStatsTracking m_endTime;
@@ -314,7 +314,7 @@ namespace ctsTraffic {
 	};
 
 	constexpr auto* nullGuidString = "00000000-0000-0000-0000-000000000000";
-	struct ctsTcpStatistics
+	struct ctsTcpStatistics // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 	{
 		ctsStatsTracking m_startTime;
 		ctsStatsTracking m_endTime;

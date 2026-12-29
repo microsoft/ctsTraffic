@@ -45,7 +45,7 @@ class ctsSocket;
 // Encapsulates a ctsSocket instance
 // - tracking socket state and corresponding statistics
 //
-class ctsSocketState : public std::enable_shared_from_this<ctsSocketState>
+class ctsSocketState : public std::enable_shared_from_this<ctsSocketState> // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     // State names describe what has been DISPATCHED, not what has completed:

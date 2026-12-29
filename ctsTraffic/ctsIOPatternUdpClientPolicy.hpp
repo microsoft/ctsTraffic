@@ -25,9 +25,10 @@ namespace ctsTraffic::details::pattern
 //
 struct ctsIoPatternUdpClientSettings
 {
-    uint32_t m_framesPerSecond{0};
+    // the 8-byte members precede the 4-byte members so none pads ahead of another
     int64_t m_finalFrame{0};
     int64_t m_bufferedFrames{0};
+    uint32_t m_framesPerSecond{0};
     uint32_t m_frameSizeBytes{0};
     uint32_t m_maxDatagramBytes{0};
     // the number of receives the client keeps posted (legacy PrePostRecvs)
@@ -307,7 +308,8 @@ private:
         }
     }
 
-    Clock m_clock;
+    // empty for the production clock, so it takes no space; a test clock may carry state
+    [[msvc::no_unique_address]] Clock m_clock;
     ctsIoPatternUdpFrameQueue m_queue;
     ctsIoPatternUdpClientSchedule<Clock> m_schedule;
     ctsIoPatternUdpTimer& m_rendererTimer;

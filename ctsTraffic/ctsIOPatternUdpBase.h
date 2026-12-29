@@ -29,7 +29,7 @@ namespace ctsTraffic::details::pattern
 // Every public method requires the caller to hold the parent socket's lock, except where a timer callback takes it
 // through ctsIoPatternUdpServices::AcquireSocketLock.
 //
-class ctsIoPatternUdpBase : public ctsIoPatternInterface
+class ctsIoPatternUdpBase : public ctsIoPatternInterface // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     ~ctsIoPatternUdpBase() noexcept override

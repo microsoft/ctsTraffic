@@ -337,7 +337,7 @@ namespace ctsTraffic { namespace Rioiocp
             // all pended RIO completions and timers for this context have drained.
             std::shared_ptr<ctsSocket> m_socket;
             wil::network::socket_address m_remoteSockaddr;
-            RIO_BUF m_rioRemoteAddress{};
+            RIO_BUF m_rioRemoteAddress{}; // NOLINT(clang-diagnostic-padded): padding is the minimum for this member order
             RIO_RQ m_rioRequestQueue = RIO_INVALID_RQ;
 
             const uint32_t m_rioRqGrowthFactor = 4;

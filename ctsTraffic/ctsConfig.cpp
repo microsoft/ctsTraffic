@@ -3697,11 +3697,14 @@ namespace ctsTraffic::ctsConfig
 
 		// Roll back handles allocated during this Startup() epoch if any parsing or setup step throws.
 		auto rollbackHandles = wil::scope_exit([createdCtrlCEvent]() noexcept {
+			// destroying both variables outside the lock scope to avoid deadlocks on destruction of the handles
+			// ReSharper disable once CppTooWideScope
 			wil::unique_event localCtrlCEvent;
+			// ReSharper disable once CppTooWideScope
 			unique_qos_handle localQosHandle;
 			{
 				const auto lock = g_shutdownLock.lock_exclusive();
-				localQosHandle = std::move(g_qosHandle);
+				localQosHandle.swap(g_qosHandle);
 				g_qosDscpValue = 0;
 				if (createdCtrlCEvent)
 				{
@@ -3709,7 +3712,7 @@ namespace ctsTraffic::ctsConfig
 					{
 						g_configSettings->CtrlCHandle = nullptr;
 					}
-					localCtrlCEvent = std::move(g_ctrlCEvent);
+					localCtrlCEvent.swap(g_ctrlCEvent);
 				}
 			}
 		});
@@ -4166,7 +4169,10 @@ namespace ctsTraffic::ctsConfig
 	{
 		ctsConfigInitOnce();
 
+		// destroying both variables outside the lock scope to avoid deadlocks on destruction of the handles
+		// ReSharper disable once CppTooWideScope
 		wil::unique_event localCtrlCEvent;
+		// ReSharper disable once CppTooWideScope
 		unique_qos_handle localQosHandle;
 		{
 			const auto lifecycleLock = g_ctrlHandlerLifecycleLock.lock_exclusive();
@@ -4186,8 +4192,8 @@ namespace ctsTraffic::ctsConfig
 				{
 					g_configSettings->CtrlCHandle = nullptr;
 				}
-				localCtrlCEvent = std::move(g_ctrlCEvent);
-				localQosHandle = std::move(g_qosHandle);
+				localCtrlCEvent.swap(g_ctrlCEvent);
+				localQosHandle.swap(g_qosHandle);
 				g_qosDscpValue = 0;
 				g_bufferSizeLow = 0;
 				g_bufferSizeHigh = 0;

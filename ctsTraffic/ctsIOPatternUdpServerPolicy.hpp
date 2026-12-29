@@ -28,11 +28,11 @@ struct ctsIoPatternUdpServerNext
 {
     ctsIoPatternUdpServerStep m_step{ctsIoPatternUdpServerStep::None};
     // meaningful for SendFrame: base + frame * 1000 / fps - now (Q23: frames are numbered from 1)
-    int64_t m_timeOffsetMs{0};
+    int64_t m_timeOffsetMs{0}; // NOLINT(clang-diagnostic-padded): padding is the minimum for this member order
 };
 
 template <ctsIoPatternUdpClock Clock>
-class ctsIoPatternUdpServerMedia
+class ctsIoPatternUdpServerMedia // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     ctsIoPatternUdpServerMedia(Clock clock, uint32_t framesPerSecond, uint32_t frameSizeBytes, ctsIoPatternUdpFrameObserver& observer) :

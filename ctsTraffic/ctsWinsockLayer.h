@@ -58,13 +58,13 @@ enum TCPSTATE : std::uint8_t
 };
 
 // this is only defined in the public header for Windows 10 RS2 and later
-struct TCP_INFO_v0
+struct TCP_INFO_v0 // NOLINT(clang-diagnostic-padded): mirrors the OS TCP_INFO ABI layout
 {
     TCPSTATE State;
-    ULONG Mss;
+    ULONG Mss; // NOLINT(clang-diagnostic-padded): mirrors the OS TCP_INFO ABI layout
     ULONG64 ConnectionTimeMs;
     BOOLEAN TimestampsEnabled;
-    ULONG RttUs;
+    ULONG RttUs; // NOLINT(clang-diagnostic-padded): mirrors the OS TCP_INFO ABI layout
     ULONG MinRttUs;
     ULONG BytesInFlight;
     ULONG Cwnd;
@@ -85,10 +85,10 @@ struct TCP_INFO_v0
 struct TCP_INFO_v1
 {
     TCPSTATE State;
-    ULONG Mss;
+    ULONG Mss; // NOLINT(clang-diagnostic-padded): mirrors the OS TCP_INFO ABI layout
     ULONG64 ConnectionTimeMs;
     BOOLEAN TimestampsEnabled;
-    ULONG RttUs;
+    ULONG RttUs; // NOLINT(clang-diagnostic-padded): mirrors the OS TCP_INFO ABI layout
     ULONG MinRttUs;
     ULONG BytesInFlight;
     ULONG Cwnd;
@@ -119,7 +119,7 @@ struct TCP_INFO_v1
     //
     // These fields match those in TCP_ESTATS_SND_CONG_ROD.
     //
-    ULONG SndLimTransRwin;
+    ULONG SndLimTransRwin; // NOLINT(clang-diagnostic-padded): mirrors the OS TCP_INFO ABI layout
     ULONG SndLimTimeRwin;
     ULONG64 SndLimBytesRwin;
     ULONG SndLimTransCwnd;

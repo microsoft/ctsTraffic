@@ -53,7 +53,7 @@ enum class ctsIoPatternError : std::int8_t
     NoConnectionGuid
 };
 
-class ctsIoPatternState
+class ctsIoPatternState // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
     enum class InternalPatternState : std::int8_t
     {

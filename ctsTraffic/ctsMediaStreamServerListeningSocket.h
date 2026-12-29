@@ -28,7 +28,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctsTraffic
 {
-class ctsMediaStreamServerListeningSocket
+class ctsMediaStreamServerListeningSocket // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 private:
     static constexpr size_t c_recvBufferSize = 1024;

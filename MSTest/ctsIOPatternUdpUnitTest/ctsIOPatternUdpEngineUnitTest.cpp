@@ -334,7 +334,7 @@ public:
         }
     }
 
-    void SimulateInFlightCallback() noexcept
+    void SimulateInFlightCallback() const noexcept
     {
         if (m_timerCallback)
         {
@@ -799,7 +799,7 @@ struct ClientLockstep
         m_state(state),
         m_parentSocket(std::make_shared<ctsSocket>(std::weak_ptr<ctsSocketState>{})),
         m_legacy(ctsIoPattern::MakeIoPattern()),
-        m_engine(m_services, ctsIoPatternAccessSharedBuffers(), {.m_framesPerSecond = 1, .m_finalFrame = c_clientTestFrames, .m_bufferedFrames = 2, .m_frameSizeBytes = c_frameBytes, .m_maxDatagramBytes = c_maxBuffer, .m_receivesToPost = 2},
+        m_engine(m_services, ctsIoPatternAccessSharedBuffers(), {.m_finalFrame = c_clientTestFrames, .m_bufferedFrames = 2, .m_framesPerSecond = 1, .m_frameSizeBytes = c_frameBytes, .m_maxDatagramBytes = c_maxBuffer, .m_receivesToPost = 2},
             true, FakeTimestampClock{&state.m_time})
     {
         m_legacy->SetParent(m_parentSocket);

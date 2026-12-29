@@ -1276,9 +1276,9 @@ public:
         };
 
         const details::pattern::ctsIoPatternUdpClientSettings settings{
-            .m_framesPerSecond = 200,
             .m_finalFrame = 200,
             .m_bufferedFrames = 2,
+            .m_framesPerSecond = 200,
             .m_frameSizeBytes = c_frameBytes,
             .m_maxDatagramBytes = c_maxDatagram,
             .m_receivesToPost = 2
@@ -2188,7 +2188,7 @@ public:
             SpinningTimerPattern(SpinningTimerPattern&&) = delete;
             SpinningTimerPattern& operator=(SpinningTimerPattern&&) = delete;
 
-            void Start() noexcept
+            void Start() const noexcept
             {
                 FILETIME dueNow{};
                 SetThreadpoolTimer(m_timer, &dueNow, 1, 0);

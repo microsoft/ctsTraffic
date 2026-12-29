@@ -41,7 +41,7 @@ namespace ctsTraffic::details::pattern
 {
 // Move-only RAII guard keeping ctsSocket alive for the duration of its critical-section lock.
 // m_socket is declared BEFORE m_lock so reverse-order destruction releases m_lock before dropping m_socket.
-class ctsIoPatternUdpSocketLock final
+class ctsIoPatternUdpSocketLock final // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     ctsIoPatternUdpSocketLock() noexcept = default;
@@ -76,7 +76,7 @@ private:
 // Disarm prevents future callbacks from firing without waiting and is safe under ctsSocket::m_lock.
 // CancelAndWait must leave no callback running or pending: after it returns, Arm is a no-op. It is the policy that
 // closes legacy's teardown race (P6, Q20). The production implementation wraps a threadpool timer.
-class ctsIoPatternUdpTimer
+class ctsIoPatternUdpTimer // NOLINT(clang-diagnostic-padded): interface type; the vptr is reported as padding
 {
 public:
     ctsIoPatternUdpTimer() = default;
@@ -95,7 +95,7 @@ public:
 // The out-of-band actions the client engine requests from its timers (legacy SendTaskToCallback with a static START
 // Send, an Abort task and a FatalAbort task). The hookup phase implements this over ctsIoPatternInterface's
 // RegisterCallback.
-class ctsIoPatternUdpCallbackSink
+class ctsIoPatternUdpCallbackSink // NOLINT(clang-diagnostic-padded): interface type; the vptr is reported as padding
 {
 public:
     ctsIoPatternUdpCallbackSink() = default;
@@ -124,7 +124,7 @@ enum class ctsIoPatternUdpFrameCounter : uint8_t
 // Where the media policies report counters, jitter and error text (legacy: the global ctsConfig::g_configSettings
 // UdpStatusDetails counters, ctsConfig::PrintJitterUpdate and ctsConfig::PrintErrorInfo). The engines' own per-connection
 // counters are updated by the engine before it forwards to this interface.
-class ctsIoPatternUdpFrameObserver
+class ctsIoPatternUdpFrameObserver // NOLINT(clang-diagnostic-padded): interface type; the vptr is reported as padding
 {
 public:
     ctsIoPatternUdpFrameObserver() = default;

@@ -35,7 +35,7 @@ namespace ctsTraffic
 
     namespace
     {
-        struct ctsSendRecvStatus
+        struct ctsSendRecvStatus // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
         {
             // Winsock error code
             uint32_t m_ioErrorCode = NO_ERROR;

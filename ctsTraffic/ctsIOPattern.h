@@ -84,7 +84,7 @@ private:
     }
 };
 
-class ctsIoPattern : public ctsIoPatternInterface
+class ctsIoPattern : public ctsIoPatternInterface // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     // Helper factory to build the known legacy patterns
@@ -232,9 +232,10 @@ private:
     std::optional<uint32_t> m_burstCount;
     std::optional<uint32_t> m_burstDelay;
 
-    // true from returning a delayed Send until that Send is completed (on any status)
-    // - no other Send is returned meanwhile, so the bytes reach the peer in the order they were taken from the pattern
-    bool m_delayedSendPending = false;
+    // the 4-byte members are kept together (and the 1-byte m_delayedSendPending is declared last)
+    // so no member pads ahead of the 8-byte-aligned members that follow
+    uint32_t m_lastError = c_statusIoRunning;
+    std::array<char, c_completionMessageSize> m_completionMessageBuffer{};
 
     //
     // recv buffers to return to the caller
@@ -246,7 +247,6 @@ private:
     //
     std::vector<char*> m_recvBufferFreeList;
     std::vector<char> m_recvBufferContainer;
-    std::array<char, c_completionMessageSize> m_completionMessageBuffer{};
 
     struct RioBufferId
     {
@@ -306,7 +306,9 @@ private:
     int64_t m_bytesSendingThisQuantum{0};
     int64_t m_quantumStartTimeMs{0};
 
-    uint32_t m_lastError = c_statusIoRunning;
+    // true from returning a delayed Send until that Send is completed (on any status)
+    // - no other Send is returned meanwhile, so the bytes reach the peer in the order they were taken from the pattern
+    bool m_delayedSendPending = false;
 
 protected:
     // protected constructor
@@ -446,7 +448,7 @@ protected:
 //   - ctsUdpStatistics
 //
 template <typename S>
-class ctsIoPatternStatistics : public ctsIoPattern
+class ctsIoPatternStatistics : public ctsIoPattern // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     explicit ctsIoPatternStatistics(uint32_t recvCount) :
@@ -531,7 +533,7 @@ public:
 //  - The server pushes data in 'segments' (the size of which is defined in the class)
 //  - The client pulls data in 'segments'
 //
-class ctsIoPatternPull final : public ctsIoPatternStatistics<ctsTcpStatistics>
+class ctsIoPatternPull final : public ctsIoPatternStatistics<ctsTcpStatistics> // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     ctsIoPatternPull();
@@ -558,7 +560,7 @@ private:
 //  - The client pushes data in 'segments' (the size of which is defined in the class)
 //  - The server pulls data in 'segments'
 //
-class ctsIoPatternPush final : public ctsIoPatternStatistics<ctsTcpStatistics>
+class ctsIoPatternPush final : public ctsIoPatternStatistics<ctsTcpStatistics> // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     ctsIoPatternPush();
@@ -586,7 +588,7 @@ private:
 //  - The server pulls data in 'segments'
 //  - At each segment, roles swap (pusher/puller)
 //
-class ctsIoPatternPushPull final : public ctsIoPatternStatistics<ctsTcpStatistics>
+class ctsIoPatternPushPull final : public ctsIoPatternStatistics<ctsTcpStatistics> // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     ctsIoPatternPushPull();
@@ -645,7 +647,7 @@ private:
 //  - Receives a START message from a client to establish a 'connection'
 //  - Streams datagrams at the specified BitRate and FrameRate
 //
-class ctsIoPatternMediaStreamServer final : public ctsIoPatternStatistics<ctsUdpStatistics>
+class ctsIoPatternMediaStreamServer final : public ctsIoPatternStatistics<ctsUdpStatistics> // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
     ctsIoPatternMediaStreamServer() noexcept;
@@ -712,20 +714,20 @@ private:
     uint32_t m_timerWheelOffsetFrames = 0UL;
     uint32_t m_recvNeeded = ctsConfig::g_configSettings->PrePostRecvs;
     uint32_t m_maxDatagramSize = 0UL;
+    // the 1-byte flags sit with the 4-byte members so no member pads ahead of the 8-byte-aligned members below
+    bool m_finishedStream = false;
+    std::atomic<bool> m_stopped{ false };
 
     // these must be protected by the base class cs
     // - the base lock is always taken before our virtual functions are called
     // - so this is most important to know in our timer callback
 
-    std::vector<ctsConfig::JitterFrameEntry> m_frameEntries;
+    std::vector<ctsConfig::JitterFrameEntry> m_frameEntries; // NOLINT(clang-diagnostic-padded): padding is the minimum for this member order
     std::vector<ctsConfig::JitterFrameEntry>::iterator m_headEntry;
 
     // tracking for jitter information
     ctsConfig::JitterFrameEntry m_firstFrame;
     ctsConfig::JitterFrameEntry m_previousFrame;
-
-    bool m_finishedStream = false;
-    std::atomic<bool> m_stopped{ false };
 
     // member functions - all require the base lock
     std::vector<ctsConfig::JitterFrameEntry>::iterator FindSequenceNumber(int64_t sequenceNumber) noexcept;

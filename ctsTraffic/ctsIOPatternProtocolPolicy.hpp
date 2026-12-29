@@ -57,7 +57,7 @@ using ctsIoPatternProtocolTcpClient = struct ctsIOPatternProtocolTcpClient_t;
 using ctsIoPatternProtocolTcpServer = struct ctsIOPatternProtocolTcpServer_t;
 
 template <typename Protocol>
-class ctsIoPatternProtocolPolicy
+class ctsIoPatternProtocolPolicy // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
     static_assert(std::is_same_v<Protocol, ctsIoPatternProtocolTcpClient> || std::is_same_v<Protocol, ctsIoPatternProtocolTcpServer>,
         "ctsIoPatternProtocolPolicy supports only ctsIoPatternProtocolTcpClient and ctsIoPatternProtocolTcpServer");
@@ -89,14 +89,14 @@ private:
     uint64_t m_maxTransfer = 0;
     // need to know in-flight bytes
     uint64_t m_inFlightBytes = 0;
-    // tracking the pattern state
-    mutable InternalPatternState m_internalState = InternalPatternState::Initialized;
     // tracking the specific error for this connection
     mutable uint32_t m_lastError = c_statusIoRunning;
+    uint32_t m_completionReceiveOffset = 0;
+    // tracking the pattern state
+    mutable InternalPatternState m_internalState = InternalPatternState::Initialized;
     // track if waiting for the prior state to complete
     mutable bool m_pendedState = false;
     const bool m_requireAck;
-    uint32_t m_completionReceiveOffset = 0;
 
     ctsIoPatternError ReceiveCompletion(const ctsTask& task, uint32_t bytes, const char* expected) noexcept
     {

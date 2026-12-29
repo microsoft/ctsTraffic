@@ -287,12 +287,11 @@ namespace ctsTraffic
                             .ShardIndex = shardIndex++
                         });
                     }
-                    std::vector<ListenerInfo> previousInfos;
                     {
                         const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
-                        previousInfos = std::move(g_finalListenerInfos);
-                        g_finalListenerInfos = std::move(finalInfos);
+                        finalInfos.swap(g_finalListenerInfos);
                     }
+                    // finalInfos now holds the superseded infos and is freed at the end of this scope, outside g_lifecycleLock
                 }
                 catch (...)
                 {
@@ -509,10 +508,9 @@ namespace ctsTraffic
 
             // Publish fresh ServerState while still in LifecycleState::Initializing so early START
             // packets arriving on RecvCompletion are admitted by Start() while Initialize/Shutdown remain serialized.
-            std::vector<ListenerInfo> previousInfos;
             {
                 const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
-                previousInfos = std::move(g_finalListenerInfos);
+                g_finalListenerInfos.clear(); // trivially destructible entries; the previous epoch's stats are discarded
                 g_state = newState;
                 published = true;
             }
@@ -785,7 +783,7 @@ namespace ctsTraffic
                     return;
                 }
 
-                removedSocket = std::move(*foundSocket);
+                removedSocket.swap(*foundSocket);
                 state.m_connectedSockets.erase(foundSocket);
             }
         }
