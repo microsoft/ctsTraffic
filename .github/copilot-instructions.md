@@ -107,3 +107,33 @@ quirks for `ctsTraffic`, `ctsPerf`, `ctl`, and `MSTest`.
 - Run `ctsConfigPatternEngineUnitTest.dll` with `/InIsolation` (avoids stdout
   handle conflicts with `CaptureStdout` and isolates long WMI `CheckOffloadRss`
   queries).
+
+## 5. Two-VM Lab, ASan & AppVerifier Deployment
+
+- **ASan runtime DLL staging (clean Windows 11 guests):**
+  `clang_rt.asan_dynamic-x86_64.dll` imports `vcruntime140.dll` and
+  `vcruntime140_1.dll` (`clang_rt.asan_dynamic-i386.dll` imports `vcruntime140.dll`).
+  Clean Windows 11 Pro lab guests lack the VC++ Redistributable, so any ASan
+  staging layout (`C:\ctsTraffic_stage\<rev>\{x64,x86}-asan` and its
+  `build-manifest*.json` `runtime_dependencies`) **must** include those
+  `vcruntime140*.dll` files from `VC\Redist\MSVC\<ver>\{x64,x86}\Microsoft.VC145.CRT\`
+  alongside `clang_rt.asan_dynamic-*.dll`. Scope
+  `ASAN_OPTIONS=abort_on_error=1:handle_segv=1:detect_leaks=0:symbolize=1` to
+  `Asan` workers only and restore prior env state in `finally`.
+- **Default Application Verifier IFEO profile (`ctstraffic_verifier.exe` only):**
+  `VerifierDlls=vrfcore.dll vfbasics.dll vfcuzz.dll` (`vfcuzz.dll` = Concurrency
+  Fuzzing), `GlobalFlag=0x100`, `VerifierFlags=2170827239` (`0x816431E7`),
+  `PageHeapFlags=0x3`, `DelayFreeSizeMB=64`. Never set IFEO on `ctsTraffic.exe`.
+- **Two-VM Phases 3–5 orchestrator (`TestScripts\ctsTraffic_TwoVmPhase3to5.ps1`):**
+  - Hyper-V `Get-VMNetworkAdapter` accepts `-VM (Get-VM -Id $VmId)` (no `-VMId`),
+    and `Disconnect-VMNetworkAdapter -Confirm:$false` clears `$Nic.SwitchName`
+    in place — always capture the target switch name and re-query the live
+    adapter by `($VmId, $NicId)` before disconnecting or reconnecting.
+  - CDB echoes `sxd`/`sxe` and `CommandLine:` lines; strip only exact known
+    generated echoes via `Remove-KnownTwoVmCdbEchoes` while scanning raw logs
+    for `VERIFIER STOP`, `AddressSanitizer`, `(second chance)`, `Assertion failed`,
+    `FAIL_FAST`, `DebugBreak`, `Unhandled exception`, and `0xc0000005`.
+  - Non-CSV `-ConnectionFilename:*.log` writes `SuccessfulConnections [...]` to
+    both stdout and the log file; `Get-TwoVmConnectionSummaryFromText` verifies
+    both streams agree.
+

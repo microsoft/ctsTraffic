@@ -2,7 +2,7 @@
 
 ## Current state and next action
 
-**Handoff (2026-12-21, Workstreams 1, 2a, and 3a complete — local working tree ready for commit & push).** The target is
+**Handoff (2026-12-28, Workstream 2b Phases 0/1/3/4/5 PASS, Phase 2 triage open on `ctsRel-A`/`ctsRel-B` against `05e2fa6`).** The target is
 `C:\Users\khorton\source\repos\ctsTraffic_refactor`, branch
 `user/khorton/iopattern_refactor`. **Workstream 1** (UDP phase 6 production
 hookup + Stage T offline prep) is complete and verified across all four build
@@ -30,13 +30,33 @@ compiled cleanly (`/fsanitize=address`, 0 warnings/errors) and passed **15/15
 and `-TimeLimit:2000` teardown fault cases across `iocp`/`ReadWriteFile`/
 `RioIocp`/UDP) with **0 ASan findings, 0 crashes, and 0 hangs**.
 
-**Next action:** Keith Horton reviews and commits Workstream 1 locally (session
-shell policy denies `git add`/`git commit`), pushes when ready, then authorizes
-**Workstream 2b** (two-VM lab `ctsRel-A`/`ctsRel-B`: `-Mode All`, cross-machine
-UDP, full Stage T teardown) and **Workstream 3b** (matched performance
-benchmarks). Open TCP/UDP pre-existing product bugs and review findings remain
-deferred to **Workstream 5** (the very end). Do not start two-VM lab runs,
-default changes, legacy retirement, or pushes without explicit authorization.
+**Workstream 2b (Two-VM lab `ctsRel-A`/`ctsRel-B` @ `05e2fa6`, 2026-12-28):** Guest setup,
+`GuestConfig` (including `svchost.exe` and `ctstraffic_verifier.exe` WER
+`LocalDumps`), IFEO `ctstraffic_verifier.exe` (`0x816431E7`), and preflight
+passed (**Phase 0**); the Two-VM Duplex pilot passed (**Phase 1**); **Phase 3**
+(`TestScripts\ctsTraffic_TwoVmPhase3to5.ps1`) passed **18/18** (TCP `-ListenCompat`
+vs `2.0.4.0` `12/12` across 4 patterns × `iocp`/`rioiocp`/`readwritefile`, live
+ISB `34`/`32` escalations to `4 MiB` `2/2`, `ctsAcceptEx` churn `4/4`); **Phase 4**
+passed **11/11** (`6/6` clean UDP MediaStream + jitter CSV/QPF with `3` template
++ `3` legacy Q22 fix, `1/1` Hyper-V vNIC startup disconnect `FATALABORT`, `2/2`
+mid-stream vNIC disconnect/reconnect, `2/2` post-outage TCP `iocp` & UDP
+recovery); and **Phase 5** passed **174/174** (`48/48` deterministic + `126/126`
+randomized 30-min chaos across `ReleaseVerifier`, `Debug`, `Release`, and
+`Asan`, `0` crashes/hangs/WER dumps, `Cleanup=CONFIRMED`). **Phase 2**
+(`ctsTraffic_DuplexVm.ps1 -Mode All`) passed **3/3** `LeaseRehearsal`, **3/3**
+`Smoke`, **18/18** `Baseline`, and **1/18** `Failure` (`0` crashes/hangs/bugchecks;
+remaining items are **12** `Read-StressTail` `65536`-byte polling-cap
+truncations, **5** `Unexpected product error log entry` failures driven by
+`RIOSend (10060)` timeouts [`7` rows with `10060` total; `10053` is accepted by
+`$abortCode`], and **3** `ctsIOPattern found data corruption` log entries across
+`2` truncated rows: `2` in `ReleaseVerifier` Row 5 + `1` in `Release` Row 6).
+
+**Next action:** Complete the Phase 2 RIO Duplex data-corruption investigation
+(`ReleaseVerifier` Row 5 + `Release` Row 6) and `Read-StressTail` / `10060`
+triage, commit the Two-VM harness & doc updates, then run **Workstream 3b**
+(matched performance benchmarks). Open TCP/UDP pre-existing product bugs and
+review findings remain deferred to **Workstream 5** (the very end). Do not
+change defaults, retire legacy code, or push without explicit authorization.
 
 **Earlier TCP validation status (2026-12-20).** The template TCP engine
 `ctsIoPatternTcp` is complete and selectable with `-PatternEngine:template`; legacy `ctsIoPattern`
@@ -124,7 +144,7 @@ legacy retirement are complete).
 | Workstream | Grouped scope and exit criteria |
 | --- | --- |
 | **1. Offline code & test-harness prep** *(Done — 2026-12-21)* | **(1a) UDP phase 6 production hookup:** implemented production `ctsIOPatternUdpServices.{h,cpp}` (`.cpp`-scoped singleton & `thread_local` self-wait guard) and threadpool `ctsIoPatternUdpTimer`, added UDP headers/sources to `ctsTraffic.vcxproj`/filters, wired `ctsIoPatternUdpClient`/`ctsIoPatternUdpServer` into `ctsIOPatternFactory.cpp`, enabled `-PatternEngine:template` for UDP/MediaStream in `ctsConfig.cpp`, enforced two-phase Q25 outside-lock `Shutdown()` and single-flight `ctsSocketState::ThreadPoolWorker` (`BH-W1-01`), and hardened UDP `ConnectionId` NUL-termination/`%.36hs` (`SEC-W1-01`) + QPF/jitter formatting (`SEC-W1-02`). **(1b) Stage T offline prep:** fixed PowerShell 5.1/7.0/7.1+ ACL read & atomic directory creation across `ctsTraffic_DuplexStress.ps1`, `ctsTraffic_AcceptancePeer.ps1`, `ctsTraffic_DuplexGuestSetup.ps1`, and `ctsTraffic_DuplexVm.ps1` (verified by `ctsTraffic_AclCompatibilityTest.ps1` on PS 5.1 & pwsh 7), and added concurrent `ctsSocketUnitTest` & `ctsSocketStateUnitTest` teardown/timer race tests. *Verified:* 4-config build (0 warnings), 3,296/3,296 MSTest passes, unanimous Squad review PASS. |
-| **2. Live loopback & two-VM lab validation** *(2a Done — 2026-12-21; 2b requires lab approval)* | **(2a) Loopback sweep *(Done)*:** 42/42 paired runs + 6/6 negative config checks passed (UDP phase 7 `legacy`/`template` Release & Debug + jitter CSV + live Q22 fix, TCP `-RateLimit` `<0.3%` parity + `-BurstCount`/`-BurstDelay` timing, and 24/24 RIO G13 & `ReadWriteFile` Push/Pull/Duplex Release & Debug). **(2b) Two-VM lab (`ctsRel-A`/`ctsRel-B`), ISB verification & high-concurrency shutdown chaos *(remaining)*:** guest setup and preflight, short [two-VM pilot](#two-vm-duplex-stress-pilot), full `-Mode All` (Release, Debug, Release + AppVerifier), cross-machine UDP (including lossy links), full Stage T process-level teardown matrix across both engines, all three TCP executors (`iocp`, `readwritefile`, `rioiocp`), and Push/Pull/Duplex; **explicit ISB registration & update verification** (`ctsTraffic\ctsSocket.cpp` `InitiateIsbNotification()`) with `-PrePostSends:0` comparing both `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` enabled (`-InlineCompletions:on`) and disabled (`-InlineCompletions:off`), capturing the `PRINT_DEBUG_INFO` trace (`ctsSocket::process_isb_notification : setting ISB to <N> bytes`) to prove ISB notifications actually fire, update `m_pattern->SetIdealSendBacklog(isb)`, and re-arm properly in both modes; **high-CPS `ctsAcceptEx` churn stress** (review `ctsTraffic\ctsAcceptEx.cpp` for pathological loads and build a sustained high-connection-rate stress test slamming 1,000+ concurrent, very short-lived connections with tiny `-Transfer` over and over to hammer `m_acceptedConnections`/`m_pendedAcceptRequests` matching, `AcceptEx` refill, per-listener `ctThreadIocp` teardown, and rollback paths — designing port-reuse strategy across `-Bind`, multiple local IPs, `-Shutdown:rude` to avoid `TIME_WAIT`, and applicable Winsock port-reuse options such as `SO_REUSEADDR` / `SO_REUSE_UNICASTPORT` so the ephemeral port range is not exhausted); **plus dedicated high-concurrency randomized abrupt-shutdown chaos stress** (hundreds to thousands of concurrent TCP and UDP connections interrupted repeatedly at randomly chosen short intervals via `-TimeLimit`, Ctrl-C/console break, and peer kills across Debug, Release, Release + AppVerifier, and x64 ASan so `ctsSocket::Shutdown()`, `ctsSocketState::Shutdown()`, `ctsSocketBroker`, and all child patterns/executors are hammered in every transient state: `Creating`, `Connecting`, `InitiatingIo`, mid-timer, mid-IO, and `Closing`). Confirm cleanup on both guests; every workload meets its watchdog and expected abort outcomes with exactly-once completion and no hang, crash, fail-fast, assert, or verifier/ASan error. |
+| **2. Live loopback & two-VM lab validation** *(2a Done; 2b Phases 0/1/3/4/5 PASS, Phase 2 triage open)* | **(2a) Loopback sweep *(Done)*:** 42/42 paired runs + 6/6 negative config checks passed (UDP phase 7 `legacy`/`template` Release & Debug + jitter CSV + live Q22 fix, TCP `-RateLimit` `<0.3%` parity + `-BurstCount`/`-BurstDelay` timing, and 24/24 RIO G13 & `ReadWriteFile` Push/Pull/Duplex Release & Debug). **(2b) Two-VM lab (`ctsRel-A`/`ctsRel-B` @ `05e2fa6`, 2026-12-28):** Phase 0 guest setup/IFEO/WER/preflight **PASS**; Phase 1 Two-VM pilot **PASS**; Phase 3 (`ctsTraffic_TwoVmPhase3to5.ps1`) **18/18 PASS** (TCP `-ListenCompat` vs `2.0.4.0` `12/12` across 4 patterns × `iocp`/`rioiocp`/`readwritefile`, live ISB `34`/`32` escalations to `4 MiB` `2/2`, `ctsAcceptEx` churn `4/4`); Phase 4 **11/11 PASS** (`6/6` clean UDP MediaStream + jitter CSV/QPF with `3` template + `3` legacy Q22 fix, `1/1` Hyper-V vNIC startup disconnect `FATALABORT`, `2/2` mid-stream vNIC disconnect/reconnect, `2/2` post-outage TCP `iocp` & UDP recovery); Phase 5 **174/174 PASS** (`48/48` deterministic + `126/126` randomized 30-min chaos across `ReleaseVerifier`, `Debug`, `Release`, and `Asan`, `0` crashes/hangs/WER dumps, `Cleanup=CONFIRMED`); Phase 2 (`ctsTraffic_DuplexVm.ps1 -Mode All`) **3/3** `LeaseRehearsal`, **3/3** `Smoke`, **18/18** `Baseline` PASS, **1/18** `Failure` (**12** `Read-StressTail` `65536`-byte polling-cap truncations, **5** `Unexpected product error log entry` failures driven by `RIOSend (10060)` timeouts [`7` rows with `10060` total; `10053` is accepted by `$abortCode`], and **3** `ctsIOPattern found data corruption` log entries across `2` truncated rows: `2` in `ReleaseVerifier` Row 5 + `1` in `Release` Row 6 under investigation). |
 | **3. ASan & performance validation** *(3a Done — 2026-12-21; 3b remaining)* | **(3a) x64 AddressSanitizer *(Done)*:** isolated x64 ASan build compiled cleanly (0 warnings/errors) and passed 15/15 `template/template` loopback runs (7 TCP Duplex/UDP controls + 8 mid-stream hard-kill & `-TimeLimit:2000` teardown fault cases across `iocp`/`ReadWriteFile`/`RioIocp`/UDP, AppVerifier disabled) with 0 ASan errors, 0 crashes, and 0 hangs. **(3b) Performance benchmarks *(remaining)*:** agree on hardware, workloads, explicit `-MsgWaitAll`, and regression tolerances, then run matched same-engine benchmarks recording throughput, CPU cost, per-connection memory, and binary size. Keep Q9 (per-IO `OVERLAPPED` allocation) and Q10 (RIO send-ID lookup) deferred unless measured results justify them. |
 | **4. Rollout approval, legacy retirement & final docs** | Review TCP and UDP correctness, Stage T reliability, and performance evidence together; approve default switch, rollback, and the retained older-client `-ListenCompat` contract. In a separate reviewed change, retire legacy `ctsIoPattern` / `ctsIoPatternState` / `ctsIOPatternMediaStream` — moving the explicit per-epoch shared-buffer lifecycle and storage (`InitializeIoPatternSharedBuffers()`, `ShutdownIoPatternSharedBuffers()`, `ctsIoPatternSharedBuffersGuard`, and `ctsIoPatternAccessSharedBuffers()`) into its own `.cpp` so it is never duplicated across translation units, and decoupling `ctsIOPatternProtocolPolicy.hpp` from `ctsIOPatternState.hpp`. Decide the disposition of `-PatternEngine`, run final regression and `-ListenCompat` compatibility checks, and update CLI help, `README.md`, architecture, code flow, and wire documentation. |
 | **5. Final open-bug & review-finding triage** *(deferred to end)* | Investigate and disposition the [two confirmed Stage 1 TCP loopback findings](#known-issues-from-tcp-duplex-loopback) (RIO small-buffer automatic-depth `WSAEFAULT` and intermittent `ReadWriteFile` server rude-shutdown `ERROR_NETNAME_DELETED`), the `-MsgWaitAll:off` short control-receive risk, the latent TCP Q24 zero-byte success path (`ctsIOPatternTcp.h`), pre-existing UDP server missing `EndStatistics()` on successful completion (`BH-W1-02`, leaving `m_endTime == 0` / `BitsPerSecond [0]` in both legacy and template), `ctsIOTask` typed-accessor adoption/SAL cleanup, minor `TestScripts` fixes (`-CaseId` comma splitting, KeepAlive idle-timing check, loopback bind), the pre-existing intermittent `ctsSocketBrokerUnitTest` Release failure, and optional post-parity cleanup (PP3-PP9, PP12-PP15). |
@@ -931,6 +951,36 @@ Normal guest lease renewals are five minutes, or 150 seconds for clients with
 a configured lifetime of up to 120 seconds, with 30 seconds of grace. Hard
 deadlines can end a worker earlier. The lease-loss rehearsal uses a shorter
 15-second lease to exercise the same stop path without waiting minutes.
+
+**Phases 3–5 Two-VM orchestrator (`TestScripts\ctsTraffic_TwoVmPhase3to5.ps1`),
+IFEO defaults, and ASan runtime dependencies (2026-12-28):**
+
+- **AppVerifier IFEO profile (`ctstraffic_verifier.exe` only):**
+  `VerifierDlls=vrfcore.dll vfbasics.dll vfcuzz.dll`, `GlobalFlag=0x100`,
+  `VerifierFlags=2170827239` (`0x816431E7`), `PageHeapFlags=0x3`,
+  `DelayFreeSizeMB=64` (never configured for `ctsTraffic.exe`). Both guests
+  also enable WER `LocalDumps` (`DumpType=2`, `DumpCount=10`) on `ctsTraffic.exe`,
+  `ctstraffic_verifier.exe`, and `svchost.exe`.
+- **ASan guest deployment (`clang_rt.asan_dynamic-*.dll` + `vcruntime140*.dll`):**
+  Clean Windows 11 Pro lab guests lack the VC++ Redistributable, while
+  `clang_rt.asan_dynamic-x86_64.dll` imports `vcruntime140.dll` and
+  `vcruntime140_1.dll` (`clang_rt.asan_dynamic-i386.dll` imports `vcruntime140.dll`).
+  `Test-TwoVmBuildProvenance` and the stage `build-manifest*.json`
+  `runtime_dependencies` stage `vcruntime140*.dll` (from
+  `VC\Redist\MSVC\<ver>\{x64,x86}\Microsoft.VC145.CRT\`) alongside
+  `clang_rt.asan_dynamic-*.dll` so guest `Asan` runs load cleanly without
+  `0xC0000135` (`STATUS_DLL_NOT_FOUND`), with
+  `ASAN_OPTIONS=abort_on_error=1:handle_segv=1:detect_leaks=0:symbolize=1`
+  scoped to `Asan` workers only.
+- **Phases 3–5 live run (`05e2fa6`, 2026-12-28):** Phase 3 (`18/18` PASS: TCP
+  `-ListenCompat` vs `2.0.4.0` `12/12`, live ISB `34`/`32` escalations to
+  `4 MiB` `2/2`, `ctsAcceptEx` churn `4/4`), Phase 4 (`11/11` PASS: `6/6` clean
+  UDP MediaStream + jitter CSV/QPF with `3` template + `3` legacy Q22 fix,
+  `1/1` Hyper-V vNIC startup disconnect `FATALABORT`, `2/2` mid-stream vNIC
+  disconnect/reconnect, `2/2` post-outage TCP `iocp` & UDP recovery), and
+  Phase 5 (`174/174` PASS: `48/48` deterministic + `126/126` randomized chaos
+  across `ReleaseVerifier`, `Debug`, `Release`, and `Asan`, `0` crashes/hangs/WER
+  dumps).
 
 ## Acceptance criteria
 
