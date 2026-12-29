@@ -76,7 +76,8 @@ private:
 //
 // The UDP engine seams are concepts, not virtual interfaces: the engines are templates over a Services type (and the
 // media policies over its Timer, a sink and an observer), so none of the per-frame or per-timer calls is virtual.
-// Production uses ctsIoPatternUdpProductionServices (ctsIOPatternUdpServices.h); the unit tests supply fakes.
+// Production uses ctsIoPatternUdpProductionServices (ctsIOPatternUdpServices.h); the unit tests supply fakes. A Services
+// type is never instantiated (see ctsIoPatternUdpServicesType).
 //
 
 using ctsIoPatternUdpTimerCallback_t = std::move_only_function<void() const noexcept>;
@@ -86,7 +87,7 @@ using ctsIoPatternUdpTimerCallback_t = std::move_only_function<void() const noex
 // waiting for a running callback: it is safe under ctsSocket::m_lock. It does NOT guarantee that no callback is running.
 // CancelAndWait must leave no callback running or pending: after it returns, Arm is a no-op. It is the policy that
 // closes legacy's teardown race (P6, Q20). The production implementation wraps a threadpool timer.
-// A Timer is constructed in place by its engine from (Services&, ctsIoPatternUdpTimerCallback_t): it is never moved.
+// A Timer is constructed in place by its engine from a ctsIoPatternUdpTimerCallback_t alone: it is never moved.
 template <typename T>
 concept ctsIoPatternUdpTimerType = requires(T& timer, int64_t delayMs) {
     // arm to fire once after delayMs (a negative delay fires at once)
@@ -131,14 +132,33 @@ concept ctsIoPatternUdpFrameObserverType = requires(
 
 // Everything the UDP engines take from their process: the frame observer, the Timer type, the parent socket's lock and
 // the connection results printer. Production: ctsConfig and the threadpool.
+//
+// A Services type is a stateless namespace of STATIC members: the engines never hold or receive an instance, they call
+// Services::X(...) and construct Services::Timer from a callback alone. The requires-expression below spells every call
+// as T::X(...), which is ill-formed for a non-static member, so a type with instance members does not satisfy it.
+// A test fake keeps its recorded state in static members and resets it between tests.
 template <typename T>
-concept ctsIoPatternUdpServicesType = ctsIoPatternUdpFrameObserverType<T> &&
-    requires(T& services, const std::weak_ptr<ctsSocket>& parent, const wil::network::socket_address& address, uint32_t error, const ctsUdpStatistics& stats) {
+concept ctsIoPatternUdpServicesType =
+    requires(
+        const std::weak_ptr<ctsSocket>& parent,
+        const wil::network::socket_address& address,
+        const ctsIoPatternUdpFrameEntry& entry,
+        const ctsUdpStatistics& stats,
+        const wchar_t* text,
+        ctsIoPatternUdpFrameCounter counter,
+        int64_t count,
+        uint32_t error) {
         typename T::Timer;
         requires ctsIoPatternUdpTimerType<typename T::Timer>;
-        requires std::constructible_from<typename T::Timer, T&, ctsIoPatternUdpTimerCallback_t>;
+        requires std::constructible_from<typename T::Timer, ctsIoPatternUdpTimerCallback_t>;
+        { T::AddBitsReceived(count) } noexcept;
+        { T::IncrementFrames(counter) } noexcept;
+        // every frame of the stream was lost
+        { T::AddDroppedFrames(count) } noexcept;
+        { T::PrintJitter(entry, entry) } noexcept;
+        { T::PrintError(text) } noexcept;
         // takes the socket lock while keeping ctsSocket alive (the empty guard when the socket has already gone)
-        { services.AcquireSocketLock(parent) } noexcept -> std::same_as<ctsIoPatternUdpSocketLock>;
-        { services.PrintConnectionResults(address, address, error, stats) } noexcept;
+        { T::AcquireSocketLock(parent) } noexcept -> std::same_as<ctsIoPatternUdpSocketLock>;
+        { T::PrintConnectionResults(address, address, error, stats) } noexcept;
     };
 } // namespace ctsTraffic::details::pattern

@@ -82,7 +82,6 @@ class ctsIoPatternUdpClient final : public details::pattern::ctsIoPatternUdpBase
     using Base::m_buffer;
     using Base::m_callback;
     using Base::m_observer;
-    using Base::m_services;
     using Base::m_statistics;
     using Base::m_status;
     using Base::AcquireIoPatternLock;
@@ -96,15 +95,14 @@ public:
     // verifyPayload: legacy ShouldVerifyBuffers: compare every received payload with the send pattern at offset 0
     // Throws ERROR_INVALID_DATA when the frame queue cannot hold the buffered frames.
     ctsIoPatternUdpClient(
-        Services& services,
         const ctsIoPatternSharedBuffers& shared,
         const details::pattern::ctsIoPatternUdpClientSettings& settings,
         bool verifyPayload,
         Clock clock = Clock{}) :
-        Base(services, shared, settings.m_receivesToPost, static_cast<uint64_t>(settings.m_finalFrame) * settings.m_frameSizeBytes),
+        Base(shared, settings.m_receivesToPost, static_cast<uint64_t>(settings.m_finalFrame) * settings.m_frameSizeBytes),
         m_sink(*this),
-        m_rendererTimer(services, [this]() noexcept { RendererTimerCallback(); }),
-        m_startTimer(services, [this]() noexcept { StartTimerCallback(); }),
+        m_rendererTimer([this]() noexcept { RendererTimerCallback(); }),
+        m_startTimer([this]() noexcept { StartTimerCallback(); }),
         m_media(clock, settings, m_rendererTimer, m_startTimer, m_sink, m_observer),
         m_sendPattern(shared.m_sendBuffer),
         m_sendPatternBytes(shared.m_sharedBufferSize),
@@ -317,7 +315,7 @@ private:
             return true;
         }
 
-        m_services.PrintError(L"ctsIoPatternUdpClient: the received payload did not match the expected bit pattern");
+        Services::PrintError(L"ctsIoPatternUdpClient: the received payload did not match the expected bit pattern");
         return false;
     }
 

@@ -74,6 +74,13 @@ namespace
     }
 } // namespace
 
+ctsIoPatternUdpThreadpoolTimer::ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpTimerCallback_t timerCallback) :
+    ctsIoPatternUdpThreadpoolTimer(
+        std::move(timerCallback),
+        ctsConfig::g_configSettings ? ctsConfig::g_configSettings->pTpEnvironment : nullptr)
+{
+}
+
 ctsIoPatternUdpThreadpoolTimer::ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpTimerCallback_t timerCallback, _In_opt_ PTP_CALLBACK_ENVIRON tpEnvironment) :
     m_lock(ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock),
     m_timerCallback(std::move(timerCallback))
@@ -81,13 +88,6 @@ ctsIoPatternUdpThreadpoolTimer::ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpTi
     THROW_WIN32_IF(ERROR_INVALID_PARAMETER, !m_timerCallback);
     m_timer.reset(CreateThreadpoolTimer(TimerCallback, this, tpEnvironment));
     THROW_LAST_ERROR_IF(!m_timer);
-}
-
-ctsIoPatternUdpThreadpoolTimer::ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpProductionServices&, ctsIoPatternUdpTimerCallback_t timerCallback) :
-    ctsIoPatternUdpThreadpoolTimer(
-        std::move(timerCallback),
-        ctsConfig::g_configSettings ? ctsConfig::g_configSettings->pTpEnvironment : nullptr)
-{
 }
 
 ctsIoPatternUdpThreadpoolTimer::~ctsIoPatternUdpThreadpoolTimer() noexcept
@@ -241,11 +241,5 @@ void ctsIoPatternUdpProductionServices::PrintConnectionResults(
     const ctsUdpStatistics& stats) noexcept
 {
     ctsConfig::PrintConnectionResults(localAddr, remoteAddr, error, stats);
-}
-
-ctsIoPatternUdpProductionServices& ctsIoPatternUdpDefaultServices() noexcept
-{
-    static ctsIoPatternUdpProductionServices s_services;
-    return s_services;
 }
 } // namespace ctsTraffic::details::pattern

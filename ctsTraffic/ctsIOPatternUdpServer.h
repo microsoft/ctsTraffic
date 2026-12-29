@@ -41,13 +41,12 @@ class ctsIoPatternUdpServer final : public details::pattern::ctsIoPatternUdpBase
 
 public:
     ctsIoPatternUdpServer(
-        Services& services,
         const ctsIoPatternSharedBuffers& shared,
         uint32_t framesPerSecond,
         uint32_t frameSizeBytes,
         uint64_t totalTransferBytes,
         Clock clock = Clock{}) :
-        Base(services, shared, 1, totalTransferBytes),
+        Base(shared, 1, totalTransferBytes),
         m_media(clock, framesPerSecond, frameSizeBytes, m_observer),
         m_frameSizeBytes(frameSizeBytes)
     {

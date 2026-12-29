@@ -46,7 +46,7 @@ public:
     // a zero-byte success is rewritten to a failure when the success is recorded (Q24), so this prints the status as it is
     void PrintStatistics(const wil::network::socket_address& localAddr, const wil::network::socket_address& remoteAddr) noexcept override
     {
-        m_services.PrintConnectionResults(localAddr, remoteAddr, m_status.LastError(), m_statistics);
+        Services::PrintConnectionResults(localAddr, remoteAddr, m_status.LastError(), m_statistics);
     }
 
     // there is no TCP info for UDP: only guarantee the statistics ended
@@ -114,12 +114,10 @@ public:
 
 protected:
     ctsIoPatternUdpBase(
-        Services& services,
         const ctsIoPatternSharedBuffers& shared,
         uint32_t receiveCount,
         uint64_t maxTransferBytes) :
-        m_services(services),
-        m_observer(m_statistics, services),
+        m_observer(m_statistics),
         m_buffer(shared, receiveCount, m_statistics.m_connectionIdentifier),
         m_totals(maxTransferBytes)
     {
@@ -141,7 +139,7 @@ protected:
 
     [[nodiscard]] ctsIoPatternUdpSocketLock AcquireIoPatternLock() const noexcept
     {
-        return m_services.AcquireSocketLock(m_parentSocket);
+        return Services::AcquireSocketLock(m_parentSocket);
     }
 
     // The shared part of legacy CompleteIo. Returns true when the derived engine's own completion step runs for this
@@ -190,16 +188,15 @@ protected:
     class StatsObserver final
     {
     public:
-        StatsObserver(ctsUdpStatistics& statistics, Services& forward) noexcept :
-            m_statistics(statistics),
-            m_forward(forward)
+        explicit StatsObserver(ctsUdpStatistics& statistics) noexcept :
+            m_statistics(statistics)
         {
         }
 
         void AddBitsReceived(int64_t bits) noexcept
         {
             m_statistics.m_bitsReceived.Add(bits);
-            m_forward.AddBitsReceived(bits);
+            Services::AddBitsReceived(bits);
         }
 
         void IncrementFrames(ctsIoPatternUdpFrameCounter counter) noexcept
@@ -222,33 +219,31 @@ protected:
                     m_statistics.m_errorFrames.Increment();
                     break;
             }
-            m_forward.IncrementFrames(counter);
+            Services::IncrementFrames(counter);
         }
 
         void AddDroppedFrames(int64_t frames) noexcept
         {
             m_statistics.m_droppedFrames.Add(frames);
-            m_forward.AddDroppedFrames(frames);
+            Services::AddDroppedFrames(frames);
         }
 
         void PrintJitter(const ctsIoPatternUdpFrameEntry& current, const ctsIoPatternUdpFrameEntry& previous) noexcept
         {
-            m_forward.PrintJitter(current, previous);
+            Services::PrintJitter(current, previous);
         }
 
         void PrintError(_In_opt_z_ const wchar_t* text) noexcept
         {
-            m_forward.PrintError(text);
+            Services::PrintError(text);
         }
 
     private:
         ctsUdpStatistics& m_statistics;
-        Services& m_forward;
     };
 
     static_assert(ctsIoPatternUdpFrameObserverType<StatsObserver>);
 
-    Services& m_services;
     ctsUdpStatistics m_statistics;
     ctsIoPatternUdpStatus m_status;
     StatsObserver m_observer;

@@ -27,14 +27,13 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctsTraffic::details::pattern
 {
-class ctsIoPatternUdpProductionServices;
-
+// A one-shot threadpool timer. The callback-only form runs on the process threadpool environment from ctsConfig; the
+// two-argument form names the environment explicitly (nullptr is the default process threadpool).
 class ctsIoPatternUdpThreadpoolTimer final
 {
 public:
-    explicit ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpTimerCallback_t timerCallback, _In_opt_ PTP_CALLBACK_ENVIRON tpEnvironment = nullptr);
-    // the engine-facing form: runs on the process threadpool environment from ctsConfig
-    ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpProductionServices&, ctsIoPatternUdpTimerCallback_t timerCallback);
+    explicit ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpTimerCallback_t timerCallback);
+    ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpTimerCallback_t timerCallback, _In_opt_ PTP_CALLBACK_ENVIRON tpEnvironment);
     ~ctsIoPatternUdpThreadpoolTimer() noexcept;
 
     ctsIoPatternUdpThreadpoolTimer(const ctsIoPatternUdpThreadpoolTimer&) = delete;
@@ -56,9 +55,13 @@ private:
     _Guarded_by_(m_lock) bool m_canceled{ false };
 };
 
+// The production Services for the UDP engines: a stateless set of static members over ctsConfig, the process
+// threadpool and ctsSocket. It is never instantiated.
 class ctsIoPatternUdpProductionServices final
 {
 public:
+    ctsIoPatternUdpProductionServices() = delete;
+
     using Timer = ctsIoPatternUdpThreadpoolTimer;
 
     static void AddBitsReceived(int64_t bits) noexcept;
@@ -76,6 +79,4 @@ public:
 };
 
 static_assert(ctsIoPatternUdpServicesType<ctsIoPatternUdpProductionServices>);
-
-[[nodiscard]] ctsIoPatternUdpProductionServices& ctsIoPatternUdpDefaultServices() noexcept;
 } // namespace ctsTraffic::details::pattern

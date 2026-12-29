@@ -295,8 +295,8 @@ class FakeTimer final
 {
 public:
     FakeTimer() = default;
-    // the engine-facing form: registers with the services so a test can drive the timer
-    FakeTimer(FakeServices& services, ctsIoPatternUdpTimerCallback_t timerCallback);
+    // the engine-facing form: registers with FakeServices so a test can drive the timer
+    explicit FakeTimer(ctsIoPatternUdpTimerCallback_t timerCallback);
 
     void Arm(int64_t delayMs) noexcept
     {
@@ -439,65 +439,94 @@ public:
     std::vector<ctsIoPatternUdpFrameEntry> m_previousJitter;
 };
 
+// The fake Services: like the production one it is a set of static members that the engines call without an instance, so
+// everything it records is process-wide static state. Each test constructs one FakeServices on its first line (before
+// any engine): the constructor and destructor reset the recorded state. The members are then read through that
+// local, e.g. services.m_timers; that is the static state, not per-instance state.
 class FakeServices final
 {
 public:
     using Timer = FakeTimer;
 
-    void AddBitsReceived(int64_t bits) noexcept
+    FakeServices() noexcept
+    {
+        Reset();
+    }
+
+    ~FakeServices() noexcept
+    {
+        Reset();
+    }
+
+    FakeServices(const FakeServices&) = delete;
+    FakeServices& operator=(const FakeServices&) = delete;
+    FakeServices(FakeServices&&) = delete;
+    FakeServices& operator=(FakeServices&&) = delete;
+
+    static void Reset() noexcept
+    {
+        m_observer = FakeObserver{};
+        m_timers.clear();
+        m_lockCount = 0;
+        m_cancelCount = 0;
+        m_printCount = 0;
+        m_printedError = 0;
+    }
+
+    static void AddBitsReceived(int64_t bits) noexcept
     {
         m_observer.AddBitsReceived(bits);
     }
 
-    void IncrementFrames(ctsIoPatternUdpFrameCounter counter) noexcept
+    static void IncrementFrames(ctsIoPatternUdpFrameCounter counter) noexcept
     {
         m_observer.IncrementFrames(counter);
     }
 
-    void AddDroppedFrames(int64_t frames) noexcept
+    static void AddDroppedFrames(int64_t frames) noexcept
     {
         m_observer.AddDroppedFrames(frames);
     }
 
-    void PrintJitter(const ctsIoPatternUdpFrameEntry& current, const ctsIoPatternUdpFrameEntry& previous) noexcept
+    static void PrintJitter(const ctsIoPatternUdpFrameEntry& current, const ctsIoPatternUdpFrameEntry& previous) noexcept
     {
         m_observer.PrintJitter(current, previous);
     }
 
-    void PrintError(const wchar_t* text) noexcept
+    static void PrintError(const wchar_t* text) noexcept
     {
         m_observer.PrintError(text);
     }
 
-    ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>&) noexcept
+    static ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>&) noexcept
     {
         ++m_lockCount;
         return ctsIoPatternUdpSocketLock{true};
     }
 
-    void PrintConnectionResults(
+    static void PrintConnectionResults(
         const wil::network::socket_address&, const wil::network::socket_address&, uint32_t error, const ctsUdpStatistics&) noexcept
     {
         m_printedError = error;
         ++m_printCount;
     }
 
-    FakeObserver m_observer;
+    static inline FakeObserver m_observer;
     // the engine owns the timers (as members): valid until the engine is destroyed
-    std::vector<FakeTimer*> m_timers;
-    int m_lockCount{0};
-    int m_cancelCount{0};
-    int m_printCount{0};
-    uint32_t m_printedError{0};
+    static inline std::vector<FakeTimer*> m_timers;
+    static inline int m_lockCount{0};
+    static inline int m_cancelCount{0};
+    static inline int m_printCount{0};
+    static inline uint32_t m_printedError{0};
 };
 
 static_assert(ctsIoPatternUdpServicesType<FakeServices>);
 
-FakeTimer::FakeTimer(FakeServices& services, ctsIoPatternUdpTimerCallback_t timerCallback) :
+FakeTimer::FakeTimer(ctsIoPatternUdpTimerCallback_t timerCallback) :
     m_timerCallback(std::move(timerCallback)),
-    m_cancelCounter(&services.m_cancelCount)
+    m_cancelCounter(&FakeServices::m_cancelCount)
 {
-    services.m_timers.push_back(this);
+    FakeServices::m_timers.push_back(this);
 }
 
 struct SharedBuffers
@@ -681,7 +710,7 @@ auto UdpCounts(const ctsUdpStatistics& stats) noexcept
 
 template <typename Engine>
 void CheckStats(
-    LockstepState& state, ctsIoPattern& legacy, Engine& engine, const FakeServices& services,
+    LockstepState& state, ctsIoPattern& legacy, Engine& engine,
     const decltype(UdpCounts(std::declval<ctsUdpStatistics>()))& expected)
 {
     const wil::network::socket_address address;
@@ -695,7 +724,7 @@ void CheckStats(
     Assert::AreEqual(legacyStats.m_startTime.GetValue(), engineStats.m_startTime.GetValue(), L"start time");
     Assert::AreEqual(legacyStats.m_endTime.GetValue(), engineStats.m_endTime.GetValue(), L"end time");
     Assert::IsTrue(expected == UdpCounts(state.m_config->UdpStatusDetails), L"legacy global UDP counters");
-    const auto& observed = services.m_observer;
+    const auto& observed = FakeServices::m_observer;
     Assert::IsTrue(expected == std::tuple{observed.m_bits, static_cast<int64_t>(observed.m_successful),
         observed.m_dropped + observed.m_droppedBulk, static_cast<int64_t>(observed.m_duplicate),
         static_cast<int64_t>(observed.m_error)}, L"template global UDP deltas");
@@ -730,7 +759,7 @@ void RunServerLockstep(bool failSecondFrame)
     FakeServices services;
     auto legacy = ctsIoPattern::MakeIoPattern();
     ctsIoPatternUdpServer<FakeServices, FakeTimestampClock> engine(
-        services, ctsIoPatternAccessSharedBuffers(), 1, c_frameBytes, state.m_legacy.m_transferSize, FakeTimestampClock{&state.m_time});
+        ctsIoPatternAccessSharedBuffers(), 1, c_frameBytes, state.m_legacy.m_transferSize, FakeTimestampClock{&state.m_time});
 
     const auto id = PostBoth(*legacy, engine, ctsTaskAction::Send, L"server ID");
     CheckConnectionId(id.m_template, engine.Statistics().m_connectionIdentifier);
@@ -770,7 +799,7 @@ void RunServerLockstep(bool failSecondFrame)
     Assert::AreEqual(39 + static_cast<int64_t>(c_frameBytes) + bytes, tcp.m_bytesSent.GetValue(), L"Q14 TCP send");
     Assert::AreEqual(int64_t{0}, tcp.m_bytesRecv.GetValue(), L"Q14 TCP receive");
     std::ignore = PostBoth(*legacy, engine, ctsTaskAction::None, L"no task after terminal status");
-    CheckStats(state, *legacy, engine, services, {8LL * (c_frameBytes + bytes), 0, 0, 0, 0});
+    CheckStats(state, *legacy, engine, {8LL * (c_frameBytes + bytes), 0, 0, 0, 0});
     CheckConnectionId(id.m_legacy, state.m_legacy.m_printedStats->m_connectionIdentifier);
     Assert::IsTrue(services.m_observer.m_jitter.empty() && state.m_legacy.m_jitter.empty());
 }
@@ -808,7 +837,7 @@ struct ClientLockstep
         m_state(state),
         m_parentSocket(std::make_shared<ctsSocket>(std::weak_ptr<ctsSocketState>{})),
         m_legacy(ctsIoPattern::MakeIoPattern()),
-        m_engine(m_services, ctsIoPatternAccessSharedBuffers(), {.m_finalFrame = c_clientTestFrames, .m_bufferedFrames = 2, .m_framesPerSecond = 1, .m_frameSizeBytes = c_frameBytes, .m_maxDatagramBytes = c_maxBuffer, .m_receivesToPost = 2},
+        m_engine(ctsIoPatternAccessSharedBuffers(), {.m_finalFrame = c_clientTestFrames, .m_bufferedFrames = 2, .m_framesPerSecond = 1, .m_frameSizeBytes = c_frameBytes, .m_maxDatagramBytes = c_maxBuffer, .m_receivesToPost = 2},
             true, FakeTimestampClock{&state.m_time})
     {
         m_legacy->SetParent(m_parentSocket);
@@ -970,7 +999,7 @@ void RunClientMixed(ClientLockstep& client)
     Assert::IsFalse(client.m_services.m_timers[c_rendererTimerIndex]->m_pendingDelay.has_value());
     CompleteBoth(*client.m_legacy, client.m_engine, retained, 0, NO_ERROR, ctsIoStatus::ContinueIo, c_running, L"Q17 zero-byte receive");
     CompleteBoth(*client.m_legacy, client.m_engine, abort, 0, NO_ERROR, ctsIoStatus::CompletedIo, NO_ERROR, L"Abort completion");
-    CheckStats(state, *client.m_legacy, client.m_engine, client.m_services, {4000, 2, 1, 1, 1});
+    CheckStats(state, *client.m_legacy, client.m_engine, {4000, 2, 1, 1, 1});
     Assert::IsTrue(memcmp(state.m_legacy.m_printedStats->m_connectionIdentifier, c_peerId, sizeof(c_peerId)) == 0);
     Assert::IsTrue(memcmp(client.m_engine.Statistics().m_connectionIdentifier, c_peerId, sizeof(c_peerId)) == 0);
     Assert::AreEqual(int64_t{539}, state.m_config->TcpStatusDetails.m_bytesRecv.GetValue(), L"Q14 TCP receive");
@@ -1005,7 +1034,7 @@ void RunClientAllLost(ClientLockstep& client)
     CompleteBoth(*client.m_legacy, client.m_engine, first, 0, WSA_OPERATION_ABORTED, ctsIoStatus::FailedIo, c_notAllData, L"late canceled receive");
     CompleteBoth(*client.m_legacy, client.m_engine, second, 0, WSA_OPERATION_ABORTED, ctsIoStatus::FailedIo, c_notAllData, L"second canceled receive");
     std::ignore = PostBoth(*client.m_legacy, client.m_engine, ctsTaskAction::None, L"no task after failure");
-    CheckStats(state, *client.m_legacy, client.m_engine, client.m_services, {0, 0, 4, 0, 0});
+    CheckStats(state, *client.m_legacy, client.m_engine, {0, 0, 4, 0, 0});
     Assert::AreEqual(int64_t{4}, client.m_services.m_observer.m_droppedBulk);
     Assert::AreEqual(1, state.m_legacy.m_errorPrints);
     Assert::AreEqual(1, client.m_services.m_observer.m_errors);
@@ -1430,7 +1459,7 @@ public:
         SharedBuffers buffers;
         TestTime time;
         {
-            ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+            ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
             Assert::IsTrue(2 == services.m_timers.size());
 
             for (auto count = 0; count < 3; ++count)
@@ -1453,7 +1482,7 @@ public:
         FakeServices services;
         SharedBuffers buffers;
         TestTime time;
-        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
 
         const auto first = client.InitiateIo();
         std::ignore = client.InitiateIo();
@@ -1476,7 +1505,7 @@ public:
         FakeServices services;
         SharedBuffers buffers;
         TestTime time;
-        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
 
         const auto first = client.InitiateIo();
 
@@ -1505,7 +1534,7 @@ public:
         SharedBuffers buffers;
         TestTime time;
         time.m_qpf = 1000;
-        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
         NoexceptTaskLog callbackTasks;
         Assert::AreEqual(
             static_cast<DWORD>(ERROR_SUCCESS),
@@ -1540,7 +1569,7 @@ public:
         services.m_observer.ReserveJitter(c_clientTestFrames);
         SharedBuffers buffers;
         TestTime time;
-        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
         NoexceptTaskLog callbackTasks;
         Assert::AreEqual(
             static_cast<DWORD>(ERROR_SUCCESS),
@@ -1574,7 +1603,7 @@ public:
         FakeServices services;
         SharedBuffers buffers;
         TestTime time;
-        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
         client.SetParent(std::shared_ptr<ctsSocket>{});
         Assert::AreEqual(static_cast<DWORD>(ERROR_SUCCESS), client.RegisterCallback([](const ctsTask&) noexcept {}));
         std::ignore = client.InitiateIo();
@@ -1593,7 +1622,7 @@ public:
         FakeServices services;
         SharedBuffers buffers;
         TestTime time;
-        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
         NoexceptTaskLog callbackTasks;
         Assert::AreEqual(
             static_cast<DWORD>(ERROR_SUCCESS),
@@ -1619,7 +1648,7 @@ public:
         FakeServices services;
         SharedBuffers buffers;
         TestTime time;
-        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
         NoexceptTaskLog callbackTasks;
         Assert::AreEqual(
             static_cast<DWORD>(ERROR_SUCCESS),
@@ -1642,7 +1671,7 @@ public:
         FakeServices services;
         SharedBuffers buffers;
         TestTime time;
-        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
 
         const auto task = client.InitiateIo();
         auto datagram = MakeFrameDatagram(buffers.m_send, c_frameBytes, 1, 100, 1000);
@@ -1659,7 +1688,7 @@ public:
         FakeServices services;
         SharedBuffers buffers;
         TestTime time;
-        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), false, FakeTimestampClock{&time});
+        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), false, FakeTimestampClock{&time});
 
         const auto task = client.InitiateIo();
         auto datagram = MakeFrameDatagram(buffers.m_send, c_frameBytes, 1, 100, 1000);
@@ -1674,7 +1703,7 @@ public:
             FakeServices services;
             SharedBuffers buffers;
             TestTime time;
-            ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+            ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
             const auto task = client.InitiateIo();
             Assert::IsTrue(ctsIoStatus::FailedIo == client.CompleteIo(task, 0, NO_ERROR));
             Assert::IsTrue(c_notAllData == client.GetLastPatternError());
@@ -1683,7 +1712,7 @@ public:
             FakeServices services;
             SharedBuffers buffers;
             TestTime time;
-            ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+            ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
             const auto task = client.InitiateIo();
             memset(task.m_buffer, 0x7f, 10);
             Assert::IsTrue(ctsIoStatus::FailedIo == client.CompleteIo(task, 10, NO_ERROR));
@@ -1696,7 +1725,7 @@ public:
         FakeServices services;
         SharedBuffers buffers;
         TestTime time;
-        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
 
         const auto first = client.InitiateIo();
         const auto second = client.InitiateIo();
@@ -1712,7 +1741,7 @@ public:
         SharedBuffers buffers;
         TestTime time;
         {
-            ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+            ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
             Assert::IsTrue(0 == services.m_cancelCount);
         }
         Assert::IsTrue(2 == services.m_cancelCount);
@@ -1725,7 +1754,7 @@ public:
         TestTime time;
         auto settings = MakeSettings();
         settings.m_bufferedFrames = 0;
-        auto construct = [&]() { ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), settings, true, FakeTimestampClock{&time}); };
+        auto construct = [&buffers, &settings, &time]() { ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), settings, true, FakeTimestampClock{&time}); };
         Assert::ExpectException<wil::ResultException>(construct);
     }
 
@@ -1734,7 +1763,7 @@ public:
         FakeServices services;
         SharedBuffers buffers;
         TestTime time;
-        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
         const auto task = client.InitiateIo();
         std::ignore = client.CompleteIo(task, 0, WSAECONNRESET);
 
@@ -1765,7 +1794,7 @@ public:
         SharedBuffers buffers;
         TestTime time;
         time.m_nowMs = 1000;
-        ctsIoPatternUdpServer<FakeServices, FakeTimestampClock> server(services, buffers.Get(), 10, c_frameBytes, 3 * c_frameBytes, FakeTimestampClock{&time});
+        ctsIoPatternUdpServer<FakeServices, FakeTimestampClock> server(buffers.Get(), 10, c_frameBytes, 3 * c_frameBytes, FakeTimestampClock{&time});
 
         const auto idTask = server.InitiateIo();
         Assert::IsTrue(ctsTaskAction::Send == idTask.m_ioAction);
@@ -1809,7 +1838,7 @@ public:
         FakeServices services;
         SharedBuffers buffers;
         TestTime time;
-        ctsIoPatternUdpServer<FakeServices, FakeTimestampClock> server(services, buffers.Get(), 10, c_frameBytes, 3 * c_frameBytes, FakeTimestampClock{&time});
+        ctsIoPatternUdpServer<FakeServices, FakeTimestampClock> server(buffers.Get(), 10, c_frameBytes, 3 * c_frameBytes, FakeTimestampClock{&time});
 
         const auto idTask = server.InitiateIo();
         Assert::IsTrue(ctsIoStatus::FailedIo == server.CompleteIo(idTask, 0, WSAECONNRESET));
@@ -1822,7 +1851,7 @@ public:
         FakeServices services;
         SharedBuffers buffers;
         TestTime time;
-        ctsIoPatternUdpServer<FakeServices, FakeTimestampClock> server(services, buffers.Get(), 10, c_frameBytes, 3 * c_frameBytes, FakeTimestampClock{&time});
+        ctsIoPatternUdpServer<FakeServices, FakeTimestampClock> server(buffers.Get(), 10, c_frameBytes, 3 * c_frameBytes, FakeTimestampClock{&time});
         Assert::IsTrue(0 == server.GetRioBufferIdCount());
         Assert::IsTrue(services.m_timers.empty());
     }
@@ -2048,21 +2077,20 @@ public:
     TEST_METHOD(StatsUpdatesWriteUdpStatusDetailsAndLeaveTcpStatusDetailsUntouched)
     {
         LockstepState state(false, 2);
-        ctsIoPatternUdpProductionServices services;
-        Assert::IsNotNull(&ctsIoPatternUdpDefaultServices());
+        using Services = ctsIoPatternUdpProductionServices;
 
-        services.AddBitsReceived(12'800);
-        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Successful);
-        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Successful);
-        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Dropped);
-        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Duplicate);
-        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Duplicate);
-        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Duplicate);
-        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Error);
-        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Error);
-        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Error);
-        services.IncrementFrames(ctsIoPatternUdpFrameCounter::Error);
-        services.AddDroppedFrames(7);
+        Services::AddBitsReceived(12'800);
+        Services::IncrementFrames(ctsIoPatternUdpFrameCounter::Successful);
+        Services::IncrementFrames(ctsIoPatternUdpFrameCounter::Successful);
+        Services::IncrementFrames(ctsIoPatternUdpFrameCounter::Dropped);
+        Services::IncrementFrames(ctsIoPatternUdpFrameCounter::Duplicate);
+        Services::IncrementFrames(ctsIoPatternUdpFrameCounter::Duplicate);
+        Services::IncrementFrames(ctsIoPatternUdpFrameCounter::Duplicate);
+        Services::IncrementFrames(ctsIoPatternUdpFrameCounter::Error);
+        Services::IncrementFrames(ctsIoPatternUdpFrameCounter::Error);
+        Services::IncrementFrames(ctsIoPatternUdpFrameCounter::Error);
+        Services::IncrementFrames(ctsIoPatternUdpFrameCounter::Error);
+        Services::AddDroppedFrames(7);
 
         const auto& udp = ctsConfig::g_configSettings->UdpStatusDetails;
         Assert::AreEqual(int64_t{12'800}, udp.m_bitsReceived.GetValue());
@@ -2081,7 +2109,7 @@ public:
     TEST_METHOD(PrintJitterPrintErrorAndPrintConnectionResultsForwardAccuratelyAndSafely)
     {
         LockstepState state(false, 2);
-        ctsIoPatternUdpProductionServices services;
+        using Services = ctsIoPatternUdpProductionServices;
 
         const ctsIoPatternUdpFrameEntry current{
             .m_bytesReceived = 1400,
@@ -2101,7 +2129,7 @@ public:
             .m_receiverQpf = 20'000'000,
             .m_estimatedTimeInFlightMs = 2.75
         };
-        services.PrintJitter(current, previous);
+        Services::PrintJitter(current, previous);
 
         Assert::AreEqual(size_t{1}, state.m_legacy.m_jitter.size());
         const auto& [forwardedCurrent, forwardedPrevious] = state.m_legacy.m_jitter[0];
@@ -2123,7 +2151,7 @@ public:
 
         // Format-specifier payload must pass through verbatim without being interpreted as printf directives.
         constexpr const wchar_t* c_formatSpecifierPayload = L"udp error literal %s%n%ws end";
-        services.PrintError(c_formatSpecifierPayload);
+        Services::PrintError(c_formatSpecifierPayload);
         Assert::AreEqual(1, state.m_legacy.m_errorPrints);
         Assert::AreEqual(size_t{1}, state.m_legacy.m_errorMessages.size());
         Assert::AreEqual(std::wstring(c_formatSpecifierPayload), state.m_legacy.m_errorMessages[0]);
@@ -2143,7 +2171,7 @@ public:
         stats.m_duplicateFrames.SetValue(1);
         stats.m_errorFrames.SetValue(3);
 
-        services.PrintConnectionResults(localAddr, remoteAddr, WSAETIMEDOUT, stats);
+        Services::PrintConnectionResults(localAddr, remoteAddr, WSAETIMEDOUT, stats);
 
         Assert::IsTrue(state.m_legacy.m_printedStats.has_value());
         Assert::IsTrue(localAddr == state.m_legacy.m_printedLocalAddr);
@@ -2158,9 +2186,8 @@ public:
 
     TEST_METHOD(AcquireSocketLockReturnsFalsyGuardOnExpiredWeakPtr)
     {
-        ctsIoPatternUdpProductionServices services;
         const std::weak_ptr<ctsSocket> expired;
-        const auto guard = services.AcquireSocketLock(expired);
+        const auto guard = ctsIoPatternUdpProductionServices::AcquireSocketLock(expired);
         Assert::IsFalse(static_cast<bool>(guard), L"AcquireSocketLock must return a falsy guard for an expired weak_ptr");
     }
 
@@ -2330,14 +2357,13 @@ public:
 
     TEST_METHOD(ProductionServices_TimerRejectsEmptyCallback)
     {
-        ctsIoPatternUdpProductionServices services;
         for (const bool passNullptr : {true, false})
         {
             bool threwInvalidParam = false;
             try
             {
                 ctsIoPatternUdpThreadpoolTimer timer(
-                    services, passNullptr ? ctsIoPatternUdpTimerCallback_t{nullptr} : ctsIoPatternUdpTimerCallback_t{});
+                    passNullptr ? ctsIoPatternUdpTimerCallback_t{nullptr} : ctsIoPatternUdpTimerCallback_t{});
             }
             catch (const wil::ResultException& ex)
             {
@@ -2354,7 +2380,7 @@ public:
             FakeServices services;
             SharedBuffers buffers;
             TestTime time;
-            ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+            ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
 
             // Idempotent no-op before any callback is registered.
             client.ClearCallback();
@@ -2422,7 +2448,7 @@ public:
         FakeServices services;
         SharedBuffers buffers;
         TestTime time;
-        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(services, buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
+        ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
 
         uint32_t firstCalls = 0;
         Assert::AreEqual(

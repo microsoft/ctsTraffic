@@ -1057,10 +1057,12 @@ touches the factory or config until its final phase.
   behavior (the client receives, renders and re-sends START; the server paces
   sends), so a role template parameter as in `ctsIoPatternTcp` would add
   branches without sharing code. `Clock` defaults to the production QPC clock;
-  tests inject a fake clock. Constructors take a `Services&` (the engines are templated on a `ctsIoPatternUdpServicesType` concept, so there are no virtual calls on the frame path)
-  (timers, socket lock, counters, printers) and the shared buffers, so no
-  engine code reads `ctsConfig`; the hookup phase supplies the production
-  services. Flagged to the user as a design choice.
+  tests inject a fake clock. The engines are templated on a `Services` type satisfying the
+  `ctsIoPatternUdpServicesType` concept (so there are no virtual calls on the frame path). `Services` is a
+  **stateless set of static members** (timer type, socket lock, counters, printers) that is never
+  instantiated: engines call `Services::X(...)` and take no `Services&` argument. Tests substitute a fake whose
+  state is static and reset per test (a `FakeServices` scope guard). The constructors take only the shared
+  buffers and settings, so no engine code reads `ctsConfig` except through `Services`.
 - Interface use: `InitiateIo`/`CompleteIo` as in TCP;
   `RegisterCallback` and `SetParent` are **used** (the client's timers send
   START, Abort and FatalAbort out of band, and lock through the parent);
