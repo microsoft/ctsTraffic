@@ -1,10 +1,38 @@
 #Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
-# Unit tests for src\GuestConfig.ps1.
-# - The desired-configuration function is pure and tested directly.
-# - The guest script is run from the test scope with only one section in the config at a time; network,
-#   firewall, and Defender cmdlets are mocked, and registry sections point at a temporary HKCU key, so the
-#   apply path never changes this machine.
-# - The 'Live' dry run reads the real machine and must change nothing.
+
+<#
+Purpose:
+    Pester unit and dry-run tests for src\GuestConfig.ps1 (CtsReliability module).
+    Covers Get-CtsGuestConfiguration desired-state generation (including
+    protectedDirectories and WER LocalDumps for ctsTraffic.exe, svchost.exe, and
+    ctstraffic_verifier.exe), the embedded guest configuration script (general
+    behavior, ProtectedDirectories non-reparse and ACL enforcement under TestDrive,
+    Directories guard against failed ProtectedDirectories, unlisted child
+    directory creation under a valid ProtectedDirectories parent, and standalone
+    Directories convergence, registry sections under HKCU test keys including
+    WerLocalDumps fail-closed behavior on failed ProtectedDirectories or
+    reparse points, Windows Update, adapters, interface learning, firewall rules,
+    WinRM, page file, Defender exclusions including fail-closed behavior on
+    failed ProtectedDirectories or reparse points, and TimeSync),
+    Clear-CtsGuestTimeSyncActivation, and a read-only Live dry run against the
+    local host.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester >= 5.0.
+    - Sibling module ..\CtsReliability.psm1 and its helper files exist.
+    - Non-Live tests mock network/firewall/Defender/service/CIM cmdlets, target
+      directories strictly under Pester $TestDrive (using cmd.exe mklink /J for
+      non-elevated reparse-point junction tests), and redirect registry targets
+      to temporary HKCU:\Software\ctsReliabilityPester-* keys so HKLM and local
+      machine state are never modified.
+    - The 'Live' tagged block reads the local machine in dry-run mode (no changes).
+
+Post-conditions:
+    - Reports Pester pass/fail results for GuestConfig.Tests.ps1.
+    - Temporary HKCU test keys, TestDrive junctions, and TestDrive directories
+      are cleaned up in AfterAll / AfterEach blocks and by Pester; no HKLM keys
+      or guest VMs are modified.
+#>
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
@@ -76,7 +104,21 @@ Describe 'Get-CtsGuestConfiguration' {
         @($j.defender.exclusionProcesses) | Should -Be @("$root\tools\ctsTraffic.exe")
         @($j.defender.PSObject.Properties.Name | Sort-Object) | Should -Be @('exclusionPaths', 'exclusionProcesses')
         @($j.directories) | Should -Be @($root, "$root\tools", "$root\dumps", "$root\runs")
+        @($j.protectedDirectories) | Should -Be @($root, "$root\tools", "$root\dumps", "$root\runs")
         $j.werLocalDumps[0].folder | Should -Be "$root\dumps"
+    }
+
+    It 'configures WER LocalDumps for ctsTraffic.exe, svchost.exe, and ctstraffic_verifier.exe' {
+        $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A'
+        $j = $c | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+        $dumps = "$($c.rootPath)\dumps"
+        @($j.werLocalDumps | ForEach-Object image) | Should -Be @('ctsTraffic.exe', 'svchost.exe', 'ctstraffic_verifier.exe')
+        foreach ($entry in $j.werLocalDumps) {
+            $entry.registryPath | Should -Be "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$($entry.image)"
+            $entry.folder | Should -Be $dumps
+            $entry.dumpType | Should -Be 2
+            $entry.dumpCount | Should -Be 10
+        }
     }
 
     It 'throws for a VM that is not in the topology' {
@@ -92,11 +134,12 @@ Describe 'Get-CtsGuestConfiguration' {
         { Get-CtsGuestConfiguration -Definition $d -Topology $script:Top2 -VmName 'ctsRel-A' } | Should -Throw -ExpectedMessage '*guest.rootPath*must be a dedicated folder*'
     }
 
-    It 'derives the exclusions from the canonical root when guest.rootPath has a lowercase drive and a trailing separator' {
+    It 'derives the exclusions and protectedDirectories from the canonical root when guest.rootPath has a lowercase drive and a trailing separator' {
         $d = $script:Def | ConvertTo-Json -Depth 10 | ConvertFrom-Json
         $d.guest.rootPath = 'c:\ctsTest\'
         $c = Get-CtsGuestConfiguration -Definition $d -Topology $script:Top2 -VmName 'ctsRel-A'
         $c.rootPath | Should -BeExactly 'C:\ctsTest'
+        @($c.protectedDirectories) | Should -BeExactly @('C:\ctsTest', 'C:\ctsTest\tools', 'C:\ctsTest\dumps', 'C:\ctsTest\runs')
         @($c.defender.exclusionPaths) | Should -BeExactly @('C:\ctsTest\tools', 'C:\ctsTest\dumps', 'C:\ctsTest\runs')
         @($c.defender.exclusionProcesses) | Should -BeExactly @('C:\ctsTest\tools\ctsTraffic.exe')
     }
@@ -151,6 +194,558 @@ Describe 'Guest script: registry sections (HKCU test key)' {
         $k = Get-Item -LiteralPath "$script:Key\Wer\ctsTraffic.exe"
         $k.GetValueKind('DumpFolder') | Should -Be 'ExpandString'
         $k.GetValue('DumpType') | Should -Be 2
+    }
+
+    It 'reports WouldChange in dry run, applies, and detects drift for WerLocalDumps (ctsTraffic.exe, svchost.exe, and ctstraffic_verifier.exe)' {
+        $ctsPath = "$script:Key\WerAll\ctsTraffic.exe"
+        $svcPath = "$script:Key\WerAll\svchost.exe"
+        $verPath = "$script:Key\WerAll\ctstraffic_verifier.exe"
+        $cfg = @{
+            werLocalDumps = @(
+                @{ registryPath = $ctsPath; image = 'ctsTraffic.exe'; folder = 'C:\ctsReliability\dumps'; dumpType = 2; dumpCount = 10 }
+                @{ registryPath = $svcPath; image = 'svchost.exe'; folder = 'C:\ctsReliability\dumps'; dumpType = 2; dumpCount = 10 }
+                @{ registryPath = $verPath; image = 'ctstraffic_verifier.exe'; folder = 'C:\ctsReliability\dumps'; dumpType = 2; dumpCount = 10 }
+            )
+        }
+
+        $dry = Invoke-Script $cfg $true
+        (Get-Item1 $dry 'WerLocalDumps:ctsTraffic.exe').status | Should -Be 'WouldChange'
+        (Get-Item1 $dry 'WerLocalDumps:svchost.exe').status | Should -Be 'WouldChange'
+        (Get-Item1 $dry 'WerLocalDumps:ctstraffic_verifier.exe').status | Should -Be 'WouldChange'
+        Test-Path -LiteralPath $svcPath | Should -BeFalse
+        Test-Path -LiteralPath $verPath | Should -BeFalse
+
+        $applied = Invoke-Script $cfg $false
+        foreach ($img in 'ctsTraffic.exe', 'svchost.exe', 'ctstraffic_verifier.exe') {
+            $item = Get-Item1 $applied "WerLocalDumps:$img"
+            $item.status | Should -Be 'Changed'
+            $item.rebootRequired | Should -BeFalse
+        }
+
+        foreach ($regPath in $ctsPath, $svcPath, $verPath) {
+            $k = Get-Item -LiteralPath $regPath
+            $k.GetValueKind('DumpFolder') | Should -Be 'ExpandString'
+            $k.GetValue('DumpFolder') | Should -Be 'C:\ctsReliability\dumps'
+            $k.GetValueKind('DumpType') | Should -Be 'DWord'
+            $k.GetValue('DumpType') | Should -Be 2
+            $k.GetValueKind('DumpCount') | Should -Be 'DWord'
+            $k.GetValue('DumpCount') | Should -Be 10
+        }
+
+        foreach ($img in 'ctsTraffic.exe', 'svchost.exe', 'ctstraffic_verifier.exe') {
+            (Get-Item1 (Invoke-Script $cfg $true) "WerLocalDumps:$img").status | Should -Be 'Compliant'
+            (Get-Item1 (Invoke-Script $cfg $false) "WerLocalDumps:$img").status | Should -Be 'Compliant'
+        }
+
+        Set-ItemProperty -LiteralPath $svcPath -Name DumpCount -Value 5
+        $driftSvcDry = Invoke-Script $cfg $true
+        (Get-Item1 $driftSvcDry 'WerLocalDumps:ctsTraffic.exe').status | Should -Be 'Compliant'
+        (Get-Item1 $driftSvcDry 'WerLocalDumps:svchost.exe').status | Should -Be 'WouldChange'
+        (Get-Item1 $driftSvcDry 'WerLocalDumps:ctstraffic_verifier.exe').status | Should -Be 'Compliant'
+
+        (Get-Item1 (Invoke-Script $cfg $false) 'WerLocalDumps:svchost.exe').status | Should -Be 'Changed'
+        (Get-Item -LiteralPath $svcPath).GetValue('DumpCount') | Should -Be 10
+        (Get-Item1 (Invoke-Script $cfg $false) 'WerLocalDumps:svchost.exe').status | Should -Be 'Compliant'
+
+        Set-ItemProperty -LiteralPath $verPath -Name DumpType -Value 1
+        Set-ItemProperty -LiteralPath $verPath -Name DumpFolder -Value 'C:\wrong'
+        $driftVerDry = Invoke-Script $cfg $true
+        (Get-Item1 $driftVerDry 'WerLocalDumps:ctsTraffic.exe').status | Should -Be 'Compliant'
+        (Get-Item1 $driftVerDry 'WerLocalDumps:svchost.exe').status | Should -Be 'Compliant'
+        (Get-Item1 $driftVerDry 'WerLocalDumps:ctstraffic_verifier.exe').status | Should -Be 'WouldChange'
+
+        $verFixed = Get-Item1 (Invoke-Script $cfg $false) 'WerLocalDumps:ctstraffic_verifier.exe'
+        $verFixed.status | Should -Be 'Changed'
+        $verFixed.rebootRequired | Should -BeFalse
+        $verKey = Get-Item -LiteralPath $verPath
+        $verKey.GetValueKind('DumpFolder') | Should -Be 'ExpandString'
+        $verKey.GetValue('DumpFolder') | Should -Be 'C:\ctsReliability\dumps'
+        $verKey.GetValue('DumpType') | Should -Be 2
+        (Get-Item1 (Invoke-Script $cfg $false) 'WerLocalDumps:ctstraffic_verifier.exe').status | Should -Be 'Compliant'
+    }
+
+    It 'fails closed for WerLocalDumps in dry run and apply when ProtectedDirectories fails, without writing HKCU' {
+        $base = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('wer-prot-fail-' + [guid]::NewGuid().ToString('n'))))
+        $target = Join-Path $base 'real-target'
+        $junction = Join-Path $base 'junction-root'
+        $validDumps = Join-Path $base 'valid\dumps'
+        $null = New-Item -ItemType Directory -Path $target -Force
+        & cmd.exe /c mklink /J $junction $target 2>&1 | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        (([System.IO.File]::GetAttributes($junction)) -band [System.IO.FileAttributes]::ReparsePoint) | Should -Not -Be 0
+
+        try {
+            $werBase = "$script:Key\WerProtFail"
+            $cfg = @{
+                protectedDirectories = @($junction)
+                werLocalDumps        = @(
+                    @{ registryPath = "$werBase\ctsTraffic.exe"; image = 'ctsTraffic.exe'; folder = $validDumps; dumpType = 2; dumpCount = 10 }
+                    @{ registryPath = "$werBase\svchost.exe"; image = 'svchost.exe'; folder = $validDumps; dumpType = 2; dumpCount = 10 }
+                    @{ registryPath = "$werBase\ctstraffic_verifier.exe"; image = 'ctstraffic_verifier.exe'; folder = $validDumps; dumpType = 2; dumpCount = 10 }
+                )
+            }
+
+            foreach ($dry in $true, $false) {
+                $res = Invoke-Script $cfg $dry
+                $prot = Get-Item1 $res 'ProtectedDirectories'
+                $prot.status | Should -Be 'Failed'
+                $prot.error | Should -BeLike '*reparse point*'
+
+                foreach ($img in 'ctsTraffic.exe', 'svchost.exe', 'ctstraffic_verifier.exe') {
+                    $werItem = Get-Item1 $res "WerLocalDumps:$img"
+                    $werItem.status | Should -Be 'Failed'
+                    $werItem.error | Should -BeLike 'Cannot configure WER LocalDumps because ProtectedDirectories did not succeed (Failed):*reparse point*'
+                    Test-Path -LiteralPath "$werBase\$img" | Should -BeFalse
+                }
+            }
+            Test-Path -LiteralPath $werBase | Should -BeFalse
+            Test-Path -LiteralPath $validDumps | Should -BeFalse
+        }
+        finally {
+            if (Test-Path -LiteralPath $junction) {
+                [System.IO.Directory]::Delete($junction)
+            }
+        }
+    }
+
+    It 'fails closed for standalone WerLocalDumps in dry run and apply on a junction or child under a junction without writing HKCU' {
+        $base = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('wer-standalone-junc-' + [guid]::NewGuid().ToString('n'))))
+        $target = Join-Path $base 'real-target'
+        $junction = Join-Path $base 'junction-dir'
+        $null = New-Item -ItemType Directory -Path $target -Force
+        & cmd.exe /c mklink /J $junction $target 2>&1 | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        (([System.IO.File]::GetAttributes($junction)) -band [System.IO.FileAttributes]::ReparsePoint) | Should -Not -Be 0
+
+        try {
+            $werBase = "$script:Key\WerStandaloneJunc"
+            foreach ($candidate in $junction, (Join-Path $junction 'dumps')) {
+                $cfg = @{
+                    werLocalDumps = @(
+                        @{ registryPath = "$werBase\ctsTraffic.exe"; image = 'ctsTraffic.exe'; folder = $candidate; dumpType = 2; dumpCount = 10 }
+                    )
+                }
+                foreach ($dry in $true, $false) {
+                    $res = Invoke-Script $cfg $dry
+                    @($res.items | Where-Object item -eq 'ProtectedDirectories').Count | Should -Be 0
+                    $werItem = Get-Item1 $res 'WerLocalDumps:ctsTraffic.exe'
+                    $werItem.status | Should -Be 'Failed'
+                    $werItem.error | Should -BeLike '*reparse point*'
+                    Test-Path -LiteralPath "$werBase\ctsTraffic.exe" | Should -BeFalse
+                }
+            }
+            Test-Path -LiteralPath (Join-Path $target 'dumps') | Should -BeFalse
+        }
+        finally {
+            if (Test-Path -LiteralPath $junction) {
+                [System.IO.Directory]::Delete($junction)
+            }
+        }
+    }
+}
+
+Describe 'Guest script: ProtectedDirectories (TestDrive)' {
+    BeforeAll {
+        $script:CurrentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $script:ExpectedAllowedSids = @('S-1-5-18', 'S-1-5-32-544') + @(
+            if ($script:CurrentUserSid -and ($script:CurrentUserSid -notin @('S-1-5-18', 'S-1-5-32-544'))) {
+                $script:CurrentUserSid
+            }
+        )
+        function Get-TestDirAcl([string]$Path) {
+            $dirInfo = [System.IO.DirectoryInfo]::new($Path)
+            $sections = [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access
+            if ('System.IO.FileSystemAclExtensions' -as [type]) {
+                return [System.IO.FileSystemAclExtensions]::GetAccessControl($dirInfo, $sections)
+            }
+            return $dirInfo.GetAccessControl($sections)
+        }
+        function Set-TestDirAcl([string]$Path, [System.Security.AccessControl.DirectorySecurity]$Security) {
+            $dirInfo = [System.IO.DirectoryInfo]::new($Path)
+            if ('System.IO.FileSystemAclExtensions' -as [type]) {
+                [System.IO.FileSystemAclExtensions]::SetAccessControl($dirInfo, $Security)
+            }
+            else {
+                $dirInfo.SetAccessControl($Security)
+            }
+        }
+        function Get-TestFileAcl([string]$Path) {
+            $fileInfo = [System.IO.FileInfo]::new($Path)
+            $sections = [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access
+            if ('System.IO.FileSystemAclExtensions' -as [type]) {
+                return [System.IO.FileSystemAclExtensions]::GetAccessControl($fileInfo, $sections)
+            }
+            return $fileInfo.GetAccessControl($sections)
+        }
+        function Assert-ProtectedDirectoryAcl([string]$Path) {
+            $attr = [System.IO.File]::GetAttributes($Path)
+            ($attr -band [System.IO.FileAttributes]::Directory) | Should -Not -Be 0
+            ($attr -band [System.IO.FileAttributes]::ReparsePoint) | Should -Be 0
+            $acl = Get-TestDirAcl $Path
+            $acl.AreAccessRulesProtected | Should -BeTrue
+            $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+            @($rules | Where-Object { $_.IsInherited }).Count | Should -Be 0
+            @($rules | Where-Object { $_.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow }).Count | Should -Be 0
+            $actualSids = @($rules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+            $actualSids | Should -Be @($script:ExpectedAllowedSids | Sort-Object -Unique)
+            $requiredInherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+            foreach ($r in $rules) {
+                ($r.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) |
+                    Should -Be ([System.Security.AccessControl.FileSystemRights]::FullControl)
+                ($r.InheritanceFlags -band $requiredInherit) | Should -Be $requiredInherit
+                $r.PropagationFlags | Should -Be ([System.Security.AccessControl.PropagationFlags]::None)
+            }
+        }
+    }
+
+    It 'creates missing parent and child directories with protected ACLs (WouldChange -> Changed -> Compliant) and deduplicates case/trailing backslash' {
+        $root = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('prot-new-' + [guid]::NewGuid().ToString('n'))))
+        $tools = Join-Path $root 'tools'
+        $dumps = Join-Path $root 'dumps'
+        $runs = Join-Path $root 'runs'
+        $cfg = @{
+            protectedDirectories = @($tools, ($tools.ToUpperInvariant() + '\'), $dumps, $runs, $root)
+        }
+
+        $dry = Get-Item1 (Invoke-Script $cfg $true) 'ProtectedDirectories'
+        $dry.status | Should -Be 'WouldChange'
+        $dry.rebootRequired | Should -BeFalse
+        @($dry.before).Count | Should -Be 4
+        @($dry.before | Where-Object { $_.exists }).Count | Should -Be 0
+        Test-Path -LiteralPath $root | Should -BeFalse
+
+        $applied = Get-Item1 (Invoke-Script $cfg $false) 'ProtectedDirectories'
+        $applied.status | Should -Be 'Changed'
+        $applied.rebootRequired | Should -BeFalse
+        @($applied.after).Count | Should -Be 4
+        @($applied.after | Where-Object { $_.compliant }).Count | Should -Be 4
+        foreach ($d in $root, $tools, $dumps, $runs) {
+            Test-Path -LiteralPath $d -PathType Container | Should -BeTrue
+            Assert-ProtectedDirectoryAcl $d
+        }
+
+        (Get-Item1 (Invoke-Script $cfg $true) 'ProtectedDirectories').status | Should -Be 'Compliant'
+        (Get-Item1 (Invoke-Script $cfg $false) 'ProtectedDirectories').status | Should -Be 'Compliant'
+    }
+
+    It 'strips inherited ACEs and untrusted explicit ACEs (S-1-5-11 and S-1-5-32-545) and disables inheritance' {
+        $parent = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('prot-strip-parent-' + [guid]::NewGuid().ToString('n'))))
+        $child = Join-Path $parent 'sub'
+        $null = New-Item -ItemType Directory -Path $parent -Force
+        $inheritBoth = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+        $noneProp = [System.Security.AccessControl.PropagationFlags]::None
+        $allow = [System.Security.AccessControl.AccessControlType]::Allow
+
+        $parentAcl = Get-TestDirAcl $parent
+        $parentAcl.SetAccessRuleProtection($false, $false)
+        foreach ($untrustedSid in 'S-1-5-11', 'S-1-5-32-545') {
+            $parentAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+                    [System.Security.Principal.SecurityIdentifier]::new($untrustedSid),
+                    [System.Security.AccessControl.FileSystemRights]::ReadAndExecute,
+                    $inheritBoth,
+                    $noneProp,
+                    $allow))
+        }
+        Set-TestDirAcl -Path $parent -Security $parentAcl
+
+        $null = New-Item -ItemType Directory -Path $child -Force
+        $childAcl = Get-TestDirAcl $child
+        $childAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+                [System.Security.Principal.SecurityIdentifier]::new('S-1-5-11'),
+                [System.Security.AccessControl.FileSystemRights]::Modify,
+                $inheritBoth,
+                $noneProp,
+                $allow))
+        Set-TestDirAcl -Path $child -Security $childAcl
+
+        $cfg = @{ protectedDirectories = @($parent, $child) }
+        $dry = Get-Item1 (Invoke-Script $cfg $true) 'ProtectedDirectories'
+        $dry.status | Should -Be 'WouldChange'
+        $dry.before[0].accessRulesProtected | Should -BeFalse
+        @($dry.before[0].extraPrincipals) | Should -Contain 'S-1-5-11'
+        @($dry.before[0].extraPrincipals) | Should -Contain 'S-1-5-32-545'
+        $dry.before[1].inheritedRuleCount | Should -BeGreaterThan 0
+        @($dry.before[1].extraPrincipals) | Should -Contain 'S-1-5-11(Inherited)'
+        @($dry.before[1].extraPrincipals) | Should -Contain 'S-1-5-32-545(Inherited)'
+        @($dry.before[1].extraPrincipals) | Should -Contain 'S-1-5-11'
+
+        # Verify dry run left untrusted ACEs untouched on disk.
+        $afterDryChildSids = @((Get-TestDirAcl $child).GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value })
+        $afterDryChildSids | Should -Contain 'S-1-5-11'
+        $afterDryChildSids | Should -Contain 'S-1-5-32-545'
+
+        $applied = Get-Item1 (Invoke-Script $cfg $false) 'ProtectedDirectories'
+        $applied.status | Should -Be 'Changed'
+        Assert-ProtectedDirectoryAcl $parent
+        Assert-ProtectedDirectoryAcl $child
+
+        (Get-Item1 (Invoke-Script $cfg $true) 'ProtectedDirectories').status | Should -Be 'Compliant'
+    }
+
+    It 'detects and repairs a protected directory with a Deny ACE or insufficient rights/inheritance on an allowed SID' {
+        $dir = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('prot-drift-' + [guid]::NewGuid().ToString('n'))))
+        $null = New-Item -ItemType Directory -Path $dir -Force
+        $cfg = @{ protectedDirectories = @($dir) }
+        (Get-Item1 (Invoke-Script $cfg $false) 'ProtectedDirectories').status | Should -Be 'Changed'
+
+        # Replace S-1-5-18 with ReadAndExecute and non-inheritable scope, and add a Deny ACE for S-1-5-32-545.
+        $acl = Get-TestDirAcl $dir
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($r in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-18' })) {
+            $null = $acl.RemoveAccessRule($r)
+        }
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+                [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'),
+                [System.Security.AccessControl.FileSystemRights]::ReadAndExecute,
+                [System.Security.AccessControl.InheritanceFlags]::None,
+                [System.Security.AccessControl.PropagationFlags]::None,
+                [System.Security.AccessControl.AccessControlType]::Allow))
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+                [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'),
+                [System.Security.AccessControl.FileSystemRights]::Write,
+                [System.Security.AccessControl.InheritanceFlags]::None,
+                [System.Security.AccessControl.PropagationFlags]::None,
+                [System.Security.AccessControl.AccessControlType]::Deny))
+        Set-TestDirAcl -Path $dir -Security $acl
+
+        $dry = Get-Item1 (Invoke-Script $cfg $true) 'ProtectedDirectories'
+        $dry.status | Should -Be 'WouldChange'
+        @($dry.before[0].extraPrincipals) | Should -Contain 'S-1-5-18(ScopeOrRights)'
+        @($dry.before[0].extraPrincipals) | Should -Contain 'S-1-5-32-545(Deny)'
+        @($dry.before[0].missingAllowedSids) | Should -Contain 'S-1-5-18'
+
+        (Get-Item1 (Invoke-Script $cfg $false) 'ProtectedDirectories').status | Should -Be 'Changed'
+        Assert-ProtectedDirectoryAcl $dir
+        (Get-Item1 (Invoke-Script $cfg $false) 'ProtectedDirectories').status | Should -Be 'Compliant'
+    }
+
+    It 'propagates allowed ACEs to newly created child subdirectories and files without untrusted SIDs' {
+        $dir = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('prot-inherit-' + [guid]::NewGuid().ToString('n'))))
+        (Get-Item1 (Invoke-Script @{ protectedDirectories = @($dir) } $false) 'ProtectedDirectories').status | Should -Be 'Changed'
+
+        $childDir = Join-Path $dir 'nested'
+        $childFile = Join-Path $childDir 'dump.dmp'
+        $null = New-Item -ItemType Directory -Path $childDir -Force
+        [System.IO.File]::WriteAllText($childFile, 'probe')
+
+        $childDirAcl = Get-TestDirAcl $childDir
+        $childDirAcl.AreAccessRulesProtected | Should -BeFalse
+        $childDirRules = @($childDirAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+        @($childDirRules | Where-Object { -not $_.IsInherited }).Count | Should -Be 0
+        @($childDirRules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique) |
+            Should -Be @($script:ExpectedAllowedSids | Sort-Object -Unique)
+        @($childDirRules | Where-Object { $_.IdentityReference.Value -in @('S-1-5-11', 'S-1-5-32-545') }).Count | Should -Be 0
+
+        $childFileAcl = Get-TestFileAcl $childFile
+        $childFileRules = @($childFileAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+        @($childFileRules | Where-Object { $_.IsInherited }).Count | Should -Be $script:ExpectedAllowedSids.Count
+        @($childFileRules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique) |
+            Should -Be @($script:ExpectedAllowedSids | Sort-Object -Unique)
+        @($childFileRules | Where-Object { $_.IdentityReference.Value -in @('S-1-5-11', 'S-1-5-32-545') }).Count | Should -Be 0
+    }
+
+    It 'rejects a reparse point (junction) at the target or parent segment without modifying the target' {
+        $base = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('prot-reparse-' + [guid]::NewGuid().ToString('n'))))
+        $target = Join-Path $base 'real-target'
+        $junction = Join-Path $base 'junction-dir'
+        $null = New-Item -ItemType Directory -Path $target -Force
+        $targetAclBefore = (Get-TestDirAcl $target).Sddl
+        & cmd.exe /c mklink /J $junction $target 2>&1 | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        (([System.IO.File]::GetAttributes($junction)) -band [System.IO.FileAttributes]::ReparsePoint) | Should -Not -Be 0
+
+        try {
+            foreach ($candidate in $junction, (Join-Path $junction 'child')) {
+                foreach ($dry in $true, $false) {
+                    $r = Get-Item1 (Invoke-Script @{ protectedDirectories = @($candidate) } $dry) 'ProtectedDirectories'
+                    $r.status | Should -Be 'Failed'
+                    $r.error | Should -BeLike '*reparse point*'
+                }
+            }
+            Test-Path -LiteralPath (Join-Path $target 'child') | Should -BeFalse
+            (Get-TestDirAcl $target).Sddl | Should -Be $targetAclBefore
+        }
+        finally {
+            if (Test-Path -LiteralPath $junction) {
+                [System.IO.Directory]::Delete($junction)
+            }
+        }
+    }
+
+    It 'rejects a non-directory file entry at the target or parent segment' {
+        $base = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('prot-file-' + [guid]::NewGuid().ToString('n'))))
+        $null = New-Item -ItemType Directory -Path $base -Force
+        $file = Join-Path $base 'regular-file'
+        [System.IO.File]::WriteAllText($file, 'not-a-directory')
+
+        foreach ($candidate in $file, (Join-Path $file 'child')) {
+            foreach ($dry in $true, $false) {
+                $r = Get-Item1 (Invoke-Script @{ protectedDirectories = @($candidate) } $dry) 'ProtectedDirectories'
+                $r.status | Should -Be 'Failed'
+                $r.error | Should -BeLike '*non-directory entry*'
+            }
+        }
+    }
+
+    It 'rejects invalid protected directory paths (<Case>)' -ForEach @(
+        @{ Case = 'drive root'; Path = 'C:\'; Expected = '*Invalid protected directory path*' }
+        @{ Case = 'relative path'; Path = 'relative\subdir'; Expected = '*Invalid protected directory path*' }
+        @{ Case = 'parent traversal'; Path = 'C:\cts\..\Windows'; Expected = '*contains invalid segments*' }
+    ) {
+        foreach ($dry in $true, $false) {
+            $r = Get-Item1 (Invoke-Script @{ protectedDirectories = @($Path) } $dry) 'ProtectedDirectories'
+            $r.status | Should -Be 'Failed'
+            $r.error | Should -BeLike $Expected
+        }
+    }
+
+    It 'does not create tools/dumps/runs inside a junction target when Get-CtsGuestConfiguration-shaped protectedDirectories and directories both target a junction root' {
+        $base = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('prot-dir-junction-' + [guid]::NewGuid().ToString('n'))))
+        $target = Join-Path $base 'real-target'
+        $root = Join-Path $base 'junction-root'
+        $null = New-Item -ItemType Directory -Path $target -Force
+        $targetAclBefore = (Get-TestDirAcl $target).Sddl
+
+        try {
+            & cmd.exe /c mklink /J $root $target 2>&1 | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            (([System.IO.File]::GetAttributes($root)) -band [System.IO.FileAttributes]::ReparsePoint) | Should -Not -Be 0
+
+            $tools = Join-Path $root 'tools'
+            $dumps = Join-Path $root 'dumps'
+            $runs = Join-Path $root 'runs'
+            $cfg = @{
+                directories          = @($root, $tools, $dumps, $runs)
+                protectedDirectories = @($root, $tools, $dumps, $runs)
+            }
+
+            foreach ($dry in $true, $false) {
+                $res = Invoke-Script $cfg $dry
+                $prot = Get-Item1 $res 'ProtectedDirectories'
+                $prot.status | Should -Be 'Failed'
+                $prot.error | Should -BeLike '*reparse point*'
+                @($res.items | Where-Object item -eq 'Directories').Count | Should -Be 0
+            }
+
+            foreach ($sub in 'tools', 'dumps', 'runs') {
+                Test-Path -LiteralPath (Join-Path $target $sub) | Should -BeFalse
+            }
+            (Get-TestDirAcl $target).Sddl | Should -Be $targetAclBefore
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) {
+                [System.IO.Directory]::Delete($root)
+            }
+        }
+    }
+
+    It 'fails uncovered sibling directories without creating them when ProtectedDirectories fails' {
+        $base = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('prot-dir-sibling-' + [guid]::NewGuid().ToString('n'))))
+        $target = Join-Path $base 'real-target'
+        $junctionRoot = Join-Path $base 'junction-root'
+        $siblingDir = Join-Path $base 'sibling-dir'
+        $prefixSiblingDir = Join-Path $base 'junction-root-sibling'
+        $null = New-Item -ItemType Directory -Path $target -Force
+        $targetAclBefore = (Get-TestDirAcl $target).Sddl
+
+        try {
+            & cmd.exe /c mklink /J $junctionRoot $target 2>&1 | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            (([System.IO.File]::GetAttributes($junctionRoot)) -band [System.IO.FileAttributes]::ReparsePoint) | Should -Not -Be 0
+
+            $cfg = @{
+                protectedDirectories = @($junctionRoot)
+                directories          = @($junctionRoot, (Join-Path $junctionRoot 'tools'), $siblingDir, $prefixSiblingDir)
+            }
+
+            foreach ($dry in $true, $false) {
+                $res = Invoke-Script $cfg $dry
+                $prot = Get-Item1 $res 'ProtectedDirectories'
+                $prot.status | Should -Be 'Failed'
+                $prot.error | Should -BeLike '*reparse point*'
+
+                $dirs = Get-Item1 $res 'Directories'
+                $dirs.status | Should -Be 'Failed'
+                $dirs.error | Should -BeLike 'Cannot configure directories because ProtectedDirectories did not succeed (Failed):*reparse point*'
+            }
+
+            Test-Path -LiteralPath $siblingDir | Should -BeFalse
+            Test-Path -LiteralPath $prefixSiblingDir | Should -BeFalse
+            Test-Path -LiteralPath (Join-Path $target 'tools') | Should -BeFalse
+            (Get-TestDirAcl $target).Sddl | Should -Be $targetAclBefore
+        }
+        finally {
+            if (Test-Path -LiteralPath $junctionRoot) {
+                [System.IO.Directory]::Delete($junctionRoot)
+            }
+        }
+    }
+
+    It 'still configures standalone directories when protectedDirectories is absent' {
+        $base = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('dir-standalone-' + [guid]::NewGuid().ToString('n'))))
+        $dirA = Join-Path $base 'tools'
+        $dirB = Join-Path $base 'nested\runs'
+        $cfg = @{ directories = @($dirA, $dirB) }
+
+        $dry = Invoke-Script $cfg $true
+        @($dry.items | Where-Object item -eq 'ProtectedDirectories').Count | Should -Be 0
+        $dryDirs = Get-Item1 $dry 'Directories'
+        $dryDirs.status | Should -Be 'WouldChange'
+        Test-Path -LiteralPath $dirA | Should -BeFalse
+        Test-Path -LiteralPath $dirB | Should -BeFalse
+
+        $applied = Invoke-Script $cfg $false
+        @($applied.items | Where-Object item -eq 'ProtectedDirectories').Count | Should -Be 0
+        $appliedDirs = Get-Item1 $applied 'Directories'
+        $appliedDirs.status | Should -Be 'Changed'
+        Test-Path -LiteralPath $dirA -PathType Container | Should -BeTrue
+        Test-Path -LiteralPath $dirB -PathType Container | Should -BeTrue
+
+        (Get-Item1 (Invoke-Script $cfg $true) 'Directories').status | Should -Be 'Compliant'
+        (Get-Item1 (Invoke-Script $cfg $false) 'Directories').status | Should -Be 'Compliant'
+    }
+
+    It 'creates unlisted child directories under a valid ProtectedDirectories parent without skipping them' {
+        $base = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('prot-dir-child-' + [guid]::NewGuid().ToString('n'))))
+        $root = Join-Path $base 'root'
+        $protectedChild = Join-Path $root 'tools'
+        $unlistedChild = Join-Path $root 'extra\child'
+        $cfg = @{
+            protectedDirectories = @($root, $protectedChild)
+            directories          = @($root, ($protectedChild.ToUpperInvariant() + '\'), $unlistedChild)
+        }
+
+        $dry = Invoke-Script $cfg $true
+        (Get-Item1 $dry 'ProtectedDirectories').status | Should -Be 'WouldChange'
+        $dryDirs = Get-Item1 $dry 'Directories'
+        $dryDirs.status | Should -Be 'WouldChange'
+        @($dryDirs.before) | Should -Be @($unlistedChild)
+        Test-Path -LiteralPath $root | Should -BeFalse
+        Test-Path -LiteralPath $unlistedChild | Should -BeFalse
+
+        $applied = Invoke-Script $cfg $false
+        (Get-Item1 $applied 'ProtectedDirectories').status | Should -Be 'Changed'
+        $appliedDirs = Get-Item1 $applied 'Directories'
+        $appliedDirs.status | Should -Be 'Changed'
+        Test-Path -LiteralPath $root -PathType Container | Should -BeTrue
+        Test-Path -LiteralPath $protectedChild -PathType Container | Should -BeTrue
+        Test-Path -LiteralPath $unlistedChild -PathType Container | Should -BeTrue
+        Assert-ProtectedDirectoryAcl $root
+        Assert-ProtectedDirectoryAcl $protectedChild
+
+        $second = Invoke-Script $cfg $false
+        (Get-Item1 $second 'ProtectedDirectories').status | Should -Be 'Compliant'
+        (Get-Item1 $second 'Directories').status | Should -Be 'Compliant'
+
+        $laterChild = Join-Path $root 'later\sub'
+        $cfgLater = @{
+            protectedDirectories = @($root, $protectedChild)
+            directories          = @($root, $protectedChild, $unlistedChild, $laterChild)
+        }
+        $laterApplied = Invoke-Script $cfgLater $false
+        (Get-Item1 $laterApplied 'ProtectedDirectories').status | Should -Be 'Compliant'
+        (Get-Item1 $laterApplied 'Directories').status | Should -Be 'Changed'
+        Test-Path -LiteralPath $laterChild -PathType Container | Should -BeTrue
     }
 }
 
@@ -702,6 +1297,159 @@ Describe 'Guest script: Defender exclusions (mocked)' {
         $r.before.realTimeProtection | Should -BeTrue
         $r.before.tamperProtected | Should -BeTrue
         Should -Invoke Add-MpPreference -Times 0
+    }
+
+    It 'fails closed in dry run and apply when ProtectedDirectories fails, without invoking Get-MpPreference or Add-MpPreference' {
+        $base = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('def-prot-fail-' + [guid]::NewGuid().ToString('n'))))
+        $target = Join-Path $base 'real-target'
+        $junction = Join-Path $base 'junction-root'
+        $validRoot = Join-Path $base 'valid'
+        $null = New-Item -ItemType Directory -Path $target -Force
+        & cmd.exe /c mklink /J $junction $target 2>&1 | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        (([System.IO.File]::GetAttributes($junction)) -band [System.IO.FileAttributes]::ReparsePoint) | Should -Not -Be 0
+
+        try {
+            $cfg = @{
+                protectedDirectories = @($junction)
+                defender             = @{
+                    exclusionPaths     = @((Join-Path $validRoot 'tools'), (Join-Path $validRoot 'dumps'), (Join-Path $validRoot 'runs'))
+                    exclusionProcesses = @((Join-Path $validRoot 'tools\ctsTraffic.exe'))
+                }
+            }
+            foreach ($dry in $true, $false) {
+                $res = Invoke-Script $cfg $dry
+                $prot = Get-Item1 $res 'ProtectedDirectories'
+                $prot.status | Should -Be 'Failed'
+                $prot.error | Should -BeLike '*reparse point*'
+
+                $def = Get-Item1 $res 'DefenderExclusions'
+                $def.status | Should -Be 'Failed'
+                $def.error | Should -BeLike 'Cannot configure Defender exclusions because ProtectedDirectories did not succeed (Failed):*reparse point*'
+            }
+            Should -Invoke Get-MpPreference -Times 0
+            Should -Invoke Add-MpPreference -Times 0
+            @($script:MpPaths).Count | Should -Be 0
+            @($script:MpProcesses).Count | Should -Be 0
+        }
+        finally {
+            if (Test-Path -LiteralPath $junction) {
+                [System.IO.Directory]::Delete($junction)
+            }
+        }
+    }
+
+    It 'fails closed for WerLocalDumps and DefenderExclusions together in dry run and apply when ProtectedDirectories fails, without writing HKCU or invoking Add-MpPreference' {
+        $base = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('wer-def-prot-fail-' + [guid]::NewGuid().ToString('n'))))
+        $target = Join-Path $base 'real-target'
+        $junctionRoot = Join-Path $base 'junction-root'
+        $werRegBase = "HKCU:\Software\ctsReliabilityPester-$([guid]::NewGuid().ToString('n'))"
+        $null = New-Item -ItemType Directory -Path $target -Force
+        & cmd.exe /c mklink /J $junctionRoot $target 2>&1 | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        (([System.IO.File]::GetAttributes($junctionRoot)) -band [System.IO.FileAttributes]::ReparsePoint) | Should -Not -Be 0
+
+        try {
+            $tools = Join-Path $junctionRoot 'tools'
+            $dumps = Join-Path $junctionRoot 'dumps'
+            $runs = Join-Path $junctionRoot 'runs'
+            $cfg = @{
+                protectedDirectories = @($junctionRoot, $tools, $dumps, $runs)
+                werLocalDumps        = @(
+                    @{ registryPath = "$werRegBase\ctsTraffic.exe"; image = 'ctsTraffic.exe'; folder = $dumps; dumpType = 2; dumpCount = 10 }
+                    @{ registryPath = "$werRegBase\svchost.exe"; image = 'svchost.exe'; folder = $dumps; dumpType = 2; dumpCount = 10 }
+                    @{ registryPath = "$werRegBase\ctstraffic_verifier.exe"; image = 'ctstraffic_verifier.exe'; folder = $dumps; dumpType = 2; dumpCount = 10 }
+                )
+                defender             = @{
+                    exclusionPaths     = @($tools, $dumps, $runs)
+                    exclusionProcesses = @((Join-Path $tools 'ctsTraffic.exe'))
+                }
+            }
+            foreach ($dry in $true, $false) {
+                $res = Invoke-Script $cfg $dry
+                $prot = Get-Item1 $res 'ProtectedDirectories'
+                $prot.status | Should -Be 'Failed'
+                $prot.error | Should -BeLike '*reparse point*'
+
+                foreach ($img in 'ctsTraffic.exe', 'svchost.exe', 'ctstraffic_verifier.exe') {
+                    $werItem = Get-Item1 $res "WerLocalDumps:$img"
+                    $werItem.status | Should -Be 'Failed'
+                    $werItem.error | Should -BeLike 'Cannot configure WER LocalDumps because ProtectedDirectories did not succeed (Failed):*reparse point*'
+                    Test-Path -LiteralPath "$werRegBase\$img" | Should -BeFalse
+                }
+
+                $def = Get-Item1 $res 'DefenderExclusions'
+                $def.status | Should -Be 'Failed'
+                $def.error | Should -BeLike 'Cannot configure Defender exclusions because ProtectedDirectories did not succeed (Failed):*reparse point*'
+            }
+            Test-Path -LiteralPath $werRegBase | Should -BeFalse
+            Should -Invoke Get-MpPreference -Times 0
+            Should -Invoke Add-MpPreference -Times 0
+            @($script:MpPaths).Count | Should -Be 0
+            @($script:MpProcesses).Count | Should -Be 0
+            foreach ($sub in 'tools', 'dumps', 'runs') {
+                Test-Path -LiteralPath (Join-Path $target $sub) | Should -BeFalse
+            }
+        }
+        finally {
+            Remove-Item -LiteralPath $werRegBase -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $junctionRoot) {
+                [System.IO.Directory]::Delete($junctionRoot)
+            }
+        }
+    }
+
+    It 'fails closed for standalone DefenderExclusions in dry run and apply when <Kind> targets a junction or child under a junction' -ForEach @(
+        @{ Kind = 'exclusionPaths (junction itself)'; PathSubdir = ''; ProcessUnderJunction = $false }
+        @{ Kind = 'exclusionPaths (child under junction)'; PathSubdir = 'dumps'; ProcessUnderJunction = $false }
+        @{ Kind = 'exclusionProcesses (parent is junction)'; PathSubdir = ''; ProcessUnderJunction = $true }
+        @{ Kind = 'exclusionProcesses (parent is child under junction)'; PathSubdir = 'tools'; ProcessUnderJunction = $true }
+    ) {
+        $base = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('def-standalone-junc-' + [guid]::NewGuid().ToString('n'))))
+        $target = Join-Path $base 'real-target'
+        $junction = Join-Path $base 'junction-dir'
+        $validRoot = Join-Path $base 'valid'
+        $null = New-Item -ItemType Directory -Path $target -Force
+        & cmd.exe /c mklink /J $junction $target 2>&1 | Out-Null
+        $LASTEXITCODE | Should -Be 0
+        (([System.IO.File]::GetAttributes($junction)) -band [System.IO.FileAttributes]::ReparsePoint) | Should -Not -Be 0
+
+        try {
+            $juncCandidate = if ($PathSubdir) { Join-Path $junction $PathSubdir } else { $junction }
+            $cfg = if ($ProcessUnderJunction) {
+                @{
+                    defender = @{
+                        exclusionPaths     = @((Join-Path $validRoot 'tools'))
+                        exclusionProcesses = @((Join-Path $juncCandidate 'ctsTraffic.exe'))
+                    }
+                }
+            }
+            else {
+                @{
+                    defender = @{
+                        exclusionPaths     = @($juncCandidate)
+                        exclusionProcesses = @((Join-Path $validRoot 'tools\ctsTraffic.exe'))
+                    }
+                }
+            }
+
+            foreach ($dry in $true, $false) {
+                $res = Invoke-Script $cfg $dry
+                @($res.items | Where-Object item -eq 'ProtectedDirectories').Count | Should -Be 0
+                $def = Get-Item1 $res 'DefenderExclusions'
+                $def.status | Should -Be 'Failed'
+                $def.error | Should -BeLike '*reparse point*'
+            }
+            Should -Invoke Get-MpPreference -Times 0
+            Should -Invoke Add-MpPreference -Times 0
+            @($script:MpPaths).Count | Should -Be 0
+            @($script:MpProcesses).Count | Should -Be 0
+        }
+        finally {
+            if (Test-Path -LiteralPath $junction) {
+                [System.IO.Directory]::Delete($junction)
+            }
+        }
     }
 }
 

@@ -1,6 +1,49 @@
-# Guest OS configuration: desired state per VM (from the lab definition and topology) and an idempotent
-# guest-side script that reports, and unless -DryRun applies, each setting. The script runs unchanged in a
-# guest session or locally (tests use it locally with mocks).
+<#
+Purpose:
+    Dot-sourced helper library loaded by CtsReliability.psm1 defining the desired
+    guest OS configuration per lab VM (Get-CtsGuestConfiguration), the embedded
+    idempotent guest-side script ($script:CtsGuestConfigScript /
+    Get-CtsGuestConfigScript), the dry-run/apply runner (Invoke-CtsGuestConfiguration),
+    and post-reboot time-sync activation cleanup (Clear-CtsGuestTimeSyncActivation).
+    Configured sections cover lab directories, protected non-reparse directory ACLs
+    (SYSTEM, Administrators, and current user SID with inheritance disabled),
+    adapter MAC/IP/DNS settings, interface learning disablement (G5-Cfg),
+    unattend password cleanup, WinRM, inbound firewall rules, CrashControl memory
+    dumps, static page file, WER LocalDumps (ctsTraffic.exe, svchost.exe, and
+    ctstraffic_verifier.exe), High Performance power plan, Windows Update
+    policies, Defender folder/process exclusions, and Hyper-V-only W32Time
+    configuration. The embedded script runs unchanged inside a guest session or
+    locally (unit tests run it locally with mocks and HKCU paths).
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+ on Windows.
+    - Dot-sourced via CtsReliability.psm1 alongside sibling helpers providing
+      ConvertTo-CtsGuestRootPath (Lab.ps1), $script:CtsTimeSyncActivationRegistryPath
+      and $script:CtsTimeSourceReaderScript (Clock.ps1), and Invoke-CtsGuestCommand
+      (Transport.ps1 when -GuestSession is supplied).
+    - Running Invoke-CtsGuestConfiguration against a live OS (without mocks)
+      requires Windows administrative privileges for HKLM, service, firewall,
+      adapter, and Defender changes, matching adapter MAC addresses, and guest
+      tooling (NetAdapter, NetTCPIP, NetSecurity, Defender, WSMan, CIM,
+      powercfg.exe, w32tm.exe, sc.exe).
+
+Post-conditions:
+    - Dot-sourcing defines functions and $script:CtsGuestConfigScript in module
+      scope without modifying local or guest state.
+    - Get-CtsGuestConfiguration returns a pure JSON-serializable [pscustomobject]
+      with no side effects, throwing if VmName is missing from Topology or
+      guest.rootPath fails validation.
+    - Invoke-CtsGuestConfiguration defaults to dry-run (-DryRun:$true), returning
+      per-item status (Compliant, WouldChange, Blocked, Failed) with no changes;
+      with -Apply it converges present sections, returns Changed (setting
+      rebootRequired for CrashControl, PageFile, and TimeSync) or Blocked/Failed,
+      and leaves configured OS settings (and the TimeSync activation marker when
+      TimeSync changes) persisted on the target.
+    - Clear-CtsGuestTimeSyncActivation deletes the time-sync activation marker
+      only when VerifyResult reports TimeSync as Compliant and the marker state is
+      PendingRebooted; otherwise throws without removing the marker.
+#>
+
 
 function ConvertTo-CtsMacDisplay {
     param([Parameter(Mandatory)][string]$Mac)
@@ -64,6 +107,7 @@ function Get-CtsGuestConfiguration {
         computerName   = $vm.ComputerName
         rootPath       = $root
         directories    = @($root, $tools, $dumps, $runs)
+        protectedDirectories = @($root, $tools, $dumps, $runs)
         adapters       = $adapters
         interfaceLearning = $learning
         unattendCleanup = $true
@@ -77,10 +121,20 @@ function Get-CtsGuestConfiguration {
             }
         }
         pageFile       = [ordered]@{ path = 'C:\pagefile.sys'; initialMB = $memoryMB + 1024; maximumMB = $memoryMB + 1024 }
-        werLocalDumps  = @([ordered]@{
+        werLocalDumps  = @(
+            [ordered]@{
                 registryPath = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\ctsTraffic.exe'
                 image = 'ctsTraffic.exe'; folder = $dumps; dumpType = 2; dumpCount = 10
-            })
+            }
+            [ordered]@{
+                registryPath = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\svchost.exe'
+                image = 'svchost.exe'; folder = $dumps; dumpType = 2; dumpCount = 10
+            }
+            [ordered]@{
+                registryPath = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\ctstraffic_verifier.exe'
+                image = 'ctstraffic_verifier.exe'; folder = $dumps; dumpType = 2; dumpCount = 10
+            }
+        )
         power          = [ordered]@{ schemeGuid = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'; hibernate = $false }
         # Automatic updates off by policy; wuauserv stays at its default Manual start type (the OS resets Disabled).
         windowsUpdate  = [ordered]@{
@@ -176,9 +230,256 @@ function ConvertTo-Hashtable($o) {
     return $h
 }
 
+function Assert-CtsNonReparseDirectoryPath([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or $Path -notmatch '^[A-Za-z]:\\[^\\]') {
+        throw "Invalid protected directory path '$Path'."
+    }
+    if ($Path.Substring(2) -match '[\x00-\x1f"<>|?*/:]') {
+        throw "Invalid characters in protected directory path '$Path'."
+    }
+    $normalized = $Path.TrimEnd('\')
+    if ($normalized.Length -le 3) {
+        throw "Protected directory path '$Path' cannot be a drive root."
+    }
+    $segments = $normalized.Substring(3).Split('\')
+    if (@($segments | Where-Object { $_ -eq '' -or $_ -eq '.' -or $_ -eq '..' -or $_ -cne $_.Trim().TrimEnd('.') }).Count -gt 0) {
+        throw "Protected directory path '$Path' contains invalid segments."
+    }
+    $cur = $normalized.Substring(0, 3)
+    $rootAttr = [System.IO.File]::GetAttributes($cur)
+    if (($rootAttr -band [System.IO.FileAttributes]::Directory) -eq 0 -or
+        ($rootAttr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Protected directory drive root '$cur' is not a valid non-reparse directory."
+    }
+    $existsAll = $true
+    foreach ($seg in $segments) {
+        $cur = Join-Path $cur $seg
+        $attr = $null
+        try {
+            $attr = [System.IO.File]::GetAttributes($cur)
+        }
+        catch {
+            $inner = $_.Exception.InnerException
+            if ($inner -is [System.IO.FileNotFoundException] -or $inner -is [System.IO.DirectoryNotFoundException] -or
+                $_.Exception -is [System.IO.FileNotFoundException] -or $_.Exception -is [System.IO.DirectoryNotFoundException]) {
+                $existsAll = $false
+                break
+            }
+            throw
+        }
+        if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Protected directory path '$normalized' contains a reparse point at '$cur'."
+        }
+        if (($attr -band [System.IO.FileAttributes]::Directory) -eq 0) {
+            throw "Protected directory path '$normalized' has a non-directory entry at '$cur'."
+        }
+    }
+    return [pscustomobject]@{ path = $normalized; exists = $existsAll }
+}
+
+function Get-CtsDirectoryAcl([string]$Path) {
+    $dirInfo = [System.IO.DirectoryInfo]::new($Path)
+    $sections = [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access
+    if ('System.IO.FileSystemAclExtensions' -as [type]) {
+        return [System.IO.FileSystemAclExtensions]::GetAccessControl($dirInfo, $sections)
+    }
+    return $dirInfo.GetAccessControl($sections)
+}
+
+function Set-CtsDirectoryAcl([string]$Path, [System.Security.AccessControl.DirectorySecurity]$Security) {
+    $dirInfo = [System.IO.DirectoryInfo]::new($Path)
+    if ('System.IO.FileSystemAclExtensions' -as [type]) {
+        [System.IO.FileSystemAclExtensions]::SetAccessControl($dirInfo, $Security)
+    }
+    else {
+        $dirInfo.SetAccessControl($Security)
+    }
+}
+
+function New-CtsProtectedDirectory([string]$Path, [System.Security.AccessControl.DirectorySecurity]$Security) {
+    if ('System.IO.FileSystemAclExtensions' -as [type]) {
+        $null = [System.IO.FileSystemAclExtensions]::CreateDirectory($Security, $Path)
+    }
+    else {
+        $null = [System.IO.Directory]::CreateDirectory($Path, $Security)
+    }
+}
+
+function New-CtsProtectedDirectorySecurity([string[]]$AllowedSids, [System.Security.Principal.SecurityIdentifier]$Owner) {
+    $sec = [System.Security.AccessControl.DirectorySecurity]::new()
+    $sec.SetAccessRuleProtection($true, $false)
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $prop = [System.Security.AccessControl.PropagationFlags]::None
+    $rights = [System.Security.AccessControl.FileSystemRights]::FullControl
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    foreach ($sid in $AllowedSids) {
+        $sec.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new($sid), $rights, $inherit, $prop, $allow))
+    }
+    if ($null -ne $Owner) {
+        $sec.SetOwner($Owner)
+    }
+    return $sec
+}
+
+if ($Config.protectedDirectories) {
+    $currentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $allowedDirSids = @('S-1-5-18', 'S-1-5-32-544')
+    if ($currentUserSid -and ($allowedDirSids -notcontains $currentUserSid)) {
+        $allowedDirSids += $currentUserSid
+    }
+    $seenDirs = @{}
+    $protectedDirTargets = @(
+        foreach ($rawDir in @($Config.protectedDirectories | Where-Object { $null -ne $_ })) {
+            $dirText = [string]$rawDir
+            $key = $dirText.TrimEnd('\').ToLowerInvariant()
+            if (-not $seenDirs.ContainsKey($key)) {
+                $seenDirs[$key] = $true
+                $dirText
+            }
+        }
+    ) | Sort-Object { ($_.TrimEnd('\')).Split('\').Count }, { $_ }
+
+    Invoke-ConfigItem -Name 'ProtectedDirectories' -Get {
+        $requiredInherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+        $requiredProp = [System.Security.AccessControl.PropagationFlags]::None
+        $requiredRights = [System.Security.AccessControl.FileSystemRights]::FullControl
+        @(foreach ($dirPath in $protectedDirTargets) {
+            $checked = Assert-CtsNonReparseDirectoryPath $dirPath
+            if (-not $checked.exists) {
+                [pscustomobject]@{
+                    path                 = $checked.path
+                    exists               = $false
+                    accessRulesProtected = $false
+                    owner                = $null
+                    ownerTrusted         = $false
+                    allowedSids          = @($allowedDirSids)
+                    extraPrincipals      = @()
+                    inheritedRuleCount   = 0
+                    missingAllowedSids   = @($allowedDirSids)
+                    compliant            = $false
+                }
+                continue
+            }
+            $acl = Get-CtsDirectoryAcl $checked.path
+            $protected = [bool]$acl.AreAccessRulesProtected
+            $ownerSidObj = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+            $ownerSid = if ($ownerSidObj) { $ownerSidObj.Value } else { $null }
+            $ownerTrusted = ($null -ne $ownerSid) -and ($ownerSid -in $allowedDirSids)
+            $inheritedCount = 0
+            $extraPrincipals = [System.Collections.Generic.List[string]]::new()
+            $coveredAllowed = @{}
+            foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+                $sidVal = $rule.IdentityReference.Value
+                if ($rule.IsInherited) {
+                    $inheritedCount++
+                    $extraPrincipals.Add("$sidVal(Inherited)")
+                    continue
+                }
+                if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+                    $extraPrincipals.Add("$sidVal($($rule.AccessControlType))")
+                    continue
+                }
+                if ($sidVal -notin $allowedDirSids) {
+                    $extraPrincipals.Add($sidVal)
+                    continue
+                }
+                if (($rule.FileSystemRights -band $requiredRights) -eq $requiredRights -and
+                    ($rule.InheritanceFlags -band $requiredInherit) -eq $requiredInherit -and
+                    $rule.PropagationFlags -eq $requiredProp) {
+                    $coveredAllowed[$sidVal] = $true
+                }
+                else {
+                    $extraPrincipals.Add("$sidVal(ScopeOrRights)")
+                }
+            }
+            $missingAllowed = @($allowedDirSids | Where-Object { -not $coveredAllowed.ContainsKey($_) })
+            $compliant = $protected -and $ownerTrusted -and ($inheritedCount -eq 0) -and ($extraPrincipals.Count -eq 0) -and ($missingAllowed.Count -eq 0)
+            [pscustomobject]@{
+                path                 = $checked.path
+                exists               = $true
+                accessRulesProtected = $protected
+                owner                = $ownerSid
+                ownerTrusted         = $ownerTrusted
+                allowedSids          = @($allowedDirSids)
+                extraPrincipals      = @($extraPrincipals)
+                inheritedRuleCount   = $inheritedCount
+                missingAllowedSids   = @($missingAllowed)
+                compliant            = $compliant
+            }
+        })
+    } -Test { param($s)
+        @($s).Count -eq $protectedDirTargets.Count -and (@($s | Where-Object { -not $_.compliant }).Count -eq 0)
+    } -Set { param($s)
+        foreach ($entry in $s) {
+            if ($entry.compliant) { continue }
+            $checked = Assert-CtsNonReparseDirectoryPath $entry.path
+            $targetOwner = $null
+            if ($checked.exists -and -not $entry.ownerTrusted) {
+                $principal = [System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()
+                $targetOwner = if ($principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
+                    [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+                }
+                else {
+                    [System.Security.Principal.SecurityIdentifier]::new($currentUserSid)
+                }
+            }
+            $sec = New-CtsProtectedDirectorySecurity -AllowedSids $allowedDirSids -Owner $targetOwner
+            if (-not $checked.exists) {
+                New-CtsProtectedDirectory -Path $checked.path -Security $sec
+            }
+            else {
+                Set-CtsDirectoryAcl -Path $checked.path -Security $sec
+            }
+        }
+    }
+}
+
 if ($Config.directories) {
-    Invoke-ConfigItem -Name 'Directories' -Get { @($Config.directories | Where-Object { -not (Test-Path -LiteralPath $_) }) } `
-        -Test { param($s) -not $s } -Set { param($s) foreach ($d in $s) { $null = New-Item -ItemType Directory -Path $d -Force } }
+    $convertDirNorm = {
+        param([string]$Path)
+        if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+        $p = $Path.Trim().Replace('/', '\')
+        if ($p -match '^\\\\[?.]\\([A-Za-z]:\\.*)$') { $p = $Matches[1] }
+        if ($p -match '^[A-Za-z]:\\') {
+            try { $p = [System.IO.Path]::GetFullPath($p) } catch {}
+        }
+        $p = $p.TrimEnd('\')
+        if ($p.Length -eq 2 -and $p[1] -eq ':') { $p = "$p\" }
+        return $p
+    }
+    $protectedBases = @(
+        foreach ($p in @($Config.protectedDirectories | Where-Object { $null -ne $_ })) {
+            $norm = & $convertDirNorm ([string]$p)
+            if ($norm) { $norm }
+        }
+    )
+    $uncoveredDirs = @(
+        foreach ($rawDir in @($Config.directories | Where-Object { $null -ne $_ })) {
+            $dirText = [string]$rawDir
+            $dirNorm = & $convertDirNorm $dirText
+            if (-not $dirNorm) { continue }
+            $covered = $false
+            foreach ($baseNorm in $protectedBases) {
+                if ($dirNorm.Equals($baseNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $covered = $true
+                    break
+                }
+            }
+            if (-not $covered) { $dirText }
+        }
+    )
+    if ($uncoveredDirs.Count -gt 0) {
+        $protectedItem = @($results | Where-Object { $_.item -eq 'ProtectedDirectories' })
+        if ($protectedItem.Count -gt 0 -and $protectedItem[0].status -notin @('Compliant', 'Changed', 'WouldChange')) {
+            Invoke-ConfigItem -Name 'Directories' -Get {
+                throw "Cannot configure directories because ProtectedDirectories did not succeed ($($protectedItem[0].status)): $($protectedItem[0].error)"
+            } -Test { param($s) $false } -Set { param($s) }
+        }
+        else {
+            Invoke-ConfigItem -Name 'Directories' -Get { @($uncoveredDirs | Where-Object { -not (Test-Path -LiteralPath $_) }) } `
+                -Test { param($s) -not $s } -Set { param($s) foreach ($d in $s) { $null = New-Item -ItemType Directory -Path $d -Force } }
+        }
+    }
 }
 
 if ($Config.unattendCleanup) {
@@ -356,7 +657,18 @@ if ($Config.pageFile) {
 foreach ($wer in @($Config.werLocalDumps | Where-Object { $_ })) {
     $werPath = $wer.registryPath
     $werWant = [ordered]@{ DumpFolder = [string]$wer.folder; DumpType = [int]$wer.dumpType; DumpCount = [int]$wer.dumpCount }
-    Invoke-ConfigItem -Name "WerLocalDumps:$($wer.image)" -Get { Get-RegValues $werPath @($werWant.Keys) } `
+    Invoke-ConfigItem -Name "WerLocalDumps:$($wer.image)" -Get {
+        if ($Config.protectedDirectories) {
+            $protectedItem = @($results | Where-Object { $_.item -eq 'ProtectedDirectories' })
+            if ($protectedItem.Count -eq 0 -or $protectedItem[0].status -notin @('Compliant', 'Changed', 'WouldChange')) {
+                $protStatus = if ($protectedItem.Count -gt 0) { $protectedItem[0].status } else { 'Missing' }
+                $protErr = if ($protectedItem.Count -gt 0) { $protectedItem[0].error } else { 'ProtectedDirectories item was not recorded.' }
+                throw "Cannot configure WER LocalDumps because ProtectedDirectories did not succeed ($protStatus): $protErr"
+            }
+        }
+        $null = Assert-CtsNonReparseDirectoryPath $werWant.DumpFolder
+        Get-RegValues $werPath @($werWant.Keys)
+    } `
         -Test { param($s) foreach ($k in $werWant.Keys) { if ($s.$k -ne $werWant[$k]) { return $false } }; $true } `
         -Set { param($s) Set-RegValues $werPath $werWant }
 }
@@ -412,9 +724,23 @@ if ($Config.defender) {
     $requiredProcesses = @($Config.defender.exclusionProcesses | Where-Object { $_ })
     # Add-only: never Set-MpPreference (replaces lists) or Remove-MpPreference; unrelated exclusions are left alone.
     Invoke-ConfigItem -Name 'DefenderExclusions' -Get {
+        if ($Config.protectedDirectories) {
+            $protectedItem = @($results | Where-Object { $_.item -eq 'ProtectedDirectories' })
+            if ($protectedItem.Count -eq 0 -or $protectedItem[0].status -notin @('Compliant', 'Changed', 'WouldChange')) {
+                $protStatus = if ($protectedItem.Count -gt 0) { $protectedItem[0].status } else { 'Missing' }
+                $protErr = if ($protectedItem.Count -gt 0) { $protectedItem[0].error } else { 'ProtectedDirectories item was not recorded.' }
+                throw "Cannot configure Defender exclusions because ProtectedDirectories did not succeed ($protStatus): $protErr"
+            }
+        }
         # Defense in depth for the host-side rootPath check: never exclude a drive root or a top-level folder.
         $shallow = @($requiredPaths + $requiredProcesses | Where-Object { [string]$_ -notmatch '^[A-Za-z]:\\[^\\]+\\[^\\]+' })
         if ($shallow.Count -gt 0) { throw "Refusing too-broad Defender exclusion: $($shallow[0])" }
+        foreach ($p in $requiredPaths) {
+            $null = Assert-CtsNonReparseDirectoryPath ([string]$p)
+        }
+        foreach ($proc in $requiredProcesses) {
+            $null = Assert-CtsNonReparseDirectoryPath (Split-Path -Parent ([string]$proc))
+        }
         $mp = Get-MpPreference
         $paths = @($mp.ExclusionPath | Where-Object { $_ })
         $processes = @($mp.ExclusionProcess | Where-Object { $_ })
