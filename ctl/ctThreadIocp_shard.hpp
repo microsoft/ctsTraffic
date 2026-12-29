@@ -24,6 +24,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -40,7 +41,6 @@ namespace ctl
 {
     // ctThreadIocp_shard
     // - creates an IO Completion Port and associates the provided HANDLE/SOCKET
-    //   with it
     // - preallocates per-worker OVERLAPPED_ENTRY batch buffers before spawning
     //   `numThreads` worker threads that call GetQueuedCompletionStatusEx
     // - when an OVERLAPPED* (that was returned from new_request) completes,
@@ -61,17 +61,16 @@ namespace ctl
         //   are pre-allocated, and all numThreads (defaulting to max(1, hardware_concurrency)) workers
         //   are running. On any failure, partial state is rolled back via shutdown() / RAII before throwing.
         explicit ctThreadIocp_shard(HANDLE _handle, size_t numThreads = 0, const std::vector<GroupAffinity>& groupAffinities = {}, size_t batchSize = 1)
-            : m_groupAffinities(groupAffinities), m_batchSize(batchSize ? batchSize : 1)
+            : m_batchSize(batchSize > 0 ? batchSize : 1)
         {
             THROW_WIN32_IF(ERROR_INVALID_PARAMETER, m_batchSize > (std::numeric_limits<ULONG>::max)());
-            Init(_handle, numThreads);
+            Init(_handle, numThreads, groupAffinities);
         }
 
         // SOCKET overload forwards to HANDLE constructor
         explicit ctThreadIocp_shard(SOCKET _socket, size_t numThreads = 0, const std::vector<GroupAffinity>& groupAffinities = {}, size_t batchSize = 1)
             : ctThreadIocp_shard(reinterpret_cast<HANDLE>(_socket), numThreads, groupAffinities, batchSize) // NOLINT(performance-no-int-to-ptr)
-        {
-        }
+        {}
 
         // Preconditions: must NOT run on one of this shard's own worker threads (inherits shutdown()).
         // Postconditions: idempotently drains admitted requests, joins all workers, and closes m_iocp.
@@ -109,7 +108,7 @@ namespace ctl
 
             auto rollback = wil::scope_exit([&]() noexcept {
                 DecrementPendingRequest();
-            });
+                });
 
             auto* new_callback = new ctThreadIocpCallbackInfo(std::move(_callback));
             rollback.release();
@@ -132,7 +131,7 @@ namespace ctl
 
         // Preconditions:
         // - Must NOT be called from inside any of this shard's own worker threads (fails fast via
-        //   m_workerThreadIds check to prevent self-join deadlock).
+        //   WorkThreadInfo::thread_id check to prevent self-join deadlock).
         // - Callers must close or cancel the underlying HANDLE/SOCKET before/during shutdown() so
         //   admitted I/O requests complete and m_pendingRequests reaches 0.
         // State transitions:
@@ -141,9 +140,11 @@ namespace ctl
         // Postconditions:
         // - Idempotent and safe for concurrent callers: non-owners sleep on m_cv until m_shutdownComplete.
         // - Admission for new_request() is permanently closed; all admitted requests have completed or
-        //   been cancelled; all worker threads are woken (PQCS retry loop with 10ms..100ms backoff plus
-        //   workers' bounded 250ms GetQueuedCompletionStatusEx timeout fallback) and joined; m_workers
-        //   and m_workerBuffers are cleared; and m_iocp.reset() runs STRICTLY post-join under m_lock.
+        //   been cancelled; one shutdown sentinel is posted and chained through the workers (each worker
+        //   re-posts one before exiting; workers' bounded 250ms GetQueuedCompletionStatusEx timeout is
+        //   the backstop if a post fails); all workers are joined (by the single owning caller,
+        //   outside m_lock); m_workerInfo is cleared; and m_iocp.reset() runs STRICTLY post-join
+        //   under m_lock.
         void shutdown() noexcept
         {
             {
@@ -154,10 +155,12 @@ namespace ctl
                 }
 
                 const auto currentThreadId = std::this_thread::get_id();
-                for (const auto& workerId : m_workerThreadIds)
+                for (const auto& worker : m_workerInfo)
                 {
+                    // thread_id (immutable once published) rather than thread.get_id():
+                    // the owning caller joins `thread` outside m_lock
                     CTS_FAIL_FAST_IF_MSG(
-                        workerId == currentThreadId,
+                        worker->thread_id == currentThreadId,
                         "ctThreadIocp_shard::shutdown() cannot be called from inside its own worker thread");
                 }
 
@@ -178,95 +181,52 @@ namespace ctl
             }
 
             // All admitted requests have completed and admission is permanently closed.
-            // Wake every remaining worker thread with shutdown sentinels; if posting fails
-            // transiently or a batching worker cannot re-post extra sentinels, retry with
-            // bounded backoff. Workers also use a bounded GetQueuedCompletionStatusEx timeout
-            // so shutdown always terminates even under persistent PostQueuedCompletionStatus
-            // failure, without ever closing m_iocp while worker threads are still running.
-            constexpr DWORD c_minRetryBackoffMs = 10UL;
-            constexpr DWORD c_maxRetryBackoffMs = 100UL;
-            DWORD retryBackoffMs = c_minRetryBackoffMs;
-            for (;;)
+            // Post ONE sentinel: each worker that dequeues it re-posts one before exiting
+            // (a chain), so every worker wakes without shutdown() tracking worker counts.
+            // If the post fails, workers still exit within c_workerWaitTimeoutMs because their
+            // loop re-checks (m_closing && m_pendingRequests == 0) after every timeout.
+            // m_iocp is never closed while a worker is running (reset strictly post-join).
+            PostShutdownSentinel();
+
+            // Only this (owning) caller reaches here, and m_workerInfo's structure is immutable
+            // until the final section below, so it is safe to iterate and join without m_lock.
+            // Concurrent shutdown() callers are asleep on m_cv and only read thread_id.
+            for (const auto& worker : m_workerInfo)
             {
-                size_t remainingWorkers = 0;
-                HANDLE iocpHandle = nullptr;
+                if (worker->thread.joinable())
                 {
-                    const auto lock = wil::AcquireSRWLockShared(&m_lock);
-                    remainingWorkers = m_activeWorkers;
-                    iocpHandle = m_iocp.get();
-                }
-
-                if (remainingWorkers == 0 || iocpHandle == nullptr)
-                {
-                    break;
-                }
-
-                bool allPosted = true;
-                for (size_t i = 0; i < remainingWorkers; ++i)
-                {
-                    if (!PostQueuedCompletionStatus(iocpHandle, 0, c_shutdownCompletionKey, nullptr))
-                    {
-                        LOG_LAST_ERROR();
-                        allPosted = false;
-                        break;
-                    }
-                }
-
-                const DWORD waitMs = allPosted ? c_maxRetryBackoffMs : retryBackoffMs;
-                if (allPosted)
-                {
-                    retryBackoffMs = c_minRetryBackoffMs;
-                }
-                else
-                {
-                    retryBackoffMs = (std::min)(retryBackoffMs * 2UL, c_maxRetryBackoffMs);
-                }
-
-                {
-                    const auto lock = wil::AcquireSRWLockExclusive(&m_lock);
-                    if (m_activeWorkers == 0)
-                    {
-                        break;
-                    }
-                    SleepConditionVariableSRW(&m_cv, &m_lock, waitMs, 0);
-                    if (m_activeWorkers == 0)
-                    {
-                        break;
-                    }
+                    worker->thread.join();
                 }
             }
 
-            for (auto& t : m_workers)
-            {
-                if (t.joinable())
-                {
-                    t.join();
-                }
-            }
-            m_workers.clear();
-            m_workerBuffers.clear();
-
-            {
-                const auto lock = wil::AcquireSRWLockExclusive(&m_lock);
-                m_iocp.reset();
-                m_shutdownComplete = true;
-                WakeAllConditionVariable(&m_cv);
-            }
+            const auto lock = wil::AcquireSRWLockExclusive(&m_lock);
+            m_workerInfo.clear();
+            m_iocp.reset();
+            m_shutdownComplete = true;
+            WakeAllConditionVariable(&m_cv);
         }
 
     private:
         // Locking / Threading: acquires m_lock shared so m_iocp cannot close concurrently.
-        // Postconditions: returns false if m_iocp is already closed (post-shutdown) or if
-        // PostQueuedCompletionStatus fails; otherwise queues one shutdown sentinel
-        // (key == c_shutdownCompletionKey, no OVERLAPPED*, so no request is ever owned or deleted by it).
-        bool PostShutdownSentinel() const noexcept
+        // Postconditions: queues one shutdown sentinel (key == c_shutdownCompletionKey, no OVERLAPPED*,
+        // so no request is ever owned or deleted by it), unless m_iocp is already closed (post-shutdown,
+        // a no-op) or PostQueuedCompletionStatus fails (logged). Failure is deliberately not reported to
+        // callers: the sentinel is only a wake-up optimization, and every worker re-checks
+        // (m_closing && m_pendingRequests == 0) after each c_workerWaitTimeoutMs timeout.
+        // Invariant: at most one sentinel is outstanding at a time (shutdown() posts the first; each
+        // worker re-posts one before exiting). The last worker's re-post is left unconsumed and is
+        // discarded when m_iocp is closed after all workers are joined.
+        void PostShutdownSentinel() const noexcept
         {
             const auto lock = wil::AcquireSRWLockShared(&m_lock);
             if (!m_iocp)
             {
-                return false;
+                return;
             }
-            return !!PostQueuedCompletionStatus(m_iocp.get(), 0, c_shutdownCompletionKey, nullptr);
+            if (!PostQueuedCompletionStatus(m_iocp.get(), 0, c_shutdownCompletionKey, nullptr))
+            {
+                LOG_LAST_ERROR();
+            }
         }
 
         static constexpr ULONG_PTR c_shutdownCompletionKey = (std::numeric_limits<ULONG_PTR>::max)();
@@ -274,19 +234,46 @@ namespace ctl
 
         mutable SRWLOCK m_lock = SRWLOCK_INIT;
         mutable CONDITION_VARIABLE m_cv = CONDITION_VARIABLE_INIT;
+
+        const size_t m_batchSize;
+
         _Guarded_by_(m_lock) wil::unique_handle m_iocp;
         _Guarded_by_(m_lock) bool m_closing{ false };
         _Guarded_by_(m_lock) bool m_shutdownComplete{ false };
-        _Guarded_by_(m_lock) mutable size_t m_pendingRequests{ 0 };
-        _Guarded_by_(m_lock) size_t m_activeWorkers{ 0 };
+        _Guarded_by_(m_lock) mutable size_t m_pendingRequests { 0 };
 
-        std::vector<GroupAffinity> m_groupAffinities;
-        const size_t m_batchSize;
-        // Declared before m_workers so per-worker buffers are guaranteed alive for the entire
-        // lifetime of every worker thread, including during partial Init() rollback.
-        std::vector<std::vector<OVERLAPPED_ENTRY>> m_workerBuffers;
-        std::vector<std::thread::id> m_workerThreadIds;
-        std::vector<std::thread> m_workers;
+        // Per-worker state. Held by unique_ptr so each worker's address (captured by its thread)
+        // stays stable and the vector never needs to move/copy a WorkThreadInfo.
+        // - buffer / group_affinity are fully built before any worker starts and are read only
+        //   by that worker.
+        // - thread / thread_id are written only by Init() (under m_lock, before any worker can
+        //   run user code) and joined only by the single owning shutdown() caller.
+        struct WorkThreadInfo
+        {
+            explicit WorkThreadInfo(size_t batch_size, const std::optional<GroupAffinity>& affinity) :
+                group_affinity(affinity),
+                buffer(batch_size)
+            {
+            }
+            ~WorkThreadInfo() noexcept
+            {
+                if (thread.joinable())
+                {
+                    thread.join();
+                }
+            }
+
+            WorkThreadInfo(const WorkThreadInfo&) = delete;
+            WorkThreadInfo& operator=(const WorkThreadInfo&) = delete;
+            WorkThreadInfo(WorkThreadInfo&&) = delete;
+            WorkThreadInfo& operator=(WorkThreadInfo&&) = delete;
+
+            const std::optional<GroupAffinity> group_affinity;
+            std::vector<OVERLAPPED_ENTRY> buffer;
+            std::thread::id thread_id{};
+            std::thread thread{};
+        };
+        _Guarded_by_(m_lock) std::vector<std::unique_ptr<WorkThreadInfo>> m_workerInfo;
 
         void DecrementPendingRequest() const noexcept
         {
@@ -304,14 +291,16 @@ namespace ctl
         // Preconditions:
         // - Invoked only from constructors after m_batchSize is validated.
         // Postconditions:
-        // - Pre-allocates all numThreads OVERLAPPED_ENTRY batch buffers (m_workerBuffers) and thread
-        //   vectors BEFORE spawning any worker thread so workers perform zero post-launch buffer allocations.
-        // - On partial thread-spawn failure, rollbackActiveWorker adjusts m_activeWorkers and
-        //   rollbackWorkers invokes shutdown() to join already-spawned workers and close m_iocp.
-        void Init(HANDLE _handle, size_t numThreads)
+        // - Pre-allocates all numThreads WorkThreadInfo objects (each with its OVERLAPPED_ENTRY batch
+        //   buffer) BEFORE spawning any worker thread so workers perform zero post-launch allocations.
+        // - Publishes m_iocp and m_workerInfo, then spawns the workers, all under m_lock (workers block
+        //   on the lock until publication is complete).
+        // - On partial thread-spawn failure, rollbackWorkers invokes shutdown() (after m_lock is released)
+        //   to join the already-spawned workers and close m_iocp.
+        void Init(HANDLE _handle, size_t numThreads, const std::vector<GroupAffinity>& groupAffinities)
         {
             // Create the IOCP into a local RAII handle first so it will be closed
-            // automatically if association, buffer preallocation, or thread creation fails.
+            // automatically if association or buffer preallocation fails.
             wil::unique_handle iocp(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0));
             THROW_LAST_ERROR_IF_NULL(iocp.get());
 
@@ -324,70 +313,50 @@ namespace ctl
                 numThreads = std::max<size_t>(1, std::thread::hardware_concurrency());
             }
 
-            // Preallocate all per-worker OVERLAPPED_ENTRY batch buffers and thread metadata
-            // BEFORE spawning any worker thread so no worker can fail on allocation post-launch.
-            m_workerBuffers.reserve(numThreads);
+            // No thread exists yet: any throw here just destroys the locals.
+            std::vector<std::unique_ptr<WorkThreadInfo>> workerInfo;
+            workerInfo.reserve(numThreads);
             for (size_t i = 0; i < numThreads; ++i)
             {
-                m_workerBuffers.emplace_back(m_batchSize);
-            }
-            m_workerThreadIds.reserve(numThreads);
-            m_workers.reserve(numThreads);
-
-            {
-                const auto lock = wil::AcquireSRWLockExclusive(&m_lock);
-                m_iocp = std::move(iocp);
+                std::optional<GroupAffinity> affinity;
+                if (!groupAffinities.empty())
+                {
+                    affinity = groupAffinities[i % groupAffinities.size()];
+                }
+                workerInfo.push_back(std::make_unique<WorkThreadInfo>(m_batchSize, affinity));
             }
 
+            // Declared before the lock so it runs after the lock is released (shutdown() takes m_lock).
             auto rollbackWorkers = wil::scope_exit([&]() noexcept {
                 shutdown();
-            });
-
-            for (size_t threadCount = 0; threadCount < numThreads; ++threadCount)
-            {
-                {
-                    const auto lock = wil::AcquireSRWLockExclusive(&m_lock);
-                    ++m_activeWorkers;
-                }
-                auto rollbackActiveWorker = wil::scope_exit([&]() noexcept {
-                    const auto lock = wil::AcquireSRWLockExclusive(&m_lock);
-                    --m_activeWorkers;
                 });
 
-                m_workers.emplace_back(&ctThreadIocp_shard::WorkerLoop, this, threadCount);
-                rollbackActiveWorker.release();
-                m_workerThreadIds.push_back(m_workers.back().get_id());
+            const auto lock = wil::AcquireSRWLockExclusive(&m_lock);
+            m_iocp = std::move(iocp);
+            m_workerInfo = std::move(workerInfo);
+            for (size_t i = 0; i < m_workerInfo.size(); ++i)
+            {
+                auto& info = *m_workerInfo[i];
+                info.thread = std::thread([this, &info, i] { WorkerLoop(info, i); });
+                info.thread_id = info.thread.get_id();
             }
 
             rollbackWorkers.release();
         }
 
-        // Preconditions: m_workerBuffers[index] is pre-allocated and m_activeWorkers was incremented
-        // before spawning this thread.
+        // Preconditions: info is owned by m_workerInfo and outlives this thread (joined before clear()).
         // Postconditions / Threading:
+        // - Touches only its own `info` (no access to m_workerInfo), so no lock is needed for it.
         // - Uses bounded GetQueuedCompletionStatusEx timeout (c_workerWaitTimeoutMs = 250ms) so exit
         //   still converges when m_closing && m_pendingRequests == 0 even if PQCS fails persistently.
         // - Destroys each ctThreadIocpCallbackInfo before DecrementPendingRequest().
-        // - On shutdown sentinel exit, re-posts any extra sentinels consumed in the same batch so
-        //   sibling workers are not starved, then decrements m_activeWorkers (waking m_cv at 0).
-        void WorkerLoop(size_t index) noexcept
+        // - On shutdown sentinel exit, re-posts one sentinel (the chain) so the next worker wakes.
+        void WorkerLoop(WorkThreadInfo& info, size_t index) const noexcept
         {
-            const auto workerExitGuard = wil::scope_exit([&]() noexcept {
-                const auto lock = wil::AcquireSRWLockExclusive(&m_lock);
-                CTS_FAIL_FAST_IF_MSG(
-                    0 == m_activeWorkers,
-                    "ctThreadIocp_shard::WorkerLoop: active worker count underflow");
-                --m_activeWorkers;
-                if (0 == m_activeWorkers)
-                {
-                    WakeAllConditionVariable(&m_cv);
-                }
-            });
-
             // if group affinities were provided, use SetThreadGroupAffinity which respects groups
-            if (!m_groupAffinities.empty())
+            if (info.group_affinity.has_value())
             {
-                const GroupAffinity& ga = m_groupAffinities[index % m_groupAffinities.size()];
+                const GroupAffinity& ga = info.group_affinity.value();
                 GROUP_AFFINITY gaff{};
                 gaff.Group = ga.Group;
                 gaff.Mask = ga.Mask;
@@ -402,8 +371,8 @@ namespace ctl
                     static_cast<unsigned long long>(gaff.Mask));
             }
 
-            auto& entries = m_workerBuffers[index];
-
+            auto* completion_port_entries = info.buffer.data();
+            const auto completion_port_entries_size = static_cast<ULONG>(info.buffer.size());
             for (;;)
             {
                 HANDLE iocpHandle = nullptr;
@@ -424,8 +393,8 @@ namespace ctl
                 ULONG numRemoved = 0;
                 const BOOL ok = GetQueuedCompletionStatusEx(
                     iocpHandle,
-                    entries.data(),
-                    static_cast<ULONG>(entries.size()),
+                    completion_port_entries,
+                    completion_port_entries_size,
                     &numRemoved,
                     c_workerWaitTimeoutMs,
                     FALSE);
@@ -446,14 +415,14 @@ namespace ctl
                 size_t shutdownSentinelCount = 0;
                 for (ULONG i = 0; i < numRemoved; ++i)
                 {
-                    const OVERLAPPED_ENTRY& e = entries[i];
+                    const OVERLAPPED_ENTRY& e = completion_port_entries[i];
                     if (e.lpOverlapped)
                     {
                         // Declared before `request` so reverse destruction destroys `request`
                         // (and its callback captures) before decrementing `m_pendingRequests`.
                         const auto completeRequest = wil::scope_exit([&]() noexcept {
                             DecrementPendingRequest();
-                        });
+                            });
                         const std::unique_ptr<ctThreadIocpCallbackInfo> request(
                             reinterpret_cast<ctThreadIocpCallbackInfo*>(e.lpOverlapped));
                         if (request->callback)
@@ -476,14 +445,9 @@ namespace ctl
                     }
                     if (shouldExit)
                     {
-                        // Re-post extra shutdown sentinels consumed in this batch so sibling workers are not starved.
-                        for (size_t extra = 1; extra < shutdownSentinelCount; ++extra)
-                        {
-                            if (!PostShutdownSentinel())
-                            {
-                                break;
-                            }
-                        }
+                        // At most one sentinel is outstanding (see PostShutdownSentinel), so
+                        // re-post exactly one for the next worker before exiting.
+                        PostShutdownSentinel();
                         break;
                     }
                 }

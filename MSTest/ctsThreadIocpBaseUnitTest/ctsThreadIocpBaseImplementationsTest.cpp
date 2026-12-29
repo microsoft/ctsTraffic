@@ -42,6 +42,54 @@ See the Apache Version 2.0 License for specific language governing permissions a
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace std;
 
+#if defined(_DEBUG)
+// Entry point for the re-entrant drain() death test: the test launches
+// `rundll32.exe <this dll>,ctsTestReentrantDrainChild` so the expected fail-fast kills only the child.
+// cdecl keeps the export name undecorated on Win32; the process never returns from this function.
+extern "C" __declspec(dllexport) void ctsTestReentrantDrainChild(HWND, HINSTANCE, LPSTR, int)
+{
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+
+    WSADATA wsa;
+    if (WSAStartup(WINSOCK_VERSION, &wsa) != 0)
+    {
+        ExitProcess(2);
+    }
+
+    const wil::unique_socket sock(WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (!sock || ::bind(sock.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof addr) != 0)
+    {
+        ExitProcess(3);
+    }
+    int addrLen = sizeof addr;
+    getsockname(sock.get(), reinterpret_cast<sockaddr*>(&addr), &addrLen);
+
+    ctl::ctThreadIocp iocp(sock.get());
+    char buffer[16]{};
+    WSABUF wbuf{ .len = sizeof buffer, .buf = buffer };
+    DWORD flags = 0;
+    OVERLAPPED* const ov = iocp.new_request([&iocp](OVERLAPPED*) noexcept {
+        // the contract violation under test: waiting for this very callback to finish
+        iocp.drain();
+    });
+    if (WSARecv(sock.get(), &wbuf, 1, nullptr, &flags, ov, nullptr) == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING)
+    {
+        iocp.cancel_request(ov);
+        ExitProcess(4);
+    }
+
+    const wil::unique_socket sender(WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT));
+    sendto(sender.get(), "z", 1, 0, reinterpret_cast<const sockaddr*>(&addr), sizeof addr);
+
+    // the callback fails fast the process; reaching the end means no fail-fast fired
+    Sleep(60000);
+    ExitProcess(5);
+}
+#endif
+
 namespace ctsUnitTest
 {
 TEST_CLASS(ctsThreadIocpBaseImplementationsTest)
@@ -316,6 +364,36 @@ public:
         }
     }
 
+    TEST_METHOD(CtThreadIocpShard_SentinelChainWakesIdleWorkersWithoutWaitingForTimeout)
+    {
+        // A broken chain leaves workers asleep until their 250 ms dequeue timeout, so the median idle
+        // shutdown of a many-worker shard (batchSize > workerCount) must be far below that backstop.
+        constexpr size_t workerCount = 16;
+        constexpr size_t batchSize = 32;
+        constexpr size_t roundCount = 9;
+
+        std::vector<std::chrono::milliseconds> durations;
+        for (size_t round = 0; round < roundCount; ++round)
+        {
+            wil::unique_socket sock(WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT));
+            Assert::IsTrue(!!sock, L"fixture: WSASocketW failed");
+
+            auto shard = std::make_unique<ctl::ctThreadIocp_shard>(
+                sock.get(), workerCount, std::vector<ctl::GroupAffinity>{}, batchSize);
+            // let every worker park in GetQueuedCompletionStatusEx
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+            const auto start = std::chrono::steady_clock::now();
+            shard.reset();
+            durations.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start));
+        }
+
+        std::ranges::sort(durations);
+        const auto median = durations[durations.size() / 2];
+        Assert::IsTrue(median < std::chrono::milliseconds(150),
+            L"ctThreadIocp_shard idle shutdown must wake all workers through the sentinel chain, not the 250ms dequeue timeout");
+    }
+
     TEST_METHOD(CtThreadIocpShard_MultiWorkerShutdownDrainsPendingIoWithoutStarvingWorkers)
     {
         constexpr size_t workerCount = 4;
@@ -338,8 +416,8 @@ public:
             return std::pair{std::move(sock), local};
         };
 
-        // 1. Idle multi-worker shutdown where batchSize > workerCount: a single worker can dequeue multiple
-        //    null sentinels in one GetQueuedCompletionStatusEx call and must re-post extras so siblings exit.
+        // 1. Idle multi-worker shutdown where batchSize > workerCount: the sentinel chain must wake every
+        //    sibling worker (each exiting worker re-posts exactly one sentinel).
         for (uint32_t round = 0; round < roundCount; ++round)
         {
             auto [sock, local] = bindLoopbackUdp();
@@ -1291,6 +1369,74 @@ public:
         }
     }
 
+#if defined(_DEBUG)
+    // Debug builds track active callbacks so a same-object drain() from inside its own callback fails
+    // fast; Release builds omit that tracking (see ctThreadIocp::drain() preconditions).
+    TEST_METHOD(ThreadIocp_DebugDrainFromOwnCallbackFailsFast)
+    {
+        HMODULE module = nullptr;
+        Assert::IsTrue(!!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&ctsTestReentrantDrainChild),
+            &module));
+        wchar_t dllPath[MAX_PATH]{};
+        Assert::IsTrue(GetModuleFileNameW(module, dllPath, ARRAYSIZE(dllPath)) > 0);
+
+        wchar_t systemDir[MAX_PATH]{};
+        Assert::IsTrue(GetSystemDirectoryW(systemDir, ARRAYSIZE(systemDir)) > 0);
+
+        // rundll32 must resolve this DLL's imports: the C++ unit test framework DLL lives in the VS test
+        // platform directory, which only the test host's environment knows about
+        const wchar_t* const frameworkNames[] = {
+            L"Microsoft.VisualStudio.TestTools.CppUnitTestFramework.x64.dll",
+            L"Microsoft.VisualStudio.TestTools.CppUnitTestFramework.dll" };
+        std::wstring frameworkDir;
+        for (const auto* name : frameworkNames)
+        {
+            if (const HMODULE framework = GetModuleHandleW(name))
+            {
+                wchar_t frameworkPath[MAX_PATH]{};
+                Assert::IsTrue(GetModuleFileNameW(framework, frameworkPath, ARRAYSIZE(frameworkPath)) > 0);
+                frameworkDir = frameworkPath;
+                frameworkDir.resize(frameworkDir.find_last_of(L'\\'));
+                break;
+            }
+        }
+        Assert::IsFalse(frameworkDir.empty(), L"fixture: C++ unit test framework module not found");
+
+        const DWORD pathLength = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+        std::wstring originalPath(pathLength, L'\0');
+        if (pathLength > 0)
+        {
+            originalPath.resize(GetEnvironmentVariableW(L"PATH", originalPath.data(), pathLength));
+        }
+        const auto restorePath = wil::scope_exit([&originalPath]() noexcept {
+            SetEnvironmentVariableW(L"PATH", originalPath.c_str());
+        });
+        Assert::IsTrue(!!SetEnvironmentVariableW(L"PATH", (frameworkDir + L";" + originalPath).c_str()));
+
+        // a 32-bit test host reaches the 32-bit rundll32 through System32 file-system redirection
+        std::wstring commandLine = std::wstring(L"\"") + systemDir + L"\\rundll32.exe\" \"" + dllPath + L"\",ctsTestReentrantDrainChild";
+        STARTUPINFOW si{ .cb = sizeof si };
+        PROCESS_INFORMATION pi{};
+        Assert::IsTrue(!!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi));
+        const wil::unique_handle process(pi.hProcess);
+        const wil::unique_handle thread(pi.hThread);
+
+        if (WaitForSingleObject(process.get(), 20000) != WAIT_OBJECT_0)
+        {
+            TerminateProcess(process.get(), 1);
+            Assert::Fail(L"child process did not terminate: drain() from inside its own callback neither failed fast nor returned");
+        }
+
+        DWORD exitCode = 0;
+        Assert::IsTrue(!!GetExitCodeProcess(process.get(), &exitCode));
+        constexpr DWORD c_statusFailFastException = 0xC0000409;
+        Assert::AreEqual(c_statusFailFastException, exitCode,
+            L"drain() from inside its own IoCompletionCallback must fail fast in Debug builds");
+    }
+#endif
+
     TEST_METHOD(Shard_NewRequestRejectsEmptyCallbackWithoutLeakingPendingCount)
     {
         wil::unique_socket sock(WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_OVERLAPPED));
@@ -1560,93 +1706,42 @@ public:
         }
     }
 
-    TEST_METHOD(ThreadpoolQueue_FlatModeReplacementAbortsDisplacedWaiter)
+    CTS_STRESS_TEST_METHOD(ThreadpoolQueue_CancelRacesSubmitAndPostCancelSubmitIsRejected)
     {
-        wil::unique_event firstEntered{wil::EventOptions::ManualReset};
-        wil::unique_event releaseFirst{wil::EventOptions::ManualReset};
-        std::atomic<uint32_t> displacedRuns{0};
-
-        ctl::ctThreadpoolQueue<ctl::ctThreadpoolGrowthPolicy::Flat> queue;
-        const auto cleanupOnExit = wil::scope_exit([&releaseFirst, &queue]() noexcept {
-            releaseFirst.SetEvent();
-            queue.cancel();
-        });
-
-        // Occupy the single worker thread so queued items stay pending in m_workItems.
-        auto first = queue.submit_with_results<int>([&firstEntered, &releaseFirst]() -> int {
-            firstEntered.SetEvent();
-            (void)releaseFirst.wait(5000);
-            return 1;
-        });
-        Assert::IsNotNull(first.get());
-        Assert::IsTrue(firstEntered.wait(5000), L"First work item did not enter single-threaded worker");
-
-        auto displaced = queue.submit_with_results<int>([&displacedRuns]() -> int {
-            displacedRuns.fetch_add(1, std::memory_order_acq_rel);
-            return 2;
-        });
-        Assert::IsNotNull(displaced.get());
-
-        // In Flat mode, submitting a newer item while 'displaced' is queued replaces it in-place
-        // and aborts the displaced waitable handle immediately so waiters never hang.
-        auto replacement = queue.submit_with_results<int>([]() -> int {
-            return 3;
-        });
-        Assert::IsNotNull(replacement.get());
-
-        Assert::AreEqual(static_cast<DWORD>(ERROR_CANCELLED), displaced->wait(5000),
-            L"Displaced Flat-mode waitable item must abort with ERROR_CANCELLED immediately");
-        Assert::AreEqual(0u, displacedRuns.load(std::memory_order_acquire));
-
-        // Release first item -> replacement must run to completion.
-        releaseFirst.SetEvent();
-        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), first->wait(5000));
-        Assert::AreEqual(1, first->read_result());
-        Assert::AreEqual(static_cast<DWORD>(NO_ERROR), replacement->wait(5000));
-        Assert::AreEqual(3, replacement->read_result());
-        Assert::AreEqual(0u, displacedRuns.load(std::memory_order_acquire));
-    }
-
-    CTS_STRESS_TEST_METHOD(ThreadpoolQueue_CancelRacesSubmitWithResultsAndPostCancelReturnsAborted)
-    {
-        // Part 1: Post-cancel submit_with_results immediately returns an aborted handle without hanging.
+        // Part 1: Post-cancel submit() returns false without running the functor or hanging.
         {
             std::atomic<uint32_t> runs{0};
-            ctl::ctThreadpoolQueue<ctl::ctThreadpoolGrowthPolicy::Growable> queue;
+            ctl::ctThreadpoolQueue queue;
             queue.cancel();
             queue.cancel(); // idempotent
 
-            auto handle = queue.submit_with_results<int>([&runs]() -> int {
-                runs.fetch_add(1, std::memory_order_acq_rel);
-                return 99;
-            });
-            Assert::IsNotNull(handle.get());
-            Assert::AreEqual(static_cast<DWORD>(ERROR_CANCELLED), handle->wait(1000),
-                L"Post-cancel submit_with_results must immediately return an ERROR_CANCELLED handle");
+            Assert::IsFalse(queue.submit([&runs]() noexcept { runs.fetch_add(1, std::memory_order_acq_rel); }),
+                L"Post-cancel submit must be rejected");
             Assert::AreEqual(0u, runs.load(std::memory_order_acquire));
         }
 
-        // Part 2: Concurrent cancel() racing submit_with_results() never strands or hangs any waiter.
+        // Part 2: concurrent cancel() racing submit() never hangs, never runs a functor after cancel() returned,
+        // and every submit that returned true either ran or was displaced/discarded (never both).
         for (int round = 0; round < static_cast<int>(ctsUnitTest::StressIterations(10)); ++round)
         {
             wil::unique_event startGate{wil::EventOptions::ManualReset};
             wil::unique_event releaseBlocker{wil::EventOptions::ManualReset};
-            ctl::ctThreadpoolQueue<ctl::ctThreadpoolGrowthPolicy::Growable> queue;
+            std::atomic<uint32_t> runsAfterCancel{0};
+            std::atomic<bool> cancelReturned{false};
+            std::atomic<uint32_t> acceptedCount{0};
+            std::atomic<uint32_t> ranCount{0};
+
+            ctl::ctThreadpoolQueue queue;
             const auto cleanupOnExit = wil::scope_exit([&startGate, &releaseBlocker, &queue]() noexcept {
                 startGate.SetEvent();
                 releaseBlocker.SetEvent();
                 queue.cancel();
             });
 
-            auto blocker = queue.submit_with_results<int>([&releaseBlocker]() -> int {
-                (void)releaseBlocker.wait(1000);
-                return 0;
-            });
-            Assert::IsNotNull(blocker.get());
+            Assert::IsTrue(queue.submit([&releaseBlocker]() noexcept { (void)releaseBlocker.wait(1000); }));
 
             constexpr size_t c_submitters = 4;
             constexpr size_t c_itemsPerSubmitter = 8;
-            std::vector<std::vector<std::shared_ptr<ctl::ctThreadpoolQueueWaitableResult<int>>>> results(c_submitters);
             std::vector<std::jthread> threads;
             threads.reserve(c_submitters + 2);
             const auto unblockThreadsOnExit = wil::scope_exit([&startGate, &releaseBlocker]() noexcept {
@@ -1656,15 +1751,20 @@ public:
 
             for (size_t s = 0; s < c_submitters; ++s)
             {
-                results[s].reserve(c_itemsPerSubmitter);
-                threads.emplace_back([&queue, &startGate, &results, s]() {
+                threads.emplace_back([&queue, &startGate, &runsAfterCancel, &cancelReturned, &acceptedCount, &ranCount]() {
                     (void)startGate.wait(5000);
                     for (size_t i = 0; i < c_itemsPerSubmitter; ++i)
                     {
-                        auto h = queue.submit_with_results<int>([s, i]() -> int {
-                            return static_cast<int>(s * 100 + i);
-                        });
-                        results[s].push_back(std::move(h));
+                        if (queue.submit([&runsAfterCancel, &cancelReturned, &ranCount]() noexcept {
+                                ranCount.fetch_add(1, std::memory_order_acq_rel);
+                                if (cancelReturned.load(std::memory_order_acquire))
+                                {
+                                    runsAfterCancel.fetch_add(1, std::memory_order_acq_rel);
+                                }
+                            }))
+                        {
+                            acceptedCount.fetch_add(1, std::memory_order_acq_rel);
+                        }
                     }
                 });
             }
@@ -1672,10 +1772,11 @@ public:
             // Two concurrent cancel() callers racing the submitters.
             for (int c = 0; c < 2; ++c)
             {
-                threads.emplace_back([&queue, &startGate, &releaseBlocker]() noexcept {
+                threads.emplace_back([&queue, &startGate, &releaseBlocker, &cancelReturned]() noexcept {
                     (void)startGate.wait(5000);
                     releaseBlocker.SetEvent();
                     queue.cancel();
+                    cancelReturned.store(true, std::memory_order_release);
                 });
             }
 
@@ -1685,20 +1786,10 @@ public:
                 t.join();
             }
 
-            const DWORD blockerWait = blocker->wait(5000);
-            Assert::IsTrue(blockerWait == NO_ERROR || blockerWait == ERROR_CANCELLED,
-                L"Blocker waiter hung or returned unexpected status during cancel race");
-
-            for (const auto& batch : results)
-            {
-                for (const auto& h : batch)
-                {
-                    Assert::IsNotNull(h.get());
-                    const DWORD status = h->wait(5000);
-                    Assert::IsTrue(status == NO_ERROR || status == ERROR_CANCELLED,
-                        L"Every submit_with_results handle racing cancel() must resolve to NO_ERROR or ERROR_CANCELLED");
-                }
-            }
+            Assert::AreEqual(0u, runsAfterCancel.load(std::memory_order_acquire),
+                L"No functor may start after cancel() has returned");
+            Assert::IsTrue(ranCount.load(std::memory_order_acquire) <= acceptedCount.load(std::memory_order_acquire),
+                L"A functor can never run more often than it was accepted");
         }
     }
 
@@ -1719,7 +1810,7 @@ public:
             };
 
             const auto state = std::make_shared<FlatState>();
-            ctl::ctThreadpoolQueue<ctl::ctThreadpoolGrowthPolicy::Flat> queue;
+            ctl::ctThreadpoolQueue queue;
             static_assert(std::is_same_v<decltype(queue.submit([]() noexcept {})), bool>);
             const auto cleanup = wil::scope_exit([state, &queue]() noexcept {
                 state->m_releaseFirst.SetEvent();
@@ -1769,53 +1860,6 @@ public:
             Assert::IsFalse(postCancelSecond, L"Flat submit must remain false after repeated cancel()");
             Assert::AreEqual(0u, state->m_postCancelRuns.load(std::memory_order_acquire),
                 L"Post-cancel Flat functors must never run");
-        }
-
-        // Part 2: Growable queue returns true while open for queued FIFO items,
-        // and returns false after cancel() without executing post-cancel functors.
-        {
-            constexpr uint32_t c_expectedItems = 3;
-            struct GrowableState
-            {
-                wil::unique_event m_allDone{wil::EventOptions::ManualReset};
-                std::atomic<uint32_t> m_completedRuns{0};
-                std::atomic<uint32_t> m_postCancelRuns{0};
-            };
-
-            const auto state = std::make_shared<GrowableState>();
-            ctl::ctThreadpoolQueue<ctl::ctThreadpoolGrowthPolicy::Growable> queue;
-            static_assert(std::is_same_v<decltype(queue.submit([]() noexcept {})), bool>);
-            const auto cleanup = wil::scope_exit([&queue]() noexcept {
-                queue.cancel();
-            });
-
-            for (uint32_t i = 0; i < c_expectedItems; ++i)
-            {
-                const bool accepted = queue.submit([state]() noexcept {
-                    if (state->m_completedRuns.fetch_add(1, std::memory_order_acq_rel) + 1 == c_expectedItems)
-                    {
-                        state->m_allDone.SetEvent();
-                    }
-                });
-                Assert::IsTrue(accepted, L"Growable submit must return true while open");
-            }
-
-            Assert::IsTrue(state->m_allDone.wait(5000), L"Growable callbacks did not complete");
-            queue.cancel();
-            Assert::AreEqual(c_expectedItems, state->m_completedRuns.load(std::memory_order_acquire));
-
-            const bool postCancelFirst = queue.submit([state]() noexcept {
-                state->m_postCancelRuns.fetch_add(1, std::memory_order_acq_rel);
-            });
-            Assert::IsFalse(postCancelFirst, L"Growable submit must return false after cancel()");
-
-            queue.cancel();
-            const bool postCancelSecond = queue.submit([state]() noexcept {
-                state->m_postCancelRuns.fetch_add(1, std::memory_order_acq_rel);
-            });
-            Assert::IsFalse(postCancelSecond, L"Growable submit must remain false after repeated cancel()");
-            Assert::AreEqual(0u, state->m_postCancelRuns.load(std::memory_order_acquire),
-                L"Post-cancel Growable functors must never run");
         }
     }
 };

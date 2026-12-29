@@ -44,11 +44,13 @@ quirks for `ctsTraffic`, `ctsPerf`, `ctl`, and `MSTest`.
   `low > high` Debug STL `uniform_int_distribution` assertions in later epochs.
 - **Functor state machines:** `ctsAcceptEx`, `ctsSimpleAccept`, `ctsRioIocp`,
   and `ctsMediaStreamServer` follow
-  `Inactive -> [Initializing ->] Running -> ShuttingDown -> Inactive` with
-  off-lock drain before re-acquiring the lifecycle lock to transition back to
-  `Inactive` and waking waiters (`WakeAllConditionVariable` outside the lock in
-  `ctsSimpleAccept`, `ctsRioIocp`, and `ctsMediaStreamServer`; under
-  `g_acceptExLock` in `ctsAcceptEx`).
+  `Inactive -> [Initializing ->] Running -> ShuttingDown -> Inactive`.
+  Initialize/Shutdown are once-only and single-threaded (called from `wmain`);
+  observing `Initializing` or `ShuttingDown` on entry is a concurrent caller and
+  fails fast (`CTS_FAIL_FAST_IF_MSG`). There are no lifecycle condition
+  variables. The data-path admission gate is separate: while not `Running`
+  (`ctsMediaStreamServer` also admits during `Initializing`), new sockets complete
+  with `WSAECONNABORTED`. A sequential re-init after a completed shutdown is valid.
 
 ## 3. Threadpool, Concurrency & Teardown Invariants
 
@@ -62,17 +64,21 @@ quirks for `ctsTraffic`, `ctsPerf`, `ctl`, and `MSTest`.
   deliver completions, must stay asynchronous via `ctThreadIocp::close_async`.
   `ShutdownAsync_FromSaturatedBoundedPoolDrainsTimersWithoutDeadlock` guards this.
 - **`ctl\ctThreadIocp.hpp` (100% header-only, zero TLS):** Do not reintroduce
-  `ctThreadIocp.cpp` or `thread_local` callback tracking. Same-thread `drain()`
-  / destructor deadlock fail-fast uses the `State`-owned SRW-locked intrusive
-  doubly-linked list (`ActiveCallbackNode` / `ScopedActiveCallback` /
-  `IsCurrentThreadInCallback()`). `IoCompletionCallback` must call
-  `DisassociateCurrentThreadFromCallback` strictly before `m_rundown.Decrement()`.
+  `ctThreadIocp.cpp` or `thread_local` callback tracking. In `_DEBUG` builds only,
+  same-thread `drain()` / destructor deadlock fail-fast uses the `State`-owned
+  SRW-locked intrusive doubly-linked list (`ActiveCallbackNode` /
+  `ScopedActiveCallback` / `IsCurrentThreadInCallback()`); Release builds do not
+  check, so a re-entrant `drain()` there blocks forever. `IoCompletionCallback`
+  must call `DisassociateCurrentThreadFromCallback` strictly before `m_rundown.Decrement()`.
 - **`ctl\ctThreadIocp_shard.hpp`:** Preallocate per-worker `OVERLAPPED_ENTRY`
   buffers before starting worker threads. Never close/reset `m_iocp` while
-  workers remain unjoined — use bounded `GetQueuedCompletionStatusEx` timeouts
-  with PQCS retry fallback and call `m_iocp.reset()` strictly post-join.
-- **`ctl\ctThreadpoolQueue.hpp` (`Flat` policy):** Replace queued items in-place
-  without allocating under `m_lock`, and abort displaced waitable results
+  workers remain unjoined. Shutdown is a sentinel chain: `shutdown()` posts one
+  sentinel and each worker that dequeues one re-posts exactly one before exiting;
+  the bounded `GetQueuedCompletionStatusEx` timeout is the failure backstop and
+  `m_iocp.reset()` runs strictly post-join.
+- **`ctl\ctThreadpoolQueue.hpp` (single-slot, latest-wins):** Non-template class;
+  at most one pending functor. A new `submit()` replaces the pending one in place
+  without allocating under `m_lock`, and the displaced functor is destroyed
   strictly outside `m_lock`.
 - **Non-movable callback-bearing RAII:** Keep move operations deleted on types
   that register raw `this` with OS/ETW/WMI/TP callbacks (`ctEtwReader`,

@@ -156,11 +156,11 @@ InitiatingIo → InitiatedIo → Closing → Closed`. Key points:
 - Careful lifetime rules: closing runs asynchronously on `pTpEnvironment` so no
   threadpool worker ever blocks waiting on another worker, and synchronous
   `ctThreadIocp::drain()` / `ctsSocket::Shutdown()` (used from non-callback
-  teardown paths such as `main()`) carries a header-only `State`-owned
-  SRW-locked intrusive doubly-linked active-callback list
+  teardown paths such as `main()`) carries a `_DEBUG`-only, header-only
+  `State`-owned SRW-locked intrusive doubly-linked active-callback list
   (`ActiveCallbackNode` / `ScopedActiveCallback` /
   `IsCurrentThreadInCallback()`) fail-fast guard in `ctl\ctThreadIocp.hpp`
-  (no TLS, no `.cpp`) against self-deadlock.
+  (no TLS, no `.cpp`) against self-deadlock; Release builds do not check.
 
 ### 3.5 Safe socket container — `ctsSocket.{h,cpp}`
 Wraps one `SOCKET` with the locking, lifetime and IO-accounting needed by the
@@ -364,17 +364,20 @@ A custom UDP protocol for measuring frame loss/jitter (see also
   `enable_shared_from_this` on broker, state, socket, and pattern; timers and
   callbacks hold `weak_ptr` so scheduled work never keeps an object alive.
 - **`ctl` concurrency & lifecycle primitives:**
-  - `ctl\ctThreadIocp.hpp`: 100% header-only, zero TLS; `State`-owned
-    SRW-locked intrusive `ActiveCallbackNode` / `ScopedActiveCallback` /
-    `IsCurrentThreadInCallback()` guards same-thread `drain()`/destructor
-    deadlock, calling `DisassociateCurrentThreadFromCallback` strictly before
+  - `ctl\ctThreadIocp.hpp`: 100% header-only, zero TLS; in `_DEBUG` builds a
+    `State`-owned SRW-locked intrusive `ActiveCallbackNode` / `ScopedActiveCallback` /
+    `IsCurrentThreadInCallback()` list guards same-thread `drain()`/destructor
+    deadlock (Release has no check); `IoCompletionCallback` calls
+    `DisassociateCurrentThreadFromCallback` strictly before
     `m_rundown.Decrement()`.
   - `ctl\ctThreadIocp_shard.hpp`: pre-allocates per-worker `OVERLAPPED_ENTRY`
-    buffers before thread start, exposes idempotent `shutdown()` using bounded
-    `GetQueuedCompletionStatusEx` timeouts + PQCS retry fallback, and resets
-    `m_iocp` strictly post-join.
-  - `ctl\ctThreadpoolQueue.hpp`: `Flat` mode swaps in-place without allocating
-    under `m_lock` and aborts displaced waitables strictly outside `m_lock`.
+    buffers before thread start; `shutdown()` posts one sentinel and each worker
+    re-posts exactly one before exiting (sentinel chain, bounded
+    `GetQueuedCompletionStatusEx` timeout as backstop); resets `m_iocp` strictly
+    post-join.
+  - `ctl\ctThreadpoolQueue.hpp`: non-template, single-slot, latest-wins queue;
+    a new `submit()` swaps in place without allocating under `m_lock`, and the
+    displaced functor is destroyed strictly outside `m_lock`.
   - `ctl\ctTimer.{hpp,cpp}`: single-TU QPF `INIT_ONCE` defined in `ctTimer.cpp`.
   - `ctl\ctEtwReader.hpp` & `ctl\ctPerformanceCounter.hpp`: non-movable RAII
     (raw `this` registered with ETW/WMI callbacks; owned via `std::unique_ptr`).

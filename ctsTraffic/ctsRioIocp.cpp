@@ -44,9 +44,12 @@ namespace ctsTraffic { namespace Rioiocp
 
         namespace
         {
-            // Functor lifecycle state machine (guarded by g_lifecycleLock; waiters sleep on g_lifecycleCv):
+            // Functor lifecycle state machine (guarded by g_lifecycleLock):
             //   Inactive -> Running (InitializeRioIocp; rolls back via DeleteAllCompletionQueues on error)
-            //   Running  -> ShuttingDown -> Inactive (ShutdownRioIocp; drains g_activeContexts + workers before re-init)
+            //   Running  -> ShuttingDown -> Inactive (ShutdownRioIocp; drains g_activeContexts + workers)
+            // InitializeRioIocp / ShutdownRioIocp must be called serially from one thread; observing
+            // ShuttingDown on entry means a concurrent caller, which fails fast. A sequential
+            // re-initialization after a completed shutdown is valid.
             enum class LifecycleState : uint8_t
             {
                 Inactive,
@@ -73,7 +76,6 @@ namespace ctsTraffic { namespace Rioiocp
         //   g_lifecycleLock -> ctsSocket::m_lock -> g_activeContexts (never nested with g_queueLock)
         //
         static SRWLOCK g_lifecycleLock = SRWLOCK_INIT;
-        static CONDITION_VARIABLE g_lifecycleCv = CONDITION_VARIABLE_INIT;
         static LifecycleState g_lifecycleState = LifecycleState::Inactive;
 
         static SRWLOCK g_queueLock = SRWLOCK_INIT;
@@ -884,18 +886,18 @@ namespace ctsTraffic { namespace Rioiocp
         return 0;
     } // RioIocpThreadProc
 
+    // Preconditions:
+    // - Must not be called concurrently with itself or ShutdownRioIocp() (fails fast if detected).
     // State transitions:
-    // - Under exclusive g_lifecycleLock, waits on g_lifecycleCv while ShuttingDown (enforcing full
-    //   context + worker rundown before re-initialization); returns NO_ERROR if already Running.
+    // - Idempotent no-op (returns NO_ERROR) if already Running.
     // - Inactive -> Running: creates IOCP, RIO CQ, worker threads, and arms initial RIONotify.
     //   On failure, DeleteAllCompletionQueues() rolls back partial state and leaves state Inactive.
     [[nodiscard]] DWORD InitializeRioIocp() noexcept
     {
         const auto lock = wil::AcquireSRWLockExclusive(&Rioiocp::g_lifecycleLock);
-        while (Rioiocp::LifecycleState::ShuttingDown == Rioiocp::g_lifecycleState)
-        {
-            SleepConditionVariableSRW(&Rioiocp::g_lifecycleCv, &Rioiocp::g_lifecycleLock, INFINITE, 0);
-        }
+        CTS_FAIL_FAST_IF_MSG(
+            Rioiocp::LifecycleState::ShuttingDown == Rioiocp::g_lifecycleState,
+            "InitializeRioIocp: concurrent lifecycle call - Initialize/ShutdownRioIocp must be called serially");
         if (Rioiocp::LifecycleState::Running == Rioiocp::g_lifecycleState)
         {
             return NO_ERROR;
@@ -943,26 +945,22 @@ namespace ctsTraffic { namespace Rioiocp
         }
     }
 
-    // Preconditions: must NOT be called from inside a RioIocpThreadProc worker thread (would self-wait).
+    // Preconditions:
+    // - Must NOT be called from inside a RioIocpThreadProc worker thread (would self-wait).
+    // - Must not be called concurrently with itself or InitializeRioIocp() (fails fast if detected).
     // State transitions:
-    // - Idempotent and concurrent-caller safe: non-owners wait on g_lifecycleCv while ShuttingDown;
-    //   no-op if Inactive.
+    // - Idempotent no-op if Inactive (never initialized, or already shut down).
     // - Running -> ShuttingDown -> Inactive: releases g_lifecycleLock, waits for all RioSocketContexts
     //   to finish tearing down via g_activeContexts.WaitUntilZero(), verifies g_rioCompletionQueueUsed == 0,
     //   signals/joins all RIO workers and closes CQ/IOCP via DeleteAllCompletionQueues(), then transitions
-    //   to Inactive and wakes g_lifecycleCv.
+    //   to Inactive. While ShuttingDown, ctsRioIocp() completes new sockets with WSAECONNABORTED.
     void ShutdownRioIocp() noexcept
     {
         {
             const auto lock = wil::AcquireSRWLockExclusive(&Rioiocp::g_lifecycleLock);
-            if (Rioiocp::LifecycleState::ShuttingDown == Rioiocp::g_lifecycleState)
-            {
-                while (Rioiocp::LifecycleState::ShuttingDown == Rioiocp::g_lifecycleState)
-                {
-                    SleepConditionVariableSRW(&Rioiocp::g_lifecycleCv, &Rioiocp::g_lifecycleLock, INFINITE, 0);
-                }
-                return;
-            }
+            CTS_FAIL_FAST_IF_MSG(
+                Rioiocp::LifecycleState::ShuttingDown == Rioiocp::g_lifecycleState,
+                "ShutdownRioIocp: concurrent lifecycle call - Initialize/ShutdownRioIocp must be called serially");
             if (Rioiocp::LifecycleState::Inactive == Rioiocp::g_lifecycleState)
             {
                 return;
@@ -988,6 +986,5 @@ namespace ctsTraffic { namespace Rioiocp
             const auto lock = wil::AcquireSRWLockExclusive(&Rioiocp::g_lifecycleLock);
             Rioiocp::g_lifecycleState = Rioiocp::LifecycleState::Inactive;
         }
-        WakeAllConditionVariable(&Rioiocp::g_lifecycleCv);
     }
 }

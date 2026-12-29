@@ -154,10 +154,11 @@ public:
     // Preconditions:
     // - Caller must close or cancel the underlying HANDLE/SOCKET before calling drain() so
     //   pending I/O requests can complete.
-    // - Must NOT be called from inside this object's own IoCompletionCallback while the user
-    //   callback is active (enforced via IsCurrentThreadInCallback() fail-fast in Debug and
-    //   Release). Safe to call from a close_async() continuation after ScopedActiveCallback
-    //   exits and DisassociateCurrentThreadFromCallback() has run on the callback thread.
+    // - Must NOT be called from inside this object's own IoCompletionCallback (the callback would wait
+    //   for itself). Debug builds (_DEBUG) detect this via IsCurrentThreadInCallback() and fail fast;
+    //   Release builds do NOT check and the call blocks forever. Safe to call from a close_async()
+    //   continuation after the callback frame has exited and DisassociateCurrentThreadFromCallback()
+    //   has run on the callback thread.
     // - Must NOT run on the same bounded threadpool (PTP_CALLBACK_ENVIRON) as the callbacks it
     //   drains (use close_async() instead to avoid pool-exhaustion deadlock). Cross-object
     //   teardown (callback of IOCP A draining IOCP B) is valid only when A and B do not share
@@ -176,9 +177,11 @@ public:
         {
             return;
         }
+#if defined(_DEBUG)
         CTS_FAIL_FAST_IF_MSG(
             m_state->IsCurrentThreadInCallback(),
             "ctThreadIocp::drain() cannot be called from inside its own IoCompletionCallback");
+#endif
         m_state->m_rundown.ShutdownAndWait();
         if (m_state->m_tpIo)
         {
@@ -300,11 +303,13 @@ public:
 private:
     // Shared heap state owned by ctThreadIocp and pinned on the stack of every active
     // IoCompletionCallback (plus m_asyncKeepAlive while close_async() is pending).
-    // Tracks active callback threads via an intrusive, allocation-free doubly-linked list
-    // (ActiveCallbackNode / ScopedActiveCallback) protected by m_activeCallbackLock so
-    // drain() can detect and fail fast on same-thread re-entrant teardown.
+    // Debug builds (_DEBUG) also track active callback threads via an intrusive, allocation-free
+    // doubly-linked list (ActiveCallbackNode / ScopedActiveCallback) protected by m_activeCallbackLock
+    // so drain() can fail fast on same-thread re-entrant teardown. Release builds omit the list
+    // (it costs two exclusive SRW acquisitions per I/O completion).
     struct State : std::enable_shared_from_this<State>
     {
+#if defined(_DEBUG)
         // Intrusive stack-allocated node linking one active IoCompletionCallback frame on
         // m_threadId into State::m_activeCallbackHead (guarded by m_activeCallbackLock).
         struct ActiveCallbackNode
@@ -395,12 +400,15 @@ private:
             }
             return false;
         }
+#endif
 
-        // Declared before m_tpIo so m_tpIo is always closed before m_rundown and
-        // m_activeCallbackLock are destroyed.
+        // Declared before m_tpIo so m_tpIo is always closed before m_rundown (and, in Debug,
+        // m_activeCallbackLock) is destroyed.
         ctRundownCounter m_rundown;
+#if defined(_DEBUG)
         mutable wil::srwlock m_activeCallbackLock;
         ActiveCallbackNode* m_activeCallbackHead = nullptr;
+#endif
         ctThreadIocpDrainCallback_t m_drainedCallback;
         std::shared_ptr<State> m_asyncKeepAlive;
         wil::unique_threadpool_io_nocancel m_tpIo{};
@@ -479,12 +487,14 @@ private:
         // even if the user callback or close_async() continuation destroys ctThreadIocp.
         const auto state = static_cast<State*>(_context)->shared_from_this();
         {
+#if defined(_DEBUG)
             const State::ScopedActiveCallback activeCallback(*state);
+#endif
             InvokeCallbackSeh(_overlapped);
         }
 
         // Ordering invariants on this callback frame:
-        // 1. ScopedActiveCallback has already popped (IsCurrentThreadInCallback() is now false).
+        // 1. (Debug) ScopedActiveCallback has already popped (IsCurrentThreadInCallback() is now false).
         // 2. DisassociateCurrentThreadFromCallback(_instance) must run ONCE per callback instance
         //    and STRICTLY BEFORE state->m_rundown.Decrement() so any close_async() continuation
         //    (or unblocked drain()) invoked when rundown reaches 0 can safely destroy ctThreadIocp

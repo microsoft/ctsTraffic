@@ -145,9 +145,13 @@ namespace ctsTraffic
 
         namespace
         {
-            // Functor lifecycle state machine (guarded by g_lifecycleLock; waiters sleep on g_lifecycleCv):
+            // Functor lifecycle state machine (guarded by g_lifecycleLock):
             //   Inactive -> Initializing -> Running (InitializeImpl; rolls back Initializing -> Inactive on error)
-            //   Running  -> ShuttingDown -> Inactive (Shutdown; full caller/socket/listener rundown before re-init)
+            //   Running  -> ShuttingDown -> Inactive (Shutdown; full caller/socket/listener rundown)
+            // Initialize / Shutdown must be called serially from one thread; observing Initializing or
+            // ShuttingDown on entry means a concurrent caller, which fails fast. Data-path callers
+            // (TryAdmitCaller) are separate and are admitted or rejected by this state at any time.
+            // A sequential re-initialization after a completed shutdown is valid.
             enum class LifecycleState : uint8_t
             {
                 Inactive,
@@ -179,7 +183,6 @@ namespace ctsTraffic
         // Never call CompleteState, ScheduleTask, listener->Shutdown(), or destroy ctsMediaStreamServerConnectedSocket
         // while holding g_lifecycleLock or ServerState::m_socketVectorGuard.
         static SRWLOCK g_lifecycleLock = SRWLOCK_INIT;
-        static CONDITION_VARIABLE g_lifecycleCv = CONDITION_VARIABLE_INIT;
         _Guarded_by_(g_lifecycleLock) static LifecycleState g_lifecycleState = LifecycleState::Inactive;
         _Guarded_by_(g_lifecycleLock) static std::shared_ptr<ServerState> g_state; // NOLINT(clang-diagnostic-exit-time-destructors)
         _Guarded_by_(g_lifecycleLock) static std::vector<ListenerInfo> g_finalListenerInfos; // NOLINT(clang-diagnostic-exit-time-destructors)
@@ -310,24 +313,24 @@ namespace ctsTraffic
             }
         }
 
-        // Preconditions: must NOT run on bounded pTpEnvironment (rollback may call DrainAndTeardown()).
+        // Preconditions:
+        // - Must NOT run on bounded pTpEnvironment (rollback may call DrainAndTeardown()).
+        // - Must not be called concurrently with itself or Shutdown() (fails fast if detected).
         // State transitions:
-        // - Waits on g_lifecycleCv while Initializing or ShuttingDown (enforcing full rundown before re-init);
-        //   no-op if already Running.
+        // - No-op if already Running.
         // - Inactive -> Initializing -> Running: creates all listeners locally first, publishes fresh g_state
         //   while still Initializing (so early START packets from InitiateRecv() are admitted via
-        //   TryAdmitCaller(true)), then transitions to Running and wakes g_lifecycleCv.
-        // - On exception, rollbackInit tears down published state or tempListeners, restores Inactive, and
-        //   wakes g_lifecycleCv before propagating.
+        //   TryAdmitCaller(true)), then transitions to Running.
+        // - On exception, rollbackInit tears down published state or tempListeners and restores Inactive
+        //   before propagating.
         static void InitializeImpl()
         {
             {
                 const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
-                while (LifecycleState::Initializing == g_lifecycleState ||
-                       LifecycleState::ShuttingDown == g_lifecycleState)
-                {
-                    SleepConditionVariableSRW(&g_lifecycleCv, &g_lifecycleLock, INFINITE, 0);
-                }
+                CTS_FAIL_FAST_IF_MSG(
+                    LifecycleState::Initializing == g_lifecycleState ||
+                    LifecycleState::ShuttingDown == g_lifecycleState,
+                    "ctsMediaStreamServer::Initialize: concurrent lifecycle call - Initialize/Shutdown must be called serially");
                 if (LifecycleState::Running == g_lifecycleState)
                 {
                     return;
@@ -363,7 +366,6 @@ namespace ctsTraffic
                     const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
                     g_lifecycleState = LifecycleState::Inactive;
                 }
-                WakeAllConditionVariable(&g_lifecycleCv);
             });
 
             // Build all listening sockets into local tempListeners BEFORE publishing or initiating receives.
@@ -527,7 +529,6 @@ namespace ctsTraffic
                 const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
                 g_lifecycleState = LifecycleState::Running;
             }
-            WakeAllConditionVariable(&g_lifecycleCv);
         }
 
         [[nodiscard]] DWORD Initialize() noexcept
@@ -544,30 +545,22 @@ namespace ctsTraffic
             }
         }
 
-        // Preconditions: must NOT run on bounded pTpEnvironment or shard worker threads.
+        // Preconditions:
+        // - Must NOT run on bounded pTpEnvironment or shard worker threads.
+        // - Must not be called concurrently with itself or Initialize() (fails fast if detected).
         // State transitions:
-        // - Waits on g_lifecycleCv if Initializing; concurrent Shutdown() callers wait while ShuttingDown
-        //   until Inactive; no-op if Inactive.
+        // - No-op if Inactive (never initialized, or already shut down).
         // - Running -> ShuttingDown -> Inactive: moves g_state out under g_lifecycleLock, executes
-        //   DrainAndTeardown(*localState, true) strictly outside g_lifecycleLock, then sets Inactive and
-        //   wakes g_lifecycleCv.
+        //   DrainAndTeardown(*localState, true) strictly outside g_lifecycleLock, then sets Inactive.
         void Shutdown() noexcept
         {
             std::shared_ptr<ServerState> localState;
             {
                 const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
-                while (LifecycleState::Initializing == g_lifecycleState)
-                {
-                    SleepConditionVariableSRW(&g_lifecycleCv, &g_lifecycleLock, INFINITE, 0);
-                }
-                if (LifecycleState::ShuttingDown == g_lifecycleState)
-                {
-                    while (LifecycleState::ShuttingDown == g_lifecycleState)
-                    {
-                        SleepConditionVariableSRW(&g_lifecycleCv, &g_lifecycleLock, INFINITE, 0);
-                    }
-                    return;
-                }
+                CTS_FAIL_FAST_IF_MSG(
+                    LifecycleState::Initializing == g_lifecycleState ||
+                    LifecycleState::ShuttingDown == g_lifecycleState,
+                    "ctsMediaStreamServer::Shutdown: concurrent lifecycle call - Initialize/Shutdown must be called serially");
                 if (LifecycleState::Inactive == g_lifecycleState)
                 {
                     return;
@@ -586,7 +579,6 @@ namespace ctsTraffic
                 const auto lock = wil::AcquireSRWLockExclusive(&g_lifecycleLock);
                 g_lifecycleState = LifecycleState::Inactive;
             }
-            WakeAllConditionVariable(&g_lifecycleCv);
         }
 
         std::vector<ListenerInfo> GetListenerInfos() noexcept

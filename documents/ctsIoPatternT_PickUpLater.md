@@ -9,11 +9,11 @@ merge state so a person or an LLM can continue without the original conversation
 
 | Item | Decision | Implementation status |
 | --- | --- | --- |
-| OW-22 / OW-45 (Q7) | Concurrent functor `Init`/`Shutdown` is **not** required. Apply the `ctsAcceptEx` fail-fast shape (Q7-B) to `ctsSimpleAccept`, `ctsRioIocp` and `ctsMediaStreamServer`. No shared lifecycle helper. | Not started |
-| OW-23 | Shard shutdown uses a **sentinel chain**: `shutdown()` posts one sentinel; each worker that dequeues one re-posts one (`PostShutdownSentinel()`) before exiting. Remove `m_activeWorkers`, the backoff and the retry loop. Keep the 250 ms `GetQueuedCompletionStatusEx` timeout as the failure backstop. | Not started |
-| OW-25 | **Now:** trim dead API (`submit_and_wait`, waitable-result code) from `ctThreadpoolQueue.hpp`, keeping `Flat`. **Later,** after the owner's broker edits land: consider a small tested `ctCoalescingWork` helper and delete the queue. | Not started |
-| OW-27 | Active-callback list in `ctThreadIocp` becomes **`_DEBUG` only**. **Debug-build verification tests are required.** | Not started |
-| OW-29 | **Measure first** (see section 3), then choose A (24 instantiations), B (about 48) or C (leave). | Not started |
+| OW-22 / OW-45 (Q7) | Concurrent functor `Init`/`Shutdown` is **not** required. Apply the `ctsAcceptEx` fail-fast shape (Q7-B) to `ctsSimpleAccept`, `ctsRioIocp` and `ctsMediaStreamServer`. No shared lifecycle helper. | **Implemented, uncommitted, tested (x64)** |
+| OW-23 | Shard shutdown uses a **sentinel chain**: `shutdown()` posts one sentinel; each worker that dequeues one re-posts one (`PostShutdownSentinel()`) before exiting. Remove `m_activeWorkers`, the backoff and the retry loop. Keep the 250 ms `GetQueuedCompletionStatusEx` timeout as the failure backstop. | **Implemented, uncommitted, tested (x64)** |
+| OW-25 | **Now:** trim dead API (`submit_and_wait`, waitable-result code) from `ctThreadpoolQueue.hpp`, keeping `Flat`. **Later,** after the owner's broker edits land: consider a small tested `ctCoalescingWork` helper and delete the queue. | **Trim implemented, uncommitted, tested (x64).** The class is now non-template, single-slot, latest-wins (no `ctThreadpoolGrowthPolicy`, no waitable results); helper still later |
+| OW-27 | Active-callback list in `ctThreadIocp` becomes **`_DEBUG` only**. **Debug-build verification tests are required.** | **Implemented, uncommitted, tested (x64 Debug and Release).** Win32 unverified |
+| OW-29 | **Measure first** (see section 3), then choose A (24 instantiations), B (about 48) or C (leave). | **Map attribution done** (results below); throughput spike not done |
 | OW-30a / OW-46 | **Flip the default to `template` and delete legacy together.** No fallback release. Do **not** unify the duplicate control-record reader or UDP splitter first; the template copy becomes the only copy. | Gated (see section 4) |
 
 ### Implementation notes per item
@@ -130,4 +130,31 @@ Merge state is tracked in section 7 below.
 
 ## 7. Merge log
 
-(Updated as the merge proceeds.)
+- 2026-12-29: staged on `user/khorton/merge_to_refactor` (from `iopattern_refactor` `b8087d6`), `git merge --no-ff udp_static_services`
+  auto-merged with no conflicts (merge commit `ec04d5a`). All four flavors built (exit 0). The owner's checkout
+  `ctsTraffic_refactor` was fast-forwarded to `ec04d5a`; its uncommitted `ctsTraffic.vcxproj.filters` edit was left alone.
+
+## 8. Unattended fix run (uncommitted)
+
+Fixes OW-23, OW-27, OW-22 and OW-25 (trim) are present as **uncommitted** changes in
+`ctsTraffic_padding` on top of `ec04d5a`. Patch snapshots: session `files\ow23.patch`, `ow23_27.patch`,
+`ow22_cumulative.patch`, `ow25_cumulative.patch` (cumulative; the last one is everything).
+
+- **OW-23:** `ctThreadIocp_shard.hpp` sentinel chain. New test
+  `CtThreadIocpShard_SentinelChainWakesIdleWorkersWithoutWaitingForTimeout` (fails without the re-post).
+- **OW-27:** `ctThreadIocp.hpp` list is `_DEBUG` only. New Debug-only test
+  `ThreadIocp_DebugDrainFromOwnCallbackFailsFast` (child process via `rundll32`, expects `0xC0000409`;
+  fails when the guard is disabled). Win32 flavor of this test is unverified.
+- **OW-22:** `g_simpleAcceptCv`, `g_lifecycleCv` (RioIocp, MediaStream) and all lifecycle waits and
+  `WakeAllConditionVariable` calls removed; concurrent Init/Shutdown fails fast. The multi-thread shutdown
+  loops in the SimpleAccept and Rio idempotence tests became sequential. The data-path races (entrants versus one
+  shutdown) are unchanged.
+- **OW-25 trim:** `ctThreadpoolQueue` is now a 219-line non-template single-slot latest-wins class
+  (was 463). `ctsSocketBroker.h` uses `ctl::ctThreadpoolQueue`. Tests for waitable results and the Growable
+  policy were removed; a Flat cancel-versus-submit stress test replaces them.
+- **OW-29 measurement (x64 Release, `/MAP` via `_LINK_`):** `.text` is about 890 KB, of which
+  `ctsIOPatternFactory.obj` is 464 KB (52%) and `ctsConfig.obj` 122 KB. The binary contains **96** distinct
+  `ctsIoPatternTcp<...>` instantiations totalling about 376 KB (average 3.9 KB, range 2.5 to 6.7 KB), plus 42 UDP symbols
+  (10 KB). So options A/B would save at most a fraction of ~376 KB of a 1.2 MB exe; the exe size growth versus
+  2.0.4.0 is dominated by the factory, not by the legacy engine. The loopback throughput spike (step 2) was
+  **not** done; the decision stays with the owner.

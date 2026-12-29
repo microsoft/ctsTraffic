@@ -40,9 +40,12 @@ namespace details
 {
     namespace
     {
-        // Functor lifecycle state machine (guarded by g_simpleAcceptLock; waiters sleep on g_simpleAcceptCv):
+        // Functor lifecycle state machine (guarded by g_simpleAcceptLock):
         //   Inactive -> Running (InitializeSimpleAccept; remains Inactive if construction throws)
-        //   Running  -> ShuttingDown -> Inactive (ShutdownSimpleAccept; full rundown completes before re-init)
+        //   Running  -> ShuttingDown -> Inactive (ShutdownSimpleAccept)
+        // InitializeSimpleAccept / ShutdownSimpleAccept must be called serially from one thread;
+        // observing ShuttingDown on entry means a concurrent caller, which fails fast. A sequential
+        // re-initialization after a completed shutdown is valid.
         enum class LifecycleState : uint8_t
         {
             Inactive,
@@ -423,23 +426,22 @@ namespace details
     // Lock hierarchy (strict DAG): g_simpleAcceptLock -> m_acceptingCs.
     // ListenerInfo::m_acceptLock is a standalone leaf lock (never nested with g_simpleAcceptLock or m_acceptingCs).
     static SRWLOCK g_simpleAcceptLock = SRWLOCK_INIT;
-    static CONDITION_VARIABLE g_simpleAcceptCv = CONDITION_VARIABLE_INIT;
     static LifecycleState g_lifecycleState = LifecycleState::Inactive;
     static std::unique_ptr<ctsSimpleAcceptImpl> g_pimpl; // NOLINT(clang-diagnostic-exit-time-destructors)
 }
 
+// Preconditions:
+// - Must not be called concurrently with itself or ShutdownSimpleAccept() (fails fast if detected).
 // State transitions:
-// - Under exclusive g_simpleAcceptLock, waits on g_simpleAcceptCv while ShuttingDown (enforcing
-//   full rundown before re-initialization); returns NO_ERROR if already Running.
+// - Idempotent no-op (returns NO_ERROR) if already Running.
 // - Inactive -> Running: constructs ctsSimpleAcceptImpl (listening sockets + WSAEventSelect + TP work).
 //   On exception, g_lifecycleState remains Inactive and returns a non-zero Win32 error.
 [[nodiscard]] DWORD InitializeSimpleAccept() noexcept
 {
     const auto lock = wil::AcquireSRWLockExclusive(&details::g_simpleAcceptLock);
-    while (details::LifecycleState::ShuttingDown == details::g_lifecycleState)
-    {
-        SleepConditionVariableSRW(&details::g_simpleAcceptCv, &details::g_simpleAcceptLock, INFINITE, 0);
-    }
+    CTS_FAIL_FAST_IF_MSG(
+        details::LifecycleState::ShuttingDown == details::g_lifecycleState,
+        "InitializeSimpleAccept: concurrent lifecycle call - Initialize/ShutdownSimpleAccept must be called serially");
     if (details::LifecycleState::Running == details::g_lifecycleState)
     {
         return NO_ERROR;
@@ -488,27 +490,23 @@ void ctsSimpleAccept(const std::weak_ptr<ctsSocket>& weakSocket) noexcept
     }
 }
 
-// Preconditions: must NOT be called from inside ctsSimpleAcceptImpl::ThreadPoolWorker.
+// Preconditions:
+// - Must NOT be called from inside ctsSimpleAcceptImpl::ThreadPoolWorker.
+// - Must not be called concurrently with itself or InitializeSimpleAccept() (fails fast if detected).
 // State transitions:
-// - Idempotent and concurrent-caller safe: non-owners wait on g_simpleAcceptCv while ShuttingDown;
-//   no-op if Inactive.
+// - Idempotent no-op if Inactive (never initialized, or already shut down).
 // - Running -> ShuttingDown -> Inactive: moves g_pimpl out under g_simpleAcceptLock, then strictly
 //   outside g_simpleAcceptLock signals m_shutdownEvent, drains ThreadPoolWorker callbacks, closes
 //   listeners, and completes queued sockets with WSAECONNABORTED; then sets Inactive under
-//   g_simpleAcceptLock and wakes g_simpleAcceptCv outside it.
+//   g_simpleAcceptLock. While ShuttingDown, ctsSimpleAccept() completes new sockets with WSAECONNABORTED.
 void ShutdownSimpleAccept() noexcept
 {
     std::unique_ptr<details::ctsSimpleAcceptImpl> impl;
     {
         const auto lock = wil::AcquireSRWLockExclusive(&details::g_simpleAcceptLock);
-        if (details::LifecycleState::ShuttingDown == details::g_lifecycleState)
-        {
-            while (details::LifecycleState::ShuttingDown == details::g_lifecycleState)
-            {
-                SleepConditionVariableSRW(&details::g_simpleAcceptCv, &details::g_simpleAcceptLock, INFINITE, 0);
-            }
-            return;
-        }
+        CTS_FAIL_FAST_IF_MSG(
+            details::LifecycleState::ShuttingDown == details::g_lifecycleState,
+            "ShutdownSimpleAccept: concurrent lifecycle call - Initialize/ShutdownSimpleAccept must be called serially");
         if (details::LifecycleState::Inactive == details::g_lifecycleState)
         {
             return;
@@ -537,6 +535,5 @@ void ShutdownSimpleAccept() noexcept
         const auto lock = wil::AcquireSRWLockExclusive(&details::g_simpleAcceptLock);
         details::g_lifecycleState = details::LifecycleState::Inactive;
     }
-    WakeAllConditionVariable(&details::g_simpleAcceptCv);
 }
 } // namespace

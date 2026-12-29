@@ -841,88 +841,27 @@ public:
 
     TEST_METHOD(RioShutdown_UninitializedAndRepeatedCallsAreIdempotent)
     {
-        constexpr uint32_t threadCount = 4;
-        struct ConcurrentSync
-        {
-            std::atomic<uint32_t> m_ready{0};
-            std::atomic<bool> m_go{false};
-            std::atomic<bool> m_abort{false};
-            std::array<std::atomic<uint32_t>, threadCount> m_observedCompleteStates{};
-            std::array<std::atomic<size_t>, threadCount> m_observedCompletions{};
-        };
-
-        const auto runConcurrentShutdowns = [](const std::function<void()>& beforeRelease,
+        // ShutdownRioIocp() must return only after every pended socket completed and its completion drained.
+        const auto shutdownAndVerify = [](const std::function<void()>& beforeShutdown,
             uint32_t expectedCompleteStates, size_t expectedCompletions) {
-            const auto sync = std::make_shared<ConcurrentSync>();
-            std::vector<std::thread> threads;
-            threads.reserve(threadCount);
-            const auto joinThreads = wil::scope_exit([&threads, &sync]() noexcept {
-                if (!sync->m_go.load(std::memory_order_acquire))
-                {
-                    sync->m_abort.store(true, std::memory_order_release);
-                    sync->m_go.store(true, std::memory_order_release);
-                }
-                for (auto& thread : threads)
-                {
-                    if (thread.joinable())
-                    {
-                        thread.join();
-                    }
-                }
-            });
-
-            for (uint32_t i = 0; i < threadCount; ++i)
+            if (beforeShutdown)
             {
-                threads.emplace_back([sync, i]() noexcept {
-                    sync->m_ready.fetch_add(1, std::memory_order_acq_rel);
-                    while (!sync->m_go.load(std::memory_order_acquire))
-                    {
-                        std::this_thread::yield();
-                    }
-                    if (sync->m_abort.load(std::memory_order_acquire))
-                    {
-                        return;
-                    }
-                    ctsTraffic::ShutdownRioIocp();
-                    sync->m_observedCompleteStates[i].store(CompleteStateCount(), std::memory_order_release);
-                    sync->m_observedCompletions[i].store(CompletionCount(), std::memory_order_release);
-                });
+                beforeShutdown();
             }
-
-            while (sync->m_ready.load(std::memory_order_acquire) < threadCount)
-            {
-                std::this_thread::yield();
-            }
-            if (beforeRelease)
-            {
-                beforeRelease();
-            }
-            sync->m_go.store(true, std::memory_order_release);
-
-            for (auto& thread : threads)
-            {
-                thread.join();
-            }
-
-            for (uint32_t i = 0; i < threadCount; ++i)
-            {
-                Assert::AreEqual(expectedCompleteStates,
-                    sync->m_observedCompleteStates[i].load(std::memory_order_acquire),
-                    L"every concurrent ShutdownRioIocp caller must observe all pended sockets completed before returning");
-                Assert::AreEqual(expectedCompletions,
-                    sync->m_observedCompletions[i].load(std::memory_order_acquire),
-                    L"every concurrent ShutdownRioIocp caller must observe all pended completions drained before returning");
-            }
+            ctsTraffic::ShutdownRioIocp();
+            Assert::AreEqual(expectedCompleteStates, CompleteStateCount(),
+                L"ShutdownRioIocp must observe all pended sockets completed before returning");
+            Assert::AreEqual(expectedCompletions, CompletionCount(),
+                L"ShutdownRioIocp must observe all pended completions drained before returning");
         };
 
-        // Uninitialized / already shut down: repeated sequential and concurrent calls must be safe no-ops.
+        // Uninitialized / already shut down: repeated sequential calls must be safe no-ops.
         ctsTraffic::ShutdownRioIocp();
         ctsTraffic::ShutdownRioIocp();
-        runConcurrentShutdowns({}, 0u, size_t{0});
+        shutdownAndVerify({}, 0u, size_t{0});
 
         // Initialize RIO into LifecycleState::Running with real pended receives, close the sockets right before
-        // releasing concurrent ShutdownRioIocp() callers so they contend on LifecycleState::ShuttingDown,
-        // then follow with repeated sequential ShutdownRioIocp() calls.
+        // ShutdownRioIocp(), then follow with repeated sequential ShutdownRioIocp() calls.
         Assert::IsTrue(static_cast<bool>(ctsConfig::g_configSettings->rioFunctions), L"RIO extension table available");
         const auto& rio = ctsConfig::g_configSettings->rioFunctions;
 
@@ -959,17 +898,16 @@ public:
             Assert::AreEqual(1u, conn2.m_socket->GetPendedIoCount(), L"second RIO receive must be pended before shutdown");
             Assert::AreEqual(0u, CompleteStateCount(), L"CompleteState must not fire while RIO receives remain pended");
 
-            // Invoke concurrent shutdowns FIRST while LifecycleState::Running; close sockets right before releasing
-            // the barrier so ShutdownRioIocp()'s closed-socket precondition holds while active drain work contends callers.
-            runConcurrentShutdowns([&conn1, &conn2]() noexcept {
+            // Close sockets right before shutdown so ShutdownRioIocp()'s closed-socket precondition holds.
+            shutdownAndVerify([&conn1, &conn2]() noexcept {
                 conn1.m_socket->CloseSocket();
                 conn2.m_socket->CloseSocket();
             }, 2u, size_t{2});
 
-            Assert::AreEqual(0u, conn1.m_socket->GetPendedIoCount(), L"concurrent ShutdownRioIocp must drain first socket");
-            Assert::AreEqual(0u, conn2.m_socket->GetPendedIoCount(), L"concurrent ShutdownRioIocp must drain second socket");
-            Assert::AreEqual(1l, conn1.m_socket.use_count(), L"concurrent ShutdownRioIocp must release first RioSocketContext");
-            Assert::AreEqual(1l, conn2.m_socket.use_count(), L"concurrent ShutdownRioIocp must release second RioSocketContext");
+            Assert::AreEqual(0u, conn1.m_socket->GetPendedIoCount(), L"ShutdownRioIocp must drain first socket");
+            Assert::AreEqual(0u, conn2.m_socket->GetPendedIoCount(), L"ShutdownRioIocp must drain second socket");
+            Assert::AreEqual(1l, conn1.m_socket.use_count(), L"ShutdownRioIocp must release first RioSocketContext");
+            Assert::AreEqual(1l, conn2.m_socket.use_count(), L"ShutdownRioIocp must release second RioSocketContext");
             for (size_t i = 0; i < 2; ++i)
             {
                 const auto completion = CompletionAt(i);

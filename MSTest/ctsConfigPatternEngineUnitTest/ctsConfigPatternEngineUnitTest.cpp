@@ -1578,79 +1578,16 @@ public:
     {
         ScopedSimpleAcceptEnv env;
 
-        constexpr uint32_t threadCount = 4;
-        struct ConcurrentSync
-        {
-            std::atomic<uint32_t> m_ready{0};
-            std::atomic<bool> m_go{false};
-            std::atomic<bool> m_abort{false};
-            std::vector<std::shared_ptr<ctsSocketState>> m_states;
-            std::array<std::atomic<bool>, threadCount> m_observedAllCompleted{};
-        };
-
-        const auto runConcurrentShutdowns = [](const std::vector<std::shared_ptr<ctsSocketState>>& statesToCheck) {
-            const auto sync = std::make_shared<ConcurrentSync>();
-            sync->m_states = statesToCheck;
-            std::vector<std::thread> threads;
-            threads.reserve(threadCount);
-            const auto joinThreads = wil::scope_exit([&threads, &sync]() noexcept {
-                if (!sync->m_go.load(std::memory_order_acquire))
-                {
-                    sync->m_abort.store(true, std::memory_order_release);
-                    sync->m_go.store(true, std::memory_order_release);
-                }
-                for (auto& thread : threads)
-                {
-                    if (thread.joinable())
-                    {
-                        thread.join();
-                    }
-                }
-            });
-
-            for (uint32_t i = 0; i < threadCount; ++i)
+        // ShutdownSimpleAccept() must return only after every blocked worker's socket state completed.
+        const auto shutdownAndVerifyCompleted = [](const std::vector<std::shared_ptr<ctsSocketState>>& statesToCheck) {
+            ctsTraffic::ShutdownSimpleAccept();
+            for (const auto& state : statesToCheck)
             {
-                threads.emplace_back([sync, i]() noexcept {
-                    sync->m_ready.fetch_add(1, std::memory_order_acq_rel);
-                    while (!sync->m_go.load(std::memory_order_acquire))
-                    {
-                        std::this_thread::yield();
-                    }
-                    if (sync->m_abort.load(std::memory_order_acquire))
-                    {
-                        return;
-                    }
-                    ctsTraffic::ShutdownSimpleAccept();
-                    bool allCompleted = true;
-                    for (const auto& state : sync->m_states)
-                    {
-                        const auto currentState = state->GetCurrentState();
-                        if (currentState != ctsSocketState::InternalState::Closing &&
-                            currentState != ctsSocketState::InternalState::Closed)
-                        {
-                            allCompleted = false;
-                            break;
-                        }
-                    }
-                    sync->m_observedAllCompleted[i].store(allCompleted, std::memory_order_release);
-                });
-            }
-
-            while (sync->m_ready.load(std::memory_order_acquire) < threadCount)
-            {
-                std::this_thread::yield();
-            }
-            sync->m_go.store(true, std::memory_order_release);
-
-            for (auto& thread : threads)
-            {
-                thread.join();
-            }
-
-            for (uint32_t i = 0; i < threadCount; ++i)
-            {
-                Assert::IsTrue(sync->m_observedAllCompleted[i].load(std::memory_order_acquire),
-                    L"every concurrent ShutdownSimpleAccept caller must observe all blocked workers completed before returning");
+                const auto currentState = state->GetCurrentState();
+                Assert::IsTrue(
+                    currentState == ctsSocketState::InternalState::Closing ||
+                    currentState == ctsSocketState::InternalState::Closed,
+                    L"ShutdownSimpleAccept must observe all blocked workers completed before returning");
             }
         };
 
@@ -1685,17 +1622,16 @@ public:
         // without lazily binding the port.
         assertSimpleAcceptFailsFast(L"ctsSimpleAccept while Uninitialized must fail immediately with WSAECONNABORTED");
 
-        // Uninitialized / already shut down: repeated sequential and concurrent calls must be safe no-ops.
+        // Uninitialized / already shut down: repeated sequential calls must be safe no-ops.
         ctsTraffic::ShutdownSimpleAccept();
         ctsTraffic::ShutdownSimpleAccept();
-        runConcurrentShutdowns({});
+        shutdownAndVerifyCompleted({});
 
         // After ShutdownSimpleAccept() from Uninitialized (Stopped): ctsSimpleAccept must still fail fast.
         assertSimpleAcceptFailsFast(L"ctsSimpleAccept while Stopped after uninitialized shutdown must fail with WSAECONNABORTED");
 
-        // Initialize on 127.0.0.1:0 with blocked accept workers, invoke concurrent shutdowns FIRST while
-        // LifecycleState::Running so callers contend on LifecycleState::ShuttingDown, then follow with
-        // repeated sequential ShutdownSimpleAccept() calls.
+        // Initialize on 127.0.0.1:0 with blocked accept workers, then shut down while
+        // LifecycleState::Running, then follow with repeated sequential ShutdownSimpleAccept() calls.
         constexpr uint32_t workerCount = 2;
         ctsConfig::g_configSettings->ListenAddresses = {{.Address = MakeLoopbackAddress(0), .RequireAck = true}};
         const auto tracker = std::make_shared<SimpleAcceptTracker>();
@@ -1703,7 +1639,7 @@ public:
         tracker->m_expectedCloses = workerCount;
         ConfigureSimpleAcceptCallbacks(tracker);
 
-        const auto output = CaptureStdout([&tracker, &runConcurrentShutdowns, workerCount]() {
+        const auto output = CaptureStdout([&tracker, &shutdownAndVerifyCompleted, workerCount]() {
             std::vector<std::shared_ptr<ctsSocketState>> states;
             const auto teardown = wil::scope_exit([&states]() noexcept {
                 ctsTraffic::ShutdownSimpleAccept();
@@ -1722,7 +1658,7 @@ public:
             Assert::AreEqual(0u, tracker->m_closedCount.load(std::memory_order_acquire),
                 L"blocked accept workers must not complete before ShutdownSimpleAccept");
 
-            runConcurrentShutdowns(states);
+            shutdownAndVerifyCompleted(states);
             ctsTraffic::ShutdownSimpleAccept();
             ctsTraffic::ShutdownSimpleAccept();
 
