@@ -2,7 +2,7 @@
 
 ## Current state and next action
 
-**Handoff (2026-12-28, Workstream 2b Phases 0/1/3/4/5 PASS, Phase 2 triage open on `ctsRel-A`/`ctsRel-B` against `05e2fa6`).** The target is
+**Handoff (2026-12-28, Workstream 2b Phases 0/1/3/4/5 PASS; Phase 2 triaged, harness fixes `fb08bba`/`883fb26` committed on `ctsRel-A`/`ctsRel-B` against `05e2fa6`).** The target is
 `C:\Users\khorton\source\repos\ctsTraffic_refactor`, branch
 `user/khorton/iopattern_refactor`. **Workstream 1** (UDP phase 6 production
 hookup + Stage T offline prep) is complete and verified across all four build
@@ -45,18 +45,22 @@ randomized 30-min chaos across `ReleaseVerifier`, `Debug`, `Release`, and
 `Asan`, `0` crashes/hangs/WER dumps, `Cleanup=CONFIRMED`). **Phase 2**
 (`ctsTraffic_DuplexVm.ps1 -Mode All`) passed **3/3** `LeaseRehearsal`, **3/3**
 `Smoke`, **18/18** `Baseline`, and **1/18** `Failure` (`0` crashes/hangs/bugchecks;
-remaining items are **12** `Read-StressTail` `65536`-byte polling-cap
+the `05e2fa6` run hit **12** `Read-StressTail` `65536`-byte polling-cap
 truncations, **5** `Unexpected product error log entry` failures driven by
 `RIOSend (10060)` timeouts [`7` rows with `10060` total; `10053` is accepted by
 `$abortCode`], and **3** `ctsIOPattern found data corruption` log entries across
-`2` truncated rows: `2` in `ReleaseVerifier` Row 5 + `1` in `Release` Row 6).
+`2` truncated rows: `2` in `ReleaseVerifier` Row 5 + `1` in `Release` Row 6 —
+diagnosed via `pktmon` as `Read-StressTail` triggering `FORCED_STOP` /
+`TerminateProcess` on `ctsRel-A`, causing `afd.sys 10.0.26100.8036` to drop a
+queued `RIOSend` while sending subsequent `RIOSend`s before `RST`; harness fixes
+committed in `fb08bba` and `883fb26`).
 
-**Next action:** Complete the Phase 2 RIO Duplex data-corruption investigation
-(`ReleaseVerifier` Row 5 + `Release` Row 6) and `Read-StressTail` / `10060`
-triage, commit the Two-VM harness & doc updates, then run **Workstream 3b**
-(matched performance benchmarks). Open TCP/UDP pre-existing product bugs and
-review findings remain deferred to **Workstream 5** (the very end). Do not
-change defaults, retire legacy code, or push without explicit authorization.
+**Next action:** Re-run Phase 2 (`-Mode All`) on `ctsRel-A`/`ctsRel-B` against
+the updated harness (`fb08bba` / `883fb26`) if desired, then run
+**Workstream 3b** (matched performance benchmarks). Open TCP/UDP pre-existing
+product bugs and review findings remain deferred to **Workstream 5** (the very
+end). Do not change defaults, retire legacy code, or push without explicit
+authorization.
 
 **Earlier TCP validation status (2026-12-20).** The template TCP engine
 `ctsIoPatternTcp` is complete and selectable with `-PatternEngine:template`; legacy `ctsIoPattern`
@@ -144,7 +148,7 @@ legacy retirement are complete).
 | Workstream | Grouped scope and exit criteria |
 | --- | --- |
 | **1. Offline code & test-harness prep** *(Done — 2026-12-21)* | **(1a) UDP phase 6 production hookup:** implemented production `ctsIOPatternUdpServices.{h,cpp}` (`.cpp`-scoped singleton & `thread_local` self-wait guard) and threadpool `ctsIoPatternUdpTimer`, added UDP headers/sources to `ctsTraffic.vcxproj`/filters, wired `ctsIoPatternUdpClient`/`ctsIoPatternUdpServer` into `ctsIOPatternFactory.cpp`, enabled `-PatternEngine:template` for UDP/MediaStream in `ctsConfig.cpp`, enforced two-phase Q25 outside-lock `Shutdown()` and single-flight `ctsSocketState::ThreadPoolWorker` (`BH-W1-01`), and hardened UDP `ConnectionId` NUL-termination/`%.36hs` (`SEC-W1-01`) + QPF/jitter formatting (`SEC-W1-02`). **(1b) Stage T offline prep:** fixed PowerShell 5.1/7.0/7.1+ ACL read & atomic directory creation across `ctsTraffic_DuplexStress.ps1`, `ctsTraffic_AcceptancePeer.ps1`, `ctsTraffic_DuplexGuestSetup.ps1`, and `ctsTraffic_DuplexVm.ps1` (verified by `ctsTraffic_AclCompatibilityTest.ps1` on PS 5.1 & pwsh 7), and added concurrent `ctsSocketUnitTest` & `ctsSocketStateUnitTest` teardown/timer race tests. *Verified:* 4-config build (0 warnings), 3,296/3,296 MSTest passes, unanimous Squad review PASS. |
-| **2. Live loopback & two-VM lab validation** *(2a Done; 2b Phases 0/1/3/4/5 PASS, Phase 2 triage open)* | **(2a) Loopback sweep *(Done)*:** 42/42 paired runs + 6/6 negative config checks passed (UDP phase 7 `legacy`/`template` Release & Debug + jitter CSV + live Q22 fix, TCP `-RateLimit` `<0.3%` parity + `-BurstCount`/`-BurstDelay` timing, and 24/24 RIO G13 & `ReadWriteFile` Push/Pull/Duplex Release & Debug). **(2b) Two-VM lab (`ctsRel-A`/`ctsRel-B` @ `05e2fa6`, 2026-12-28):** Phase 0 guest setup/IFEO/WER/preflight **PASS**; Phase 1 Two-VM pilot **PASS**; Phase 3 (`ctsTraffic_TwoVmPhase3to5.ps1`) **18/18 PASS** (TCP `-ListenCompat` vs `2.0.4.0` `12/12` across 4 patterns × `iocp`/`rioiocp`/`readwritefile`, live ISB `34`/`32` escalations to `4 MiB` `2/2`, `ctsAcceptEx` churn `4/4`); Phase 4 **11/11 PASS** (`6/6` clean UDP MediaStream + jitter CSV/QPF with `3` template + `3` legacy Q22 fix, `1/1` Hyper-V vNIC startup disconnect `FATALABORT`, `2/2` mid-stream vNIC disconnect/reconnect, `2/2` post-outage TCP `iocp` & UDP recovery); Phase 5 **174/174 PASS** (`48/48` deterministic + `126/126` randomized 30-min chaos across `ReleaseVerifier`, `Debug`, `Release`, and `Asan`, `0` crashes/hangs/WER dumps, `Cleanup=CONFIRMED`); Phase 2 (`ctsTraffic_DuplexVm.ps1 -Mode All`) **3/3** `LeaseRehearsal`, **3/3** `Smoke`, **18/18** `Baseline` PASS, **1/18** `Failure` (**12** `Read-StressTail` `65536`-byte polling-cap truncations, **5** `Unexpected product error log entry` failures driven by `RIOSend (10060)` timeouts [`7` rows with `10060` total; `10053` is accepted by `$abortCode`], and **3** `ctsIOPattern found data corruption` log entries across `2` truncated rows: `2` in `ReleaseVerifier` Row 5 + `1` in `Release` Row 6 under investigation). |
+| **2. Live loopback & two-VM lab validation** *(2a Done; 2b Phases 0/1/3/4/5 PASS; Phase 2 triaged, harness fixes `fb08bba`/`883fb26` committed)* | **(2a) Loopback sweep *(Done)*:** 42/42 paired runs + 6/6 negative config checks passed (UDP phase 7 `legacy`/`template` Release & Debug + jitter CSV + live Q22 fix, TCP `-RateLimit` `<0.3%` parity + `-BurstCount`/`-BurstDelay` timing, and 24/24 RIO G13 & `ReadWriteFile` Push/Pull/Duplex Release & Debug). **(2b) Two-VM lab (`ctsRel-A`/`ctsRel-B` @ `05e2fa6`, 2026-12-28):** Phase 0 guest setup/IFEO/WER/preflight **PASS**; Phase 1 Two-VM pilot **PASS**; Phase 3 (`ctsTraffic_TwoVmPhase3to5.ps1`) **18/18 PASS** (TCP `-ListenCompat` vs `2.0.4.0` `12/12` across 4 patterns × `iocp`/`rioiocp`/`readwritefile`, live ISB `34`/`32` escalations to `4 MiB` `2/2`, `ctsAcceptEx` churn `4/4`); Phase 4 **11/11 PASS** (`6/6` clean UDP MediaStream + jitter CSV/QPF with `3` template + `3` legacy Q22 fix, `1/1` Hyper-V vNIC startup disconnect `FATALABORT`, `2/2` mid-stream vNIC disconnect/reconnect, `2/2` post-outage TCP `iocp` & UDP recovery); Phase 5 **174/174 PASS** (`48/48` deterministic + `126/126` randomized 30-min chaos across `ReleaseVerifier`, `Debug`, `Release`, and `Asan`, `0` crashes/hangs/WER dumps, `Cleanup=CONFIRMED`); Phase 2 (`ctsTraffic_DuplexVm.ps1 -Mode All`) **3/3** `LeaseRehearsal`, **3/3** `Smoke`, **18/18** `Baseline` PASS, **1/18** `Failure` (**12** `Read-StressTail` `65536`-byte polling-cap truncations, **5** `Unexpected product error log entry` failures driven by `RIOSend (10060)` timeouts [`7` rows with `10060` total; `10053` is accepted by `$abortCode`], and **3** `ctsIOPattern found data corruption` log entries across `2` truncated rows: `2` in `ReleaseVerifier` Row 5 + `1` in `Release` Row 6 — diagnosed via `pktmon` as `Read-StressTail` triggering `FORCED_STOP` / `TerminateProcess` on `ctsRel-A`, causing `afd.sys 10.0.26100.8036` to drop a queued `RIOSend` while sending subsequent `RIOSend`s before `RST`; harness fixes committed in `fb08bba` and `883fb26`, optional Phase 2 re-run pending next branch merge). |
 | **3. ASan & performance validation** *(3a Done — 2026-12-21; 3b remaining)* | **(3a) x64 AddressSanitizer *(Done)*:** isolated x64 ASan build compiled cleanly (0 warnings/errors) and passed 15/15 `template/template` loopback runs (7 TCP Duplex/UDP controls + 8 mid-stream hard-kill & `-TimeLimit:2000` teardown fault cases across `iocp`/`ReadWriteFile`/`RioIocp`/UDP, AppVerifier disabled) with 0 ASan errors, 0 crashes, and 0 hangs. **(3b) Performance benchmarks *(remaining)*:** agree on hardware, workloads, explicit `-MsgWaitAll`, and regression tolerances, then run matched same-engine benchmarks recording throughput, CPU cost, per-connection memory, and binary size. Keep Q9 (per-IO `OVERLAPPED` allocation) and Q10 (RIO send-ID lookup) deferred unless measured results justify them. |
 | **4. Rollout approval, legacy retirement & final docs** | Review TCP and UDP correctness, Stage T reliability, and performance evidence together; approve default switch, rollback, and the retained older-client `-ListenCompat` contract. In a separate reviewed change, retire legacy `ctsIoPattern` / `ctsIoPatternState` / `ctsIOPatternMediaStream` — moving the explicit per-epoch shared-buffer lifecycle and storage (`InitializeIoPatternSharedBuffers()`, `ShutdownIoPatternSharedBuffers()`, `ctsIoPatternSharedBuffersGuard`, and `ctsIoPatternAccessSharedBuffers()`) into its own `.cpp` so it is never duplicated across translation units, and decoupling `ctsIOPatternProtocolPolicy.hpp` from `ctsIOPatternState.hpp`. Decide the disposition of `-PatternEngine`, run final regression and `-ListenCompat` compatibility checks, and update CLI help, `README.md`, architecture, code flow, and wire documentation. |
 | **5. Final open-bug & review-finding triage** *(deferred to end)* | Investigate and disposition the [two confirmed Stage 1 TCP loopback findings](#known-issues-from-tcp-duplex-loopback) (RIO small-buffer automatic-depth `WSAEFAULT` and intermittent `ReadWriteFile` server rude-shutdown `ERROR_NETNAME_DELETED`), the `-MsgWaitAll:off` short control-receive risk, the latent TCP Q24 zero-byte success path (`ctsIOPatternTcp.h`), pre-existing UDP server missing `EndStatistics()` on successful completion (`BH-W1-02`, leaving `m_endTime == 0` / `BitsPerSecond [0]` in both legacy and template), `ctsIOTask` typed-accessor adoption/SAL cleanup, minor `TestScripts` fixes (`-CaseId` comma splitting, KeepAlive idle-timing check, loopback bind), the pre-existing intermittent `ctsSocketBrokerUnitTest` Release failure, and optional post-parity cleanup (PP3-PP9, PP12-PP15). |
@@ -981,6 +985,50 @@ IFEO defaults, and ASan runtime dependencies (2026-12-28):**
   Phase 5 (`174/174` PASS: `48/48` deterministic + `126/126` randomized chaos
   across `ReleaseVerifier`, `Debug`, `Release`, and `Asan`, `0` crashes/hangs/WER
   dumps).
+
+### Two-VM Network & Kernel Diagnostics Playbook
+
+How to isolate and prove transport/kernel vs. `ctsTraffic` bugs when stress runs
+surface data mismatches or unexpected socket timeouts (`05e2fa6` findings on
+`ctsRel-A` / `ctsRel-B`, Windows 11 Build `26300`, `afd.sys 10.0.26100.8036`):
+
+1. **Isolation matrix before touching product code:**
+   - Separate **steady state** (`-TimeLimit` graceful run) from **abrupt process
+     termination** (`FORCED_STOP` / `Stop-Process -Force` mid-stream).
+   - Separate **server vs. client** (`Server=Verifier` + `Client=Release` vs.
+     `Server=Release` + `Client=Verifier`).
+   - Compare **`template` vs. unmodified `legacy`** and **`rioiocp` vs. `iocp`**.
+   - Keep `pktmon` overhead in mind: capturing full packets (`--pkt-size 0`)
+     can change timing; use `--log-mode circular --file-size 256` filtered to
+     `-p <port> -t TCP` across short retries.
+2. **Simultaneous dual-VM `pktmon` + `etl2pcap` wire verification:**
+   - Capture both peers (`pktmon start --capture --comp nics --pkt-size 0|128 --log-mode circular --file-size 256`),
+     convert with `pktmon etl2pcap`, and align payload bytes against the
+     64 KiB `uint16_t` `0x0000..0x7fff` pattern (`ctsIOPattern.cpp`).
+3. **Observed failure patterns (2026-12-28):**
+   - **RIO `TerminateProcess` send-drop (`ctsIOPattern found data corruption`):**
+     Under `-IO:rioiocp -PrePostSends:8 -Buffer:[32768,65536]`, killing the
+     server mid-stream reproduced corruption in both `template` and unmodified
+     `legacy` (`Server=Verifier` + `Client=Release` also hit it; steady-state
+     and `iocp` had `0`). `pktmon` proved `ctsRel-A` sent valid contiguous
+     bytes through `0xdbfd` (`rel=2,309,197`), then during `Stop-Process` sent
+     `36,797` + `57,922` valid bytes starting at pattern offset `0x5f24` at the
+     **same next TCP sequence number** before `RST` — dropping a `33,575`-byte
+     `RIOSend` inside `afd.sys` rundown while `ctsRioIocp`'s locked
+     `InitiateRequest()` cannot skip a send and continue.
+   - **Failure-mode `RIOSend (10060)` (`WSAETIMEDOUT`) after missed `RST+ACK` and
+     suppressed follow-up `RST`s:**
+     Dual-VM `pktmon` on port `45960 <-> 54966` (all `50 MB / 50 MB` payload +
+     `DONE` + `ACK!` completed) showed `ctsRel-B` transmitted `[RA]` (`RST+ACK`)
+     at `+1.501s`, `ctsRel-A` never received `[RA]`, and `ctsRel-B` received
+     all 6 server retransmissions of `b'ACK!'` (`+1.712s .. +11.039s`) while
+     emitting **zero** follow-up `RST`s, causing `ctsRel-A` to abort with
+     `10060` after `19.1s`. `netsh wfp show filters` on `ctsRel-B` (`2,116`
+     items) showed **0** WFP TCP/Stealth `BLOCK` filters (only `Port Scanning
+     Prevention Filter` on `FWPM_LAYER_OUTBOUND_ICMP_ERROR_V4/V6`), indicating
+     `tcpip.sys` closed-port `RST` throttling / vSwitch burst drop rather than a
+     WFP firewall rule; `$abortCode` in `ctsTraffic_DuplexStress.ps1` now
+     accepts `10060` in Failure mode (`883fb26`), while `Baseline` stays strict.
 
 ## Acceptance criteria
 
