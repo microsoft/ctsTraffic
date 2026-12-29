@@ -70,12 +70,17 @@ quirks for `ctsTraffic`, `ctsPerf`, `ctl`, and `MSTest`.
   `ScopedActiveCallback` / `IsCurrentThreadInCallback()`); Release builds do not
   check, so a re-entrant `drain()` there blocks forever. `IoCompletionCallback`
   must call `DisassociateCurrentThreadFromCallback` strictly before `m_rundown.Decrement()`.
-- **`ctl\ctThreadIocp_shard.hpp`:** Preallocate per-worker `OVERLAPPED_ENTRY`
-  buffers before starting worker threads. Never close/reset `m_iocp` while
-  workers remain unjoined. Shutdown is a sentinel chain: `shutdown()` posts one
-  sentinel and each worker that dequeues one re-posts exactly one before exiting;
-  the bounded `GetQueuedCompletionStatusEx` timeout is the failure backstop and
-  `m_iocp.reset()` runs strictly post-join.
+- **`ctl\ctThreadIocp_shard.hpp`:** Per-worker state is a single `WorkThreadInfo`
+  (affinity, `OVERLAPPED_ENTRY` buffer, thread, thread id) held in a
+  `vector<unique_ptr<WorkThreadInfo>>`; build every info before spawning any worker,
+  publish `m_iocp`/`m_workerInfo` and spawn workers under `m_lock`, and let each
+  worker capture only its own info (never read `m_workerInfo`). Never close/reset
+  `m_iocp` while workers remain unjoined. Shutdown is a sentinel chain: `shutdown()`
+  posts one sentinel and each worker that dequeues one re-posts exactly one before
+  exiting; the bounded `GetQueuedCompletionStatusEx` timeout is the failure backstop.
+  The single owning `shutdown()` caller joins outside `m_lock`, then clears
+  `m_workerInfo` and runs `m_iocp.reset()` strictly post-join. `PostShutdownSentinel()`
+  returns `void` by design (a failed post is only a lost wake-up optimization).
 - **`ctl\ctThreadpoolQueue.hpp` (single-slot, latest-wins):** Non-template class;
   at most one pending functor. A new `submit()` replaces the pending one in place
   without allocating under `m_lock`, and the displaced functor is destroyed

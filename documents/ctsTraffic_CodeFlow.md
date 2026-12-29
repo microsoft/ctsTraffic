@@ -68,14 +68,14 @@ touched under `m_lock`), which fails fast on any counter underflow.
 Callbacks from each `ctsSocketState`:
 - `InitiatingIo()` → `m_socketCounts.OnConnected()` (pending→active), then conditionally
   schedule `RefreshSockets()` via `ScheduleRefreshLocked()` (only when work is
-  needed; the `Flat` queue coalesces a refresh that is already queued).
+  needed; the single-slot, latest-wins queue replaces a refresh that is already pending).
 - `Closing(wasActive, closingSocket)` → `m_socketCounts.OnClosed(wasActive)`
   (reducing `Live()` by 1), `O(1)` swap `closingSocket` to the
   closed-pending-reap tail (updating the swapped live socket's
   `m_brokerPoolIndex`), then conditionally schedule `RefreshSockets()` via
   `ScheduleRefreshLocked()`.
 
-`RefreshSockets()` (on the single-threaded `Flat` `ctThreadpoolQueue`):
+`RefreshSockets()` (on the single-threaded, single-slot `ctThreadpoolQueue`):
 - If `m_socketCounts.IsComplete()` (`remaining==0 && pending==0 && active==0`) →
   swap `m_socketPool` into `m_tempRemovedObjects`, drain/shut down outside
   `m_lock`, then `SetEvent(done)` (this unblocks `wmain`'s `Wait`).

@@ -34,10 +34,18 @@ These are wired up in `ctsConfig.cpp` based on parsed command-line options and
 initialized/torn down transactionally via `InitializeFunctors()` /
 `ShutdownFunctors()`. Stateful functors (`ctsAcceptEx`, `ctsSimpleAccept`,
 `ctsRioIocp`, `ctsMediaStreamServer`) follow an explicit per-epoch state machine
-(`Inactive -> [Initializing ->] Running -> ShuttingDown -> Inactive`) with
-off-lock drain before returning to `Inactive`. On the server the create stage
-reuses the accept functor. Because the engine only calls through these slots,
-the same state machine drives every IO model.
+(`Inactive -> [Initializing ->] Running -> ShuttingDown -> Inactive`).
+`InitializeFunctors()` and `ShutdownFunctors()` are **once-only and
+single-threaded**: `wmain` is the only caller (ctsTraffic.exe runs a single epoch
+per process), and a caller that observes `Initializing` or `ShuttingDown` on
+entry fails fast instead of waiting. The functors keep no lifecycle condition
+variables. What stays is the data-path admission gate: socket threads that enter
+a functor while it is not `Running` (`ctsMediaStreamServer` also admits during
+`Initializing`) complete their socket with `WSAECONNABORTED`, and `Shutdown`
+drains the admitted entrants off-lock before returning to `Inactive`. A
+sequential re-init after a completed shutdown is valid (unit tests do this).
+On the server the create stage reuses the accept functor. Because the engine
+only calls through these slots, the same state machine drives every IO model.
 
 ## 3. Component layers
 
@@ -122,9 +130,10 @@ Owns the population of connections and enforces the throttling policy.
 - Child `ctsSocketState` objects call back into the broker: `InitiatingIo()`
   (pending→active) and `Closing(wasActive, closingSocket)` (decrement counts
   and `O(1)` swap the closing socket into the closed-pending-reap tail). Both
-  conditionally coalesce and schedule a `RefreshSockets()` work item onto a
-  `Flat` `ctThreadpoolQueue` only when refresh work is needed (the `Flat`
-  queue coalesces a refresh that is already queued).
+  conditionally coalesce and schedule a `RefreshSockets()` work item onto the
+  single-slot, latest-wins `ctThreadpoolQueue` (`m_tpFlatQueue`) only when refresh
+  work is needed (a refresh that is already pending is replaced in place, so
+  refreshes never pile up and never run concurrently with each other).
 - `RefreshSockets()` reaps only the closed tail `[m_socketCounts.Live(), size())`
   in `O(closed)` time without heap allocation or nested `ctsSocketState` locks,
   creates replacements to keep the pending window full, shuts down and releases
@@ -337,8 +346,13 @@ A custom UDP protocol for measuring frame loss/jitter (see also
   `ctsMediaStreamServerConnectedSocket` that reuses the listener socket and owns
   a per-client TP timer (default process TP) which paces frame transmission at
   the configured rate.
-- **Sharding** (`EnableRecvSharding`): multiple listener sockets, one per shard,
-  optionally pinned to CPUs via `SIO_CPU_AFFINITY`, each with its own IOCP shard.
+- **Sharding** (`EnableRecvSharding`, UDP server with `-Listen` only): multiple
+  listener sockets, one per shard (`-ShardCount`), optionally pinned to CPUs via
+  `SIO_CPU_AFFINITY`, each owning a `ctl::ctThreadIocp_shard` with
+  `-ShardWorkerCount` (at least 1) worker threads and an `-IocpBatchSize`
+  dequeue batch. The shard is used only here. The IOCP is owned through
+  `unique_ptr<ctThreadIocp_base>` and destroyed outside the server lock. See
+  `UDP_Receive_Sharding.md` for the shard's lifecycle contract.
 
 ## 6. Statistics & logging
 
@@ -370,14 +384,19 @@ A custom UDP protocol for measuring frame loss/jitter (see also
     deadlock (Release has no check); `IoCompletionCallback` calls
     `DisassociateCurrentThreadFromCallback` strictly before
     `m_rundown.Decrement()`.
-  - `ctl\ctThreadIocp_shard.hpp`: pre-allocates per-worker `OVERLAPPED_ENTRY`
-    buffers before thread start; `shutdown()` posts one sentinel and each worker
-    re-posts exactly one before exiting (sentinel chain, bounded
-    `GetQueuedCompletionStatusEx` timeout as backstop); resets `m_iocp` strictly
-    post-join.
-  - `ctl\ctThreadpoolQueue.hpp`: non-template, single-slot, latest-wins queue;
-    a new `submit()` swaps in place without allocating under `m_lock`, and the
-    displaced functor is destroyed strictly outside `m_lock`.
+  - `ctl\ctThreadIocp_shard.hpp`: per-worker state is one `WorkThreadInfo`
+    (affinity, `OVERLAPPED_ENTRY` batch buffer, thread, thread id) held in a
+    `vector<unique_ptr<WorkThreadInfo>>`; all infos are built before any worker
+    starts, and each worker captures only its own info. `shutdown()` posts one
+    sentinel and each worker re-posts exactly one before exiting (sentinel chain,
+    bounded `GetQueuedCompletionStatusEx` timeout as backstop); the single owning
+    `shutdown()` caller joins outside `m_lock`, then clears the workers and
+    resets `m_iocp` strictly post-join.
+  - `ctl\ctThreadpoolQueue.hpp`: non-template, single-slot, latest-wins queue
+    (one dedicated single-thread pool; its only production user is the broker's
+    `RefreshSockets` queue); a new `submit()` swaps in place without allocating
+    under `m_lock`, and the displaced functor is destroyed strictly outside
+    `m_lock`. `cancel()` fails fast when called from its own callback.
   - `ctl\ctTimer.{hpp,cpp}`: single-TU QPF `INIT_ONCE` defined in `ctTimer.cpp`.
   - `ctl\ctEtwReader.hpp` & `ctl\ctPerformanceCounter.hpp`: non-movable RAII
     (raw `this` registered with ETW/WMI callbacks; owned via `std::unique_ptr`).
