@@ -135,9 +135,27 @@ private:
 
     _Guarded_by_(m_stateGuard) InternalState m_state = InternalState::Creating;
     _Guarded_by_(m_stateGuard) bool m_initiatedIo = false;
-    _Guarded_by_(m_stateGuard) bool m_shutdown = false;
-    _Guarded_by_(m_stateGuard) bool m_workerActive = false;
-    _Guarded_by_(m_stateGuard) bool m_workPending = false;
+
+    // The single-flight ThreadPoolWorker is a tiny state machine (all transitions under m_stateGuard):
+    // - Idle       : no callback is queued or running; the next request must SubmitThreadpoolWork().
+    // - Running    : a callback is queued or running and has consumed every request so far.
+    // - RunPending : a callback is queued or running and a new request arrived: it must loop again.
+    // Idle -> RunPending (RequestWorkUnderLock submits) -> Running (worker consumes) -> RunPending | Idle.
+    // FinishClosing() returns it to Idle after Closing. Shutdown is not a worker state: it is the moved-out
+    // (empty) m_threadPoolWorker, so IsShutdownUnderLock() is the single shutdown test.
+    enum class WorkState : std::uint8_t
+    {
+        Idle,
+        Running,
+        RunPending
+    };
+    _Guarded_by_(m_stateGuard) WorkState m_workState = WorkState::Idle;
+
+    _Requires_lock_held_(m_stateGuard) bool IsShutdownUnderLock() const noexcept
+    {
+        return !m_threadPoolWorker;
+    }
+    _Requires_lock_held_(m_stateGuard) void RequestWorkUnderLock() noexcept;
 
     //
     // static threadpool callback function

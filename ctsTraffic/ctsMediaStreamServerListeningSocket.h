@@ -33,7 +33,7 @@ class ctsMediaStreamServerListeningSocket // NOLINT(clang-diagnostic-padded): ta
 private:
     static constexpr size_t c_recvBufferSize = 1024;
 
-    std::shared_ptr<ctl::ctThreadIocp_base> m_threadIocp;
+    std::unique_ptr<ctl::ctThreadIocp_base> m_threadIocp;
 
     mutable SRWLOCK m_listeningSocketLock = SRWLOCK_INIT;
     _Guarded_by_(m_listeningSocketLock) wil::unique_socket m_listeningSocket;
@@ -62,7 +62,7 @@ public:
     ctsMediaStreamServerListeningSocket(
         wil::unique_socket&& listeningSocket,
         const wil::network::socket_address& listeningAddr,
-        std::shared_ptr<ctl::ctThreadIocp_base> threadIocp) noexcept;
+        std::unique_ptr<ctl::ctThreadIocp_base> threadIocp) noexcept;
 
     ~ctsMediaStreamServerListeningSocket() noexcept;
 

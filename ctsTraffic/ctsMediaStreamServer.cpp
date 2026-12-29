@@ -445,14 +445,14 @@ namespace ctsTraffic
                             workerAffinities.push_back((*maybeAffinities)[shard]);
                         }
 
-                        const auto threadIocp = std::make_shared<ctl::ctThreadIocp_shard>(
+                        auto threadIocp = std::make_unique<ctl::ctThreadIocp_shard>(
                             listening.get(),
                             static_cast<size_t>(g_configSettings->ShardWorkerCount),
                             std::move(workerAffinities),
                             static_cast<size_t>(g_configSettings->IocpBatchSize));
 
                         tempListeners.emplace_back(
-                            std::make_unique<ctsMediaStreamServerListeningSocket>(std::move(listening), addr, threadIocp));
+                            std::make_unique<ctsMediaStreamServerListeningSocket>(std::move(listening), addr, std::move(threadIocp)));
 
                         PRINT_DEBUG_INFO(
                             L"\t\tctsMediaStreamServer - Receiving datagrams on %ws (shard %d, %Iu)\n",
@@ -483,10 +483,10 @@ namespace ctsTraffic
                     const SOCKET listeningSocketToPrint(listening.get());
 
                     // non-sharded: original behavior (threadpool IO manager)
-                    const auto threadIocp = std::make_shared<ctl::ctThreadIocp>(listening.get(), g_configSettings->pTpEnvironment);
+                    auto threadIocp = std::make_unique<ctl::ctThreadIocp>(listening.get(), g_configSettings->pTpEnvironment);
 
                     tempListeners.emplace_back(
-                        std::make_unique<ctsMediaStreamServerListeningSocket>(std::move(listening), addr, threadIocp));
+                        std::make_unique<ctsMediaStreamServerListeningSocket>(std::move(listening), addr, std::move(threadIocp)));
 
                     PRINT_DEBUG_INFO(
                         L"\t\tctsMediaStreamServer - Receiving datagrams on %ws (%Iu)\n",

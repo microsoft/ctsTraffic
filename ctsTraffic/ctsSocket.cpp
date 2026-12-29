@@ -45,18 +45,6 @@ namespace ctsTraffic
         // shutdown() tears down the socket object
         Shutdown();
 
-        /*
-        // wait for all IO to be completed before deleting the pattern if this is RIO
-        // as the IO requests are still using the RIO Buffers we gave it
-        if (WI_IsFlagSet(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO))
-        {
-            while (GetPendedIoCount() != 0)
-            {
-                YieldProcessor();
-            }
-        }
-        */
-
         // if the IO pattern is still alive, must delete it once in the destructor before this object goes away
         // - can't reset this in ctsSocket::shutdown since ctsSocket::shutdown can be called from the parent ctsSocketState 
         //   and there may be callbacks still running holding onto a reference to this ctsSocket object
@@ -439,7 +427,7 @@ namespace ctsTraffic
         ShutdownHandles handles;
         m_shutdownState = ShutdownState::Draining;
         const uint32_t shutdownCloseError =
-            (ctsConfig::ProtocolType::TCP == ctsConfig::g_configSettings->Protocol &&
+            (ctsConfig::ProtocolType::TCP == g_configSettings->Protocol &&
              WI_IsFlagSet(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO) &&
              WI_IsFlagSet(ctsConfig::g_configSettings->Workarounds, ctsConfig::WorkaroundType::AfdRioCloseHang))
             ? WSAECONNABORTED
@@ -482,7 +470,7 @@ namespace ctsTraffic
 
     void ctsSocket::FinishAsyncDrainAfterTimers(
         std::shared_ptr<ctsSocket> localSelf,
-        std::shared_ptr<ctl::ctThreadIocp> localTpIocp) noexcept
+        std::shared_ptr<ctThreadIocp> localTpIocp) noexcept
     {
         const auto* const rawIocp = localTpIocp.get();
         auto finalizer = [localSelf = std::move(localSelf),

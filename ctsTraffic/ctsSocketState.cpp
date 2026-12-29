@@ -57,8 +57,6 @@ void ctsSocketState::Shutdown() noexcept
     wil::unique_threadpool_work worker;
     {
         const auto lock = m_stateGuard.lock();
-        m_shutdown = true;
-        m_workPending = false;
         socket = m_socket;
         worker = std::move(m_threadPoolWorker);
     }
@@ -79,8 +77,7 @@ void ctsSocketState::FinishClosing(bool initiatedIo) noexcept
     {
         const auto closeLock = m_stateGuard.lock();
         m_state = InternalState::Closed;
-        m_workPending = false;
-        m_workerActive = false;
+        m_workState = WorkState::Idle;
         broker = m_broker;
     }
 
@@ -96,22 +93,27 @@ void ctsSocketState::FinishClosing(bool initiatedIo) noexcept
     m_asyncClosingPending.Decrement();
 }
 
+void ctsSocketState::RequestWorkUnderLock() noexcept
+{
+    const bool needsSubmit = WorkState::Idle == m_workState;
+    m_workState = WorkState::RunPending;
+    if (needsSubmit)
+    {
+        SubmitThreadpoolWork(m_threadPoolWorker.get());
+    }
+}
+
 void ctsSocketState::Start() noexcept
 {
     const auto lock = m_stateGuard.lock();
     CTS_FAIL_FAST_IF_MSG(
         m_state != InternalState::Creating,
         "ctsSocketState::start must only be called once at the initial state of the object (this == %p)", this);
-    if (m_shutdown || !m_threadPoolWorker)
+    if (IsShutdownUnderLock())
     {
         return;
     }
-    m_workPending = true;
-    if (!m_workerActive)
-    {
-        m_workerActive = true;
-        SubmitThreadpoolWork(m_threadPoolWorker.get());
-    }
+    RequestWorkUnderLock();
 }
 
 void ctsSocketState::CompleteState(DWORD error) noexcept
@@ -120,7 +122,7 @@ void ctsSocketState::CompleteState(DWORD error) noexcept
     // must guard the entire switch statement with a state guard
     //
     const auto lock = m_stateGuard.lock();
-    if (m_shutdown || !m_threadPoolWorker)
+    if (IsShutdownUnderLock())
     {
         return;
     }
@@ -192,12 +194,7 @@ void ctsSocketState::CompleteState(DWORD error) noexcept
         m_state = InternalState::Closing;
     }
 
-    m_workPending = true;
-    if (!m_workerActive)
-    {
-        m_workerActive = true;
-        SubmitThreadpoolWork(m_threadPoolWorker.get());
-    }
+    RequestWorkUnderLock();
 }
 
 ctsSocketState::InternalState ctsSocketState::GetCurrentState() const noexcept
@@ -228,13 +225,12 @@ VOID NTAPI ctsSocketState::ThreadPoolWorker(PTP_CALLBACK_INSTANCE, PVOID context
     for (;;)
     {
         auto lock = thisPtr->m_stateGuard.lock();
-        if (thisPtr->m_shutdown || !thisPtr->m_workPending)
+        if (thisPtr->IsShutdownUnderLock() || thisPtr->m_workState != WorkState::RunPending)
         {
-            thisPtr->m_workPending = false;
-            thisPtr->m_workerActive = false;
+            thisPtr->m_workState = WorkState::Idle;
             return;
         }
-        thisPtr->m_workPending = false;
+        thisPtr->m_workState = WorkState::Running;
         const InternalState currentState = thisPtr->m_state;
         auto socket = thisPtr->m_socket;
 
@@ -296,10 +292,9 @@ VOID NTAPI ctsSocketState::ThreadPoolWorker(PTP_CALLBACK_INSTANCE, PVOID context
 
                     {
                         const auto postPatternLock = thisPtr->m_stateGuard.lock();
-                        if (thisPtr->m_shutdown)
+                        if (thisPtr->IsShutdownUnderLock())
                         {
-                            thisPtr->m_workPending = false;
-                            thisPtr->m_workerActive = false;
+                            thisPtr->m_workState = WorkState::Idle;
                             return;
                         }
                         thisPtr->m_state = InternalState::InitiatedIo;

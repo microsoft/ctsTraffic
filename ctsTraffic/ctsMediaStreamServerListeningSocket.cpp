@@ -34,7 +34,7 @@ using ctsTraffic::ctsConfig::g_configSettings;
 
 namespace ctsTraffic
 {
-ctsMediaStreamServerListeningSocket::ctsMediaStreamServerListeningSocket(wil::unique_socket&& listeningSocket, const wil::network::socket_address& listeningAddr, std::shared_ptr<ctl::ctThreadIocp_base> threadIocp) noexcept :
+ctsMediaStreamServerListeningSocket::ctsMediaStreamServerListeningSocket(wil::unique_socket&& listeningSocket, const wil::network::socket_address& listeningAddr, std::unique_ptr<ctl::ctThreadIocp_base> threadIocp) noexcept :
     m_threadIocp(std::move(threadIocp)),
     m_listeningSocket(std::move(listeningSocket)),
     m_listeningAddr(listeningAddr)
@@ -51,9 +51,10 @@ ctsMediaStreamServerListeningSocket::~ctsMediaStreamServerListeningSocket() noex
 
 void ctsMediaStreamServerListeningSocket::Shutdown() noexcept
 {
-    // Close the listening socket first under lock so pending WSARecvFrom IRPs cancel,
-    // then drain and destroy the IOCP outside the lock so all RecvCompletion callbacks quiesce.
-    std::shared_ptr<ctl::ctThreadIocp_base> localIocp;
+    // Close the listening socket first under lock so pending WSARecvFrom IRPs cancel, then destroy the IOCP outside
+    // the lock: its destructor is the drain barrier, so every RecvCompletion callback has quiesced when reset() returns.
+    // The IOCP is uniquely owned, so nothing else can keep it (and its callbacks) alive past this point.
+    std::unique_ptr<ctl::ctThreadIocp_base> localIocp;
     {
         const auto lock = wil::AcquireSRWLockExclusive(&m_listeningSocketLock);
         m_listeningSocket.reset();
@@ -170,12 +171,11 @@ void ctsMediaStreamServerListeningSocket::RecvCompletion(OVERLAPPED* pOverlapped
 {
     // Cannot be holding m_listeningSocketLock when calling into ctsMediaStreamServerImpl::Start.
     // Snapshot the socket handle and remote address under lock before releasing.
-    bool shouldStart = false;
-    SOCKET localSocket = INVALID_SOCKET;
-    wil::network::socket_address localRemoteAddr;
-
     try
     {
+        bool shouldStart = false;
+        SOCKET localSocket = INVALID_SOCKET;
+        wil::network::socket_address localRemoteAddr;
         // scope to the object lock
         {
             // must take the object lock before touching socket
