@@ -25,14 +25,14 @@
     <Filter Include="SdkChanges">
       <UniqueIdentifier>{40fe5a12-4000-433d-afa4-7e5ac166ed06}</UniqueIdentifier>
     </Filter>
-    <Filter Include="FutureIOPattern">
-      <UniqueIdentifier>{3fea6222-7f01-4773-b6f4-d571615fba5a}</UniqueIdentifier>
-    </Filter>
     <Filter Include="TestScripts">
       <UniqueIdentifier>{7a26a09e-bbb3-4862-8220-a6a28a2e979d}</UniqueIdentifier>
     </Filter>
     <Filter Include="TCPFunctions">
       <UniqueIdentifier>{6c98383c-dafa-4647-b058-92fa7c1e4636}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="IOPattern">
+      <UniqueIdentifier>{3fea6222-7f01-4773-b6f4-d571615fba5a}</UniqueIdentifier>
     </Filter>
   </ItemGroup>
   <ItemGroup>
@@ -49,7 +49,7 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="ctsIOPatternUdpServices.cpp">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClCompile>
     <ClCompile Include="ctsSocket.cpp">
       <Filter>Source Files</Filter>
@@ -164,49 +164,49 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternProtocolPolicy.hpp">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternRateLimitPolicy.hpp">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="resource.h">
       <Filter>Resource Files</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternTcp.h">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternUdp.h">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternUdpBase.h">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternUdpClient.h">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternUdpClientPolicy.hpp">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternUdpFrameAccountingPolicy.hpp">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternUdpFramingPolicy.hpp">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternUdpServer.h">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternUdpServerPolicy.hpp">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternUdpServices.h">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternUdpStatusPolicy.hpp">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternUdpTimerPolicy.hpp">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternInterface.h">
       <Filter>Header Files</Filter>
@@ -239,10 +239,10 @@
       <Filter>ctl</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternBufferPolicy.hpp">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternVerificationPolicy.hpp">
-      <Filter>FutureIOPattern</Filter>
+      <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="..\SdkChanges\WbemDisp.h">
       <Filter>SdkChanges</Filter>
