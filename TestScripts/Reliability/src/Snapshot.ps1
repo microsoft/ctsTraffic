@@ -1,6 +1,10 @@
 # System snapshot: capture, validation, drift comparison, and readable report.
 
-$script:CtsSnapshotSchemaVersion = 1
+# Schema 2 adds interfaceIndex to every ipAddresses item. Schema 1 snapshots stay valid and comparable;
+# Compare-CtsSnapshot warns and leaves the schema 2 only property out when the two sides differ.
+$script:CtsSnapshotSchemaVersion = 2
+$script:CtsSupportedSnapshotSchemaVersions = 1, 2
+$script:CtsSchema2OnlyPathPattern = '\.sections\.ipAddresses\.data\[[^\]]*\]\.interfaceIndex$'
 $script:CtsDeviceStatuses = 'complete', 'partial', 'failed', 'notCaptured', 'notProvisioned'
 $script:CtsDefaultDriftIgnore = @(
     '*.capturedUtc'
@@ -171,7 +175,7 @@ function Test-CtsSnapshotManifest {
 function Test-CtsSnapshot {
     <#
     .SYNOPSIS
-    Validates a snapshot object (or snapshot directory) against schema version 1. Returns error strings; none means valid.
+    Validates a snapshot object (or snapshot directory) against schema versions 1 and 2. Returns error strings; none means valid.
     #>
     [CmdletBinding()]
     param(
@@ -188,7 +192,8 @@ function Test-CtsSnapshot {
     }
     if (-not (Test-CtsHasProp $Snapshot 'devices')) { return }
 
-    if ((Get-CtsProp $Snapshot 'schemaVersion') -ne $script:CtsSnapshotSchemaVersion) { "unsupported schemaVersion '$(Get-CtsProp $Snapshot 'schemaVersion')'" }
+    $schemaVersion = Get-CtsProp $Snapshot 'schemaVersion'
+    if (($schemaVersion -isnot [int] -and $schemaVersion -isnot [long]) -or $schemaVersion -notin $script:CtsSupportedSnapshotSchemaVersions) { "unsupported schemaVersion '$(Format-CtsMessageValue $schemaVersion)'" }
     if ([string](Get-CtsProp $Snapshot 'snapshotId') -notmatch '^snap-\d{8}T\d{6}Z-[\w-]+$') { "malformed snapshotId '$(Get-CtsProp $Snapshot 'snapshotId')'" }
     $times = @{}
     foreach ($name in 'captureStartUtc', 'captureEndUtc') {
@@ -306,14 +311,31 @@ function Compare-CtsSnapshot {
     Wildcard patterns of flattened paths to ignore. Defaults ignore capture times and volatile values
     (available memory, free disk, neighbor cache, boot time) and top-level
     remoting RunspaceId metadata. Specifying IgnorePath replaces that policy.
+    .PARAMETER NotesVariable
+    Name of a caller variable that receives the comparison notes (string[], empty when there are none). The same
+    notes are on every returned drift object as Notes, but a comparison with no drift returns no objects. A note
+    is recorded when the two snapshots have different schemaVersion values: the schema 2 only ipAddresses
+    interfaceIndex property is then left out of the comparison ("interfaceIndex comparison skipped: v1 vs v2").
+    A warning is written as well.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$Reference,
         [Parameter(Mandatory)]$Difference,
-        [string[]]$IgnorePath = $script:CtsDefaultDriftIgnore
+        [string[]]$IgnorePath = $script:CtsDefaultDriftIgnore,
+        [string]$NotesVariable
     )
     $refMap = [ordered]@{}; $difMap = [ordered]@{}
+    $referenceVersion = Get-CtsProp $Reference 'schemaVersion'
+    $differenceVersion = Get-CtsProp $Difference 'schemaVersion'
+    $mixedSchema = "$referenceVersion" -ne "$differenceVersion"
+    $notes = [System.Collections.Generic.List[string]]::new()
+    if ($mixedSchema) {
+        $notes.Add("interfaceIndex comparison skipped: v$(Format-CtsMessageValue $referenceVersion) vs v$(Format-CtsMessageValue $differenceVersion)")
+        Write-Warning ("Comparing snapshot schemaVersion '$(Format-CtsMessageValue $referenceVersion)' (reference) with '$(Format-CtsMessageValue $differenceVersion)' (difference). " +
+            "The older schema has no ipAddresses interfaceIndex, so that property is left out of the comparison; capture a new reference to compare it.")
+    }
+    if ($NotesVariable) { $PSCmdlet.SessionState.PSVariable.Set($NotesVariable, [string[]]$notes.ToArray()) }
     $transportPaths = @{}
     foreach ($pair in @(@{ s = $Reference; m = $refMap }, @{ s = $Difference; m = $difMap })) {
         foreach ($d in @(Get-CtsProp $pair.s 'devices')) {
@@ -327,6 +349,7 @@ function Compare-CtsSnapshot {
     foreach ($k in $keys) {
         $ignored = -not $PSBoundParameters.ContainsKey('IgnorePath') -and $transportPaths.ContainsKey($k)
         foreach ($pattern in $IgnorePath) { if ($k -like $pattern) { $ignored = $true; break } }
+        if ($mixedSchema -and $k -match $script:CtsSchema2OnlyPathPattern) { $ignored = $true }
         if ($ignored) { continue }
         $inRef = $refMap.Contains($k); $inDif = $difMap.Contains($k)
         $change = if (-not $inRef) { 'added' } elseif (-not $inDif) { 'removed' } elseif ($refMap[$k] -ne $difMap[$k]) { 'changed' } else { $null }
@@ -337,6 +360,7 @@ function Compare-CtsSnapshot {
                 Change     = $change
                 Reference  = if ($inRef) { $refMap[$k] } else { $null }
                 Difference = if ($inDif) { $difMap[$k] } else { $null }
+                Notes      = [string[]]$notes.ToArray()
             }
         }
     }
@@ -602,6 +626,17 @@ function Get-CtsGuestBcdDebugState {
     Invoke-CtsGuestCommand -GuestSession $GuestSession -ScriptBlock $script:CtsBcdDebugStateScript -Operation 'BcdDebugState'
 }
 
+function ConvertTo-CtsMarkdownCell {
+    # Renders a captured value as inert text for one Markdown table cell or list item. Control, format (bidi,
+    # zero-width), line and paragraph separator characters become \uXXXX escapes (Format-CtsMessageValue), so a
+    # value can never start a new row, heading or line; the text is cut to MaxLength characters plus '...'
+    # (default 512, well above any real alias, name or reason). Then backslash, pipe, backtick, angle brackets,
+    # square brackets and ampersand get a backslash, so links, images, HTML, code spans and entities stay literal.
+    param([AllowNull()]$Value, [int]$MaxLength = 512)
+    $text = Format-CtsMessageValue -Value $Value -MaxLength $MaxLength
+    return [regex]::Replace($text, '[\\|`<>\[\]&]', '\$0')
+}
+
 function ConvertTo-CtsSnapshotReport {
     <#
     .SYNOPSIS
@@ -611,11 +646,13 @@ function ConvertTo-CtsSnapshotReport {
     param([Parameter(Mandatory)]$Snapshot)
     # The report renders whatever was captured; partial or unavailable sections leave fields missing.
     Set-StrictMode -Off
+    # Every captured string reaches the report through $cell (ConvertTo-CtsMarkdownCell).
+    $cell = { param($Value) ConvertTo-CtsMarkdownCell -Value $Value }
     $sb = [System.Text.StringBuilder]::new()
-    $null = $sb.AppendLine("# System snapshot $($Snapshot.snapshotId)").AppendLine()
-    $null = $sb.AppendLine("- Lab: ``$($Snapshot.labId)``")
-    $null = $sb.AppendLine("- Captured (UTC): $($Snapshot.captureStartUtc) to $($Snapshot.captureEndUtc)")
-    $null = $sb.AppendLine("- Complete: **$($Snapshot.complete)**$(if ($Snapshot.hostOnly) { ' (host-only)' })").AppendLine()
+    $null = $sb.AppendLine("# System snapshot $(& $cell $Snapshot.snapshotId)").AppendLine()
+    $null = $sb.AppendLine("- Lab: $(& $cell $Snapshot.labId)")
+    $null = $sb.AppendLine("- Captured (UTC): $(& $cell $Snapshot.captureStartUtc) to $(& $cell $Snapshot.captureEndUtc)")
+    $null = $sb.AppendLine("- Complete: **$(& $cell $Snapshot.complete)**$(if ($Snapshot.hostOnly) { ' (host-only)' })").AppendLine()
 
     $null = $sb.AppendLine('## Devices').AppendLine()
     $null = $sb.AppendLine('| Device | Role | VM | Channel | Status | OS | Build | Architecture | Note |')
@@ -625,7 +662,7 @@ function ConvertTo-CtsSnapshotReport {
         $os = if ($identity) { $identity.osCaption } else { '' }
         $build = if ($identity) { "$($identity.osBuild).$($identity.ubr)" } else { '' }
         $arch = if ($identity) { $identity.processorArchitecture } else { '' }
-        $null = $sb.AppendLine("| $($d.deviceId) | $($d.role) | $($d.vmName) | $($d.channel) | $($d.status) | $os | $build | $arch | $($d.reason) |")
+        $null = $sb.AppendLine("| $(& $cell $d.deviceId) | $(& $cell $d.role) | $(& $cell $d.vmName) | $(& $cell $d.channel) | $(& $cell $d.status) | $(& $cell $os) | $(& $cell $build) | $(& $cell $arch) | $(& $cell $d.reason) |")
     }
     $null = $sb.AppendLine()
 
@@ -634,9 +671,39 @@ function ConvertTo-CtsSnapshotReport {
     $null = $sb.AppendLine('| --- | --- | --- | --- | --- | --- | --- |')
     foreach ($vm in $Snapshot.topology.Vms) {
         $m = $vm.MgmtNic
-        $null = $sb.AppendLine("| $($vm.Name) | $($m.Name) | $($m.SwitchName) | (management) | $($m.IPv4Address)/$($m.IPv4Prefix) | | $($m.MacAddress) |")
+        $null = $sb.AppendLine("| $(& $cell $vm.Name) | $(& $cell $m.Name) | $(& $cell $m.SwitchName) | (management) | $(& $cell "$($m.IPv4Address)/$($m.IPv4Prefix)") | | $(& $cell $m.MacAddress) |")
         foreach ($n in $vm.TestNics) {
-            $null = $sb.AppendLine("| $($vm.Name) | $($n.Name) | $($n.SwitchName) | $($n.PeerVm) | $($n.IPv4Address)/$($n.IPv4Prefix) | $($n.IPv6Address)/$($n.IPv6Prefix) | $($n.MacAddress) |")
+            $null = $sb.AppendLine("| $(& $cell $vm.Name) | $(& $cell $n.Name) | $(& $cell $n.SwitchName) | $(& $cell $n.PeerVm) | $(& $cell "$($n.IPv4Address)/$($n.IPv4Prefix)") | $(& $cell "$($n.IPv6Address)/$($n.IPv6Prefix)") | $(& $cell $n.MacAddress) |")
+        }
+    }
+    $null = $sb.AppendLine()
+
+    $null = $sb.AppendLine('## Planned test NIC addresses').AppendLine()
+    $null = $sb.AppendLine('| VM | NIC | Index | Family | Address | Prefix | Source |')
+    $null = $sb.AppendLine('| --- | --- | --- | --- | --- | --- | --- |')
+    foreach ($vm in $Snapshot.topology.Vms) {
+        foreach ($n in $vm.TestNics) {
+            $planned = @($n.Addresses | Where-Object { $null -ne $_ })
+            if ($planned.Count -gt 0) {
+                foreach ($a in $planned) { $null = $sb.AppendLine("| $(& $cell $vm.Name) | $(& $cell $n.Name) | $(& $cell $a.Index) | $(& $cell $a.Family) | $(& $cell $a.Address) | $(& $cell $a.PrefixLength) | $(& $cell $a.Source) |") }
+            }
+            else {
+                # Topologies recorded before the address plan carry one scalar address per family.
+                $null = $sb.AppendLine("| $(& $cell $vm.Name) | $(& $cell $n.Name) | 0 | IPv4 | $(& $cell $n.IPv4Address) | $(& $cell $n.IPv4Prefix) | |")
+                $null = $sb.AppendLine("| $(& $cell $vm.Name) | $(& $cell $n.Name) | 0 | IPv6 | $(& $cell $n.IPv6Address) | $(& $cell $n.IPv6Prefix) | |")
+            }
+        }
+    }
+    $null = $sb.AppendLine()
+
+    $null = $sb.AppendLine('## Captured addresses').AppendLine()
+    $null = $sb.AppendLine('| Device | Interface | ifIndex | Family | Address | Prefix | Origin | State |')
+    $null = $sb.AppendLine('| --- | --- | --- | --- | --- | --- | --- | --- |')
+    foreach ($d in $Snapshot.devices) {
+        $section = if ($d.inventory) { $d.inventory.sections.ipAddresses } else { $null }
+        if (-not $section -or $section.status -ne 'ok') { continue }
+        foreach ($a in @($section.data)) {
+            $null = $sb.AppendLine("| $(& $cell $d.deviceId) | $(& $cell $a.interfaceAlias) | $(& $cell $a.interfaceIndex) | $(& $cell $a.addressFamily) | $(& $cell $a.ipAddress) | $(& $cell $a.prefixLength) | $(& $cell "$($a.prefixOrigin)/$($a.suffixOrigin)") | $(& $cell $a.addressState) |")
         }
     }
     $null = $sb.AppendLine()
@@ -648,19 +715,19 @@ function ConvertTo-CtsSnapshotReport {
         $null = $sb.AppendLine('| Switch | Type | Physical adapter | Extensions |')
         $null = $sb.AppendLine('| --- | --- | --- | --- |')
         foreach ($s in $hv.data.switches) {
-            $null = $sb.AppendLine("| $($s.name) | $($s.switchType) | $(if ($s.physicalAdapterBound) { $s.netAdapterInterfaceDescription } else { 'none' }) | $(@($s.enabledExtensions) -join ', ') |")
+            $null = $sb.AppendLine("| $(& $cell $s.name) | $(& $cell $s.switchType) | $(if ($s.physicalAdapterBound) { & $cell $s.netAdapterInterfaceDescription } else { 'none' }) | $(& $cell (@($s.enabledExtensions) -join ', ')) |")
         }
         $null = $sb.AppendLine()
         $null = $sb.AppendLine('| VM | State | Gen | vCPU | Memory (GiB) | Dynamic memory | Auto checkpoints | Adapters | Checkpoints |')
         $null = $sb.AppendLine('| --- | --- | --- | --- | --- | --- | --- | --- | --- |')
         foreach ($v in $hv.data.vms) {
             $adapters = @($v.networkAdapters | ForEach-Object { "$($_.name)->$($_.switchName)" }) -join '; '
-            $null = $sb.AppendLine("| $($v.name) | $($v.state) | $($v.generation) | $($v.processorCount) | $([math]::Round($v.memoryStartupBytes / 1GB, 1)) | $($v.dynamicMemoryEnabled) | $($v.automaticCheckpointsEnabled) | $adapters | $(@($v.checkpoints).Count) |")
+            $null = $sb.AppendLine("| $(& $cell $v.name) | $(& $cell $v.state) | $(& $cell $v.generation) | $(& $cell $v.processorCount) | $([math]::Round($v.memoryStartupBytes / 1GB, 1)) | $(& $cell $v.dynamicMemoryEnabled) | $(& $cell $v.automaticCheckpointsEnabled) | $(& $cell $adapters) | $(@($v.checkpoints).Count) |")
         }
-        if (@($hv.data.missingVms).Count -gt 0) { $null = $sb.AppendLine().AppendLine("Not provisioned: $(@($hv.data.missingVms) -join ', ')") }
+        if (@($hv.data.missingVms).Count -gt 0) { $null = $sb.AppendLine().AppendLine("Not provisioned: $(& $cell (@($hv.data.missingVms) -join ', '))") }
     }
     else {
-        $null = $sb.AppendLine("Unavailable: $(if ($hv) { $hv.reason } else { 'not captured' })")
+        $null = $sb.AppendLine("Unavailable: $(& $cell $(if ($hv) { $hv.reason } else { 'not captured' }))")
     }
     $null = $sb.AppendLine()
 
@@ -669,10 +736,10 @@ function ConvertTo-CtsSnapshotReport {
     foreach ($d in $Snapshot.devices) {
         if (-not $d.inventory) { continue }
         foreach ($p in $d.inventory.sections.PSObject.Properties) {
-            if ($p.Value.status -ne 'ok') { $null = $sb.AppendLine("- $($d.deviceId) / $($p.Name): $($p.Value.reason)"); $count++ }
+            if ($p.Value.status -ne 'ok') { $null = $sb.AppendLine("- $(& $cell $d.deviceId) / $(& $cell $p.Name): $(& $cell $p.Value.reason)"); $count++ }
         }
     }
-    foreach ($e in @($Snapshot.errors)) { if ($e) { $null = $sb.AppendLine("- $e"); $count++ } }
+    foreach ($e in @($Snapshot.errors)) { if ($e) { $null = $sb.AppendLine("- $(& $cell $e)"); $count++ } }
     if ($count -eq 0) { $null = $sb.AppendLine('None.') }
     return $sb.ToString()
 }

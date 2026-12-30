@@ -5,10 +5,16 @@ it is not yet an executable VM orchestration runbook.
 
 ## Purpose
 
-Define repeatable, evidence-backed reliability runs for the Windows networking
-stack using ctsTraffic. Each run must identify its topology, workload, verifier
-configuration, duration, fault model, acceptance criteria, and collected
-artifacts so that results can be reproduced and compared.
+Build reliable infrastructure that can set up, run and verify any user-defined
+reliability scenario that follows the versioned scenario schema (implemented
+offline in S3/S4/S5/S6/S7/S9a/S9b; live wiring S10/S16 pending), for
+the Windows networking stack using ctsTraffic. The project does not author or
+hard-code scenarios: scenario design happens after the infrastructure is
+reliable. Each run must identify its topology, workload, verifier
+configuration, duration, fault model, optional pass/fail criteria, and
+collected artifacts so that results can be reproduced and compared. The lab is
+not final hardware, so no baselines or thresholds are calibrated now; without
+scenario-supplied thresholds a run reports `collected, complete, no verdict`.
 
 For ctsTraffic's design goals and component contracts, see its
 [architecture](../ctsTraffic_Architecture.md).
@@ -17,8 +23,9 @@ Current scope, in brief (each item is defined in the linked document):
 
 - **Topology:** two Hyper-V VMs on one Private switch first, then three, up to
   five; see [topologies](topologies.md).
-- **Workload:** TCP only (UDP deferred), IOCP duplex first, IPv4-only and
-  IPv6-only runs, ctsTraffic verification mode per goal; see
+- **Workload:** TCP only (UDP deferred), IOCP duplex first, VMs always
+  deployed dual-stack (IPv4 + IPv6 + link-local; address counts per scenario),
+  ctsTraffic verification mode per goal; see
   [goals and scenarios](goals-and-scenarios.md).
 - **Control and firewall:** PowerShell Direct and WinRM are both evaluated;
   guest firewalls stay enabled with rules scoped only by protocol/port and
@@ -40,29 +47,53 @@ Each topic has one authoritative document. Other documents summarize and link
 to it; if they disagree, the authoritative document wins and the summary must
 be corrected.
 
-**Start with [STATUS](STATUS.md)** for the current state and next steps. AI
-agents: see [AGENTS](AGENTS.md). Read only the documents the task needs.
+**Where we left off: [HANDOFF-amd64](HANDOFF-amd64.md)** (slice status, resume
+checklist, safety and process rules, carry-forward ledger, and the work that
+must be done on an ARM64 device). The frozen slice contract (S0-S17) is
+[design/plan-reconciled.md](design/plan-reconciled.md). Then
+**[STATUS](STATUS.md)** for the current state and next steps. AI agents: see
+[AGENTS](AGENTS.md). Read only the documents the task needs.
 
-| Topic | Authoritative document | Read for | Size |
-| --- | --- | --- | --- |
-| Current state, lab, approvals, blockers, next steps | [STATUS](STATUS.md) | Every session | 5 KB |
-| Goals, promises, scenario families, IO models, address families, verification mode, CSV policy, fault types, acceptance matrix | [Goals and scenario catalog](goals-and-scenarios.md) | Designing or judging any scenario | 18 KB |
-| Run inputs, phase steps, and result bundle for any run | [Run lifecycle](run-lifecycle.md) | Runner design, result bundles | 15 KB |
-| Build order, gates, phase measurement IDs (SET/EXE/CLN) | [End-to-end readiness plan](end-to-end-readiness-plan.md) | Choosing the next phase, gate checks | 45 KB |
-| Guest clock alignment requirements and operator procedure | [Clock alignment](deliverables/clock-alignment.md) | Clock script work or lab use; current 1000 ms baseline versus legacy apply | 16 KB |
-| Test-NIC IPv4/IPv6 setup, external isolation rules and operator procedure | [Test network](deliverables/test-network.md) | Address setup, isolation evidence, pilot per family | 9 KB |
-| Network layout, addressing, external isolation, churn scope | [Initial topology](topologies.md) | Addressing, IPv4/IPv6, Goal 3 | 9 KB |
-| Leak detection method | [Leak detection workflow](leak-detection.md) | G1B measurement and analysis | 6 KB |
-| Crash dumps, hang detection, debugger, failure buckets | [Crash capture and triage](crash-capture-and-triage.md) | Crash handling, triage | 5 KB |
-| Application Verifier and Driver Verifier settings | [Verifier profiles](verifier-profiles.md) | Goals 1A, 2, 3 | 6 KB |
-| Debugger and Application Verifier package: host cache and guest install | [Debugging tools](debugging-tools.md) | Debugger setup | 5 KB |
-| Host-to-guest control channels, unattended run rules, guest firewall | [Remote control and firewall](remote-control-and-firewall.md) | Transport or firewall changes | 15 KB |
-| Values chosen for the lab: host paths, guest image, VM shape, management path, credential source | [Lab configuration](lab-configuration.md) | Lab setup or provisioning | 6 KB |
-| Lab tooling tests: why they exist, how to run them, what each file proves | [Reliability tooling tests](tooling-tests.md) | Writing or running tests | 17 KB |
-| Scenario and device record formats | [Scenario template](scenario-template.md), [device profile template](device-profile-template.md) | Writing a new scenario | 5 KB |
-| First concrete scenario and finite-pilot commands | [G1B-CLEAN-BASELINE](scenarios/goal1b-clean-baseline.md) | G1B runner, pilot approval | 23 KB |
-| Cross-cutting open decisions | This README ([open decisions](#open-decisions)); topic-specific open items stay in their own documents | Planning | — |
-| Dated implementation and pilot records (historical) | [Readiness log](history/readiness-log-2026-11.md), [tooling results](history/tooling-results.md) | Provenance of a specific run or result only | 76 KB |
+| Topic | Authoritative document | Read for |
+| --- | --- | --- |
+| Where we left off, resume checklist, ARM64-only work, carry-forward ledger | [HANDOFF-amd64](HANDOFF-amd64.md) | First read on a new machine |
+| Frozen slice contract (S0-S17) and amendments | [Reconciled contract](design/plan-reconciled.md) | Changing or reviewing any slice |
+| Current state, lab, approvals, blockers, next steps | [STATUS](STATUS.md) | Every session |
+| Goals, promises, scenario families (examples and later catalog), IO models, address families, verification mode, CSV policy, fault types, optional-criteria matrix | [Goals and scenario catalog](goals-and-scenarios.md) | Designing or judging any scenario |
+| Run inputs, phase steps, and result bundle for any run | [Run lifecycle](run-lifecycle.md) | Runner design, result bundles |
+| Build order, gates, phase measurement IDs (SET/EXE/CLN) | [End-to-end readiness plan](end-to-end-readiness-plan.md) | Choosing the next phase, gate checks |
+| Guest clock alignment requirements and operator procedure | [Clock alignment](deliverables/clock-alignment.md) | Clock script work or lab use; current 1000 ms baseline versus legacy apply |
+| Test-NIC IPv4/IPv6 setup, external isolation rules and operator procedure | [Test network](deliverables/test-network.md) | Address setup, isolation evidence, pilot per family |
+| Network layout, addressing, external isolation, churn scope | [Initial topology](topologies.md) | Addressing, IPv4/IPv6, Goal 3 |
+| Leak detection method | [Leak detection workflow](leak-detection.md) | G1B measurement and analysis |
+| Crash dumps, hang detection, debugger, failure buckets | [Crash capture and triage](crash-capture-and-triage.md) | Crash handling, triage |
+| Application Verifier and Driver Verifier settings | [Verifier profiles](verifier-profiles.md) | Goals 1A, 2, 3 |
+| Debugger and Application Verifier package: host cache and guest install | [Debugging tools](debugging-tools.md) | Debugger setup |
+| Host-to-guest control channels, unattended run rules, guest firewall | [Remote control and firewall](remote-control-and-firewall.md) | Transport or firewall changes |
+| Values chosen for the lab: host paths, guest image, VM shape, management path, credential source | [Lab configuration](lab-configuration.md) | Lab setup or provisioning |
+| Lab tooling tests: why they exist, how to run them, what each file proves | [Reliability tooling tests](tooling-tests.md) | Writing or running tests |
+| Scenario and device record formats | [Scenario template](scenario-template.md), [device profile template](device-profile-template.md) | Writing a new scenario |
+| Example scenario fixture (infrastructure proof only) and finite-pilot commands | [G1B-CLEAN-BASELINE](scenarios/goal1b-clean-baseline.md) | G1B example runner, pilot approval |
+| Cross-cutting open decisions | This README ([open decisions](#open-decisions)); topic-specific open items stay in their own documents | Planning |
+| Dated implementation and pilot records (historical) | [Readiness log](history/readiness-log-2026-11.md), [tooling results](history/tooling-results.md) | Provenance of a specific run or result only |
+
+## First day on a different host
+
+1. Read [STATUS](STATUS.md), then [lab configuration](lab-configuration.md).
+   The lab root is a parameter, not a constant: `C:\ctsReliability` on the
+   current ARM64 host and `D:\ctsReliability` on the earlier AMD64 host. Use
+   `-LabDefinitionPath` explicitly; `lab.local.json` holds host-specific
+   values.
+2. Select the architecture (`amd64` or `arm64`) for the ISO, golden image,
+   debugger package and ctsTraffic binary; it is a parameter, never inferred.
+3. The example fixtures (G1B clean baseline and one other traffic shape) are
+   the only scenarios that apply, and only to prove the infrastructure; see the
+   [completion roadmap](completion-roadmap.md).
+4. Artifacts recorded under `%TEMP%` or in local copies (for example
+   `ctsarm64-*` result folders, `lab.3vm.json`) are local to the ARM64 host and
+   are not reproducible from the repository.
+5. Approval gates still apply under `--allow-all` / `--autopilot`; those flags
+   only suppress prompts for ordinary tool use.
 
 ## Planning guardrails
 
@@ -76,8 +107,12 @@ agents: see [AGENTS](AGENTS.md). Read only the documents the task needs.
   unexplained errors as expected.
 - Preserve raw logs and measurements alongside summaries. A summary must link
   to the run configuration and collected artifacts.
-- Treat bugchecks, verifier findings, incomplete cleanup, and a failed
-  post-stress health check as incidents requiring triage, not successful runs.
+- Mandatory infrastructure and safety incidents (bugcheck, unexpected reboot,
+  monitoring loss, incomplete evidence, isolation breach) are always reported
+  and stop the run; workload pass/fail exists only if a scenario supplies
+  criteria. See [run outcomes](goals-and-scenarios.md#run-outcomes-mandatory-incidents-versus-optional-verdicts).
+  Verifier findings, incomplete cleanup, and a failed post-stress health check
+  are triaged as incidents, not successful runs.
 - Do not enable verifiers or inject faults on a shared or production system;
   run only on explicitly assigned, recoverable test VMs.
 - Treat the Hyper-V host as part of the test environment. Record its build
@@ -94,10 +129,10 @@ Before turning this plan into an executable runbook, confirm:
 
 1. Remote control channel: result of the PowerShell Direct versus WinRM
    evaluation in [remote control and firewall](remote-control-and-firewall.md).
-2. Per-system load-sizing signals and safe resource envelope for later
-   configurations, and the approved work-rate tolerance and leak-analysis
-   thresholds defined in [leak detection](leak-detection.md) (proposed from
-   pilot series, then approved).
+2. Per-system load-sizing signals and safe resource envelope (mandatory
+   safety bounds) for later configurations. Work-rate tolerance and leak-analysis thresholds are
+   optional scenario-supplied inputs for later use on final hardware (see
+   [leak detection](leak-detection.md)); nothing is calibrated or approved now.
 3. Exact settings for each [verifier profile](verifier-profiles.md), reboot
    policy, fault-injection boundaries, and recovery/reset policy for Goal 2.
 4. IO model coverage/priority and the post-stress verification workload.

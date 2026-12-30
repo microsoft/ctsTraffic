@@ -25,7 +25,9 @@ BeforeDiscovery {
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
-    $script:Def = Get-CtsLabDefinition
+    . (Join-Path $PSScriptRoot 'CtsTestLab.Fixture.ps1')
+    # Pinned to an in-memory 2-VM lab; the checked-in lab.v1.json declares 3 VMs (see the 3-VM Describe at the end).
+    $script:Def = New-CtsTestLab -VmCount 2
     $script:Top = Get-CtsLabTopology -Definition $script:Def -VmCount 2
     $script:Credential = [pscredential]::new('ctsadmin', (ConvertTo-SecureString 'unused-Pw1' -AsPlainText -Force))
 
@@ -306,7 +308,7 @@ Describe 'Get-CtsProvisionPlan' {
 
 Describe 'Ownership journal' {
     BeforeEach {
-        $script:JDef = Get-CtsLabDefinition
+        $script:JDef = New-CtsTestLab -VmCount 2
         $script:JDef.labRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
     }
 
@@ -395,7 +397,7 @@ Describe 'Get-CtsHyperVState' -Skip:(-not $script:HasHyperV) {
 
 Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
     BeforeEach {
-        $script:PDef = Get-CtsLabDefinition
+        $script:PDef = New-CtsTestLab -VmCount 2
         $script:PDef.labRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
         Mock -ModuleName CtsReliability Get-CtsHyperVState { New-State }
         Mock -ModuleName CtsReliability Test-CtsElevated { $true }
@@ -497,6 +499,26 @@ Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
     }
 
     Context 'guest phase: reboot, verify, time-source activation and clean checkpoint' {
+        BeforeDiscovery {
+            # Verify results that cannot prove compliance, with the problem the shape check reports (both verify paths).
+            $verifyShapeCases = @(
+                @{ Shape = 'null'; Problem = 'the verify returned no result' }
+                @{ Shape = 'nothing'; Problem = 'the verify returned no result' }
+                @{ Shape = 'an empty array'; Problem = 'the verify returned no result' }
+                @{ Shape = 'two results'; Problem = 'the verify returned more than one result' }
+                @{ Shape = 'an object without items'; Problem = 'the verify result has no items list' }
+                @{ Shape = 'a hashtable without items'; Problem = 'the verify result has no items list' }
+                @{ Shape = 'an object with null items'; Problem = 'the verify result has no items list' }
+                @{ Shape = 'a hashtable with null items'; Problem = 'the verify result has no items list' }
+                @{ Shape = 'an object with string items'; Problem = 'the verify result has no items list' }
+                @{ Shape = 'a hashtable with string items'; Problem = 'the verify result has no items list' }
+                @{ Shape = 'an object with numeric items'; Problem = 'the verify result has no items list' }
+                @{ Shape = 'an object with one item that is not in a list'; Problem = 'the verify result has no items list' }
+                @{ Shape = 'an object with an empty items array'; Problem = 'the verify result has an empty items list' }
+                @{ Shape = 'a hashtable with an empty items array'; Problem = 'the verify result has an empty items list' }
+                @{ Shape = 'an object with an empty items list'; Problem = 'the verify result has an empty items list' }
+            )
+        }
         BeforeEach {
             # Records the guest-phase steps in order; each mock below adds "<step>:<vm>".
             $script:ProvLog = [System.Collections.Generic.List[string]]::new()
@@ -553,6 +575,32 @@ Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
                 $script:ProvCheckpointMarker[[string]$Name] = $script:ProvMarker
                 [pscustomobject]@{ VMName = $Name; Name = $SnapshotName; Id = [guid]::NewGuid() }
             }
+            $script:ProvMakeVerify = {
+                param([string]$Shape)
+                $ok = [pscustomobject]@{ item = 'TimeSync'; status = 'Compliant'; error = $null }
+                switch ($Shape) {
+                    'null' { return $null }
+                    'nothing' { return }
+                    'an empty array' { return , @() }
+                    'two results' { [pscustomobject]@{ rebootRequired = $false; items = @($ok) }; [pscustomobject]@{ rebootRequired = $false; items = @($ok) }; return }
+                    'an object without items' { return [pscustomobject]@{ rebootRequired = $false } }
+                    'a hashtable without items' { return @{ rebootRequired = $false } }
+                    'an object with null items' { return [pscustomobject]@{ rebootRequired = $false; items = $null } }
+                    'a hashtable with null items' { return @{ rebootRequired = $false; items = $null } }
+                    'an object with string items' { return [pscustomobject]@{ items = 'Compliant' } }
+                    'a hashtable with string items' { return @{ items = 'Compliant' } }
+                    'an object with numeric items' { return [pscustomobject]@{ items = 5 } }
+                    'an object with one item that is not in a list' { return [pscustomobject]@{ items = $ok } }
+                    'an object with an empty items array' { return [pscustomobject]@{ items = @() } }
+                    'a hashtable with an empty items array' { return @{ items = @() } }
+                    'an object with an empty items list' { return [pscustomobject]@{ items = [System.Collections.Generic.List[object]]::new() } }
+                    'a valid object' { return [pscustomobject]@{ rebootRequired = $false; items = @($ok) } }
+                    'a valid hashtable' { return @{ rebootRequired = $false; items = @(@{ item = 'TimeSync'; status = 'Compliant'; error = $null }) } }
+                    'a non-compliant hashtable' { return @{ rebootRequired = $false; items = @(@{ item = 'NeutralTestItem'; status = 'Failed'; error = 'bad' }) } }
+                    'a non-compliant object' { return [pscustomobject]@{ rebootRequired = $false; items = @([pscustomobject]@{ item = 'NeutralTestItem'; status = 'Failed'; error = 'bad' }) } }
+                }
+            }
+            $script:ProvEvidence = { @(Get-ChildItem -LiteralPath (Join-Path $script:PDef.labRoot 'lab') -Directory -Filter 'provision-*')[0].FullName }
             $script:ProvVmSteps = {
                 param([string]$Vm)
                 @("Apply:$Vm", "Debugger:$Vm", "Reboot:$Vm", "Verify:$Vm", "Clear:$Vm", "Checkpoint:$Vm")
@@ -657,6 +705,341 @@ Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
             @($r.Findings) | Should -Contain 'ctsRel-A NeutralTestItem: Blocked '
         }
 
+        It 'stops with GuestConfigApplyRefused:<vm> when the apply is refused on a Hyper-V host: no debugger, reboot, verify, clear or checkpoint, and no checkpoint record (<Case>)' -ForEach @(
+            @{ Case = 'the refusal alone'; Extra = @() }
+            @{ Case = 'the refusal beside other items'; Extra = @([pscustomobject]@{ item = 'Directories'; status = 'Compliant'; error = $null }) }
+        ) {
+            $script:ProvExtraItems = $Extra
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                $script:ProvLog.Add("Apply:$($Configuration.vmName)")
+                $refusal = [pscustomobject]@{ item = 'Guard:HyperVHost'; status = 'Blocked'; error = 'Blocked: this machine is a Hyper-V host (or that could not be ruled out).' }
+                [pscustomobject]@{ rebootRequired = $false; items = @($script:ProvExtraItems) + $refusal }
+            }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                Should -Throw '*GuestConfigApplyRefused:ctsRel-A*Guard:HyperVHost*'
+            @($script:ProvLog) | Should -Be @('Apply:ctsRel-A')
+            Should -Invoke -ModuleName CtsReliability Install-CtsDebuggerPackage -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Restart-VM -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0 -Exactly
+            @((Get-CtsOwnershipJournal -Definition $script:PDef).resources | Where-Object kind -eq 'Checkpoint').Count | Should -Be 0
+        }
+
+        It 'does not stop on a Blocked apply item other than the Hyper-V guard' {
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                $script:ProvLog.Add("Apply:$($Configuration.vmName)")
+                [pscustomobject]@{ rebootRequired = $false; items = @([pscustomobject]@{ item = 'Firewall:UnplannedRules'; status = 'Blocked'; error = 'listed' }) }
+            }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } | Should -Not -Throw
+        }
+
+        It 'stops with GuestConfigApplyResult:<vm> when the apply result cannot prove there was no refusal (SEC-S5-12): <Case>' -ForEach @(
+            @{ Case = 'no items property' }
+            @{ Case = 'null items' }
+            @{ Case = 'items as a string' }
+            @{ Case = 'items as an empty string' }
+            @{ Case = 'items as a number' }
+            @{ Case = 'items as one object, not a list' }
+            @{ Case = 'a string instead of a result' }
+            @{ Case = 'an item without an item name' }
+            @{ Case = 'an item without a status' }
+            @{ Case = 'an item with a numeric status' }
+            @{ Case = 'an item with a numeric name' }
+            @{ Case = 'a null item' }
+            @{ Case = 'a good first element then one without items' }
+            @{ Case = 'a refusal then an element without items' }
+        ) {
+            $script:ProvApplyCase = $Case
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                $script:ProvLog.Add("Apply:$($Configuration.vmName)")
+                $good = [pscustomobject]@{ rebootRequired = $false; items = @([pscustomobject]@{ item = 'Directories'; status = 'Compliant'; error = $null }) }
+                $refusal = [pscustomobject]@{ item = 'Guard:HyperVHost'; status = 'Blocked'; error = 'refused' }
+                switch ($script:ProvApplyCase) {
+                    'null' { return $null }
+                    'an empty array' { return , @() }
+                    'no items property' { return [pscustomobject]@{ rebootRequired = $false } }
+                    'null items' { return [pscustomobject]@{ items = $null } }
+                    'items as a string' { return [pscustomobject]@{ items = 'Guard:HyperVHost' } }
+                    'items as an empty string' { return [pscustomobject]@{ items = '' } }
+                    'items as a number' { return [pscustomobject]@{ items = 5 } }
+                    'items as one object, not a list' { return [pscustomobject]@{ items = $refusal } }
+                    'a string instead of a result' { return 'Guard:HyperVHost Blocked' }
+                    'an item without an item name' { return [pscustomobject]@{ items = @([pscustomobject]@{ status = 'Compliant' }) } }
+                    'an item without a status' { return [pscustomobject]@{ items = @([pscustomobject]@{ item = 'Directories' }) } }
+                    'an item with a numeric status' { return [pscustomobject]@{ items = @([pscustomobject]@{ item = 'Directories'; status = 1 }) } }
+                    'an item with a numeric name' { return [pscustomobject]@{ items = @([pscustomobject]@{ item = 7; status = 'Compliant' }) } }
+                    'a null item' { return [pscustomobject]@{ items = @($null) } }
+                    'a good first element then one without items' { $good; [pscustomobject]@{ rebootRequired = $false }; return }
+                    'a refusal then an element without items' { [pscustomobject]@{ items = @($refusal) }; [pscustomobject]@{ rebootRequired = $false }; return }
+                }
+            }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                Should -Throw '*GuestConfigApplyResult:ctsRel-A*unexpected shape*' -Because $Case
+            Test-Path -LiteralPath (Join-Path (& $script:ProvEvidence) 'guestconfig-apply-ctsRel-A.json') | Should -BeFalse -Because $Case
+            @($script:ProvLog) | Should -Be @('Apply:ctsRel-A')
+            Should -Invoke -ModuleName CtsReliability Install-CtsDebuggerPackage -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Restart-VM -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0 -Exactly
+            @((Get-CtsOwnershipJournal -Definition $script:PDef).resources | Where-Object kind -eq 'Checkpoint').Count | Should -Be 0
+        }
+
+        It 'stops before the debugger install, reboot, clear and checkpoint when the apply returns <Case>' -ForEach @(
+            @{ Case = 'null' }
+            @{ Case = 'an empty array' }
+        ) {
+            $script:ProvApplyCase = $Case
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                $script:ProvLog.Add("Apply:$($Configuration.vmName)")
+                if ($script:ProvApplyCase -eq 'null') { return $null }
+                return , @()
+            }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } | Should -Throw
+            @($script:ProvLog) | Should -Be @('Apply:ctsRel-A')
+            Should -Invoke -ModuleName CtsReliability Install-CtsDebuggerPackage -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Restart-VM -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0 -Exactly
+            @((Get-CtsOwnershipJournal -Definition $script:PDef).resources | Where-Object kind -eq 'Checkpoint').Count | Should -Be 0
+        }
+
+        It 'names the GuestConfigApplyResult step when the apply returns <Case>, and writes no apply evidence' -ForEach @(
+            @{ Case = 'null' }
+            @{ Case = 'an empty array' }
+            @{ Case = 'nothing' }
+        ) {
+            $script:ProvApplyCase = $Case
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                $script:ProvLog.Add("Apply:$($Configuration.vmName)")
+                switch ($script:ProvApplyCase) { 'null' { return $null } 'an empty array' { return , @() } default { return } }
+            }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                Should -Throw '*GuestConfigApplyResult:ctsRel-A*unexpected shape*the apply returned no result*'
+            @($script:ProvLog) | Should -Be @('Apply:ctsRel-A')
+            Test-Path -LiteralPath (Join-Path (& $script:ProvEvidence) 'guestconfig-apply-ctsRel-A.json') | Should -BeFalse
+            Should -Invoke -ModuleName CtsReliability Install-CtsDebuggerPackage -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0 -Exactly
+        }
+
+        It 'writes the apply evidence for a valid result' {
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                if ($Apply) {
+                    $script:ProvLog.Add("Apply:$($Configuration.vmName)")
+                    return [pscustomobject]@{ rebootRequired = $false; items = @([pscustomobject]@{ item = 'Directories'; status = 'Compliant'; error = $null }) }
+                }
+                $script:ProvLog.Add("Verify:$($Configuration.vmName)")
+                [pscustomobject]@{ rebootRequired = $false; items = @([pscustomobject]@{ item = 'TimeSync'; status = 'Compliant'; error = $null }) }
+            }
+            $r = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
+            $validFile = Join-Path $r.Evidence 'guestconfig-apply-ctsRel-A.json'
+            Test-Path -LiteralPath $validFile | Should -BeTrue
+            @((Get-Content -LiteralPath $validFile -Raw | ConvertFrom-Json).items)[0].item | Should -Be 'Directories'
+        }
+
+        It 'writes the apply evidence for a refusal before it stops with GuestConfigApplyRefused' {
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                $script:ProvLog.Add("Apply:$($Configuration.vmName)")
+                [pscustomobject]@{ rebootRequired = $false; items = @([pscustomobject]@{ item = 'Guard:HyperVHost'; status = 'Blocked'; error = 'refused' }) }
+            }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } | Should -Throw '*GuestConfigApplyRefused:ctsRel-A*'
+            $file = Join-Path (& $script:ProvEvidence) 'guestconfig-apply-ctsRel-A.json'
+            Test-Path -LiteralPath $file | Should -BeTrue
+            @((Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).items)[0].status | Should -Be 'Blocked'
+        }
+
+        It 'stops at GuestConfigVerified after the reboot when the verify result is <Shape>, before the evidence, the clear and the checkpoint' -ForEach $verifyShapeCases {
+            $script:ProvVerifyShape = $Shape
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                $vm = $Configuration.vmName
+                if ($Apply) { $script:ProvLog.Add("Apply:$vm"); return [pscustomobject]@{ rebootRequired = $false; items = @() } }
+                $script:ProvLog.Add("Verify:$vm")
+                & $script:ProvMakeVerify $script:ProvVerifyShape
+            }
+            $expected = '*GuestConfigVerified:ctsRel-A*Guest configuration is not compliant: ' + $Problem + '.*'
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } | Should -Throw $expected -Because $Shape
+            @($script:ProvLog) | Should -Be @('Apply:ctsRel-A', 'Debugger:ctsRel-A', 'Reboot:ctsRel-A', 'Verify:ctsRel-A')
+            Test-Path -LiteralPath (Join-Path (& $script:ProvEvidence) 'guestconfig-verify-ctsRel-A.json') | Should -BeFalse -Because $Shape
+            Should -Invoke -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0 -Exactly
+        }
+
+        It 'writes the verify evidence and continues for <Shape>' -ForEach @(
+            @{ Shape = 'a valid object' }
+            @{ Shape = 'a valid hashtable' }
+        ) {
+            $script:ProvVerifyShape = $Shape
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                $vm = $Configuration.vmName
+                if ($Apply) { $script:ProvLog.Add("Apply:$vm"); return [pscustomobject]@{ rebootRequired = $false; items = @() } }
+                $script:ProvLog.Add("Verify:$vm")
+                & $script:ProvMakeVerify $script:ProvVerifyShape
+            }
+            $r = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
+            foreach ($vm in 'ctsRel-A', 'ctsRel-B') {
+                $file = Join-Path $r.Evidence "guestconfig-verify-$vm.json"
+                Test-Path -LiteralPath $file | Should -BeTrue -Because $vm
+                @((Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).items)[0].status | Should -Be 'Compliant'
+            }
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 2 -Exactly
+        }
+
+        It 'still writes the verify evidence for <Shape> and then stops because it is not compliant' -ForEach @(
+            @{ Shape = 'a non-compliant object' }
+            @{ Shape = 'a non-compliant hashtable' }
+        ) {
+            $script:ProvVerifyShape = $Shape
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                $vm = $Configuration.vmName
+                if ($Apply) { $script:ProvLog.Add("Apply:$vm"); return [pscustomobject]@{ rebootRequired = $false; items = @() } }
+                $script:ProvLog.Add("Verify:$vm")
+                & $script:ProvMakeVerify $script:ProvVerifyShape
+            }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                Should -Throw '*GuestConfigVerified:ctsRel-A*not compliant: NeutralTestItem*'
+            $file = Join-Path (& $script:ProvEvidence) 'guestconfig-verify-ctsRel-A.json'
+            Test-Path -LiteralPath $file | Should -BeTrue
+            @((Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).items)[0].status | Should -Be 'Failed'
+            Should -Invoke -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0 -Exactly
+        }
+        It 'reads verify items that lack members: <Case>' -ForEach @(
+            @{ Case = 'a Compliant item without error continues'; VItem = 'Neutral'; VStatus = 'Compliant'; NoError = $true; Fatal = $false; Finding = $null }
+            @{ Case = 'an unlisted Blocked item without error is only a finding'; VItem = 'NeutralTestItem'; VStatus = 'Blocked'; NoError = $true; Fatal = $false; Finding = 'ctsRel-A NeutralTestItem: Blocked ' }
+            @{ Case = 'a Failed item without error is fatal'; VItem = 'NeutralTestItem'; VStatus = 'Failed'; NoError = $true; Fatal = $true; Finding = $null }
+            @{ Case = 'a listed Blocked item without error is fatal'; VItem = 'TimeSync'; VStatus = 'Blocked'; NoError = $true; Fatal = $true; Finding = $null }
+            @{ Case = 'an item without status is fatal'; VItem = 'NeutralTestItem'; VStatus = $null; NoError = $true; Fatal = $true; Finding = $null }
+            @{ Case = 'an item without status and with an error is fatal'; VItem = 'NeutralTestItem'; VStatus = $null; NoError = $false; Fatal = $true; Finding = $null }
+            @{ Case = 'a listed item without status is fatal'; VItem = 'Guard:HyperVHost'; VStatus = $null; NoError = $false; Fatal = $true; Finding = $null }
+        ) {
+            $script:ProvCaseName = $VItem; $script:ProvCaseStatus = $VStatus; $script:ProvCaseNoError = $NoError
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                $vm = $Configuration.vmName
+                if ($Apply) { $script:ProvLog.Add("Apply:$vm"); return [pscustomobject]@{ rebootRequired = $false; items = @() } }
+                $script:ProvLog.Add("Verify:$vm")
+                $extra = [pscustomobject]@{ item = $script:ProvCaseName }
+                if ($null -ne $script:ProvCaseStatus) { Add-Member -InputObject $extra -NotePropertyName status -NotePropertyValue $script:ProvCaseStatus }
+                if (-not $script:ProvCaseNoError) { Add-Member -InputObject $extra -NotePropertyName error -NotePropertyValue 'some error' }
+                [pscustomobject]@{ rebootRequired = $false; items = @([pscustomobject]@{ item = 'TimeSync'; status = 'Compliant' }, $extra) }
+            }
+            if ($Fatal) {
+                { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                    Should -Throw "*GuestConfigVerified:ctsRel-A*not compliant: $VItem*" -Because $Case
+                Should -Invoke -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation -Times 0 -Exactly
+                Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0 -Exactly
+            }
+            else {
+                $r = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
+                if ($Finding) { @($r.Findings) | Should -Contain $Finding } else { @($r.Findings | Where-Object { $_ }).Count | Should -Be 0 }
+                Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 2 -Exactly
+            }
+        }
+
+        It 'still stops with GuestConfigApplyRefused:<vm> when the refusal is not the first thing in the result: <Case>' -ForEach @(
+            @{ Case = 'a refusal in the second array element' }
+            @{ Case = 'a refusal in the third array element' }
+            @{ Case = 'a refusal after other items' }
+            @{ Case = 'a refusal in a dictionary result with dictionary items' }
+            @{ Case = 'a refusal in a generic list of items' }
+            @{ Case = 'two refusals' }
+        ) {
+            $script:ProvApplyCase = $Case
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                $script:ProvLog.Add("Apply:$($Configuration.vmName)")
+                $good = [pscustomobject]@{ rebootRequired = $false; items = @([pscustomobject]@{ item = 'Directories'; status = 'Compliant'; error = $null }) }
+                $refusal = [pscustomobject]@{ item = 'Guard:HyperVHost'; status = 'Blocked'; error = 'refused' }
+                switch ($script:ProvApplyCase) {
+                    'a refusal in the second array element' { $good; [pscustomobject]@{ items = @($refusal) }; return }
+                    'a refusal in the third array element' { $good; $good; [pscustomobject]@{ items = @($refusal) }; return }
+                    'a refusal after other items' {
+                        return [pscustomobject]@{ items = @([pscustomobject]@{ item = 'A'; status = 'Compliant' }, [pscustomobject]@{ item = 'B'; status = 'Failed' }, $refusal) }
+                    }
+                    'a refusal in a dictionary result with dictionary items' { return @{ items = @(@{ item = 'Guard:HyperVHost'; status = 'Blocked'; error = 'refused' }) } }
+                    'a refusal in a generic list of items' {
+                        $list = [System.Collections.Generic.List[object]]::new(); $list.Add($refusal)
+                        return [pscustomobject]@{ items = $list }
+                    }
+                    'two refusals' { return [pscustomobject]@{ items = @($refusal, $refusal) } }
+                }
+            }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                Should -Throw '*GuestConfigApplyRefused:ctsRel-A*Guard:HyperVHost*refused*' -Because $Case
+            @($script:ProvLog) | Should -Be @('Apply:ctsRel-A')
+            Should -Invoke -ModuleName CtsReliability Install-CtsDebuggerPackage -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Restart-VM -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0 -Exactly
+        }
+
+        It 'does not treat <Case> as a Hyper-V refusal at apply: it is matched ordinally, so provisioning continues' -ForEach @(
+            @{ Case = 'a lower-case status'; Name = 'Guard:HyperVHost'; Status = 'blocked' }
+            @{ Case = 'a lower-case item name'; Name = 'guard:hypervhost'; Status = 'Blocked' }
+            @{ Case = 'an upper-case item name and status'; Name = 'GUARD:HYPERVHOST'; Status = 'BLOCKED' }
+            @{ Case = 'the guard item reported Compliant'; Name = 'Guard:HyperVHost'; Status = 'Compliant' }
+        ) {
+            $script:ProvApplyName = $Name; $script:ProvApplyStatus = $Status
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                if ($Apply) {
+                    $script:ProvLog.Add("Apply:$($Configuration.vmName)")
+                    return [pscustomobject]@{ rebootRequired = $false; items = @([pscustomobject]@{ item = $script:ProvApplyName; status = $script:ProvApplyStatus; error = 'x' }) }
+                }
+                $script:ProvLog.Add("Verify:$($Configuration.vmName)")
+                [pscustomobject]@{ rebootRequired = $false; items = @([pscustomobject]@{ item = 'TimeSync'; status = 'Compliant' }, [pscustomobject]@{ item = 'DefenderExclusions'; status = 'Compliant' }) }
+            }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } | Should -Not -Throw
+            @($script:ProvLog) | Should -Be (@(& $script:ProvVmSteps 'ctsRel-A') + @(& $script:ProvVmSteps 'ctsRel-B'))
+        }
+
+        It 'matches the verify statuses and the fatal list ordinally: <Case>' -ForEach @(
+            @{ Case = 'a lower-case guard item that is Blocked is only a finding'; Name = 'guard:hypervhost'; Status = 'Blocked'; Fatal = $false }
+            @{ Case = 'a lower-case TimeSync that is Blocked is only a finding'; Name = 'timesync'; Status = 'Blocked'; Fatal = $false }
+            @{ Case = 'the guard item with a lower-case blocked status is a failure'; Name = 'Guard:HyperVHost'; Status = 'blocked'; Fatal = $true }
+            @{ Case = 'TimeSync with a lower-case blocked status is a failure'; Name = 'TimeSync'; Status = 'blocked'; Fatal = $true }
+            @{ Case = 'a lower-case compliant status is not Compliant'; Name = 'TimeSync'; Status = 'compliant'; Fatal = $true }
+            @{ Case = 'an unlisted item with a lower-case blocked status is a failure'; Name = 'NeutralTestItem'; Status = 'blocked'; Fatal = $true }
+            @{ Case = 'an unlisted Blocked item is only a finding'; Name = 'NeutralTestItem'; Status = 'Blocked'; Fatal = $false }
+        ) {
+            $script:ProvCaseName = $Name; $script:ProvCaseStatus = $Status
+            Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                $vm = $Configuration.vmName
+                if ($Apply) {
+                    $script:ProvLog.Add("Apply:$vm")
+                    if ($script:ProvMarker -eq 'None') { $script:ProvMarker = 'PendingSameBoot' }
+                    return [pscustomobject]@{ rebootRequired = $false; items = @() }
+                }
+                $script:ProvLog.Add("Verify:$vm")
+                $items = @([pscustomobject]@{ item = 'TimeSync'; status = 'Compliant'; error = $null }, [pscustomobject]@{ item = 'DefenderExclusions'; status = 'Compliant'; error = $null })
+                if ($script:ProvCaseName -ceq 'TimeSync') { $items = @([pscustomobject]@{ item = 'TimeSync'; status = $script:ProvCaseStatus; error = $null }, $items[1]) }
+                else { $items += [pscustomobject]@{ item = $script:ProvCaseName; status = $script:ProvCaseStatus; error = $null } }
+                [pscustomobject]@{ rebootRequired = $false; items = $items }
+            }
+            if ($Fatal) {
+                { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } | Should -Throw '*GuestConfigVerified:ctsRel-A*not compliant*' -Because $Case
+                Should -Invoke -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation -Times 0 -Exactly
+                Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0 -Exactly
+            }
+            else {
+                $r = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
+                @($r.Findings) | Should -Contain "ctsRel-A ${Name}: $Status "
+                Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 2 -Exactly
+            }
+        }
+        It 'treats a Guard:HyperVHost <Status> item at verify as fatal (the guard is in the fatal-when-blocked list): no clear and no checkpoint' -ForEach @(
+            @{ Status = 'Blocked' }
+            @{ Status = 'Failed' }
+        ) {
+            $script:ProvVerifyStatus = @{ 'Guard:HyperVHost' = $Status }
+            { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } |
+                Should -Throw '*GuestConfigVerified:ctsRel-A*not compliant: Guard:HyperVHost*'
+            Should -Invoke -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation -Times 0 -Exactly
+            Should -Invoke -ModuleName CtsReliability Checkpoint-VM -Times 0 -Exactly
+        }
+
+        It 'never passes -AllowHyperVHost to the guest apply, the verify or the activation clear' {
+            $null = Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60
+            Should -Invoke -ModuleName CtsReliability Invoke-CtsGuestConfiguration -Times 4 -Exactly
+            Should -Invoke -ModuleName CtsReliability Invoke-CtsGuestConfiguration -Times 0 -Exactly -ParameterFilter { $AllowHyperVHost }
+            Should -Invoke -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation -Times 2 -Exactly
+            Should -Invoke -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation -Times 0 -Exactly -ParameterFilter { $AllowHyperVHost }
+        }
         It 'does not checkpoint when clearing the activation fails, and a rerun reboots again before checkpointing' {
             Mock -ModuleName CtsReliability Clear-CtsGuestTimeSyncActivation {
                 $script:ProvLog.Add("Clear:$($GuestSession.VmName)"); throw 'simulated activation still PendingSameBoot'
@@ -745,6 +1128,45 @@ Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
                     Should -Throw "*GuestConfigVerified:ctsRel-A*not compliant: DefenderExclusions*already has its recorded clean checkpoint*separate approval*"
                 @($script:ProvLog) | Should -Be @('Verify:ctsRel-A')
                 foreach ($c in 'Install-CtsDebuggerPackage', 'Restart-VM', 'Clear-CtsGuestTimeSyncActivation', 'Checkpoint-VM') { Should -Invoke -ModuleName CtsReliability $c -Times 0 }
+            }
+
+            It 'stops a VM with a recorded checkpoint at GuestConfigVerified when the verify result is <Shape>: nothing else runs and no evidence is written' -ForEach $verifyShapeCases {
+                $script:ProvState = New-OwnedState $script:PDef.labRoot
+                Mock -ModuleName CtsReliability Get-CtsHyperVState { $script:ProvState }
+                $script:ProvVerifyShape = $Shape
+                Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                    $script:ProvLog.Add("Verify:$($Configuration.vmName)")
+                    & $script:ProvMakeVerify $script:ProvVerifyShape
+                }
+                $expected = '*GuestConfigVerified:ctsRel-A*Guest configuration is not compliant: ' + $Problem + '.*already has its recorded clean checkpoint*separate approval*'
+                { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } | Should -Throw $expected -Because $Shape
+                @($script:ProvLog) | Should -Be @('Verify:ctsRel-A')
+                Test-Path -LiteralPath (Join-Path (& $script:ProvEvidence) 'guestconfig-verify-ctsRel-A.json') | Should -BeFalse -Because $Shape
+                foreach ($c in 'Install-CtsDebuggerPackage', 'Restart-VM', 'Clear-CtsGuestTimeSyncActivation', 'Checkpoint-VM') { Should -Invoke -ModuleName CtsReliability $c -Times 0 }
+            }
+
+            It 'writes the verify evidence for a recorded checkpoint when the result is <Shape>, and stops only when it is not compliant' -ForEach @(
+                @{ Shape = 'a valid object'; Stops = $false }
+                @{ Shape = 'a valid hashtable'; Stops = $false }
+                @{ Shape = 'a non-compliant object'; Stops = $true }
+                @{ Shape = 'a non-compliant hashtable'; Stops = $true }
+            ) {
+                $script:ProvState = New-OwnedState $script:PDef.labRoot
+                Mock -ModuleName CtsReliability Get-CtsHyperVState { $script:ProvState }
+                $script:ProvVerifyShape = $Shape
+                Mock -ModuleName CtsReliability Invoke-CtsGuestConfiguration {
+                    $script:ProvLog.Add("Verify:$($Configuration.vmName)")
+                    & $script:ProvMakeVerify $script:ProvVerifyShape
+                }
+                if ($Stops) {
+                    { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60 } | Should -Throw '*GuestConfigVerified:ctsRel-A*not compliant: NeutralTestItem*separate approval*'
+                    $evidence = & $script:ProvEvidence
+                }
+                else {
+                    $evidence = (Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipSnapshot -GuestReadyTimeoutSeconds 60).Evidence
+                }
+                Test-Path -LiteralPath (Join-Path $evidence 'guestconfig-verify-ctsRel-A.json') | Should -BeTrue
+                Should -Invoke -ModuleName CtsReliability Restart-VM -Times 0
             }
 
             It 'replaces recorded-but-missing checkpoints, records the new Ids in place, and then keeps them' {
@@ -951,5 +1373,67 @@ Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
                 @(& $script:ProvJournalCheckpoints).Count | Should -Be 0
             }
         }
+    }
+}
+
+Describe 'Get-CtsProvisionPlan for the checked-in three-VM lab' {
+    BeforeAll {
+        # The one lab file declares three VMs; every other Describe above is pinned to an in-memory 2-VM lab.
+        $script:Def3 = Get-CtsLabDefinition -LocalPath (Join-Path $TestDrive 'no-local.json')
+        $script:Top3 = Get-CtsLabTopology -Definition $script:Def3
+        function New-OwnedState3 {
+            $switches = @([pscustomobject]@{ Name = 'ctsRel-Mgmt'; Id = [guid]::NewGuid().ToString(); SwitchType = 'Internal'; Notes = '' }) +
+            @($script:Top3.Links | ForEach-Object { [pscustomobject]@{ Name = $_.SwitchName; Id = [guid]::NewGuid().ToString(); SwitchType = 'Private'; Notes = '' } })
+            $vms = @($script:Top3.Vms | ForEach-Object { New-LiveVm $_ -LabRoot $script:Def3.labRoot })
+            foreach ($v in $vms) { $v.Checkpoints = @([pscustomobject]@{ Name = 'ctsReliability-clean'; Id = [guid]::NewGuid().ToString() }) }
+            $journal = @($switches | ForEach-Object { [pscustomobject]@{ kind = 'Switch'; name = $_.Name; id = $_.Id } }) +
+            @($vms | ForEach-Object {
+                    [pscustomobject]@{ kind = 'VM'; name = $_.Name; id = $_.Id }
+                    [pscustomobject]@{ kind = 'Disk'; name = (Get-DiskPath $_.Name $script:Def3.labRoot); id = (Get-DiskPath $_.Name $script:Def3.labRoot) }
+                    [pscustomobject]@{ kind = 'Checkpoint'; name = "$($_.Name)/ctsReliability-clean"; id = $_.Checkpoints[0].Id }
+                })
+            New-State -Switches $switches -Vms $vms -Journal $journal -Files @($vms | ForEach-Object { Get-DiskPath $_.Name $script:Def3.labRoot }) `
+                -HostAddresses @([pscustomobject]@{ InterfaceAlias = 'vEthernet (ctsRel-Mgmt)'; IPAddress = '192.168.250.254'; PrefixLength = 24 })
+        }
+    }
+
+    It 'declares three VMs, the links AB, AC and BC, and six test NICs' {
+        $script:Def3.vm.count | Should -Be 3
+        $script:Top3.VmCount | Should -Be 3
+        @($script:Top3.Vms.Name) | Should -Be @('ctsRel-A', 'ctsRel-B', 'ctsRel-C')
+        @($script:Top3.Links.Pair) | Should -Be @('AB', 'AC', 'BC')
+        @($script:Top3.Vms | ForEach-Object { $_.TestNics.Count }) | Should -Be @(2, 2, 2)
+        @($script:Top3.Vms | ForEach-Object { $_.TestNics }).Count | Should -Be 6
+    }
+
+    It 'plans an empty host as 4 switches, 1 host address and a disk, VM and checkpoint per VM' {
+        $plan = Get-Plan (New-State) $script:Top3 $script:Def3
+        $plan.Blocked | Should -BeFalse
+        $plan.Counts.Create | Should -Be 14
+        foreach ($kind in @{ Switch = 4; HostAddress = 1; Disk = 3; VM = 3; Checkpoint = 3 }.GetEnumerator()) {
+            @($plan.Items | Where-Object Kind -eq $kind.Key).Count | Should -Be $kind.Value -Because $kind.Key
+        }
+        @($plan.Items | Where-Object Kind -eq 'Switch' | ForEach-Object Name | Sort-Object) |
+            Should -Be @('ctsRel-Mgmt', 'ctsRel-Private-AB', 'ctsRel-Private-AC', 'ctsRel-Private-BC')
+        (Get-PlanItem $plan 'VM' 'ctsRel-C') | Should -Not -BeNullOrEmpty
+    }
+
+    It 'keeps every resource of a fully owned three-VM host' {
+        $plan = Get-Plan (New-OwnedState3) $script:Top3 $script:Def3
+        $plan.Blocked | Should -BeFalse
+        @($plan.Items | Where-Object Action -ne 'Keep').Count | Should -Be 0
+    }
+
+    It 'does not accept a two-VM host as the three-VM lab: C is created and A/B adapters drift' {
+        $two = New-OwnedState3
+        $two.Vms = @($two.Vms | Where-Object Name -ne 'ctsRel-C')
+        $plan = Get-Plan $two $script:Top3 $script:Def3
+        (Get-PlanItem $plan 'VM' 'ctsRel-C').Action | Should -Be 'Create'
+
+        $old = New-OwnedState3
+        $old.Vms[0].Adapters = @($old.Vms[0].Adapters | Where-Object Name -ne 'NIC-AC')
+        $drift = Get-Plan $old $script:Top3 $script:Def3
+        (Get-PlanItem $drift 'VM' 'ctsRel-A').Action | Should -Be 'Drift'
+        $drift.Blocked | Should -BeTrue
     }
 }

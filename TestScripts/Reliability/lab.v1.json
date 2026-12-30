@@ -16,7 +16,7 @@
     }
   },
   "vm": {
-    "count": 2,
+    "count": 3,
     "generation": 2,
     "processorCount": 4,
     "dynamicMemoryEnabled": true,

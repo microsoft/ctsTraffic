@@ -4,7 +4,8 @@
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
-    $script:Definition = Get-CtsLabDefinition
+    . (Join-Path $PSScriptRoot 'CtsTestLab.Fixture.ps1')
+    $script:Definition = New-CtsTestLab -VmCount 2
 
     function New-Section([object]$Data, [string]$Status = 'ok', [string]$Reason) {
         $s = [ordered]@{ status = $Status; source = 'synthetic'; capturedUtc = '2026-01-01T00:00:00.0000000Z'; data = $Data }
@@ -51,7 +52,7 @@ Describe 'Test-CtsSnapshot' {
 
     It 'reports <Case>' -ForEach @(
         @{ Case = 'a missing required field'; Expected = "missing field 'labId'"; Mutate = { param($s) $s.Remove('labId') } }
-        @{ Case = 'an unsupported schema version'; Expected = "unsupported schemaVersion*"; Mutate = { param($s) $s.schemaVersion = 2 } }
+        @{ Case = 'an unsupported schema version'; Expected = "unsupported schemaVersion*"; Mutate = { param($s) $s.schemaVersion = 3 } }
         @{ Case = 'a malformed snapshotId'; Expected = 'malformed snapshotId*'; Mutate = { param($s) $s.snapshotId = 'snapshot-1' } }
         @{ Case = 'an end time before the start time'; Expected = 'captureEndUtc is before captureStartUtc'; Mutate = { param($s) $s.captureEndUtc = '2025-12-31T00:00:00Z' } }
         @{ Case = 'a malformed time'; Expected = 'malformed captureStartUtc*'; Mutate = { param($s) $s.captureStartUtc = 'yesterday-ish' } }

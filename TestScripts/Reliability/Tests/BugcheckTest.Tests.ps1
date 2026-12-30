@@ -4,6 +4,7 @@
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
+    . (Join-Path $PSScriptRoot 'CtsTestLab.Fixture.ps1')
 
     $script:Cred = New-Object System.Management.Automation.PSCredential('ctsadmin', (ConvertTo-SecureString 'unused-Pw1' -AsPlainText -Force))
     $script:P = @('0xffffd38b5a3c1000', '0x2', '0x0', '0xfffff8001234abcd')
@@ -111,6 +112,55 @@ BeforeAll {
 
     function New-TestSession([string]$VMName = 'ctsRel-A') {
         [pscustomobject]@{ VMName = $VMName; Target = $VMName; Channel = 'Direct'; Session = (New-MockObject -Type ([System.Management.Automation.Runspaces.PSSession])) }
+    }
+
+    # Debugger trust seams. SIDs and FileSystemRights bits are written out literally so that a wrong list or mask in the
+    # product code cannot be mirrored here. The ACL read is Get-CtsBugcheckPathAcl: $script:AclMap maps a path to the ACL
+    # it returns (any other path gets the trusted ACL).
+    $script:Sids = @{
+        System = 'S-1-5-18'; Admins = 'S-1-5-32-544'; TrustedInstaller = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+        Users = 'S-1-5-32-545'; AuthUsers = 'S-1-5-11'; Everyone = 'S-1-1-0'; Other = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+        CurrentUser = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    }
+    $script:Rights = @{
+        ReadAndExecute = 0x1200A9; WriteData = 0x2; AppendData = 0x4; DeleteChild = 0x40; Delete = 0x10000; ChangePermissions = 0x40000
+        TakeOwnership = 0x80000; Modify = 0x1301BF; FullControl = 0x1F01FF; GenericAll = 0x10000000; GenericWrite = 0x40000000
+    }
+    function New-AclRule([string]$Sid, [int]$Rights, [bool]$Allow = $true, [bool]$InheritOnly = $false) {
+        [pscustomobject]@{ Sid = $Sid; Allow = $Allow; Rights = $Rights; InheritOnly = $InheritOnly }
+    }
+    function New-Acl([string]$Owner = 'S-1-5-32-544', [object[]]$Rules) {
+        [pscustomobject]@{ OwnerSid = $Owner; Rules = @($Rules) }
+    }
+    # What a protected Program Files tree looks like: trusted owner, trusted full control, read access for users.
+    function New-TrustedAcl {
+        New-Acl -Rules @(
+            (New-AclRule 'S-1-5-18' 0x1F01FF), (New-AclRule 'S-1-5-32-544' 0x1F01FF)
+            (New-AclRule 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' 0x1F01FF)
+            (New-AclRule 'S-1-5-32-545' 0x1200A9), (New-AclRule 'S-1-5-11' 0x1200A9)
+        )
+    }
+    # Host-architecture and ACL mocks for anything that qualifies a debugger. -HostArch is read through $script:HostArch
+    # ('unsupported' makes Get-CtsHostArchitecture throw, as it does for an unknown processor architecture).
+    function Use-DebuggerSeams([string]$HostArch = 'amd64') {
+        $script:HostArch = $HostArch
+        $script:AclMap = @{}
+        $script:AclCalls = [Collections.Generic.List[string]]::new()
+        Mock -ModuleName CtsReliability Get-CtsHostArchitecture { if ($script:HostArch -eq 'unsupported') { throw "Unsupported host architecture 'X86'." }; $script:HostArch }
+        Mock -ModuleName CtsReliability Get-CtsBugcheckPathAcl {
+            $script:AclCalls.Add($Path)
+            if ($script:AclMap.ContainsKey($Path)) { if ($script:AclMap[$Path] -is [string]) { throw $script:AclMap[$Path] }; $script:AclMap[$Path] } else { New-TrustedAcl }
+        }
+    }
+    function New-SyntheticPe([string]$Path, [uint16]$Machine, [byte]$Filler = 0) {
+        $bytes = New-Object byte[] 0x90
+        $bytes[0] = 0x4D; $bytes[1] = 0x5A
+        [BitConverter]::GetBytes([int]0x80).CopyTo($bytes, 0x3C)
+        $bytes[0x80] = 0x50; $bytes[0x81] = 0x45
+        [BitConverter]::GetBytes($Machine).CopyTo($bytes, 0x84)
+        $bytes[0x8F] = $Filler
+        $null = New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force
+        [IO.File]::WriteAllBytes($Path, $bytes)
     }
 }
 
@@ -350,12 +400,19 @@ Describe 'Debugger output parser (real cdb 10.0.26100.6584 output, 2026-12-08 la
     }
 
     It 'stops a debugger that does not finish through its process handle and reports a timeout' {
+        # A real, trusted, signed (mocked) debugger file: the launch re-validates it before Start-Process.
+        Use-DebuggerSeams 'amd64'
+        Mock -ModuleName CtsReliability Get-AuthenticodeSignature {
+            [pscustomobject]@{ Status = 'Valid'; SignerCertificate = [pscustomobject]@{ Subject = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US' } }
+        }
+        $cdb = Join-Path $TestDrive 'timeout-dbg\cdb.exe'
+        New-SyntheticPe -Path $cdb -Machine 0x8664
         $script:DbgProcess = $null
         Mock -ModuleName CtsReliability Start-Process { $script:DbgProcess = New-FakeProcess -Exits @($false) -Id 5150; $script:DbgProcess }
         Mock -ModuleName CtsReliability Stop-Process { }
-        InModuleScope CtsReliability -Parameters @{ E = $TestDrive } {
-            param($E)
-            $r = Invoke-CtsBugcheckDebugger -DebuggerPath 'C:\d\cdb.exe' -DumpPath 'C:\x y\MEMORY.DMP' -EvidenceDirectory $E -TimeoutSeconds 5
+        InModuleScope CtsReliability -Parameters @{ E = $TestDrive; D = $cdb } {
+            param($E, $D)
+            $r = Invoke-CtsBugcheckDebugger -DebuggerPath $D -DumpPath 'C:\x y\MEMORY.DMP' -EvidenceDirectory $E -TimeoutSeconds 5
             $r.TimedOut | Should -BeTrue
             $r.Parsed | Should -BeNullOrEmpty
         }
@@ -737,7 +794,7 @@ Describe 'Guest scripts (run locally with mocks)' {
 
 Describe 'Test-CtsBugcheckPlan and plan-only runs' {
     BeforeEach {
-        $script:Def = Get-CtsLabDefinition
+        $script:Def = New-CtsTestLab -VmCount 2
         $script:Def.labRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
         $script:LabDir = Join-Path $script:Def.labRoot 'lab'
         $null = New-Item -ItemType Directory -Path $script:LabDir -Force
@@ -763,8 +820,9 @@ Describe 'Test-CtsBugcheckPlan and plan-only runs' {
             Guest = 'CTSREL-A'; TotalMemoryBytes = 4GB; SystemStartOptions = ' NOEXECUTE=OPTIN  NODEBUG'
             Defender = [pscustomobject]@{ RealTimeProtection = $true; MissingPaths = @(); MissingProcesses = @() }; DefenderError = $null
             DefenderLogState = [pscustomobject]@{ IsEnabled = $true; NewestRecordId = 500 }; DefenderLogError = $null; ThreatsError = $null
-            Sysinternals = $script:Sysinternals; ExeSha256 = $script:ExeHash
+            Sysinternals = $script:Sysinternals; ExeSha256 = $script:ExeHash; ProcessorArchitecture = 'amd64'
         }
+        Use-DebuggerSeams 'amd64'
         $script:Prepared = [pscustomobject]@{
             Folder = (Join-Path $script:LabDir 'bugcheck-20260101T000000Z-ctsRel-A')
             Result = [pscustomobject]@{ guestExePath = 'C:\ctsReliability\runs\t\notmyfaultc64.exe' }
@@ -965,7 +1023,7 @@ Describe 'Test-CtsBugcheckPlan and plan-only runs' {
 Describe 'Prepare stage' {
     BeforeEach {
         $script:Lab = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
-        $script:Def = Get-CtsLabDefinition
+        $script:Def = New-CtsTestLab -VmCount 2
         $script:StateCalls = 0
         $script:RebootOutcomes = [Collections.Generic.Queue[string]]::new()
         $script:SampleThrows = $false
@@ -1088,7 +1146,7 @@ Describe 'Crash stage' {
     BeforeEach {
         $script:Lab = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
         $null = New-Item -ItemType Directory -Path $script:Lab
-        $script:Def = Get-CtsLabDefinition
+        $script:Def = New-CtsTestLab -VmCount 2
         $script:Order = [Collections.Generic.List[string]]::new()
         $script:MarkerAtTrigger = $null
         $script:SessionCalls = 0
@@ -1108,7 +1166,7 @@ Describe 'Crash stage' {
         $script:DebuggerRun = [pscustomobject]@{ TimedOut = $false; Parsed = (New-DebuggerResult); OutputPath = 'x' }
         $script:Plan = [pscustomobject]@{ Context = [pscustomobject]@{
                 LabDirectory = $script:Lab; VMName = 'ctsRel-A'; VMId = [guid]::NewGuid(); Tool = [pscustomobject]@{ Sha256 = 'AB' * 32 }
-                CrashCapture = [pscustomobject]@{ Guest = 'CTSREL-A' }; MemoryBytes = 4GB; Debugger = [pscustomobject]@{ Path = 'C:\d\cdb.exe' }
+                CrashCapture = [pscustomobject]@{ Guest = 'CTSREL-A' }; MemoryBytes = 4GB; Debugger = [pscustomobject]@{ Path = 'C:\d\cdb.exe'; Length = 1234; Sha256 = 'CD' * 32 }
                 Required = [pscustomobject]@{ Paths = @('C:\ctsReliability\tools', 'C:\ctsReliability\dumps', 'C:\ctsReliability\runs'); Processes = @('C:\ctsReliability\tools\ctsTraffic.exe') }
                 Prepared = [pscustomobject]@{ Folder = 'prepared'; Result = [pscustomobject]@{ guestExePath = 'C:\ctsReliability\runs\tok\notmyfaultc64.exe'; guestRunDirectory = 'C:\ctsReliability\runs\tok' }
                     Receipt = [pscustomobject]@{ outcome = 'EulaVerified'; sysinternalsAfter = @() } }
@@ -1355,6 +1413,37 @@ Describe 'Crash stage' {
         Should -Invoke -ModuleName CtsReliability Start-CtsBugcheckSupervisor -Times 0
     }
 
+    It 'hands the plan-time debugger path, length and SHA-256 to the launch for re-validation' {
+        $null = Invoke-Crash
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsBugcheckDebugger -Times 1 -Exactly -ParameterFilter {
+            $DebuggerPath -eq 'C:\d\cdb.exe' -and $Expected.Path -eq 'C:\d\cdb.exe' -and $Expected.Length -eq 1234 -and $Expected.Sha256 -ceq ('CD' * 32)
+        }
+    }
+
+    It 'records Failed: debugger rejected: for every finding of a debugger the launch refused, and does not read or time it out' {
+        $script:DebuggerRun = [pscustomobject]@{
+            Rejected = $true; TimedOut = $false; Parsed = $null; OutputPath = 'x'
+            Findings = @('Blocked: DebuggerUntrusted Debugger file ''C:\d\cdb.exe'' is writable by non-administrator S-1-5-11 (Modify)', 'Debugger changed since the plan (length or SHA-256 differs)')
+        }
+        $r = Invoke-Crash
+        $r.outcome | Should -Be 'Failed'
+        @($r.failed) | Should -Be @(
+            'Failed: debugger rejected: Blocked: DebuggerUntrusted Debugger file ''C:\d\cdb.exe'' is writable by non-administrator S-1-5-11 (Modify)'
+            'Failed: debugger rejected: Debugger changed since the plan (length or SHA-256 differs)'
+        )
+        @($r.unknown) | Should -BeNullOrEmpty
+        $r.debugger.Rejected | Should -BeTrue
+        $r.events | Should -BeNullOrEmpty
+        (Get-Content -LiteralPath (Join-Path (Get-Evidence) 'bugcheck-result.json') -Raw | ConvertFrom-Json).outcome | Should -Be 'Failed'
+    }
+
+    It 'fails the run with the rejection when the debugger signature is bad, whatever else passes' {
+        $script:DebuggerRun = [pscustomobject]@{ Rejected = $true; TimedOut = $false; Parsed = $null; OutputPath = 'x'; Findings = @('Debugger signature is HashMismatch') }
+        $r = Invoke-Crash
+        $r.outcome | Should -Be 'Failed'
+        @($r.failed) | Should -Be @('Failed: debugger rejected: Debugger signature is HashMismatch')
+    }
+
     It 'reports Failed <Finding> and does not read it when <Case>' -ForEach @(
         @{ Case = 'the recovery manifest is outside the evidence folder'; Finding = 'Failed: recovery manifest is outside the evidence folder'; Debugger = 0 }
         @{ Case = 'the host dump copy escapes the evidence folder with ..'; Finding = 'Failed: host dump copy is outside the evidence folder'; Debugger = 0 }
@@ -1454,5 +1543,802 @@ Describe 'Crash stage' {
         Should -Invoke -ModuleName CtsReliability Invoke-CtsBugcheckGuestJob -Times 1 -Exactly -ParameterFilter { $ArgumentList[0] -eq 'C:\ctsReliability\runs\tok\notmyfaultc64.exe' }
         Should -Invoke -ModuleName CtsReliability Invoke-Command -Times 1 -Exactly
         Should -Invoke -ModuleName CtsReliability Remove-Item -Times 0
+    }
+}
+
+# S17: -Architecture (amd64 default | arm64) selects the expected NotMyFault PE machine and metadata.json
+# peMachine. Synthetic PE headers in TestDrive; Authenticode is mocked. Real tool hashes appear only as metadata values.
+Describe 'NotMyFault architecture (-Architecture amd64|arm64)' {
+    BeforeAll {
+        function New-SyntheticPe([string]$Path, [uint16]$Machine) {
+            $bytes = New-Object byte[] 0x90
+            $bytes[0] = 0x4D; $bytes[1] = 0x5A
+            [BitConverter]::GetBytes([int]0x80).CopyTo($bytes, 0x3C)
+            $bytes[0x80] = 0x50; $bytes[0x81] = 0x45
+            [BitConverter]::GetBytes($Machine).CopyTo($bytes, 0x84)
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force
+            [IO.File]::WriteAllBytes($Path, $bytes)
+        }
+
+        # Tool in <root>\notmyfault\18.0\<Name> with metadata.json in the parent (the acquisition layout).
+        function New-ToolFixture([string]$Name, [uint16]$Machine, [string]$PeMachine, [switch]$NoMetadata, [string]$ExeName, [string]$Sha256) {
+            $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
+            $exe = Join-Path $root "notmyfault\18.0\$Name"
+            New-SyntheticPe -Path $exe -Machine $Machine
+            if (-not $NoMetadata) {
+                $metadata = [ordered]@{ exeName = $(if ($ExeName) { $ExeName } else { $Name }); exeSha256 = $(if ($Sha256) { $Sha256 } else { (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash }) }
+                if ($PeMachine) { $metadata.peMachine = $PeMachine }
+                $metadata | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'notmyfault\metadata.json')
+            }
+            $exe
+        }
+
+        function Get-ToolFindings([string]$Path, $Architecture) {
+            InModuleScope CtsReliability -Parameters @{ P = $Path; A = $Architecture } {
+                param($P, $A)
+                $splat = @{ Path = $P }
+                if ($null -ne $A) { $splat.Architecture = $A }
+                @((Test-CtsBugcheckToolFile @splat).Findings)
+            }
+        }
+    }
+
+    BeforeEach {
+        $script:Sig = @{ Status = 'Valid'; Subject = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US' }
+        Mock -ModuleName CtsReliability Get-AuthenticodeSignature {
+            [pscustomobject]@{ Status = $script:Sig.Status; SignerCertificate = [pscustomobject]@{ Subject = $script:Sig.Subject } }
+        }
+    }
+
+    It 'accepts <Case>' -ForEach @(
+        @{ Case = 'the default (amd64) with an AMD64 exe and metadata 0x8664'; Arch = $null; Machine = 0x8664; Meta = '0x8664' }
+        @{ Case = 'the default (amd64) with metadata AMD64'; Arch = $null; Machine = 0x8664; Meta = 'AMD64' }
+        @{ Case = 'amd64 with an AMD64 exe and metadata 0x8664'; Arch = 'amd64'; Machine = 0x8664; Meta = '0x8664' }
+        @{ Case = 'arm64 with an ARM64 exe and metadata 0xAA64'; Arch = 'arm64'; Machine = 0xAA64; Meta = '0xAA64' }
+        @{ Case = 'arm64 with an ARM64 exe and metadata ARM64'; Arch = 'arm64'; Machine = 0xAA64; Meta = 'ARM64' }
+    ) {
+        $exe = New-ToolFixture -Name 'notmyfaultc64.exe' -Machine $Machine -PeMachine $Meta
+        Get-ToolFindings $exe $Arch | Should -BeNullOrEmpty
+    }
+
+    It 'reports <Expected> for <Case>' -ForEach @(
+        @{ Case = 'the default with an ARM64 exe (default-amd64 regression)'; Arch = $null; Machine = 0xAA64; Meta = '0x8664'; Expected = @('NotMyFault is not AMD64') }
+        @{ Case = 'the default with ARM64 metadata (default-amd64 regression)'; Arch = $null; Machine = 0x8664; Meta = '0xAA64'; Expected = @('NotMyFault metadata.json peMachine is not AMD64') }
+        @{ Case = 'amd64 with an ARM64 exe and ARM64 metadata'; Arch = 'amd64'; Machine = 0xAA64; Meta = 'ARM64'; Expected = @('NotMyFault is not AMD64', 'NotMyFault metadata.json peMachine is not AMD64') }
+        @{ Case = 'amd64 with metadata AMD64EC'; Arch = 'amd64'; Machine = 0x8664; Meta = 'AMD64EC'; Expected = @('NotMyFault metadata.json peMachine is not AMD64') }
+        @{ Case = 'arm64 with an AMD64 exe and ARM64 metadata'; Arch = 'arm64'; Machine = 0x8664; Meta = '0xAA64'; Expected = @('NotMyFault is not ARM64') }
+        @{ Case = 'arm64 with an ARM64 exe and metadata 0x8664'; Arch = 'arm64'; Machine = 0xAA64; Meta = '0x8664'; Expected = @('NotMyFault metadata.json peMachine is not ARM64') }
+        @{ Case = 'arm64 with an ARM64 exe and metadata AMD64'; Arch = 'arm64'; Machine = 0xAA64; Meta = 'AMD64'; Expected = @('NotMyFault metadata.json peMachine is not ARM64') }
+        @{ Case = 'arm64 with an AMD64 exe and AMD64 metadata'; Arch = 'arm64'; Machine = 0x8664; Meta = '0x8664'; Expected = @('NotMyFault is not ARM64', 'NotMyFault metadata.json peMachine is not ARM64') }
+        @{ Case = 'arm64 with metadata ARM64EC'; Arch = 'arm64'; Machine = 0xAA64; Meta = 'ARM64EC'; Expected = @('NotMyFault metadata.json peMachine is not ARM64') }
+        @{ Case = 'arm64 with metadata 0xAA640'; Arch = 'arm64'; Machine = 0xAA64; Meta = '0xAA640'; Expected = @('NotMyFault metadata.json peMachine is not ARM64') }
+        @{ Case = 'arm64 with no peMachine in metadata'; Arch = 'arm64'; Machine = 0xAA64; Meta = ''; Expected = @('NotMyFault metadata.json peMachine is not ARM64') }
+    ) {
+        $exe = New-ToolFixture -Name 'notmyfaultc64a.exe' -Machine $Machine -PeMachine $Meta
+        Get-ToolFindings $exe $Arch | Should -Be $Expected
+    }
+
+    It 'keeps the metadata and signature checks for arm64: <Case>' -ForEach @(
+        @{ Case = 'metadata.json missing'; Expected = @('NotMyFault metadata.json is missing') }
+        @{ Case = 'hash differs (real pinned hash, synthetic file)'; Expected = @('NotMyFault SHA-256 does not match metadata.json') }
+        @{ Case = 'exeName differs'; Expected = @('NotMyFault file name does not match metadata.json') }
+        @{ Case = 'signature is not Valid'; Expected = @('NotMyFault signature is HashMismatch') }
+        @{ Case = 'signer is not Microsoft'; Expected = @('NotMyFault is not signed by Microsoft') }
+    ) {
+        $exe = switch ($Case) {
+            'metadata.json missing' { New-ToolFixture -Name 'notmyfaultc64a.exe' -Machine 0xAA64 -NoMetadata }
+            'hash differs (real pinned hash, synthetic file)' { New-ToolFixture -Name 'notmyfaultc64a.exe' -Machine 0xAA64 -PeMachine '0xAA64' -Sha256 'E5D8A99B609BB7B5015A8E1F8CA901E68066EBE73E2C0C1C07B6D0D35821F2D5' }
+            'exeName differs' { New-ToolFixture -Name 'notmyfaultc64a.exe' -Machine 0xAA64 -PeMachine '0xAA64' -ExeName 'notmyfault64a.exe' }
+            default { New-ToolFixture -Name 'notmyfaultc64a.exe' -Machine 0xAA64 -PeMachine '0xAA64' }
+        }
+        if ($Case -eq 'signature is not Valid') { $script:Sig.Status = 'HashMismatch' }
+        if ($Case -eq 'signer is not Microsoft') { $script:Sig.Subject = 'CN=Contoso, O=Contoso Ltd' }
+        Get-ToolFindings $exe 'arm64' | Should -Be $Expected
+    }
+
+    # The metadata peMachine must be the whole value ("\n" and other suffixes do not match) and the names are case-sensitive.
+    It 'rejects metadata peMachine <Meta> for <Arch>' -ForEach @(
+        @{ Arch = 'amd64'; Machine = 0x8664; Meta = "AMD64`n" }
+        @{ Arch = 'amd64'; Machine = 0x8664; Meta = "0x8664`n" }
+        @{ Arch = 'amd64'; Machine = 0x8664; Meta = "AMD64`r`n" }
+        @{ Arch = 'amd64'; Machine = 0x8664; Meta = ' AMD64' }
+        @{ Arch = 'amd64'; Machine = 0x8664; Meta = 'amd64' }
+        @{ Arch = 'amd64'; Machine = 0x8664; Meta = 'Amd64' }
+        @{ Arch = 'arm64'; Machine = 0xAA64; Meta = "ARM64`n" }
+        @{ Arch = 'arm64'; Machine = 0xAA64; Meta = "0xAA64`n" }
+        @{ Arch = 'arm64'; Machine = 0xAA64; Meta = 'arm64' }
+        @{ Arch = 'arm64'; Machine = 0xAA64; Meta = 'Arm64' }
+    ) {
+        $exe = New-ToolFixture -Name 'notmyfaultc64a.exe' -Machine $Machine -PeMachine $Meta
+        Get-ToolFindings $exe $Arch | Should -Be @("NotMyFault metadata.json peMachine is not $($Arch.ToUpperInvariant())")
+    }
+
+    It 'accepts metadata peMachine <Meta> for <Arch> (hex digits are case-insensitive)' -ForEach @(
+        @{ Arch = 'amd64'; Machine = 0x8664; Meta = '0X8664' }
+        @{ Arch = 'arm64'; Machine = 0xAA64; Meta = '0xaa64' }
+    ) {
+        $exe = New-ToolFixture -Name 'notmyfaultc64a.exe' -Machine $Machine -PeMachine $Meta
+        Get-ToolFindings $exe $Arch | Should -BeNullOrEmpty
+    }
+
+    # The signer must have an O attribute equal to "Microsoft Corporation": not a prefix, not another attribute, and a
+    # quoted comma does not start a new attribute.
+    It 'rejects the signer subject <Subject>' -ForEach @(
+        @{ Subject = 'CN=Microsoft Corporation, O=Microsoft Corporation Ltd' }
+        @{ Subject = 'O=Microsoft Corporation Ltd' }
+        @{ Subject = 'CN=Microsoft Corporation, O=Contoso' }
+        @{ Subject = 'OU=Microsoft Corporation, O=Contoso' }
+        @{ Subject = 'CN=O=Microsoft Corporation' }
+        @{ Subject = 'CN="x, O=Microsoft Corporation", O=Contoso' }
+        @{ Subject = 'O=microsoft corporation' }
+        @{ Subject = 'O=Microsoft Corporation Inc' }
+        @{ Subject = '' }
+    ) {
+        $script:Sig.Subject = $Subject
+        $exe = New-ToolFixture -Name 'notmyfaultc64a.exe' -Machine 0xAA64 -PeMachine '0xAA64'
+        Get-ToolFindings $exe 'arm64' | Should -Be @('NotMyFault is not signed by Microsoft')
+    }
+
+    It 'accepts the signer subject <Subject>' -ForEach @(
+        @{ Subject = 'O=Microsoft Corporation' }
+        @{ Subject = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US' }
+        @{ Subject = 'CN=x, O="Microsoft Corporation", C=US' }
+    ) {
+        $script:Sig.Subject = $Subject
+        $exe = New-ToolFixture -Name 'notmyfaultc64a.exe' -Machine 0xAA64 -PeMachine '0xAA64'
+        Get-ToolFindings $exe 'arm64' | Should -BeNullOrEmpty
+    }
+
+    It 'accepts the arm64 tool file name <Name> when the metadata matches' -ForEach @(
+        @{ Name = 'notmyfault64a.exe' }
+        @{ Name = 'notmyfaultc64a.exe' }
+    ) {
+        Get-ToolFindings (New-ToolFixture -Name $Name -Machine 0xAA64 -PeMachine '0xAA64') 'arm64' | Should -BeNullOrEmpty
+    }
+
+    It 'reports a missing arm64 tool and an unreadable PE header' {
+        $missing = Join-Path $TestDrive 'nowhere\notmyfaultc64a.exe'
+        Get-ToolFindings $missing 'arm64' | Should -Be @("NotMyFault is missing: $missing")
+        $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
+        $junk = Join-Path $root 'notmyfault\notmyfaultc64a.exe'
+        $null = New-Item -ItemType Directory -Path (Split-Path -Parent $junk) -Force
+        [IO.File]::WriteAllBytes($junk, [byte[]](77, 90, 1, 2, 3))
+        @{ exeName = 'notmyfaultc64a.exe'; exeSha256 = (Get-FileHash -LiteralPath $junk -Algorithm SHA256).Hash; peMachine = '0xAA64' } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'notmyfault\metadata.json')
+        Get-ToolFindings $junk 'arm64' | Should -Be @('NotMyFault PE header is unreadable: Not a PE file.')
+    }
+
+    It 'rejects the invalid -Architecture value <Value> on the tool check' -ForEach @(
+        @{ Value = 'x86' }, @{ Value = 'arm' }, @{ Value = 'ia64' }, @{ Value = '' }
+    ) {
+        $exe = New-ToolFixture -Name 'notmyfaultc64.exe' -Machine 0x8664 -PeMachine '0x8664'
+        { Get-ToolFindings $exe $Value } | Should -Throw -ExpectedMessage "*'Architecture'*does not belong to the set*amd64,arm64*"
+    }
+}
+
+Describe 'Plan and capture test -Architecture, with the host debugger checked separately' {
+    BeforeAll {
+        function New-SyntheticPe([string]$Path, [uint16]$Machine) {
+            $bytes = New-Object byte[] 0x90
+            $bytes[0] = 0x4D; $bytes[1] = 0x5A
+            [BitConverter]::GetBytes([int]0x80).CopyTo($bytes, 0x3C)
+            $bytes[0x80] = 0x50; $bytes[0x81] = 0x45
+            [BitConverter]::GetBytes($Machine).CopyTo($bytes, 0x84)
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force
+            [IO.File]::WriteAllBytes($Path, $bytes)
+        }
+    }
+
+    BeforeEach {
+        $script:Def = New-CtsTestLab -VmCount 2
+        $script:Def.labRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
+        $script:Exe = Join-Path $script:Def.labRoot 'cache\notmyfault\18.0\notmyfaultc64a.exe'
+        $script:Cdb = Join-Path $script:Def.labRoot 'dbg\cdb.exe'
+        function Set-Tool([uint16]$Machine, [string]$PeMachine) {
+            New-SyntheticPe -Path $script:Exe -Machine $Machine
+            @{ exeName = 'notmyfaultc64a.exe'; exeSha256 = (Get-FileHash -LiteralPath $script:Exe -Algorithm SHA256).Hash; peMachine = $PeMachine } |
+                ConvertTo-Json | Set-Content -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent $script:Exe)) 'metadata.json')
+        }
+        function Get-ToolAndDebuggerFindings($Architecture) {
+            $plan = InModuleScope CtsReliability -Parameters @{ D = $script:Def; C = $script:Cred; N = $script:Exe; Dbg = $script:Cdb; A = $Architecture } {
+                param($D, $C, $N, $Dbg, $A)
+                $splat = @{ Definition = $D; Credential = $C; VMName = 'ctsRel-A'; NotMyFaultPath = $N; Stage = 'Prepare'; DebuggerPath = $Dbg }
+                if ($null -ne $A) { $splat.Architecture = $A }
+                Test-CtsBugcheckPlan @splat
+            }
+            @($plan.Findings | Where-Object { $_ -match 'NotMyFault|Debugger|-Architecture|host architecture' })
+        }
+        Use-DebuggerSeams 'amd64'
+        Mock -ModuleName CtsReliability Test-CtsElevated { $true }
+        Mock -ModuleName CtsReliability Get-VM { $null }
+        Mock -ModuleName CtsReliability Get-AuthenticodeSignature {
+            [pscustomobject]@{ Status = 'Valid'; SignerCertificate = [pscustomobject]@{ Subject = 'CN=Microsoft Corporation, O=Microsoft Corporation' } }
+        }
+        New-SyntheticPe -Path $script:Cdb -Machine 0x8664
+    }
+
+    It 'plans the default (amd64) for an AMD64 tool and a host debugger' {
+        Set-Tool 0x8664 '0x8664'
+        Get-ToolAndDebuggerFindings $null | Should -BeNullOrEmpty
+    }
+
+    It 'plans amd64 explicitly for an AMD64 tool' {
+        Set-Tool 0x8664 'AMD64'
+        Get-ToolAndDebuggerFindings 'amd64' | Should -BeNullOrEmpty
+    }
+
+    It 'blocks the default plan for an ARM64 tool (default-amd64 regression)' {
+        Set-Tool 0xAA64 '0xAA64'
+        Get-ToolAndDebuggerFindings $null | Should -Be @('NotMyFault is not AMD64', 'NotMyFault metadata.json peMachine is not AMD64')
+    }
+
+    It 'plans arm64 on an ARM64 host for an ARM64 tool with the AMD64 (emulated) host debugger' {
+        $script:HostArch = 'arm64'
+        Set-Tool 0xAA64 '0xAA64'
+        Get-ToolAndDebuggerFindings 'arm64' | Should -BeNullOrEmpty
+    }
+
+    It 'blocks an arm64 plan on an ARM64 host for an AMD64 tool' {
+        $script:HostArch = 'arm64'
+        Set-Tool 0x8664 '0x8664'
+        Get-ToolAndDebuggerFindings 'arm64' | Should -Be @('NotMyFault is not ARM64', 'NotMyFault metadata.json peMachine is not ARM64')
+    }
+
+    # The debugger runs on the host: it is qualified against the host architecture (native, plus AMD64 emulated on
+    # ARM64), separately from the tool, which follows -Architecture (equal to the host here).
+    It 'on a <HostArch> host a <Debugger> debugger gives <Expected>' -ForEach @(
+        @{ HostArch = 'amd64'; Arch = 'amd64'; Debugger = 'AMD64'; DebuggerMachine = 0x8664; Expected = @() }
+        @{ HostArch = 'amd64'; Arch = 'amd64'; Debugger = 'ARM64'; DebuggerMachine = 0xAA64; Expected = @('Blocked: DebuggerUnavailable') }
+        @{ HostArch = 'amd64'; Arch = 'amd64'; Debugger = 'x86'; DebuggerMachine = 0x14C; Expected = @('Blocked: DebuggerUnavailable') }
+        @{ HostArch = 'arm64'; Arch = 'arm64'; Debugger = 'ARM64'; DebuggerMachine = 0xAA64; Expected = @() }
+        @{ HostArch = 'arm64'; Arch = 'arm64'; Debugger = 'AMD64'; DebuggerMachine = 0x8664; Expected = @() }
+        @{ HostArch = 'arm64'; Arch = 'arm64'; Debugger = 'x86'; DebuggerMachine = 0x14C; Expected = @('Blocked: DebuggerUnavailable') }
+    ) {
+        $script:HostArch = $HostArch
+        if ($Arch -eq 'arm64') { Set-Tool 0xAA64 '0xAA64' } else { Set-Tool 0x8664 '0x8664' }
+        New-SyntheticPe -Path $script:Cdb -Machine $DebuggerMachine
+        Get-ToolAndDebuggerFindings $Arch | Should -Be $Expected
+    }
+
+    It 'blocks -Architecture <Arch> on a <HostArch> host (Hyper-V guests match the host), whatever the tool and debugger are' -ForEach @(
+        @{ HostArch = 'amd64'; Arch = 'arm64'; Default = $false }
+        @{ HostArch = 'arm64'; Arch = 'amd64'; Default = $false }
+        @{ HostArch = 'arm64'; Arch = 'amd64'; Default = $true }
+    ) {
+        $script:HostArch = $HostArch
+        if ($Arch -eq 'arm64') { Set-Tool 0xAA64 '0xAA64' } else { Set-Tool 0x8664 '0x8664' }
+        $found = Get-ToolAndDebuggerFindings $(if ($Default) { $null } else { $Arch })
+        $found | Should -Be @("-Architecture $Arch does not match the host architecture $HostArch (Hyper-V guests match the host)")
+    }
+
+    It 'blocks the plan with a host architecture finding and DebuggerUnavailable when the host architecture is unsupported' {
+        $script:HostArch = 'unsupported'
+        Set-Tool 0x8664 '0x8664'
+        Get-ToolAndDebuggerFindings 'amd64' | Should -Be @('Host architecture is not supported', 'Blocked: DebuggerUnavailable')
+    }
+
+    It 'reports a missing debugger on an ARM64 host as DebuggerUnavailable and still checks the tool' {
+        $script:HostArch = 'arm64'
+        Set-Tool 0x8664 '0x8664'
+        $script:Cdb = Join-Path $TestDrive 'missing\cdb.exe'
+        Get-ToolAndDebuggerFindings 'arm64' | Should -Be @('NotMyFault is not ARM64', 'NotMyFault metadata.json peMachine is not ARM64', 'Blocked: DebuggerUnavailable')
+    }
+
+    It 'rejects the invalid -Architecture value <Value> on the plan' -ForEach @(@{ Value = 'x86' }, @{ Value = 'arm' }, @{ Value = '' }) {
+        Set-Tool 0x8664 '0x8664'
+        { Get-ToolAndDebuggerFindings $Value } | Should -Throw -ExpectedMessage "*'Architecture'*does not belong to the set*amd64,arm64*"
+    }
+
+    It 'passes -Architecture <Expected> from the capture test to the plan' -ForEach @(
+        @{ Arguments = @{}; Expected = 'amd64' }
+        @{ Arguments = @{ Architecture = 'amd64' }; Expected = 'amd64' }
+        @{ Arguments = @{ Architecture = 'arm64' }; Expected = 'arm64' }
+    ) {
+        $script:Seen = $null
+        Mock -ModuleName CtsReliability Test-CtsBugcheckPlan { $script:Seen = $Architecture; [pscustomobject]@{ Status = 'Blocked'; Findings = @('x'); Context = $null } }
+        $r = Invoke-CtsBugcheckCaptureTest -Definition $script:Def -Credential $script:Cred -VMName 'ctsRel-A' -NotMyFaultPath $script:Exe -Stage Prepare -DebuggerPath $script:Cdb @Arguments
+        $r.Applied | Should -BeFalse
+        $script:Seen | Should -Be $Expected
+    }
+
+    It 'rejects the invalid -Architecture value <Value> on the capture test before planning' -ForEach @(@{ Value = 'x86' }, @{ Value = 'arm' }, @{ Value = '' }) {
+        Mock -ModuleName CtsReliability Test-CtsBugcheckPlan { [pscustomobject]@{ Status = 'Ready'; Findings = @(); Context = $null } }
+        { Invoke-CtsBugcheckCaptureTest -Definition $script:Def -Credential $script:Cred -VMName 'ctsRel-A' -NotMyFaultPath $script:Exe -Stage Prepare -Architecture $Value } |
+            Should -Throw -ExpectedMessage "*'Architecture'*does not belong to the set*amd64,arm64*"
+        Should -Invoke -ModuleName CtsReliability Test-CtsBugcheckPlan -Times 0 -Exactly
+    }
+}
+
+Describe 'Default debugger candidates follow the host architecture' {
+    BeforeEach {
+        Use-DebuggerSeams 'amd64'
+        $script:Examined = [Collections.Generic.List[string]]::new()
+        $script:SignedProblems = @{}
+        $script:PathProblems = @{}
+        # Candidate paths do not exist on the test host, so the signature and path-trust checks are mocked per path.
+        Mock -ModuleName CtsReliability Test-CtsBugcheckSignedBinary { $script:Examined.Add([string]$Path); if ($script:SignedProblems.ContainsKey($Path)) { $script:SignedProblems[$Path] } else { 'Debugger is not usable' } }
+        Mock -ModuleName CtsReliability Test-CtsBugcheckTrustedPath { if ($script:PathProblems.ContainsKey($Path)) { $script:PathProblems[$Path] } }
+        Mock -ModuleName CtsReliability Get-Item { [pscustomobject]@{ Length = 1234; VersionInfo = [pscustomobject]@{ FileVersion = '10.0.26100.1' } } }
+        Mock -ModuleName CtsReliability Get-FileHash { [pscustomobject]@{ Hash = 'AB' * 32 } }
+    }
+
+    It 'a <HostArch> host examines <Expected> in order' -ForEach @(
+        @{ HostArch = 'amd64'; Expected = @('C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe', 'C:\Debuggers\cdb.exe') }
+        @{ HostArch = 'arm64'; Expected = @('C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64\cdb.exe', 'C:\Debuggers\cdb.exe') }
+    ) {
+        $script:HostArch = $HostArch
+        $found = InModuleScope CtsReliability { Resolve-CtsBugcheckDebugger }
+        $found | Should -BeNullOrEmpty
+        @($script:Examined) | Should -Be $Expected
+    }
+
+    It 'returns the first candidate that qualifies on an ARM64 host, with its length and SHA-256 for the launch-time check' {
+        $script:HostArch = 'arm64'
+        $kits = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64\cdb.exe'
+        $script:SignedProblems[$kits] = @()
+        $found = InModuleScope CtsReliability { Resolve-CtsBugcheckDebugger }
+        $found.Path | Should -Be $kits
+        $found.Length | Should -Be 1234
+        $found.Sha256 | Should -Be ('AB' * 32)
+        $found.FileVersion | Should -Be '10.0.26100.1'
+        @($script:Examined) | Should -Be @($kits)
+    }
+
+    # A candidate whose directory or file a non-administrator can write is refused (F1); the next candidate is still tried.
+    It 'on a <HostArch> host with <Case> returns <Winner>' -ForEach @(
+        @{ HostArch = 'amd64'; Kits = 'qualifying'; Cdb = 'writable'; Case = 'a trusted Windows Kits cdb and a writable C:\Debuggers'; Winner = 'the Windows Kits cdb' }
+        @{ HostArch = 'arm64'; Kits = 'qualifying'; Cdb = 'writable'; Case = 'a trusted Windows Kits cdb and a writable C:\Debuggers'; Winner = 'the Windows Kits cdb' }
+        @{ HostArch = 'amd64'; Kits = 'missing'; Cdb = 'writable'; Case = 'no Windows Kits cdb and a writable C:\Debuggers'; Winner = 'no debugger' }
+        @{ HostArch = 'arm64'; Kits = 'missing'; Cdb = 'writable'; Case = 'no Windows Kits cdb and a writable C:\Debuggers'; Winner = 'no debugger' }
+        @{ HostArch = 'amd64'; Kits = 'writable'; Cdb = 'qualifying'; Case = 'a writable Windows Kits cdb and a trusted C:\Debuggers'; Winner = 'C:\Debuggers' }
+        @{ HostArch = 'amd64'; Kits = 'writable'; Cdb = 'writable'; Case = 'both candidates writable'; Winner = 'no debugger' }
+    ) {
+        $script:HostArch = $HostArch
+        $root = if ($HostArch -eq 'arm64') { 'arm64' } else { 'x64' }
+        $kitsPath = "C:\Program Files (x86)\Windows Kits\10\Debuggers\$root\cdb.exe"
+        $cdbPath = 'C:\Debuggers\cdb.exe'
+        foreach ($c in @(@($kitsPath, $Kits), @($cdbPath, $Cdb))) {
+            if ($c[1] -ne 'missing') { $script:SignedProblems[$c[0]] = @() }
+            if ($c[1] -eq 'writable') { $script:PathProblems[$c[0]] = @("Debugger directory '$(Split-Path -Parent $c[0])' is writable by non-administrator S-1-5-11 (Modify)") }
+        }
+        $result = InModuleScope CtsReliability {
+            $findings = [Collections.Generic.List[string]]::new()
+            [pscustomobject]@{ Found = (Resolve-CtsBugcheckDebugger -Findings $findings); Findings = @($findings) }
+        }
+        $expectedPath = switch ($Winner) { 'the Windows Kits cdb' { $kitsPath } 'C:\Debuggers' { $cdbPath } default { $null } }
+        $result.Found.Path | Should -Be $expectedPath
+        if ($null -eq $expectedPath) {
+            $expectedFindings = @(foreach ($c in @(@($kitsPath, $Kits), @($cdbPath, $Cdb))) {
+                    if ($c[1] -eq 'writable') { "Blocked: DebuggerUntrusted Debugger directory '$(Split-Path -Parent $c[0])' is writable by non-administrator S-1-5-11 (Modify)" }
+                })
+            $result.Findings | Should -Be $expectedFindings
+        }
+        else { $result.Findings | Should -BeNullOrEmpty }
+    }
+
+    It 'examines no candidate when the host architecture is unsupported' {
+        $script:HostArch = 'unsupported'
+        $found = InModuleScope CtsReliability { Resolve-CtsBugcheckDebugger }
+        $found | Should -BeNullOrEmpty
+        @($script:Examined).Count | Should -Be 0
+    }
+}
+
+Describe 'Guest architecture check in the plan' {
+    BeforeEach {
+        $script:Def = New-CtsTestLab -VmCount 2
+        $script:Def.labRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
+        $labDir = Join-Path $script:Def.labRoot 'lab'
+        $null = New-Item -ItemType Directory -Path $labDir -Force
+        $script:Exe = Join-Path $script:Def.labRoot 'cache\notmyfault\18.0\notmyfaultc64a.exe'
+        $null = New-Item -ItemType Directory -Path (Split-Path -Parent $script:Exe) -Force
+        $bytes = New-Object byte[] 0x90
+        $bytes[0] = 0x4D; $bytes[1] = 0x5A
+        [BitConverter]::GetBytes([int]0x80).CopyTo($bytes, 0x3C)
+        $bytes[0x80] = 0x50; $bytes[0x81] = 0x45
+        [BitConverter]::GetBytes([uint16]0xAA64).CopyTo($bytes, 0x84)
+        [IO.File]::WriteAllBytes($script:Exe, $bytes)
+        @{ exeName = 'notmyfaultc64a.exe'; exeSha256 = (Get-FileHash -LiteralPath $script:Exe -Algorithm SHA256).Hash; peMachine = '0xAA64' } |
+            ConvertTo-Json | Set-Content -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent $script:Exe)) 'metadata.json')
+        $script:Cdb = Join-Path $script:Def.labRoot 'dbg\cdb.exe'
+        $null = New-Item -ItemType Directory -Path (Split-Path -Parent $script:Cdb) -Force
+        $bytes2 = $bytes.Clone(); [BitConverter]::GetBytes([uint16]0x8664).CopyTo($bytes2, 0x84)
+        [IO.File]::WriteAllBytes($script:Cdb, $bytes2)
+
+        $script:GuestState = [pscustomobject]@{
+            Guest = 'CTSREL-A'; TotalMemoryBytes = 4GB; SystemStartOptions = ' NOEXECUTE=OPTIN  NODEBUG'
+            Defender = [pscustomobject]@{ RealTimeProtection = $true; MissingPaths = @(); MissingProcesses = @() }; DefenderError = $null
+            DefenderLogState = [pscustomobject]@{ IsEnabled = $true; NewestRecordId = 500 }; DefenderLogError = $null; ThreatsError = $null
+            Sysinternals = @(); ExeSha256 = $null
+        }
+        Use-DebuggerSeams 'arm64'
+        Mock -ModuleName CtsReliability Test-CtsElevated { $true }
+        Mock -ModuleName CtsReliability Get-VM { [pscustomobject]@{ Id = [guid]::NewGuid(); State = 'Running'; Heartbeat = 'OkApplicationsHealthy' } }
+        Mock -ModuleName CtsReliability Test-CtsBugcheckCleanCheckpoint { }
+        Mock -ModuleName CtsReliability Get-AuthenticodeSignature {
+            [pscustomobject]@{ Status = 'Valid'; SignerCertificate = [pscustomobject]@{ Subject = 'CN=Microsoft Corporation, O=Microsoft Corporation' } }
+        }
+        Mock -ModuleName CtsReliability New-CtsGuestSession { New-TestSession }
+        Mock -ModuleName CtsReliability Remove-PSSession { }
+        Mock -ModuleName CtsReliability Get-CtsPilotCrashCaptureSample { [pscustomobject]@{ Guest = 'CTSREL-A'; BootBeforeUtc = '2026-01-01T00:00:00Z' } }
+        Mock -ModuleName CtsReliability Test-CtsPilotCrashCaptureSample { @() }
+        Mock -ModuleName CtsReliability Get-CtsBugcheckGuestState { $script:GuestState }
+        Mock -ModuleName CtsReliability Get-CtsBugcheckSpaceAdmission { [pscustomobject]@{ Findings = @() } }
+        function Get-Findings($Architecture) {
+            InModuleScope CtsReliability -Parameters @{ D = $script:Def; C = $script:Cred; N = $script:Exe; Dbg = $script:Cdb; A = $Architecture } {
+                param($D, $C, $N, $Dbg, $A)
+                $splat = @{ Definition = $D; Credential = $C; VMName = 'ctsRel-A'; NotMyFaultPath = $N; Stage = 'Prepare'; DebuggerPath = $Dbg }
+                if ($null -ne $A) { $splat.Architecture = $A }
+                @((Test-CtsBugcheckPlan @splat).Findings)
+            }
+        }
+    }
+
+    It 'is Ready for -Architecture arm64 on an ARM64 host when the guest reports arm64 (AMD64 host debugger)' {
+        $script:GuestState | Add-Member -NotePropertyName ProcessorArchitecture -NotePropertyValue 'arm64'
+        Get-Findings 'arm64' | Should -BeNullOrEmpty
+    }
+
+    It 'blocks -Architecture <Arch> when the guest reports <Guest>' -ForEach @(
+        @{ Arch = 'arm64'; Guest = 'amd64' }
+        @{ Arch = 'arm64'; Guest = 'other:5' }
+        @{ Arch = 'arm64'; Guest = 'ARM64' }
+        @{ Arch = 'arm64'; Guest = 'arm64 ' }
+    ) {
+        $script:GuestState | Add-Member -NotePropertyName ProcessorArchitecture -NotePropertyValue $Guest
+        Get-Findings $Arch | Should -Be @("Guest architecture '$Guest' does not match -Architecture $Arch")
+    }
+
+    It 'blocks the default (amd64) plan when the guest reports arm64 (default-amd64 regression)' {
+        Use-DebuggerSeams 'amd64'
+        $script:GuestState | Add-Member -NotePropertyName ProcessorArchitecture -NotePropertyValue 'arm64'
+        Get-Findings $null | Should -Contain "Guest architecture 'arm64' does not match -Architecture amd64"
+    }
+
+    It 'blocks with "Guest architecture was not reported" for -Architecture <Arch> when the guest state has no ProcessorArchitecture field' -ForEach @(@{ Arch = 'arm64' }, @{ Arch = 'amd64' }) {
+        Use-DebuggerSeams $Arch
+        $script:GuestState.PSObject.Properties.Name | Should -Not -Contain 'ProcessorArchitecture'
+        Get-Findings $Arch | Should -Contain 'Guest architecture was not reported'
+    }
+
+    It 'blocks with "Guest architecture was not reported" when the field is <Case>' -ForEach @(@{ Case = 'null'; Value = $null }, @{ Case = 'empty'; Value = '' }) {
+        $script:GuestState | Add-Member -NotePropertyName ProcessorArchitecture -NotePropertyValue $Value
+        Get-Findings 'arm64' | Should -Be @('Guest architecture was not reported')
+    }
+
+    # The guest is untrusted: its value is rendered through Format-CtsMessageValue, so control, bidi and line-break
+    # characters become \uXXXX escapes, and a long value is cut.
+    It 'escapes a hostile guest architecture value in the finding' {
+        $hostile = "arm64$([char]13)$([char]10)Blocked: none$([char]27)[31m$([char]0x202E)$([char]0x2028)"
+        $script:GuestState | Add-Member -NotePropertyName ProcessorArchitecture -NotePropertyValue $hostile
+        $found = @(Get-Findings 'arm64')
+        $found.Count | Should -Be 1
+        $found[0] | Should -BeExactly "Guest architecture 'arm64\u000d\u000aBlocked: none\u001b[31m\u202e\u2028' does not match -Architecture arm64"
+        $found[0] | Should -Not -Match '[\x00-\x1F\x7F-\x9F\u2028\u2029\u202E]'
+    }
+
+    It 'cuts a very long guest architecture value in the finding' {
+        $script:GuestState | Add-Member -NotePropertyName ProcessorArchitecture -NotePropertyValue ('x' * 500)
+        $found = @(Get-Findings 'arm64')
+        $found.Count | Should -Be 1
+        $found[0] | Should -BeExactly "Guest architecture '$('x' * 80)...' does not match -Architecture arm64"
+    }
+}
+
+Describe 'Guest state script reports the guest processor architecture' {
+    BeforeEach {
+        Mock Get-CimInstance {
+            if ($ClassName -eq 'Win32_Processor') { [pscustomobject]@{ Architecture = $script:CpuArchitecture } }
+            elseif ($ClassName -eq 'Win32_ComputerSystem') { [pscustomobject]@{ TotalPhysicalMemory = 4GB } }
+        }
+        Mock Get-ItemProperty { [pscustomobject]@{ SystemStartOptions = ' NODEBUG' } }
+        Mock Get-MpComputerStatus { throw 'unavailable' }
+        Mock Get-MpPreference { throw 'unavailable' }
+        Mock Get-WinEvent { throw 'unavailable' }
+        Mock Get-MpThreatDetection { }
+        Mock Test-Path { $false }
+    }
+
+    It 'maps Win32_Processor.Architecture <Code> to <Expected>' -ForEach @(
+        @{ Code = 9; Expected = 'amd64' }
+        @{ Code = 12; Expected = 'arm64' }
+    ) {
+        $script:CpuArchitecture = $Code
+        $sb = InModuleScope CtsReliability { $script:CtsBugcheckGuestStateScript }
+        $state = & ([scriptblock]::Create($sb.ToString())) @() @() $null $null $null 'Microsoft-Windows-Windows Defender/Operational'
+        $state.ProcessorArchitecture | Should -Be $Expected
+    }
+}
+
+# S17-F1: the debugger runs elevated on the host, so neither it nor its directory may be changeable by a non-administrator.
+# The real files are synthetic PEs in TestDrive; the ACL read (Get-CtsBugcheckPathAcl) is the mocked seam.
+Describe 'Debugger path trust (ACL, owner, reparse point)' {
+    BeforeAll {
+        function New-AclWith([object[]]$Extra = @(), [string]$Owner = 'S-1-5-32-544') {
+            New-Acl -Owner $Owner -Rules (@((New-TrustedAcl).Rules) + @($Extra))
+        }
+        function Get-Verdict([string]$Path) {
+            InModuleScope CtsReliability -Parameters @{ P = $Path } {
+                param($P)
+                $findings = [Collections.Generic.List[string]]::new()
+                [pscustomobject]@{ Found = (Resolve-CtsBugcheckDebugger -DebuggerPath $P -Findings $findings); Findings = @($findings) }
+            }
+        }
+    }
+
+    BeforeEach {
+        Use-DebuggerSeams 'amd64'
+        Mock -ModuleName CtsReliability Get-AuthenticodeSignature {
+            [pscustomobject]@{ Status = 'Valid'; SignerCertificate = [pscustomobject]@{ Subject = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US' } }
+        }
+        $script:Cdb = Join-Path $TestDrive "$([guid]::NewGuid().ToString('n'))\dbg\cdb.exe"
+        New-SyntheticPe -Path $script:Cdb -Machine 0x8664
+        $script:File = [IO.Path]::GetFullPath($script:Cdb)
+        $script:Dir = Split-Path -Parent $script:File
+    }
+
+    It 'accepts a debugger whose directory and file are owned and writable only by SYSTEM, Administrators and TrustedInstaller, and checks both' {
+        $v = Get-Verdict $script:Cdb
+        $v.Findings | Should -BeNullOrEmpty
+        $v.Found.Path | Should -Be $script:Cdb
+        @($script:AclCalls) | Should -Contain $script:Dir
+        @($script:AclCalls) | Should -Contain $script:File
+    }
+
+    It 'records the length and SHA-256 of the accepted debugger for the launch-time check' {
+        $v = Get-Verdict $script:Cdb
+        $v.Found.Length | Should -Be ([IO.FileInfo]::new($script:File).Length)
+        $v.Found.Sha256 | Should -Be (Get-FileHash -LiteralPath $script:File -Algorithm SHA256).Hash
+    }
+
+    It 'accepts <Owner> as the owner of the directory and the file' -ForEach @(
+        @{ Owner = 'S-1-5-18' }, @{ Owner = 'S-1-5-32-544' }, @{ Owner = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' }
+    ) {
+        $script:AclMap[$script:Dir] = New-AclWith -Owner $Owner
+        $script:AclMap[$script:File] = New-AclWith -Owner $Owner
+        (Get-Verdict $script:Cdb).Found.Path | Should -Be $script:Cdb
+    }
+
+    It 'accepts read-only, denied and inherit-only access for non-administrators on <Target>' -ForEach @(@{ Target = 'Dir' }, @{ Target = 'File' }) {
+        $extra = @(
+            (New-AclRule $script:Sids.Users $script:Rights.ReadAndExecute), (New-AclRule $script:Sids.Everyone $script:Rights.ReadAndExecute)
+            (New-AclRule $script:Sids.CurrentUser $script:Rights.ReadAndExecute), (New-AclRule $script:Sids.Other 0x1)
+            (New-AclRule $script:Sids.Users $script:Rights.FullControl -Allow $false)
+            (New-AclRule $script:Sids.AuthUsers $script:Rights.Modify -InheritOnly $true)
+        )
+        $script:AclMap[$(if ($Target -eq 'Dir') { $script:Dir } else { $script:File })] = New-AclWith $extra
+        $v = Get-Verdict $script:Cdb
+        $v.Findings | Should -BeNullOrEmpty
+        $v.Found.Path | Should -Be $script:Cdb
+    }
+
+    It 'refuses a debugger <Kind> that <Principal> can change by <Right>' -ForEach @(
+        foreach ($kind in 'directory', 'file') {
+            @{ Kind = $kind; Principal = 'Users'; Right = 'Modify'; Bits = 0x1301BF }
+            @{ Kind = $kind; Principal = 'AuthUsers'; Right = 'Modify'; Bits = 0x1301BF }
+            @{ Kind = $kind; Principal = 'Everyone'; Right = 'FullControl'; Bits = 0x1F01FF }
+            @{ Kind = $kind; Principal = 'CurrentUser'; Right = 'FullControl'; Bits = 0x1F01FF }
+            @{ Kind = $kind; Principal = 'Other'; Right = 'Modify'; Bits = 0x1301BF }
+        }
+        foreach ($right in @(@('WriteData', 0x2), @('AppendData', 0x4), @('DeleteSubdirectoriesAndFiles', 0x40), @('Delete', 0x10000), @('ChangePermissions', 0x40000),
+                @('TakeOwnership', 0x80000))) {
+            @{ Kind = 'directory'; Principal = 'Users'; Right = $right[0]; Bits = $right[1] }
+            @{ Kind = 'file'; Principal = 'Users'; Right = $right[0]; Bits = $right[1] }
+        }
+    ) {
+        $sid = $script:Sids[$Principal]
+        $script:AclMap[$(if ($Kind -eq 'directory') { $script:Dir } else { $script:File })] = New-AclWith @(New-AclRule $sid $Bits)
+        $v = Get-Verdict $script:Cdb
+        $v.Found | Should -BeNullOrEmpty
+        @($v.Findings).Count | Should -Be 1
+        $v.Findings[0] | Should -BeLike "Blocked: DebuggerUntrusted Debugger $Kind '*' is writable by non-administrator $sid *"
+    }
+
+    # Generic bits are not FileSystemRights members, so the finding text cannot name them; the debugger must still not qualify.
+    It 'never accepts a debugger <Kind> that Users hold <Right> on' -ForEach @(
+        @{ Kind = 'directory'; Right = 'GenericAll'; Bits = 0x10000000 }, @{ Kind = 'file'; Right = 'GenericAll'; Bits = 0x10000000 }
+        @{ Kind = 'directory'; Right = 'GenericWrite'; Bits = 0x40000000 }, @{ Kind = 'file'; Right = 'GenericWrite'; Bits = 0x40000000 }
+    ) {
+        $script:AclMap[$(if ($Kind -eq 'directory') { $script:Dir } else { $script:File })] = New-AclWith @(New-AclRule $script:Sids.Users $Bits)
+        $accepted = try { (Get-Verdict $script:Cdb).Found } catch { $null }
+        $accepted | Should -BeNullOrEmpty
+    }
+
+    It 'reports both the directory and the file when each is writable by non-administrators' {
+        $script:AclMap[$script:Dir] = New-AclWith @(New-AclRule $script:Sids.Users $script:Rights.Modify)
+        $script:AclMap[$script:File] = New-AclWith @(New-AclRule $script:Sids.Everyone $script:Rights.WriteData)
+        $v = Get-Verdict $script:Cdb
+        $v.Found | Should -BeNullOrEmpty
+        @($v.Findings).Count | Should -Be 2
+        $v.Findings[0] | Should -BeLike "Blocked: DebuggerUntrusted Debugger directory '*' is writable by non-administrator $($script:Sids.Users) *"
+        $v.Findings[1] | Should -BeLike "Blocked: DebuggerUntrusted Debugger file '*' is writable by non-administrator $($script:Sids.Everyone) *"
+    }
+
+    It 'refuses a debugger <Kind> owned by <Owner>' -ForEach @(
+        foreach ($kind in 'directory', 'file') {
+            @{ Kind = $kind; Owner = 'Users' }
+            @{ Kind = $kind; Owner = 'CurrentUser' }
+            @{ Kind = $kind; Owner = 'Other' }
+        }
+    ) {
+        $sid = $script:Sids[$Owner]
+        $script:AclMap[$(if ($Kind -eq 'directory') { $script:Dir } else { $script:File })] = New-AclWith -Owner $sid
+        $v = Get-Verdict $script:Cdb
+        $v.Found | Should -BeNullOrEmpty
+        @($v.Findings).Count | Should -Be 1
+        $v.Findings[0] | Should -BeLike "Blocked: DebuggerUntrusted Debugger $Kind '*' is owned by non-administrator '$sid'"
+    }
+
+    It 'refuses a debugger <Kind> with no readable owner' -ForEach @(@{ Kind = 'directory' }, @{ Kind = 'file' }) {
+        $script:AclMap[$(if ($Kind -eq 'directory') { $script:Dir } else { $script:File })] = New-Acl -Owner '' -Rules (New-TrustedAcl).Rules
+        $v = Get-Verdict $script:Cdb
+        $v.Found | Should -BeNullOrEmpty
+        @($v.Findings) | Should -HaveCount 1
+        $v.Findings[0] | Should -BeLike "Blocked: DebuggerUntrusted Debugger $Kind '*' is owned by non-administrator ''"
+    }
+
+    It 'fails closed when the ACL of the <Kind> cannot be read' -ForEach @(@{ Kind = 'directory' }, @{ Kind = 'file' }) {
+        $script:AclMap[$(if ($Kind -eq 'directory') { $script:Dir } else { $script:File })] = 'Access is denied.'
+        $v = Get-Verdict $script:Cdb
+        $v.Found | Should -BeNullOrEmpty
+        @($v.Findings) | Should -HaveCount 1
+        $v.Findings[0] | Should -BeLike "Blocked: DebuggerUntrusted Debugger $Kind '*' ACL is unreadable: Access is denied."
+    }
+
+    It 'refuses a debugger reached through a junction (the directory is a reparse point)' {
+        $link = Join-Path $TestDrive "link-$([guid]::NewGuid().ToString('n'))"
+        $null = New-Item -ItemType Junction -Path $link -Target $script:Dir
+        try {
+            $v = Get-Verdict (Join-Path $link 'cdb.exe')
+            $v.Found | Should -BeNullOrEmpty
+            @($v.Findings) | Should -HaveCount 1
+            $v.Findings[0] | Should -BeLike "Blocked: DebuggerUntrusted Debugger directory '*' is a reparse point"
+        }
+        finally { [IO.Directory]::Delete($link) }
+    }
+
+    It 'refuses a debugger that is a symbolic link (the file is a reparse point)' {
+        $linkDir = Join-Path $TestDrive "linkdir-$([guid]::NewGuid().ToString('n'))"
+        $null = New-Item -ItemType Directory -Path $linkDir
+        $link = Join-Path $linkDir 'cdb.exe'
+        try { $null = New-Item -ItemType SymbolicLink -Path $link -Target $script:File -ErrorAction Stop }
+        catch { Set-ItResult -Skipped -Because "symbolic links cannot be created here: $($_.Exception.Message)"; return }
+        $v = Get-Verdict $link
+        $v.Found | Should -BeNullOrEmpty
+        @($v.Findings) | Should -HaveCount 1
+        $v.Findings[0] | Should -BeLike "Blocked: DebuggerUntrusted Debugger file '*' is a reparse point"
+    }
+
+    It 'blocks the plan with the untrusted finding and DebuggerUnavailable for an explicit -DebuggerPath' {
+        $def = New-CtsTestLab -VmCount 2
+        $def.labRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
+        Mock -ModuleName CtsReliability Test-CtsElevated { $true }
+        Mock -ModuleName CtsReliability Get-VM { $null }
+        $script:AclMap[$script:Dir] = New-AclWith @(New-AclRule $script:Sids.AuthUsers $script:Rights.Modify)
+        $plan = InModuleScope CtsReliability -Parameters @{ D = $def; C = $script:Cred; Dbg = $script:Cdb } {
+            param($D, $C, $Dbg)
+            Test-CtsBugcheckPlan -Definition $D -Credential $C -VMName 'ctsRel-A' -NotMyFaultPath 'C:\nowhere\notmyfault.exe' -Stage Prepare -DebuggerPath $Dbg
+        }
+        $plan.Status | Should -Be 'Blocked'
+        $debuggerFindings = @($plan.Findings | Where-Object { $_ -like '*Debugger*' })
+        $debuggerFindings | Should -HaveCount 2
+        $debuggerFindings[0] | Should -BeLike "Blocked: DebuggerUntrusted Debugger directory '*' is writable by non-administrator $($script:Sids.AuthUsers) *"
+        $debuggerFindings[1] | Should -Be 'Blocked: DebuggerUnavailable'
+        $plan.Context.Debugger | Should -BeNullOrEmpty
+    }
+}
+
+# S17-F2/F3: the launch re-checks the debugger against the plan-time record while holding the file open, and never
+# starts a debugger it rejects.
+Describe 'Debugger launch re-validation' {
+    BeforeEach {
+        Use-DebuggerSeams 'amd64'
+        $script:Sig = @{ Status = 'Valid'; Subject = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US' }
+        Mock -ModuleName CtsReliability Get-AuthenticodeSignature {
+            [pscustomobject]@{ Status = $script:Sig.Status; SignerCertificate = [pscustomobject]@{ Subject = $script:Sig.Subject } }
+        }
+        $script:Probe = $null
+        Mock -ModuleName CtsReliability Start-Process {
+            # What another process could do to the debugger exe while it runs.
+            $probe = [ordered]@{ WriteBlocked = $false; DeleteBlocked = $false; ReadAllowed = $false }
+            try { [IO.File]::Open($FilePath, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite).Dispose() } catch [IO.IOException] { $probe.WriteBlocked = $true }
+            try { [IO.File]::Delete($FilePath) } catch { $probe.DeleteBlocked = $true }
+            try { [IO.File]::Open($FilePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read).Dispose(); $probe.ReadAllowed = $true } catch { }
+            $script:Probe = $probe
+            [IO.File]::WriteAllText($RedirectStandardOutput, $script:RealCdb)
+            New-FakeProcess -Exits @($true)
+        }
+        $script:Cdb = Join-Path $TestDrive "$([guid]::NewGuid().ToString('n'))\dbg\cdb.exe"
+        New-SyntheticPe -Path $script:Cdb -Machine 0x8664
+        $script:File = [IO.Path]::GetFullPath($script:Cdb)
+        $script:Dir = Split-Path -Parent $script:File
+        $script:Evidence = Join-Path $TestDrive "evidence-$([guid]::NewGuid().ToString('n'))"
+        $null = New-Item -ItemType Directory -Path $script:Evidence
+        # The plan-time record, as Resolve-CtsBugcheckDebugger returns it.
+        $script:Expected = InModuleScope CtsReliability -Parameters @{ P = $script:Cdb } { param($P) Resolve-CtsBugcheckDebugger -DebuggerPath $P }
+        function Invoke-Launch($Expected = $script:Expected) {
+            InModuleScope CtsReliability -Parameters @{ P = $script:Cdb; E = $script:Evidence; X = $Expected } {
+                param($P, $E, $X)
+                Invoke-CtsBugcheckDebugger -DebuggerPath $P -DumpPath 'C:\x y\MEMORY.DMP' -EvidenceDirectory $E -TimeoutSeconds 5 -Expected $X
+            }
+        }
+    }
+
+    It 'starts the unchanged debugger once, holding it open read-shared (no write, no delete) while it runs, and releases it after' {
+        $script:Expected | Should -Not -BeNullOrEmpty
+        $r = Invoke-Launch
+        $r.Rejected | Should -BeFalse -Because 'a debugger that passes is not rejected'
+        $r.TimedOut | Should -BeFalse
+        $r.Parsed.Kind | Should -Not -BeNullOrEmpty
+        Should -Invoke -ModuleName CtsReliability Start-Process -Times 1 -Exactly -ParameterFilter { $FilePath -eq $script:Cdb }
+        $script:Probe.WriteBlocked | Should -BeTrue -Because 'a writer would let the exe be replaced after validation'
+        $script:Probe.DeleteBlocked | Should -BeTrue
+        $script:Probe.ReadAllowed | Should -BeTrue
+        { [IO.File]::Open($script:File, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None).Dispose() } | Should -Not -Throw
+    }
+
+    It 'rejects the launch without starting a process when <Case>' -ForEach @(
+        @{ Case = 'the file grew after the plan'; Finding = 'Debugger changed since the plan (length or SHA-256 differs)' }
+        @{ Case = 'the file was replaced by one of the same length'; Finding = 'Debugger changed since the plan (length or SHA-256 differs)' }
+        @{ Case = 'the plan record has another length'; Finding = 'Debugger changed since the plan (length or SHA-256 differs)' }
+        @{ Case = 'the plan record has another SHA-256'; Finding = 'Debugger changed since the plan (length or SHA-256 differs)' }
+        @{ Case = 'the signature is no longer valid'; Finding = 'Debugger signature is HashMismatch' }
+        @{ Case = 'the signer is no longer Microsoft'; Finding = 'Debugger is not signed by Microsoft' }
+        @{ Case = 'the PE machine is no longer a host machine'; Finding = 'Debugger is not AMD64' }
+        @{ Case = 'the directory became writable by Authenticated Users'; Finding = 'Blocked: DebuggerUntrusted Debugger directory ''*'' is writable by non-administrator S-1-5-11 *' }
+        @{ Case = 'the file became writable by Users'; Finding = 'Blocked: DebuggerUntrusted Debugger file ''*'' is writable by non-administrator S-1-5-32-545 *' }
+        @{ Case = 'the directory owner changed'; Finding = 'Blocked: DebuggerUntrusted Debugger directory ''*'' is owned by non-administrator *' }
+        @{ Case = 'the host architecture is unsupported'; Finding = 'Debugger host architecture is not supported' }
+    ) {
+        $expected = $script:Expected
+        switch ($Case) {
+            'the file grew after the plan' { [IO.File]::AppendAllText($script:File, 'x') }
+            'the file was replaced by one of the same length' { New-SyntheticPe -Path $script:Cdb -Machine 0x8664 -Filler 1 }
+            'the plan record has another length' { $expected = [pscustomobject]@{ Path = $script:Cdb; Length = $script:Expected.Length + 1; Sha256 = $script:Expected.Sha256 } }
+            'the plan record has another SHA-256' { $expected = [pscustomobject]@{ Path = $script:Cdb; Length = $script:Expected.Length; Sha256 = '0' * 64 } }
+            'the signature is no longer valid' { $script:Sig.Status = 'HashMismatch' }
+            'the signer is no longer Microsoft' { $script:Sig.Subject = 'CN=Contoso, O=Contoso Ltd' }
+            'the PE machine is no longer a host machine' { New-SyntheticPe -Path $script:Cdb -Machine 0x14C }
+            'the directory became writable by Authenticated Users' { $script:AclMap[$script:Dir] = New-Acl -Rules @((New-TrustedAcl).Rules + (New-AclRule $script:Sids.AuthUsers $script:Rights.Modify)) }
+            'the file became writable by Users' { $script:AclMap[$script:File] = New-Acl -Rules @((New-TrustedAcl).Rules + (New-AclRule $script:Sids.Users $script:Rights.WriteData)) }
+            'the directory owner changed' { $script:AclMap[$script:Dir] = New-Acl -Owner $script:Sids.Other -Rules (New-TrustedAcl).Rules }
+            'the host architecture is unsupported' { $script:HostArch = 'unsupported' }
+        }
+        $r = Invoke-Launch $expected
+        $r.Rejected | Should -BeTrue
+        $r.TimedOut | Should -BeFalse
+        $r.Parsed | Should -BeNullOrEmpty
+        $r.OutputPath | Should -BeLike '*cdb-output.txt'
+        @($r.Findings) | Should -HaveCount 1
+        $r.Findings[0] | Should -BeLike $Finding
+        Should -Invoke -ModuleName CtsReliability Start-Process -Times 0 -Exactly
+        Test-Path -LiteralPath $r.OutputPath | Should -BeFalse
+        { [IO.File]::Open($script:File, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None).Dispose() } | Should -Not -Throw -Because 'a rejected launch releases its handle'
+    }
+
+    It 'rejects a debugger that has been deleted since the plan, without starting a process' {
+        Remove-Item -LiteralPath $script:File
+        $r = Invoke-Launch
+        $r.Rejected | Should -BeTrue
+        @($r.Findings) | Should -HaveCount 1
+        $r.Findings[0] | Should -BeLike 'Debugger cannot be opened for validation: *'
+        Should -Invoke -ModuleName CtsReliability Start-Process -Times 0 -Exactly
+    }
+
+    It 'rejects a debugger that another handle has open for writing, without starting a process' {
+        $writer = [IO.File]::Open($script:File, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+        try { $r = Invoke-Launch }
+        finally { $writer.Dispose() }
+        $r.Rejected | Should -BeTrue
+        $r.Findings[0] | Should -BeLike 'Debugger cannot be opened for validation: *'
+        Should -Invoke -ModuleName CtsReliability Start-Process -Times 0 -Exactly
+    }
+
+    It 'rejects a debugger swapped between the plan and the launch for a real plan record (Resolve, then swap, then launch)' {
+        $script:Expected.Length | Should -BeGreaterThan 0
+        [IO.File]::WriteAllBytes($script:File, [byte[]](77, 90))
+        $r = Invoke-Launch
+        $r.Rejected | Should -BeTrue
+        @($r.Findings) | Should -Contain 'Debugger PE header is unreadable: Not a PE file.'
+        Should -Invoke -ModuleName CtsReliability Start-Process -Times 0 -Exactly
     }
 }

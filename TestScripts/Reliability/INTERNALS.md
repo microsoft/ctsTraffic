@@ -34,13 +34,40 @@ definition and credential, binds the client to its planned source with
 `-Bind`, and requires the approval's `AddressFamily` and `Link` to match the
 resolved endpoint.
 
+`Set-CtsTestNetwork` also accepts an optional single-use approval envelope and
+context (`src\ApprovalEnvelope.ps1`); see [ApprovalEnvelope (S14 approval gate)](#approvalenvelope-s14-approval-gate).
+Omitting both leaves the behaviour above unchanged.
+
 `src\TestNetwork.ps1` keeps one guest script with `Observe` and `Reach`
 modes, and an apply script that runs one step (GR1 or one NIC's address
-change) per call so each step gets journal intent and result records. Host
+change) per call so each step gets journal intent and result records. The journal
+order is `start`, then `intent` and `result` per step, then `applied` (written before the
+verification reads, with the step outcome status), `verify` and `final`; a plan refused
+before any step is `start`, `refused`, `final`. `Get-CtsTestNetworkJournalState` returns the
+`final` status; with no `final` it returns `AppliedUnverified` when an `applied` record exists
+(interrupted after the apply, before verification finished) and `Unknown` otherwise. Neither is
+`Ready`; treat both as Unknown. Step outcomes returned by a guest are limited to
+`Completed`, `Refused` and `Unknown` (anything else is `Unknown`), and step details are escaped
+and cut to 200 characters. Host
 rule severities are in `$script:CtsHostRuleSeverity`. Route-lookup no-match
 patterns (`$script:CtsNoRoutePatterns`) hold exact outcomes captured in the lab,
 including the CIM `MessageId`; a failed lookup matching none is `QueryFailed`,
 so G3 and reachability report `InsufficientEvidence`.
+
+The plan is `ctsReliability.testNetworkPlan/2` (`/1` plans are rejected). It lists each
+NIC's planned addresses (the lab's `test.addresses` counts, at most 24 IPv4 and
+64 IPv6) with the sorted adds, the `addressPlanSha256` of the lab address plan
+and an `applyPlanSha256` over the host, VMs, operations, guest steps and address
+plan; apply recomputes both and refuses on any drift before it changes anything.
+The apply script refuses on a Hyper-V host (there is no allow switch), removes
+unplanned addresses, adds the planned ones in ordinal order and waits until every
+planned address is Preferred. Readiness V1-V6, the I6 isolation checks and
+per-pair reachability with a forced source address (`-Mesh` for every pair, refused
+before any guest call above 1024 pairs per family; no pair starts after 1800 seconds)
+use the same plan. The I6-Active echo probes (the .NET ping API, not ping.exe text)
+are corroboration only: a reply fails the check, a missing reply proves nothing. The
+forced-source echo reads ping.exe text, so on a non-English guest UI culture a missing
+reply is reported `Insufficient` with the culture recorded.
 
 Its `-FinitePilot` parameter set reviews the separate finite characterization
 pilot without requiring the unfinished acceptance-scenario thresholds. It
@@ -250,7 +277,7 @@ Three additional internal `src` libraries load alongside the Step 2 primitives
 | Library | Step 3A offline contract |
 |---|---|
 | `PilotHostAdmissionWrapper.ps1` | Out-of-band Registry + DPAPI checkpoint anchor (`HKLM:\SOFTWARE\ctsReliability\Anchor\<id>` with `Global\` mutex and `LocalMachine` DPAPI for `RequireMachineScope`; explicit `HKCU:\Software\ctsReliability-Test\Anchor\<id>` with `Local\` mutex and `CurrentUser` DPAPI for unelevated tests), atomic `RegCreateKeyExW` protected-ACL creation, full registry ancestor ACL checks, pre-mutation `Pending` intent serialization across `PilotHostAdmissionStore` mutations (never auto-syncing ahead-of-anchor journals), `EnrollmentReceipt` pinning, `AbandonedMutexException` fail-closed release, and mandatory ECDSA-P256 signed reconciliation verification (`Test-CtsPilotSignedReconciliation` Boolean-or-throw), persisted non-exportable `CngKey` signers with protected `Security Descr` ACL validation (`New`/`Open`/`Remove-CtsPilotPersistedAuthoritySigner`), DPAPI-persisted `StoreEnrollment` recovery across host restarts (`Open-CtsPilotHostAuthorityBinding`), and exact 11-key `ConvertTo-CtsPilotConnectedHostUseReceipt` projection. |
-| `PilotSuspendedLaunch.ps1` | Immutable `LaunchSpec` + `BindingSnapshot` (`ExecutableHash` and `SpecHash` enforced against `FileCustody`), single-owner `SuspendedSession` state machine calling `CreateProcessW` with `CREATE_SUSPENDED`, pre-resume parent/child bitness checks (64→64 and 64→32 WOW64 supported; 32→64 rejected), `NtQueryVirtualMemory(MemoryMappedFilenameInformation)` + `QueryFullProcessImageNameW` + `PEB` `ProcessParameters` (`CommandLine`, `CurrentDirectory`) verification, pre-resume `PilotOriginalProcessHandle` duplication, exclusive `ResumeThread == 1` gating (`0` reported as `ExecutionUnknown`), and fail-closed termination retaining `RetainedOriginalHandle` on `TerminationUnconfirmed`, and `ResumeArbitrator` pure-CLR watchdog-loss arbitration with lock-free atomic loss publication before `ResumeThread` and post-resume `RequestStop` ownership. |
+| `PilotSuspendedLaunch.ps1` | Immutable `LaunchSpec` + `BindingSnapshot` (`ExecutableHash` and `SpecHash` enforced against `FileCustody`), single-owner `SuspendedSession` state machine calling `CreateProcessW` with `CREATE_SUSPENDED`, pre-resume parent/child bitness checks (64→64 and 64→32 WOW64 supported; 32→64 rejected), `NtQueryVirtualMemory(MemoryMappedFilenameInformation)` + `QueryFullProcessImageNameW` + `PEB` `ProcessParameters` (`CommandLine`, `CurrentDirectory`) verification, pre-resume `PilotOriginalProcessHandle` duplication, exclusive `ResumeThread == 1` gating (`0` reported as `ExecutionUnknown`), and fail-closed termination retaining `RetainedOriginalHandle` on `TerminationUnconfirmed`, and `ResumeArbitrator` pure-CLR watchdog-loss arbitration with lock-free atomic loss publication before `ResumeThread` and post-resume `RequestStop` ownership; `ConvertTo-CtsWindowsCommandLine` is the single argv-to-arguments join (MSVCRT / `CommandLineToArgvW` quoting, control-character rejection) used by the live adapter, the connected launch and the guardian, and `-CtsTrafficRegistry` (guardian: `argumentPolicy = 'ctsTraffic'` in the spec, required for the ctsTraffic.exe image) gates every token through `Test-CtsTrafficLaunchArgv` of `CtsTrafficArguments.ps1`, which is staged into the guest with `SafePath.ps1` (host-owned output paths) and the guardian dependencies; `-ApplicationPath` enforces the 32767-character command-line limit early. |
 | `PilotTransportAuth.ps1` | Per-guardian 32-byte CSPRNG secrets (`(VmId, GuardianPin)`), domain-separated mutual challenge-response peer authentication with constant-time MAC verification and directional monotonic sequence framing, guest-issued single-use lease renewal challenges with locally anchored deadlines and `New-CtsPilotBridgedRenewalChallenge` synchronizing exact `(RenewalId, CurrentDeadlineTicks, CandidateDeadlineTicks)` with `PilotGuestReservationGuard` (alongside `New-CtsPilotGuestReservationConnected` and `New-CtsPilotGuestReservationGuardConnected` creating an exclusive `reservation.attempt` marker on disk before claim), overflow-checked conservative `Get-CtsPilotLeaseBound`, and Step 3 enrollment manifest validation (`LiveActivationAuthorized = $false`). |
 
 Remaining live-validation debt before Step 3B connected qualification: elevated
@@ -259,6 +286,31 @@ out-of-band privilege separation against an administrator controlling both
 filesystem and Registry (`PrivilegeSeparatedAdminRollback`), connected guest
 guardian installation/scheduling, real PowerShell Direct / Hyper-V
 suspend-margin calibration, and connected benign + replacement `ctsTraffic.exe` qualification.
+
+### ApprovalEnvelope (S14 approval gate)
+
+`src\ApprovalEnvelope.ps1` loads with the module but its functions are **not
+exported** (the export count stays 77). It is implemented and tested but slice S14
+is **not closed**: `security-sdl` re-review, Vault re-check of the fixed code and
+SEC-S14-06 remain (see [HANDOFF-amd64](../../documents/reliability/HANDOFF-amd64.md)).
+Only `networkApply` is wired, through an optional seam on `Set-CtsTestNetwork`.
+
+| Part | Behaviour |
+|---|---|
+| Build and sign | `New-CtsApprovalEnvelope` builds canonical JSON (S13 helper) over `domain` (`ctsReliability.approvalEnvelope/1`), `envelopeSchemaVersion`, `subject`, `approvalSha256`, `attemptId` (fresh lower-case GUID), `epoch`, `endpoint` (`vmId`, `guestName`, `hostMachineId`), `machineScope`, `authority` (`enrolledAuthorityId`, `publicKeySha256`), `notBeforeUtc` and `notAfterUtc`, plus `signatureBase64`. The signature is ECDSA P-256 / SHA-256 (IEEE P1363, 64 bytes) over the ASCII canonical text, made by `CtsPilotAuthoritySigner`. The algorithm is fixed; no algorithm or key comes from the input. Subjects: `run`, `networkApply`, `firewall`, `binaryStage`, `cleanup`, `enrollment`. |
+| Parse and shape | `ConvertFrom-CtsApprovalEnvelopeJson` refuses text over 8192 characters or bytes before parsing, requires canonical form (at most one trailing LF), exact members, a lifetime of at most 86400 s, at most 16 `machineScope` entries and integers up to 2^53. It uses `-DateKind String` where `ConvertFrom-Json` has it (PowerShell 7.0-7.4 lacks it, so date-like endpoint tokens fail as `Shape` there). |
+| Verify | `Assert-CtsApprovalEnvelope` / `Test-CtsApprovalEnvelope` check, in order: shape, authority (looked up in the **enrolled key store only**; duplicate ids or a malformed record mean nothing is trusted), key hash, signature with the enrolled key, subject, digest (`approvalSha256` recomputed), epoch (must equal the enrolled record's epoch), endpoint (`vmId`, `guestName`, `hostMachineId`), machine (`MachineId` in `machineScope`) and time (`notBeforeUtc` <= now < `notAfterUtc`). Refusals carry `Data['Code']` (for example `Shape`, `Signature`, `Epoch`, `Expired`, `AlreadyConsumed`). Production uses the real clock; tests pin `$script:CtsApprovalTestNowUtcEpoch`. |
+| Ledger | `Use-CtsApprovalLedgerEntry` creates `<HostLabRoot>\approvals\consumed\<approvalSha256>.json` with `FileMode.CreateNew`, `FileShare.None` and write-through, then checks the final path of the open handle with `PinnedFileNative.Inspect` (not a reparse point). An existing entry is `AlreadyConsumed`. A failure after the file exists is `LedgerWriteFailed`: the approval counts as consumed, the outcome is `Unknown`, a new approval is required and nothing retries automatically. `Test-CtsApprovalConsumed` is a read-only existence check. The record holds `approvalSha256`, `subject`, `attemptId`, `epoch`, `consumedUtcEpoch` and `consumerId`. |
+| Plan gate | `Assert-CtsApprovalPlanUsable` refuses a plan with blockers (`PlanBlocked`) or no approvals (`PlanNoApprovals`), recomputes `planSha256` and each subject digest and `approvalSha256` (`PlanMismatch` on a difference), recomputes the firewall `ruleSetSha256` from `setup.firewall.rules`, and requires exactly one entry per subject. `binaryStage` maps to the plan's `binary`; `cleanup` and `enrollment` have no plan entry and take a caller-supplied `-OperationSha256` through `Get-CtsExpectedApprovalSha256` (SEC-S14-06: not yet bound to a canonical operation preimage). |
+| `networkApply` binding | `Get-CtsNetworkApplyApprovalSha256` hashes canonical JSON of `approvalSchemaVersion`, `subject`, the scenario `planSha256` and approval digest, `applyPlanSha256` (recomputed with `Get-CtsApplyPlanSha256`), the SHA-256 of the apply-plan file bytes, `labId`, `addressFamily`, `schema`, `host` and `addressPlanSha256`. The scenario plan and apply plan must agree on `labId` and `addressPlanSha256`. `Assert-CtsNetworkApplyNoDrift` refuses a changed host, lab, family, schema, address plan, status (must be `ApplyRequired`), non-empty blockers, differing `vms`, `operations` or `guestSteps`, or a different `applyPlanSha256`, **before** anything is consumed. `Use-CtsNetworkApplyApproval` runs drift, binding digest, the single-host rule (`MachineId` equals `ExpectedEndpoint.hostMachineId` and the approved plan's host), envelope verification, `machineScope` exactly equal to that host, then the ledger. |
+| Seam | `Set-CtsTestNetwork` takes optional `-ApprovalEnvelope` and `-ApprovalContext`; giving only one throws, and omitting both leaves behaviour unchanged. `-ApprovalContext` is a strict dictionary: `ScenarioPlan`, `EnrolledAuthorities`, `ExpectedEndpoint`, `HostLabRoot`, `ConsumerId` (printable ASCII, at most 128 characters) and optional `MachineId` (default `$env:COMPUTERNAME`); there is no clock key. The gate runs after the read-only refusals and immediately before the first change; any refusal is `Blocked` with nothing consumed. A `LedgerWriteFailed` result is `Unknown` with an `approvalConsumed` journal record; success journals `approvalConsumed` (`approvalSha256`, `attemptId`, `epoch`). The `Set-CtsTestNetwork.ps1` wrapper script does not expose the seam yet; only the function does. |
+
+`HostLabRoot` and `EnrolledAuthorities` must come from fixed host configuration and
+the ACL-verified key store, and `ExpectedEndpoint` and `MachineId` from the plan and
+host; the current callers supply them, and slice S16 will derive them. Accepted
+residuals (administrator-created or deleted ledger files, equality-only epoch, no
+`attemptId` registry) are in the handoff ledger. Nothing here enrolls a host or writes
+a key store.
 
 ### Finite pilot: requirements before activation
 

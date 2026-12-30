@@ -7,7 +7,8 @@
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
-    $script:Definition = Get-CtsLabDefinition
+    . (Join-Path $PSScriptRoot 'CtsTestLab.Fixture.ps1')
+    $script:Definition = New-CtsTestLab -VmCount 2
 
     function Invoke-Com($Object, [string]$Method, [object[]]$Arguments) {
         $Object.GetType().InvokeMember($Method, 'InvokeMethod', $null, $Object, $Arguments)
@@ -256,6 +257,45 @@ Describe 'Install-CtsDebuggerPackage (mocked guest)' {
     }
 }
 
+# S17: the debugger root is chosen from the architecture of the machine that runs the script (the host, or the
+# guest when run through a guest session), never from the -Architecture of the tool under test.
+Describe 'Debugger package query script picks the debugger root from PROCESSOR_ARCHITECTURE' {
+    BeforeAll {
+        $script:Kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Debuggers'
+        $script:Query = [scriptblock]::Create((InModuleScope CtsReliability { $script:CtsDebuggerPackageScript.ToString() }))
+    }
+
+    BeforeEach {
+        $script:SavedArch = $env:PROCESSOR_ARCHITECTURE
+        $script:Present = @()
+        Mock Get-ItemProperty { }
+        Mock Test-Path { @($script:Present) -contains [string]@($LiteralPath)[0] }
+        Mock Get-Item { [pscustomobject]@{ FullName = [string]@($LiteralPath)[0]; VersionInfo = [pscustomobject]@{ FileVersion = '10.0.26100.1' } } }
+    }
+    AfterEach { $env:PROCESSOR_ARCHITECTURE = $script:SavedArch }
+
+    It 'a <HostArch> host with both roots installed uses the <Expected> cdb' -ForEach @(
+        @{ HostArch = 'ARM64'; Expected = 'arm64' }
+        @{ HostArch = 'AMD64'; Expected = 'x64' }
+    ) {
+        $script:Present = foreach ($d in 'x64', 'arm64') { Join-Path $script:Kits $d; Join-Path $script:Kits "$d\cdb.exe" }
+        $env:PROCESSOR_ARCHITECTURE = $HostArch
+        $r = & $script:Query 'Query' 'Debugging Tools for Windows (test)'
+        $r.architecture | Should -Be $HostArch
+        $r.tools['cdb.exe'].path | Should -Be (Join-Path $script:Kits "$Expected\cdb.exe")
+    }
+
+    It 'a <HostArch> host does not fall back to the <Other> root' -ForEach @(
+        @{ HostArch = 'ARM64'; Other = 'x64' }
+        @{ HostArch = 'AMD64'; Other = 'arm64' }
+    ) {
+        $script:Present = @((Join-Path $script:Kits $Other), (Join-Path $script:Kits "$Other\cdb.exe"))
+        $env:PROCESSOR_ARCHITECTURE = $HostArch
+        $r = & $script:Query 'Query' 'Debugging Tools for Windows (test)'
+        $r.tools['cdb.exe'] | Should -BeNullOrEmpty
+    }
+}
+
 Describe 'Debugger package query script (this machine)' -Tag 'Live' {
     It 'reports the installed version (if any) and a path or null for each tool without changing anything' {
         $r = & (Get-CtsDebuggerPackageScript) 'Query' 'Debugging Tools for Windows (arm64)'
@@ -267,6 +307,8 @@ Describe 'Debugger package query script (this machine)' -Tag 'Live' {
 
 Describe 'Real debugger share' -Tag 'Share' {
     BeforeAll {
+        # Intentional host read: Share tests need the debugger source configured in the host's lab.local.json.
+        $script:Definition = Get-CtsLabDefinition
         if (-not $script:Definition.debugger.sources.arm64) { throw 'Set debugger.sources.arm64 in C:\ctsReliability\lab.local.json to run Share tests.' }
     }
 

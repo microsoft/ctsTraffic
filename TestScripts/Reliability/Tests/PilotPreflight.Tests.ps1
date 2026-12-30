@@ -2,7 +2,8 @@
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
-    $script:Definition = Get-CtsLabDefinition
+    . (Join-Path $PSScriptRoot 'CtsTestLab.Fixture.ps1')
+    $script:Definition = New-CtsTestLab -VmCount 2
     $script:ScenarioPath = Join-Path $PSScriptRoot '..\scenarios\g1b-clean-baseline.v1.json'
 
     function New-PreflightSnapshotDirectory {
@@ -242,6 +243,22 @@ Describe 'Test-CtsPilotPreflight' {
         @($result.Blockers | Where-Object { $_ -like "*executable:*" }).Count | Should -Be 0
         $result.Blockers | Should -Contain 'Live executable checks require a PowerShell Direct session for each target'
         @(Get-ChildItem -LiteralPath $TestDrive -Directory -Filter 'pilot-*').Count | Should -Be 0
+    }
+
+    It 'reports malformed scenario JSON as an SCN-JSON-INVALID blocker instead of throwing' {
+        $original = $script:ScenarioPath
+        $malformed = Join-Path $TestDrive 'malformed-scenario.json'
+        [System.IO.File]::WriteAllBytes($malformed, [System.Text.UTF8Encoding]::new($false).GetBytes('{"schemaVersion": 2,'))
+        try {
+            $script:ScenarioPath = $malformed
+            $script:Malformed = $null
+            { $script:Malformed = Invoke-Preflight $script:Reference $script:Current } | Should -Not -Throw
+        }
+        finally { $script:ScenarioPath = $original }
+        $script:Malformed.Outcome | Should -Be 'Blocked'
+        @($script:Malformed.Blockers | Where-Object { $_ -like 'Scenario: SCN-JSON-INVALID *' }).Count | Should -Be 1 -Because ($script:Malformed.Blockers -join '; ')
+        $script:Malformed.Blockers | Should -Contain 'Scenario: scenario execution validation is incomplete; execution is not supported'
+        $script:Malformed.WorkloadAuthorized | Should -BeFalse
     }
 
     It 'checks each approved guest live and retains the observations without authorizing traffic' {
@@ -572,6 +589,44 @@ Describe 'Test-CtsPilotPreflight' {
         $result.LiveBinaryObservations.Count | Should -Be 2
     }
 
+    It 'treats a host VPN interfaceIndex change between schema 2 snapshots as non-blocking and still blocks it elsewhere' {
+        Mock -ModuleName CtsReliability Test-CtsScenario { }
+        $makeAddress = {
+            param($snapshot, $deviceIndex, $alias, $interfaceIndex)
+            $snapshot.schemaVersion = 2
+            $snapshot.devices[$deviceIndex].inventory.sections.ipAddresses = [ordered]@{
+                status = 'ok'; source = 'test'; capturedUtc = $snapshot.captureEndUtc
+                data = @([ordered]@{
+                    interfaceAlias = $alias; interfaceIndex = $interfaceIndex; ipAddress = '100.94.64.187'; addressFamily = 'IPv4'
+                    addressState = 'Preferred'; prefixLength = 32; prefixOrigin = 'Manual'; suffixOrigin = 'Manual'
+                })
+            }
+        }
+        foreach ($case in @(
+                @{ Name = 'host-vpn'; Index = 0; Alias = 'MSFT-AzVPN-Auto'; Blocks = $false }
+                @{ Name = 'guest-vpn'; Index = 1; Alias = 'MSFT-AzVPN-Auto'; Blocks = $true }
+                @{ Name = 'host-management'; Index = 0; Alias = 'vEthernet (ctsRel-Mgmt)'; Blocks = $true })) {
+            New-PreflightSnapshotDirectory -Path $script:Reference -SnapshotId 'snap-20260101T000000Z-HOST1' -Mutate {
+                param($snapshot) & $makeAddress $snapshot $case.Index $case.Alias 11
+            }
+            New-PreflightSnapshotDirectory -Path $script:Current -SnapshotId 'snap-20260101T000200Z-HOST1' -CaptureOffsetMinutes 2 -Mutate {
+                param($snapshot) & $makeAddress $snapshot $case.Index $case.Alias 14
+            }
+            $result = Invoke-Preflight $script:Reference $script:Current -Sessions $script:Sessions
+            $unexplained = @($result.Blockers | Where-Object { $_ -like 'Unexplained snapshot drift:*interfaceIndex*' })
+            if ($case.Blocks) {
+                $unexplained.Count | Should -Be 1 -Because $case.Name
+            }
+            else {
+                $unexplained.Count | Should -Be 0 -Because $case.Name
+                $result.Outcome | Should -Be 'InputsValid' -Because $case.Name
+                @($result.NonBlockingDrift).Count | Should -Be 1 -Because $case.Name
+                $result.NonBlockingDrift[0].Path | Should -BeLike '*.interfaceIndex' -Because $case.Name
+                $result.NonBlockingDrift[0].Change | Should -Be 'changed' -Because $case.Name
+            }
+        }
+    }
+
     It 'still blocks guest VPN, host management IP, and host VPN section drift' {
         Mock -ModuleName CtsReliability Test-CtsScenario { }
         foreach ($case in @('guest-vpn', 'host-management', 'host-vpn-status')) {
@@ -688,7 +743,7 @@ Describe 'combined pilot run review' {
                     -RunDirectory 'C:\ctsReliability\runs\pilot-test' -ServerAddress '192.168.1.1' -ClientAddress '192.168.1.2'
             }
         }
-        $script:Definition = Get-CtsLabDefinition
+        $script:Definition = New-CtsTestLab -VmCount 2
         $script:IsolationStatus = 'Isolated'
         $script:ReadinessStatus = 'Ready'
         $script:FailedReach = @()

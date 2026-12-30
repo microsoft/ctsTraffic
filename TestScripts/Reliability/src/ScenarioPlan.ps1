@@ -405,7 +405,7 @@ function Get-CtsG1bBaselinePlan {
     if (($snapshot.schemaVersion -isnot [int] -and $snapshot.schemaVersion -isnot [long]) -or $snapshot.snapshotId -isnot [string] -or
         $snapshot.complete -isnot [bool] -or -not $snapshot.complete -or
         -not (Test-CtsHasProp $snapshot 'hostOnly') -or $snapshot.hostOnly -isnot [bool] -or $snapshot.hostOnly) {
-        throw 'Expected a complete, non-host-only v1 snapshot.'
+        throw 'Expected a complete, non-host-only snapshot.'
     }
     $participants = @(Get-CtsG1bParticipants $snapshot @((Get-CtsProp $workload 'serverAddress'), (Get-CtsProp $workload 'clientAddress')) $architecture)
     $sha = [System.Security.Cryptography.SHA256]::Create()

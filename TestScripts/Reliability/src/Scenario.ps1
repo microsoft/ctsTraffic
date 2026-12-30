@@ -1,285 +1,120 @@
-# Preliminary scenario checks. Execution remains blocked until the complete contract is implemented.
+#Requires -Version 5.1
+<#
+Purpose:
+    Dot-sourced helper library with the exported scenario validator Test-CtsScenario. It validates one schemaVersion 2
+    scenario (a file or an already parsed object) through Test-CtsScenarioSchema (ScenarioSchema.ps1) and reports
+    the result as blocker strings for Test-CtsPilotPreflight. There is no dispatch to another schema version:
+    schemaVersion 1 is reported as SCN-SCHEMA-LEGACY. Execution remains blocked until the translator and run
+    orchestration land, so the first line is always the execution-unsupported line.
+
+Preconditions:
+    - Windows PowerShell 5.1 or PowerShell 7+; ScenarioSchema.ps1 loaded in the same module.
+    - -Path must name a readable file; -Definition (a lab definition object) is optional and enables the
+      lab-dependent checks.
+
+Post-conditions:
+    - Content problems (including malformed JSON and an oversize file) are returned as strings, never thrown. A -Path
+      that cannot be read (missing, locked, a directory, or not a local disk file: UNC, \\.\ and \\?\ paths, DOS
+      device names and pipes are refused) is an environment fault, not content: it throws exactly one terminating
+      error (CtsScenarioUnreadable) before any output. A relative -Path follows the PowerShell location. At most
+      1 MiB plus one byte is read, so a larger file is reported as SCN-JSON-TOO-LARGE without reading it whole.
+      Nothing is written and no state changes.
+    - Output order: the execution-unsupported line, then one '<code> <path>: <message>' line per schema fault,
+      then one 'scenario unresolved requirement: <id>: <note>' line per unresolved[] entry of a valid shape.
+      Operator text in the lines (pointer paths, messages, ids, notes) goes through Format-CtsMessageValue (control,
+      bidi and format characters become \uXXXX). A path is cut at 256 characters and a message at 512, then '...',
+      before escaping, so the work is bounded by the cap and not by the input; an unresolved note is cut at 1024, and
+      the id must match the schema id grammar. The structured pointer paths returned by Test-CtsScenarioSchema stay
+      raw RFC 6901 pointers (bounded at 512 characters; see ScenarioSchema.ps1).
+    - Ids are ordinal and case-sensitive (see ScenarioSchema.ps1): the translator and file-name consumers must reject
+      case-insensitive collisions before using an id as a path segment.
+#>
+
+$script:CtsScnPathDeviceNames = @('CON', 'PRN', 'AUX', 'NUL', 'CLOCK$', 'CONIN$', 'CONOUT$') + @(1..9 | ForEach-Object { "COM$_"; "LPT$_" })
 
 function Test-CtsScenario {
     <#
     .SYNOPSIS
-    Reports preliminary scenario blockers.
+    Reports scenario blockers for a schemaVersion 2 scenario.
     .DESCRIPTION
-    Reads a scenario file or object and reports known problems. This incomplete
-    check always reports that execution is unsupported; it is not a substitute
-    for the full scenario, run-definition, and preflight validation.
+    Reads a scenario file or object and reports every schema fault. Execution is not supported yet, so the first
+    line is always the execution-unsupported line; it is not a substitute for run-definition and preflight validation.
+    .PARAMETER Definition
+    Optional lab definition; enables the participant VM, link and address-count checks.
     #>
     [CmdletBinding(DefaultParameterSetName = 'Object')]
     param(
         [Parameter(Mandatory, ParameterSetName = 'Object')]$Scenario,
-        [Parameter(Mandatory, ParameterSetName = 'Path')][string]$Path
+        [Parameter(Mandatory, ParameterSetName = 'Path')][string]$Path,
+        $Definition
     )
 
-    if ($PSCmdlet.ParameterSetName -eq 'Path') {
-        $Scenario = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    $arguments = @{}
+    if ($null -ne $Definition) { $arguments.Definition = $Definition }
+    if ([string]::Equals($PSCmdlet.ParameterSetName, 'Path', [System.StringComparison]::Ordinal)) {
+        $bytes = Read-CtsScenarioFileBytes -Cmdlet $PSCmdlet -Path $Path
+        $result = Invoke-CtsScenarioSchema -ScenarioBytes $bytes @arguments
+    }
+    else {
+        $result = Invoke-CtsScenarioSchema -Scenario $Scenario @arguments
     }
 
     'scenario execution validation is incomplete; execution is not supported'
-
-    $version = Get-CtsProp $Scenario 'schemaVersion'
-    if ($version -ne 1) { "unsupported schemaVersion '$version'" }
-    $id = Get-CtsProp $Scenario 'scenarioId'
-    if ($id -ne 'G1B-CLEAN-BASELINE') { "unsupported scenarioId '$id'" }
-
-    $scope = Get-CtsProp $Scenario 'scope'
-    $workload = Get-CtsProp $Scenario 'workload'
-    $instrumentation = Get-CtsProp $Scenario 'instrumentation'
-    $safety = Get-CtsProp $Scenario 'safety'
-    $artifacts = Get-CtsProp $Scenario 'artifacts'
-    $scenarioVersion = Get-CtsPropValue $Scenario 'scenarioVersion'
-    $isG1bV2 = ($scenarioVersion -is [int] -or $scenarioVersion -is [long]) -and $scenarioVersion -eq 2
-
-    foreach ($check in @(
-            @{ name = 'workload.verification'; value = (Get-CtsProp $workload 'verification'); expected = 'data' }
-            @{ name = 'workload.protocol'; value = (Get-CtsProp $workload 'protocol'); expected = 'tcp' }
-            @{ name = 'workload.io'; value = (Get-CtsProp $workload 'io'); expected = 'iocp' }
-            @{ name = 'workload.pattern'; value = (Get-CtsProp $workload 'pattern'); expected = 'duplex' }
-            @{ name = 'instrumentation.applicationVerifier'; value = (Get-CtsProp $instrumentation 'applicationVerifier'); expected = 'disabled' }
-            @{ name = 'instrumentation.driverVerifier'; value = (Get-CtsProp $instrumentation 'driverVerifier'); expected = 'disabled' }
-            @{ name = 'instrumentation.faultInjection'; value = (Get-CtsProp $instrumentation 'faultInjection'); expected = 'none' }
-        )) {
-        if ($check.value -ne $check.expected) { "$($check.name) must be '$($check.expected)'" }
+    foreach ($fault in $result.Errors) {
+        # The pointer path and message carry operator text: cut first (bounded work), then escape control, bidi and format characters.
+        '{0} {1}: {2}' -f $fault.code, (Format-CtsMessageValue $fault.path 256), (Format-CtsMessageValue $fault.message 512)
     }
 
-    foreach ($name in 'connections', 'transferBytesPerConnection', 'measuredTimeLimitMs', 'pilotTimeLimitMs', 'warmupIterations', 'measuredIterations', 'statusUpdateMs') {
-        $value = Get-CtsProp $workload $name
-        if (($value -isnot [int] -and $value -isnot [long]) -or $value -le 0) {
-            "workload.$name must be a positive integer"
-        }
-    }
-
-    $interval = Get-CtsProp $instrumentation 'sampleIntervalMs'
-    if (($interval -isnot [int] -and $interval -isnot [long]) -or $interval -le 0) {
-        'instrumentation.sampleIntervalMs must be a positive integer'
-    }
-    elseif ($interval -ne (Get-CtsProp $workload 'statusUpdateMs')) {
-        'workload.statusUpdateMs must match instrumentation.sampleIntervalMs'
-    }
-
-    $snapshotCount = Get-CtsProp $instrumentation 'noiseFloorSnapshotCount'
-    if (($snapshotCount -isnot [int] -and $snapshotCount -isnot [long]) -or $snapshotCount -le 0) {
-        'instrumentation.noiseFloorSnapshotCount must be a positive integer'
-    }
-    $noiseInterval = Get-CtsProp $instrumentation 'noiseFloorIntervalMs'
-    if ($null -ne $noiseInterval -and
-        (($noiseInterval -isnot [int] -and $noiseInterval -isnot [long]) -or $noiseInterval -le 0)) {
-        'instrumentation.noiseFloorIntervalMs must be a positive integer'
-    }
-    if ((Get-CtsProp $workload 'persistentServer') -isnot [bool] -or
-        -not (Get-CtsProp $workload 'persistentServer')) {
-        'workload.persistentServer must be true'
-    }
-    $iterations = Get-CtsProp $workload 'measuredIterations'
-    if (($iterations -is [int] -or $iterations -is [long]) -and $iterations -gt 0) {
-        $snapshots = @(Get-CtsProp $instrumentation 'leakSnapshots')
-        $validSnapshots = $snapshots.Count -eq ($iterations + 1)
-        if ($validSnapshots) {
-            for ($i = 0; $i -lt $snapshots.Count; $i++) {
-                if ($snapshots[$i] -cne "S$i") { $validSnapshots = $false; break }
-            }
-        }
-        if (-not $validSnapshots) {
-            'instrumentation.leakSnapshots must contain S0 through S<measuredIterations> in order'
-        }
-    }
-
-    $quiescence = Get-CtsProp $instrumentation 'quiescence'
-    if ((Get-CtsProp $quiescence 'clientsExited') -isnot [bool] -or
-        -not (Get-CtsProp $quiescence 'clientsExited')) {
-        'instrumentation.quiescence.clientsExited must be true'
-    }
-    $connectionsRemaining = Get-CtsProp $quiescence 'testPortConnectionsRemaining'
-    if (($connectionsRemaining -isnot [int] -and $connectionsRemaining -isnot [long]) -or $connectionsRemaining -ne 0) {
-        'instrumentation.quiescence.testPortConnectionsRemaining must be zero'
-    }
-    $cpuLimit = Get-CtsProp $quiescence 'cpuBelowPercent'
-    if (($cpuLimit -isnot [int] -and $cpuLimit -isnot [long] -and $cpuLimit -isnot [double] -and $cpuLimit -isnot [decimal]) -or
-        [double]::IsNaN([double]$cpuLimit) -or [double]::IsInfinity([double]$cpuLimit) -or
-        $cpuLimit -le 0 -or $cpuLimit -gt 100) {
-        'instrumentation.quiescence.cpuBelowPercent must be greater than zero and at most 100'
-    }
-    $settle = Get-CtsProp $quiescence 'settleSeconds'
-    $timeout = Get-CtsProp $quiescence 'timeoutSeconds'
-    foreach ($check in @(@{ name = 'settleSeconds'; value = $settle }, @{ name = 'timeoutSeconds'; value = $timeout })) {
-        if (($check.value -isnot [int] -and $check.value -isnot [long]) -or $check.value -le 0) {
-            "instrumentation.quiescence.$($check.name) must be a positive integer"
-        }
-    }
-    if (($settle -is [int] -or $settle -is [long]) -and ($timeout -is [int] -or $timeout -is [long]) -and
-        $settle -gt 0 -and $timeout -gt 0 -and $timeout -lt $settle) {
-        'instrumentation.quiescence.timeoutSeconds must be at least settleSeconds'
-    }
-    if ((Get-CtsProp $quiescence 'onTimeout') -ne 'capture-not-quiescent-and-mark-leak-analysis-inconclusive') {
-        'instrumentation.quiescence.onTimeout must capture and mark the leak analysis inconclusive'
-    }
-
-    $measurements = @(Get-CtsProp $Scenario 'measurements')
-    $expectedIds = @(0..8 | ForEach-Object { 'G1B-{0:00}' -f $_ })
-    $requiredSnapshotFields = @(
-        'schemaVersion', 'snapshotId', 'labId', 'captureStartUtc', 'captureEndUtc', 'complete', 'hostOnly', 'topology'
-        'devices.deviceId', 'devices.role', 'devices.vmName', 'devices.status'
-        'devices.inventory.sections.identity', 'devices.inventory.sections.compute', 'devices.inventory.sections.storage'
-        'devices.inventory.sections.adapters', 'devices.inventory.sections.ipAddresses', 'devices.inventory.sections.ipInterfaces'
-        'devices.inventory.sections.routes', 'devices.inventory.sections.dns', 'devices.inventory.sections.firewall'
-        'devices.inventory.sections.verifier', 'devices.inventory.sections.crashControl'
-        'devices.inventory.sections.networkDrivers', 'devices.inventory.sections.tools', 'devices.inventory.sections.debuggers'
-        'devices.inventory.sections.timeSync', 'devices.inventory.sections.health', 'host.inventory.sections.hyperV'
-    )
-    $snapshotFields = @(Get-CtsProp $scope 'requiredSnapshotFields')
-    if (@($snapshotFields | Where-Object { $_ -isnot [string] -or [string]::IsNullOrWhiteSpace($_) }).Count -gt 0 -or
-        @($requiredSnapshotFields | Where-Object { $_ -cnotin $snapshotFields }).Count -gt 0) {
-        'scope.requiredSnapshotFields must include all G1B snapshot fields'
-    }
-    foreach ($expectedId in $expectedIds) {
-        $matchingMeasurements = @($measurements | Where-Object { (Get-CtsProp $_ 'id') -eq $expectedId })
-        if ($matchingMeasurements.Count -ne 1) {
-            "measurements must contain exactly one '$expectedId'"
-            continue
-        }
-        $measurement = $matchingMeasurements[0]
-        foreach ($field in 'source', 'artifactPath', 'missingDataBehavior') {
-            $value = Get-CtsProp $measurement $field
-            if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) {
-                "measurements.$expectedId.$field is unresolved"
-            }
-        }
-        $missingDataBehavior = Get-CtsProp $measurement 'missingDataBehavior'
-        if ($missingDataBehavior -is [string] -and
-            $missingDataBehavior -cne 'inconclusive unless an observed failure already determines failure') {
-            "measurements.$expectedId.missingDataBehavior conflicts with outcomeRules.missingEvidence"
-        }
-        foreach ($field in 'units', 'capturePoints') {
-            $values = @(Get-CtsProp $measurement $field)
-            if ($values.Count -eq 0 -or @($values | Where-Object { $_ -isnot [string] -or [string]::IsNullOrWhiteSpace($_) }).Count -gt 0) {
-                "measurements.$expectedId.$field must contain nonempty strings"
+    $tree = $result.Tree
+    if ($tree -is [System.Collections.IDictionary] -and $tree.Contains('unresolved') -and
+        $tree['unresolved'] -is [System.Collections.IList]) {
+        $items = $tree['unresolved']
+        for ($i = 0; $i -lt [Math]::Min($items.Count, $script:CtsScnMaxListEntries); $i++) {
+            $item = $items[$i]
+            if ($item -is [System.Collections.IDictionary] -and $item['id'] -is [string] -and $item['note'] -is [string] -and
+                (Test-CtsScnIdText $item['id'])) {
+                'scenario unresolved requirement: {0}: {1}' -f (Format-CtsMessageValue $item['id']), (Format-CtsMessageValue $item['note'] 1024)
             }
         }
     }
-    foreach ($measurement in $measurements) {
-        $measurementId = Get-CtsProp $measurement 'id'
-        if ($measurementId -notin $expectedIds) { "unsupported measurement id '$measurementId'" }
-    }
-    foreach ($check in @(
-            @{ id = 'G1B-03'; field = 'workTarget' }
-            @{ id = 'G1B-03'; field = 'workRateTolerance' }
-            @{ id = 'G1B-04'; field = 'leakThresholds' }
-            @{ id = 'G1B-05'; field = 'leakThresholds' }
-            @{ id = 'G1B-06'; field = 'leakThresholds' }
-        )) {
-        $measurement = @($measurements | Where-Object { (Get-CtsProp $_ 'id') -eq $check.id }) | Select-Object -First 1
-        $value = Get-CtsProp $measurement $check.field
-        if ($null -eq $value -or
-            ($value -is [string] -and [string]::IsNullOrWhiteSpace($value)) -or
-            ($value -is [System.Collections.ICollection] -and $value.Count -eq 0) -or
-            ($value -is [pscustomobject] -and @($value.PSObject.Properties).Count -eq 0)) {
-            "measurements.$($check.id).$($check.field) is unresolved"
-        }
-    }
+}
 
-    $requiredArtifacts = @(Get-CtsProp $artifacts 'required')
-    foreach ($artifact in 'per-process command lines', 'process stdout and stderr', 'final console summaries') {
-        if ($artifact -notin $requiredArtifacts) { "artifacts.required must include '$artifact'" }
-    }
-
-    $argumentChecks = @(
-        @{ role = 'server'; option = 'Listen'; value = '{serverAddress}' }
-        @{ role = 'client'; option = 'Target'; value = '{serverAddress}' }
-        @{ role = 'client'; option = 'Bind'; value = '{clientAddress}' }
-        @{ role = 'client'; option = 'Connections'; value = (Get-CtsProp $workload 'connections') }
-        @{ role = 'client'; option = 'TimeLimit'; value = '{timeLimitMs}' }
-        @{ role = 'server'; option = 'ConnectionFilename'; value = '{serverConnectionCsv}' }
-        @{ role = 'client'; option = 'ConnectionFilename'; value = '{clientConnectionCsv}' }
-        @{ role = 'server'; option = 'StatusFilename'; value = '{serverStatusCsv}' }
-        @{ role = 'client'; option = 'StatusFilename'; value = '{clientStatusCsv}' }
-    )
-    if ($isG1bV2) {
-        $argumentChecks += @{ role = 'server'; option = 'TimeLimit'; value = 6000000 }
-        try {
-            $null = Get-CtsG1bWatchdogBudget -Timing (Get-CtsPropValue $Scenario 'watchdog')
-            Assert-CtsG1bPresetFields (Get-CtsPropValue $Scenario 'scope') ([ordered]@{ architecture = 'amd64' }) 'scope' 2
-            Assert-CtsG1bPresetFields (Get-CtsPropValue (Get-CtsPropValue $Scenario 'artifacts') 'paths') (Get-CtsG1bV2Layout) 'artifacts.paths' 2
-        } catch {
-            $_.Exception.Message
+function Read-CtsScenarioFileBytes {
+    # Reads at most CtsScnMaxBytes + 1 bytes of a local disk file, so an oversize file is reported by the schema as
+    # SCN-JSON-TOO-LARGE without reading it whole. UNC, device (\\.\), extended (\\?\) and pipe paths are refused.
+    param([System.Management.Automation.PSCmdlet]$Cmdlet, [string]$Path)
+    $stream = $null
+    try {
+        # Resolve through the provider so a relative path follows the PowerShell location, not the process directory.
+        $fullPath = $Cmdlet.GetUnresolvedProviderPathFromPSPath($Path)
+        if ($fullPath.StartsWith('\\', [System.StringComparison]::Ordinal) -or $fullPath.StartsWith('//', [System.StringComparison]::Ordinal)) {
+            throw [System.IO.IOException]::new('only a local disk file path is accepted (no UNC, device or extended-length path).')
         }
-    }
-    foreach ($role in 'server', 'client') {
-        $argumentChecks += @{ role = $role; option = 'Pattern'; value = 'duplex' }
-        $argumentChecks += @{ role = $role; option = 'IO'; value = 'iocp' }
-        $argumentChecks += @{ role = $role; option = 'Transfer'; value = (Get-CtsProp $workload 'transferBytesPerConnection') }
-        $argumentChecks += @{ role = $role; option = 'Verify'; value = 'data' }
-        $argumentChecks += @{ role = $role; option = 'StatusUpdate'; value = (Get-CtsProp $workload 'statusUpdateMs') }
-    }
-    foreach ($check in $argumentChecks) {
-        $arguments = @(Get-CtsProp $workload "$($check.role)Arguments")
-        $prefix = '-{0}:' -f $check.option
-        $matching = @($arguments | Where-Object { $_ -is [string] -and $_.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
-        $expected = '{0}{1}' -f $prefix, $check.value
-        if ($matching.Count -ne 1 -or $matching[0] -ine $expected) {
-            "workload.$($check.role)Arguments must contain exactly one '$expected'"
+        $baseName = [System.IO.Path]::GetFileName($fullPath).Split('.')[0].TrimEnd(' ').ToUpperInvariant()
+        if (Test-CtsScnOrdinalIn $baseName $script:CtsScnPathDeviceNames) {
+            throw [System.IO.IOException]::new('a DOS device name is not a disk file.')
         }
-    }
-
-    foreach ($check in @(
-            @{ name = 'scope.requiredSnapshotFields'; value = (Get-CtsProp $scope 'requiredSnapshotFields') }
-            @{ name = 'instrumentation.noiseFloorIntervalMs'; value = (Get-CtsProp $instrumentation 'noiseFloorIntervalMs') }
-            @{ name = 'safety.resourceBounds'; value = (Get-CtsProp $safety 'resourceBounds') }
-            @{ name = 'safety.stopConditions'; value = (Get-CtsProp $safety 'stopConditions') }
-            @{ name = 'safety.monitorLossBehavior'; value = (Get-CtsProp $safety 'monitorLossBehavior') }
-            @{ name = 'safety.cleanupAndRecovery'; value = (Get-CtsProp $safety 'cleanupAndRecovery') }
-            @{ name = 'safety.allowedOperatorActions'; value = (Get-CtsProp $safety 'allowedOperatorActions') }
-            @{ name = 'artifacts.paths'; value = (Get-CtsProp $artifacts 'paths') }
-            @{ name = 'artifacts.completenessRules'; value = (Get-CtsProp $artifacts 'completenessRules') }
-        )) {
-        $value = $check.value
-        if ($null -eq $value -or
-            ($value -is [string] -and [string]::IsNullOrWhiteSpace($value)) -or
-            ($value -is [System.Collections.ICollection] -and $value.Count -eq 0) -or
-            ($value -is [pscustomobject] -and @($value.PSObject.Properties).Count -eq 0)) {
-            "$($check.name) is unresolved"
+        $stream = [System.IO.FileStream]::new($fullPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        if (-not $stream.CanSeek) { throw [System.IO.IOException]::new('the path is not a disk file.') }
+        $limit = $script:CtsScnMaxBytes + 1
+        $buffer = [byte[]]::new($limit)
+        $total = 0
+        while ($total -lt $limit) {
+            $read = $stream.Read($buffer, $total, $limit - $total)
+            if ($read -le 0) { break }
+            $total += $read
         }
+        if ($total -eq $limit) { return , $buffer }
+        $bytes = [byte[]]::new($total)
+        [System.Array]::Copy($buffer, $bytes, $total)
+        return , $bytes
     }
-    $resourceBounds = Get-CtsProp $safety 'resourceBounds'
-    if ((Get-CtsProp $resourceBounds 'status') -eq 'waived' -and
-        ((Get-CtsProp $resourceBounds 'ownerApproved') -isnot [bool] -or
-            -not (Get-CtsProp $resourceBounds 'ownerApproved') -or
-            [string]::IsNullOrWhiteSpace([string](Get-CtsProp $resourceBounds 'rationale')))) {
-        'safety.resourceBounds waiver requires ownerApproved=true and a rationale'
+    catch {
+        $Cmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
+                [System.IO.IOException]::new("Cannot read the scenario file '$(Format-CtsMessageValue $Path 260)': $(Format-CtsMessageValue $_.Exception.Message 400)", $_.Exception),
+                'CtsScenarioUnreadable', [System.Management.Automation.ErrorCategory]::ReadError, $Path))
     }
-    $artifactPaths = Get-CtsProp $artifacts 'paths'
-    foreach ($name in 'hostRunDirectory', 'guestRunDirectory', 'hostArtifactDirectory',
-        'measurementDirectory', 'snapshotDirectory', 'closeoutManifest') {
-        $value = Get-CtsProp $artifactPaths $name
-        if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) {
-            "artifacts.paths.$name is unresolved"
-        }
-    }
-    $completenessRules = @(Get-CtsProp $artifacts 'completenessRules')
-    if ($completenessRules.Count -eq 0 -or
-        @($completenessRules | Where-Object { $_ -isnot [string] -or [string]::IsNullOrWhiteSpace($_) }).Count -gt 0) {
-        'artifacts.completenessRules must contain nonempty strings'
-    }
-    $monitorLoss = Get-CtsProp $safety 'monitorLossBehavior'
-    foreach ($name in 'affectedEndpoint', 'peerEndpoint', 'hostCoordinator') {
-        $value = Get-CtsProp $monitorLoss $name
-        if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) {
-            "safety.monitorLossBehavior.$name is unresolved"
-        }
-    }
-    $stopConditions = Get-CtsProp $safety 'stopConditions'
-    foreach ($name in 'normalCompletion', 'endpointCrash', 'systemCrashOrReboot') {
-        $value = Get-CtsProp $stopConditions $name
-        if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) {
-            "safety.stopConditions.$name is unresolved"
-        }
-    }
-    foreach ($item in @(Get-CtsProp $Scenario 'unresolved')) {
-        if ($item -is [string] -and -not [string]::IsNullOrWhiteSpace($item)) {
-            "scenario unresolved requirement: $item"
-        }
+    finally {
+        if ($null -ne $stream) { $stream.Dispose() }
     }
 }

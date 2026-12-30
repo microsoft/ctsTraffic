@@ -3,8 +3,10 @@
 
 BeforeAll {
     Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'CtsReliability.psm1') -Force
+    . (Join-Path $PSScriptRoot 'CtsTestLab.Fixture.ps1')
+    $script:PinnedLab = New-CtsTestLab -VmCount 2
     function New-TestDefinition([string]$PinnedHash) {
-        $d = Get-CtsLabDefinition
+        $d = New-CtsTestLab -VmCount 2
         $d.labRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $d.goldenImage.iso.sha256.(Get-CtsHostArchitecture) = $PinnedHash
         $d
@@ -30,16 +32,17 @@ Describe 'ConvertTo-CtsSafeSource' {
 
 Describe 'Architecture-specific file names and hashes' {
     It 'names the <Arch> ISO and golden image for that architecture' -ForEach @(@{ Arch = 'amd64' }, @{ Arch = 'arm64' }) {
-        InModuleScope CtsReliability -Parameters @{ Arch = $Arch } {
-            param($Arch)
-            $def = Get-CtsLabDefinition
+        InModuleScope CtsReliability -Parameters @{ Arch = $Arch; Lab = $script:PinnedLab } {
+            param($Arch, $Lab)
+            $def = $Lab
             Split-Path -Leaf (Get-CtsIsoPath -Definition $def -Architecture $Arch).Iso | Should -Be "win11-$Arch.iso"
             Split-Path -Leaf (Get-CtsGoldenImagePath -Definition $def -Architecture $Arch).Vhdx | Should -Be "golden-win11-$Arch.vhdx"
         }
     }
     It 'pins only the hash for the requested architecture' {
-        InModuleScope CtsReliability {
-            $def = Get-CtsLabDefinition
+        InModuleScope CtsReliability -Parameters @{ Lab = $script:PinnedLab } {
+            param($Lab)
+            $def = $Lab
             $def.goldenImage.iso.sha256.amd64 = 'a' * 64
             Get-CtsPinnedIsoHash -Definition $def -Architecture amd64 | Should -Be ('A' * 64)
             Get-CtsPinnedIsoHash -Definition $def -Architecture arm64 | Should -BeNullOrEmpty

@@ -4,6 +4,89 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2026-12-27 - ARM64 host pickup (`DESKTOP-BCUQIHL`), new 3-VM lab, offline suite
+
+Base `4bd3a8c` (`docs/windows-networking-reliability-plan`, even with origin);
+documentation edits from this session are uncommitted. The prior AMD64 STATUS
+is preserved at `4bd3a8c`.
+
+- **Offline suite (pwsh 7.7.1 / Pester 6.2.0; unelevated run
+  `20261228T034353Z`, `-ExcludeLive`):** `2480` passed, `0` failed, `166` skipped,
+  `25` Live not run. **Windows PowerShell 5.1 (Pester 6.2.0 now installed for
+  5.1):** `2418` passed, `64` failed, `164` skipped, `25` not run; all `64` are
+  `PilotGuestReservation.Tests.ps1` (hard-coded pwsh Pester path), not ARM64.
+  Earlier elevated run with scratch gates: gated Pilot suites `229` (pwsh) /
+  `230` (5.1) passed, `0` failed; `PilotOfflineIntegrated` (`43`) has not run.
+  Superseded earlier result: first 5.1 attempt ran nothing (Pester 5.7.1 only).
+  `CtsReliability.psm1` exports `68` in both. No ARM64-specific failure seen.
+- **After the `PilotGuestReservation.Tests.ps1` fix (run `20261228T053656Z`,
+  unelevated, `-ExcludeLive`):** pwsh `2480`/`0`/`166`/`25`; 5.1 `2481`/`0`/`165`/
+  `25` (passed/failed/skipped/not run). The file passes `63` with `1` skipped in
+  both editions; Vault/security review PASS. Scratch-gated suites (including
+  `PilotOfflineIntegrated`, `43`) remained skipped; opt-ins not enabled.
+- **Lab:** old `ctsRel-A`/`ctsRel-B` (state unknown) deleted with approval
+  (their disks and VM folders only). `Invoke-CtsLabProvision.ps1 -VmCount 3
+  -Apply` (plan: 9 Create, 5 Keep, 0 Drift, 0 Collision; 34 steps succeeded;
+  evidence `C:\ctsReliability\lab\provision-20261228T022229Z`). VM IDs:
+  A `f8753285-0811-40f0-8957-d16be193a1ff`, B
+  `50ad2cf5-ccd7-48a0-9166-15f706e5ac8b`, C
+  `535de26c-90a6-4c34-a032-40fe2af8c5a8`; `ctsReliability-clean` checkpoints A
+  `2318d9a2-6ef7-4d35-b0a2-b339117ff820`, B
+  `b2487b91-4ffe-4979-8c9d-247295255ee2`, C
+  `f572b96a-dc14-40f0-9eac-c8578e0f2e9c` (taken before the binary was staged).
+  Memory 4 GiB start/min, 8 GiB max, dynamic. Debugger MSI cache refreshed to
+  `10.0.29708.1000`.
+- **Binary:** `Releases\2.0.4.0\arm64\ctsTraffic.exe`, `651,264` bytes, SHA256
+  `B25DC19081F21248769B9125ABE645E31F3D2CAEC54FC6C34223E2E008694FA4`, staged to
+  `C:\ctsReliability\tools\ctsTraffic.exe` in A, B, C over PowerShell Direct;
+  guest hash equals host hash on all three.
+- **Checks (3-VM copy of the definition with only `vm.count = 3`,
+  `C:\ctsReliability\postprov-20261228\lab.3vm.json`):** clock
+  `ReadyWithWarnings` for A, B, C (1000 ms tolerance; timing-candidate and
+  freshness warnings only); `Set-CtsTestNetwork -AddressFamily IPv4` plan
+  `NoChange`, `0` blockers, `Isolated`; system snapshot
+  `snap-20261228T023756Z-DESKTOP-BCUQIHL` complete, `0` errors, `4` devices.
+  IPv6 was not checked. Running with the repo `lab.v1.json` (`vm.count = 2`)
+  blocks the network plan (G1/G2/G8/H2). Owner decision 2026-12-28: raise
+  `lab.v1.json` itself to `3` and retire the local `lab.3vm.json` copy.
+
+### 2026-12-28 - ARM64 follow-up (read-only checks and offline results)
+
+- Read-only checks on the 3-VM lab passed: clock `ReadyWithWarnings` (offsets
+  +117..+124 ms; `w32time` not externally validated); IPv4 verify
+  Ready/Isolated/Reachable; snapshot complete, `0` errors (guest ctsTraffic
+  `2.0.4.0`, SHA `B25DC190...4FA4` matches); pool-tag capture works on host
+  build `29728` and guests `26300` (ctsRel-C capture pending).
+- Offline: harness suites `39/0/0` in both editions after the owner-only
+  scratch ACL (run `20261228T065928Z`); `PilotOfflineIntegrated`,
+  `OfflineStore`, `OfflineCustody`, `OfflineExecutableCustody`,
+  `OfflineActivationAnchor` and `PilotCustodyNative` passed in the gated run;
+  the offline/admission/SupervisorRehearsal rerun (`ctsarm64-gated2`) is pending
+  from the owner.
+- Signed ARM64 NotMyFault found (Sysinternals `NotMyFault.zip`):
+  `notmyfault64a.exe` SHA256
+  `BFCD75703BFAB559D4ACEE3887078A3841E7530F49A631E72B02BB5730A0927F`,
+  `notmyfaultc64a.exe` SHA256
+  `E5D8A99B609BB7B5015A8E1F8CA901E68066EBE73E2C0C1C07B6D0D35821F2D5`; PE
+  `0xAA64`, Microsoft-signed, Authenticode Valid. `-Architecture amd64|arm64`
+  support was then implemented (slice S17, review pending; see the
+  [roadmap](../completion-roadmap.md#decisions-and-work-that-cut-across-steps)).
+- Later the same day: ctsRel-C pool-tag capture complete (`2152` rows, no
+  errors). `Set-CtsTestNetwork -AddressFamily IPv6` plan returned `NoChange`
+  (plan SHA256 `C4F4DD960D388E48A66DA60910EA8D34E8A12FB46E2BA84C239FE2574DE3F7B2`)
+  because provisioning had already configured `fd00:L::V/64` on each test NIC.
+  IPv4 and IPv6 verify both Ready, isolated, all 3 pairs reachable both ways;
+  clock `ReadyWithWarnings` (A `-0.8`, B `-4.9`, C `+1.0` ms; same
+  freshness-diagnostics warning); snapshot complete with the guest ctsTraffic
+  `2.0.4.0` SHA matching. Evidence (local to the ARM64 host):
+  `C:\ctsReliability\postprov-20261228\` (`net-verify2-*.json`,
+  `clock-check2.json`, `snapshots2\`, `pool1\`).
+- Offline suite (Vault): pwsh `7.7.1` `3085` passed, 3 load-artifact failures
+  that passed on rerun; PS `5.1` `3087` passed, `0` failed. `PilotOfflineAdmission`
+  (6 tests) cannot pass on this host (pins PowerShell `7.6.*`, lines ~405/423).
+- Slice S7 (snapshot with N addresses, schema 2) implemented, review pending.
+  Slice S1 gated PASS (`security-sdl`, Vault).
+
 ## 2026-12-26 - Step 5 calibration-readiness fixes (`r4`) and live calibration runs
 
 **Uncommitted on top of `6c75b76de2eced39776c9b590853be2fa5d65084`

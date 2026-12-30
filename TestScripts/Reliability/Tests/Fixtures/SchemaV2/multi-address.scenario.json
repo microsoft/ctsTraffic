@@ -1,0 +1,116 @@
+{
+  "schemaVersion": 2,
+  "scenarioId": "multi-address-ring",
+  "scenarioVersion": 1,
+  "description": "Slice S9b fixture: three participants over links AB, AC and BC with several addresses per NIC and family. One server and one client per link and family; the ring is A serves B, C serves A, B serves C. It is translated against an in-memory 3-VM lab with 3 IPv4 and 3 IPv6 addresses per NIC; the listen 'any' layout is a test-side mutation of this one file.",
+  "goal": "multi-address",
+  "participants": [
+    { "role": "node-a", "vm": "A" },
+    { "role": "node-b", "vm": "B" },
+    { "role": "node-c", "vm": "C" }
+  ],
+  "links": [
+    { "linkId": "AB", "vms": ["A", "B"] },
+    { "linkId": "AC", "vms": ["A", "C"] },
+    { "linkId": "BC", "vms": ["B", "C"] }
+  ],
+  "reachability": "diagonal",
+  "requires": { "ipv4Min": 3, "ipv6Min": 3, "linkLocal": "none" },
+  "instances": [
+    {
+      "id": "srv-ab-v4", "role": "node-a", "mode": "server",
+      "bind": { "link": "AB", "family": "ipv4", "indices": [0, 1, 2] },
+      "port": "auto", "persistent": false, "listen": "bind"
+    },
+    {
+      "id": "srv-ab-v6", "role": "node-a", "mode": "server",
+      "bind": { "link": "AB", "family": "ipv6", "indices": "all" },
+      "port": "auto", "persistent": false, "listen": "bind"
+    },
+    {
+      "id": "srv-bc-v4", "role": "node-b", "mode": "server",
+      "bind": { "link": "BC", "family": "ipv4", "indices": [0, 1, 2] },
+      "port": "auto", "persistent": false, "listen": "bind"
+    },
+    {
+      "id": "srv-bc-v6", "role": "node-b", "mode": "server",
+      "bind": { "link": "BC", "family": "ipv6", "indices": "all" },
+      "port": "auto", "persistent": false, "listen": "bind"
+    },
+    {
+      "id": "srv-ac-v4", "role": "node-c", "mode": "server",
+      "bind": { "link": "AC", "family": "ipv4", "indices": [0, 1, 2] },
+      "port": "auto", "persistent": false, "listen": "bind"
+    },
+    {
+      "id": "srv-ac-v6", "role": "node-c", "mode": "server",
+      "bind": { "link": "AC", "family": "ipv6", "indices": "all" },
+      "port": "auto", "persistent": false, "listen": "bind"
+    },
+    {
+      "id": "cli-ab-v4", "role": "node-b", "mode": "client",
+      "bind": { "link": "AB", "family": "ipv4", "indices": [0, 1, 2] },
+      "peer": { "instance": "srv-ab-v4" }
+    },
+    {
+      "id": "cli-ab-v6", "role": "node-b", "mode": "client",
+      "bind": { "link": "AB", "family": "ipv6", "indices": "all" },
+      "peer": { "instance": "srv-ab-v6" }
+    },
+    {
+      "id": "cli-bc-v4", "role": "node-c", "mode": "client",
+      "bind": { "link": "BC", "family": "ipv4", "indices": [0, 1, 2] },
+      "peer": { "instance": "srv-bc-v4" }
+    },
+    {
+      "id": "cli-bc-v6", "role": "node-c", "mode": "client",
+      "bind": { "link": "BC", "family": "ipv6", "indices": "all" },
+      "peer": { "instance": "srv-bc-v6" }
+    },
+    {
+      "id": "cli-ac-v4", "role": "node-a", "mode": "client",
+      "bind": { "link": "AC", "family": "ipv4", "indices": [0, 1, 2] },
+      "peer": { "instance": "srv-ac-v4" }
+    },
+    {
+      "id": "cli-ac-v6", "role": "node-a", "mode": "client",
+      "bind": { "link": "AC", "family": "ipv6", "indices": "all" },
+      "peer": { "instance": "srv-ac-v6" }
+    }
+  ],
+  "workload": {
+    "protocol": "tcp",
+    "io": "iocp",
+    "pattern": "duplex",
+    "verify": "data",
+    "connections": 8,
+    "transferBytes": 1073741824,
+    "statusUpdateMs": 5000,
+    "timeLimitMs": 300000
+  },
+  "iterations": {
+    "warmup": 1,
+    "measured": 5,
+    "coolDown": {
+      "quiescence": {
+        "clientsExited": true,
+        "testPortConnectionsRemaining": 0,
+        "cpuBelowPercent": 5,
+        "settleSeconds": 60,
+        "timeoutSeconds": 300
+      }
+    }
+  },
+  "collect": {
+    "leak": { "enabled": true, "noiseFloor": { "count": 3, "intervalMs": 60000 } },
+    "metrics": ["process", "system", "pool"],
+    "sampleIntervalMs": 5000,
+    "requiredSnapshotFields": ["schemaVersion", "snapshotId"]
+  },
+  "instrumentation": {
+    "applicationVerifier": "disabled",
+    "driverVerifier": "disabled",
+    "faultInjection": "none"
+  },
+  "watchdog": { "watchdogMs": 7000000 }
+}

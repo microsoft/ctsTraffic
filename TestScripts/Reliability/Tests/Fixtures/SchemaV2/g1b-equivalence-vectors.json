@@ -1,0 +1,162 @@
+{
+  "vectorsVersion": 1,
+  "description": "Hand-derived G1B equivalence vectors (slice S9a). Legacy values come from the documented legacy builder contract (Get-CtsG1bBaselinePlan v2, G1bWatchdog.ps1 approved timing, Tests\\Fixtures\\LegacyG1b\\g1b-clean-baseline.v2.json); translator values come from the S4 contract pins applied to Tests\\Fixtures\\SchemaV2\\g1b-clean-baseline.v3.json. They are retained after the legacy builder is retired (S11) so the translator keeps a fixed reference. Nothing here is copied from translator output at test time; lab-dependent hashes (labSha256, planSha256) are deliberately not pinned.",
+  "run": {
+    "runId": "run-0001",
+    "hostLabRoot": "C:\\ctsReliability",
+    "guestRoot": "C:\\ctsReliability",
+    "binarySha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "serverAddress": "192.168.1.1",
+    "clientAddress": "192.168.1.2",
+    "port": 4444
+  },
+  "derivation": {
+    "listenerStartupMs": 30000,
+    "noiseSnapshots": 3,
+    "noiseIntervalMs": 60000,
+    "snapshotDevices": 2,
+    "snapshotMsPerDevice": 60000,
+    "slots": 6,
+    "clientStartupMs": 30000,
+    "clientTimeLimitMs": 300000,
+    "clientExitMs": 30000,
+    "quiescenceMs": 300000,
+    "noiseWorkMs": 480000,
+    "slotWorkMs": 780000,
+    "workMs": 5190000,
+    "stopReserveMs": 60000,
+    "marginFloorMs": 648750,
+    "minimumWatchdogMs": 5898750,
+    "approvedWatchdogMs": 6000000,
+    "legacyTimingSubtotalMs": 3720000,
+    "nonMultipleOf8": {
+      "noiseIntervalMs": 60001,
+      "workMs": 5190002,
+      "marginFloorMs": 648751,
+      "minimumWatchdogMs": 5898753
+    }
+  },
+  "carried": {
+    "metrics": ["process", "system", "pool"],
+    "requiredSnapshotFieldCount": 29,
+    "quiescence": { "clientsExited": true, "testPortConnectionsRemaining": 0, "cpuBelowPercent": 5, "settleSeconds": 60, "timeoutSeconds": 300 },
+    "instrumentation": { "applicationVerifier": "disabled", "driverVerifier": "disabled", "faultInjection": "none" }
+  },
+  "legacy": {
+    "schemaVersion": 1,
+    "scenarioVersion": 2,
+    "mode": "Characterization",
+    "addressFamily": "IPv4",
+    "executionBlockers": ["ExecutionUnsupported"],
+    "hostRunDirectory": "{hostLabRoot}\\runs\\baseline-{runId}",
+    "guestRunDirectory": "{guestRoot}\\runs\\baseline-{runId}",
+    "hostArtifactDirectory": "{hostRun}\\evidence",
+    "serverArguments": [
+      "-Listen:192.168.1.1",
+      "-Pattern:duplex",
+      "-IO:iocp",
+      "-Transfer:1073741824",
+      "-Verify:data",
+      "-ConnectionFilename:{guestRun}\\server-connection.csv",
+      "-StatusFilename:{guestRun}\\server-status.csv",
+      "-StatusUpdate:5000",
+      "-TimeLimit:6000000"
+    ],
+    "clientArguments": [
+      "-Target:192.168.1.1",
+      "-Bind:192.168.1.2",
+      "-Pattern:duplex",
+      "-IO:iocp",
+      "-Transfer:1073741824",
+      "-Connections:8",
+      "-Verify:data",
+      "-TimeLimit:300000",
+      "-ConnectionFilename:{guestRun}\\client-{index}-connection.csv",
+      "-StatusFilename:{guestRun}\\client-{index}-status.csv",
+      "-StatusUpdate:5000"
+    ],
+    "artifactSuffixes": {
+      "guestConnectionCsv": "{guestRun}\\{name}-connection.csv",
+      "guestStatusCsv": "{guestRun}\\{name}-status.csv",
+      "commandRecord": "{guestRun}\\evidence\\{name}-command.json",
+      "stdout": "{guestRun}\\evidence\\{name}-stdout.txt",
+      "stderr": "{guestRun}\\evidence\\{name}-stderr.txt",
+      "connectionCsv": "{guestRun}\\evidence\\{name}-connection.csv",
+      "statusCsv": "{guestRun}\\evidence\\{name}-status.csv",
+      "result": "{guestRun}\\evidence\\{name}-result.json"
+    },
+    "clientCount": 6,
+    "clientSnapshots": ["S0", "S1", "S2", "S3", "S4", "S5"],
+    "warmupClientIndex": 0,
+    "noiseFloor": { "afterServerListening": true, "snapshotCount": 3, "intervalMs": 60000 },
+    "timingSubtotalMs": 3720000,
+    "watchdog": {
+      "watchdogMs": 6000000,
+      "workMs": 5190000,
+      "stopReserveMs": 60000,
+      "marginMs": 750000,
+      "listenerStartupMs": 30000,
+      "clientSlotMs": 360000,
+      "gracefulStopMs": 30000,
+      "forcedStopMs": 30000,
+      "watchdogForceAtMs": 6030000,
+      "watchdogStopUnknownAtMs": 6060000
+    }
+  },
+  "translator": {
+    "serverArgv": [
+      "-Listen:192.168.1.1",
+      "-Port:4444",
+      "-Protocol:tcp",
+      "-IO:iocp",
+      "-Pattern:duplex",
+      "-Verify:data",
+      "-Transfer:1073741824",
+      "-TimeLimit:6000000",
+      "-StatusUpdate:5000"
+    ],
+    "clientArgv": [
+      "-Port:4444",
+      "-Connections:8",
+      "-Target:192.168.1.1",
+      "-Bind:192.168.1.2",
+      "-Protocol:tcp",
+      "-IO:iocp",
+      "-Pattern:duplex",
+      "-Verify:data",
+      "-Transfer:1073741824",
+      "-TimeLimit:300000",
+      "-StatusUpdate:5000"
+    ],
+    "slots": [
+      { "slot": "S0", "kind": "warmup" },
+      { "slot": "S1", "kind": "measured" },
+      { "slot": "S2", "kind": "measured" },
+      { "slot": "S3", "kind": "measured" },
+      { "slot": "S4", "kind": "measured" },
+      { "slot": "S5", "kind": "measured" }
+    ],
+    "startOrder": ["server-a", "client-b"],
+    "stopOrder": ["client-b", "server-a"],
+    "captures": ["S0", "S1", "S2", "S3", "S4", "S5"],
+    "timingBudgetMs": 5898750,
+    "watchdogMs": 6000000,
+    "stopLadder": ["graceful", "forced", "unknown"],
+    "hostLabRoot": "{hostLabRoot}",
+    "guestRoot": "{guestRoot}",
+    "destination": "{guestRoot}\\tools\\{binarySha256}\\ctsTraffic.exe",
+    "blockers": [],
+    "noiseFloor": { "count": 3, "intervalMs": 60000 }
+  },
+  "intendedDifferences": [
+    { "id": "D1", "aspect": "argv adds -Port:4444 and -Protocol:tcp", "status": "sanctioned", "contract": "pin 10; amendment 8 item 2 (port auto resolves to the lab ctsTrafficPort; protocol is always emitted)" },
+    { "id": "D2", "aspect": "argv token order is the translator's fixed order", "status": "sanctioned", "contract": "pin 10; amendment 8 item 2" },
+    { "id": "D3", "aspect": "no -ConnectionFilename/-StatusFilename tokens and no run/artifact directories in the plan", "status": "open-question", "contract": "the filename options are reserved and translator-owned, but pin 10 does not emit them and the plan carries no per-run paths. S10/S16 must supply: (a) the host and guest run directories runs\\baseline-<runId> and the evidence directory (<run>\\evidence); (b) per-process -ConnectionFilename and -StatusFilename tokens and artifact names (guest connection/status CSV, command record, stdout, stderr, host connection/status CSV, result JSON); (c) the slot-to-process mapping: legacy has six client processes client-0..client-5 (slot Sn runs client-n, client-0 is warm-up) while the plan has one client instance (client-b) run once per slot S0..S5; (d) the quiescence onTimeout behaviour (capture-not-quiescent-and-mark-leak-analysis-inconclusive) and the excludeServerListeners/includeTimeWait flags; (e) participant identity (vmId, vmName, switchId, osBuild, deviceId) from lab plus snapshot, because the plan carries only vm letter, computerName, architecture and per-NIC ifIndex, alias and mac." },
+    { "id": "D4", "aspect": "timingBudgetMs is the minimum acceptable watchdog (work + stop reserve + ceil(work/8)), not the legacy timingSubtotalMs", "status": "sanctioned", "contract": "watchdogMs >= derived budget (SCN-WATCHDOG-LOW); the plan reports the derived budget" },
+    { "id": "D5", "aspect": "watchdog reduced to {watchdogMs}; the legacy phase/margin breakdown is not carried", "status": "sanctioned", "contract": "section 3 plan shape run.watchdog; watchdogMs equal at 6000000" },
+    { "id": "D6", "aspect": "legacy ExecutionUnsupported blocker is not a plan blocker", "status": "sanctioned", "contract": "pins 7/11: plan blockers come only from unresolved (plus UDP); execution support is Test-CtsScenario" },
+    { "id": "D7", "aspect": "6 legacy client processes become one client instance plus schedule slots S0..S5", "status": "sanctioned", "contract": "section 3 run.schedule; S16 plan-driven runner" },
+    { "id": "D8", "aspect": "legacy content the plan does not carry: status; scope.systemClass, scope.guestOs, scope.topology and the VM-A/VM-B role labels; measurements G1B-00..G1B-08 with their artifactPath, missingDataBehavior and criterion/threshold fields; safety (resourceBounds waiver, stopConditions, monitorLossBehavior, cleanupAndRecovery, allowedOperatorActions) and outcomeRules; the legacy stopPolicy ladders (normalLadder/watchdogLadder) and the watchdog phase/margin breakdown (the plan has run.stopPolicy graceful/forced/unknown only); binaryDeclaration; snapshotId; quiescence excludeServerListeners, includeTimeWait and onTimeout; participant vmId, switchId, osBuild, vmName and switchName", "status": "observation", "contract": "not in the S9a comparison list and not pinned by the contract; carried-over values (quiescence thresholds, iterations, requiredSnapshotFields, metrics, instrumentation, noise floor, sampleIntervalMs) are compared in the equivalence tests; the rest is reported to the owner for S10/S16 and S12 (nothing in the plan replaces measurements, safety or outcomeRules)" },
+    { "id": "D9", "aspect": "scenarioVersion 2 -> 3, hashes lower-case hex and MAC dashed", "status": "sanctioned", "contract": "section 3 identity; hashes are lower-case hex" }
+  ]
+}

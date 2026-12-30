@@ -4,10 +4,11 @@
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
+    . (Join-Path $PSScriptRoot 'CtsTestLab.Fixture.ps1')
     $script:Password = 'Pester-Unattend-7!<&>'
     $script:Credential = [pscredential]::new('ctsadmin', (ConvertTo-SecureString $script:Password -AsPlainText -Force))
     function New-TestDefinition {
-        $d = Get-CtsLabDefinition
+        $d = New-CtsTestLab -VmCount 2
         $d.labRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
         $null = New-Item -ItemType Directory -Path (Join-Path $d.labRoot 'vhdx') -Force
         return $d

@@ -169,8 +169,7 @@ function Test-CtsPilotPreflightCore {
             $blockers.Add("Scenario file does not exist: $ScenarioPath")
         }
         else {
-            $scenario = Get-Content -LiteralPath $ScenarioPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-            foreach ($errorMessage in @(Test-CtsScenario -Scenario $scenario)) {
+            foreach ($errorMessage in @(Test-CtsScenario -Path $ScenarioPath)) {
                 $blockers.Add("Scenario: $errorMessage")
             }
         }
@@ -334,7 +333,7 @@ function Test-CtsPilotPreflightCore {
                 [string](Get-CtsProp $referenceHosts[0] 'deviceId')
             } else { $null }
             $vpnAddressPath = if ($hostId) {
-                '^{0}\.sections\.ipAddresses\.data\[MSFT-AzVPN-Auto\|[^\]]+\]\.(addressFamily|addressState|interfaceAlias|ipAddress|prefixLength|prefixOrigin|suffixOrigin)$' -f [regex]::Escape($hostId)
+                '^{0}\.sections\.ipAddresses\.data\[MSFT-AzVPN-Auto\|[^\]]+\]\.(addressFamily|addressState|interfaceAlias|interfaceIndex|ipAddress|prefixLength|prefixOrigin|suffixOrigin)$' -f [regex]::Escape($hostId)
             } else { $null }
             foreach ($drift in @(Compare-CtsSnapshot -Reference $reference -Difference $current)) {
                 if ($vpnAddressPath -and $drift.Path -match $vpnAddressPath) {

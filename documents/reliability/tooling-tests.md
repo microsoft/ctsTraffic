@@ -112,14 +112,42 @@ All files are in `TestScripts\Reliability\Tests\`.
 | `Provision.Tests.ps1` | `src\Provision.ps1` | The pure plan's Create, Keep, Drift and Collision decisions and their blocking rules. The ownership journal: lab-ID check, replacement and atomic write. Hyper-V state capture. Each VM's clean checkpoint is planned as Keep only when recorded, and as a Collision when unrecorded. Apply orchestration with mocked Hyper-V: refuses when blocked or not elevated, creates only planned items, journals each one, restarts each new guest once, takes and records its clean checkpoint, and stops at the first failure while keeping evidence and the failing script line. A Blocked `TimeSync` or `DefenderExclusions` item stops provisioning before the checkpoint; other Blocked items are findings. A recorded checkpoint that is missing is planned as Create while the VM stays Keep. |
 | `EntryScripts.Tests.ps1` | Every `TestScripts\Reliability\*.ps1` | Coverage checks: every source file and entry script has a test, and every entry script parses and has help. Each entry script loads the lab definition, plans by default, and passes exactly the intended arguments. Credential checks: user-name match, empty password, `-WhatIf`, and the password is never echoed. The snapshot comparison validates both snapshots before comparing. The golden image build defaults to the cached ISO and explains how to get one when none is cached. The local config script prompts for this host's architecture only when no path is given. The clock entry script routes `-PreTrafficCheck` to the read-only check, throws when Apply or the pre-traffic check returns Blocked or Unknown, rejects `-Apply` with `-PreTrafficCheck`, and rejects approval and evidence parameters in plan mode. |
 | `Clock.Tests.ps1` | `src\Clock.ps1` | Covers declared VM/host/guest identity binding, offset calculation and legacy plan/apply protections. The [current read-only baseline](deliverables/clock-alignment.md#validation-only-workflow) uses reported absolute offset <=1000 ms, without uncertainty, with timing/host-NTP diagnostics warning rather than imposing legacy precision gates; unavailable alignment is not a pass. Confirmed excess, identity, configuration, transport and evidence failures retain their distinct handling. Legacy plan-bound checks still exercise strict uncertainty, age/span, monotonic/drift and host-health gates, successful apply claims, one-shot mutation, unresolved/orphan `.writing` markers and lock serialization. Evidence remains create-only/atomic; failed writes are not clearance. Guests are mocked: real PowerShell Direct latency, DST conversion and live identities are not proven. See dated tooling results for actual executed selections and limitations. |
-| `BugcheckTest.Tests.ps1` | `src\BugcheckTest.ps1` | Plan mode is read-only and Blocked on a missing, unsigned or non-AMD64 NotMyFault or cdb, a hash that does not match `metadata.json`, missing exclusions, an invalid `guest.rootPath`, a clean checkpoint that is not recorded in the ownership journal or whose live Id differs from the record, an unresolved earlier attempt, or too little guest or host space (including a VM with other than one virtual disk). Attempt markers are created once and never overwritten. Prepare records the EULA receipt and driver state before and after each call, and an unexpected reboot leaves the attempt unresolved. Crash rechecks the EULA receipt and exe hash right before the trigger, runs the trigger once, supervises recovery in a child process with a deadline, and on timeout keeps partial files labeled and the outcome Unknown. Event 41 (decimal code, hex or decimal parameters) and event 1001 parsing, the cdb dump reader and complete-dump check (full address space only; .bugcheck and DUMP_HEADER64 must agree; a Complete dump must be at least guest memory, and a Bitmap dump at least its HeaderSize plus its page count and its pages at least 99% of guest memory; cdb truncation or corruption warnings and non-local extension repositories fail), the dump/event cross-check, evidence paths confined to the run folder, and Defender detection (full identity tuple) and log-continuity checks, all mocked. |
+| `BugcheckTest.Tests.ps1` | `src\BugcheckTest.ps1` | Plan mode is read-only and Blocked on a missing, unsigned or wrong-architecture NotMyFault (per `-Architecture`, default `amd64`; guest mismatch also blocks) or a missing, unsigned, wrong-machine or non-admin-writable cdb (host-matched), a hash that does not match `metadata.json`, missing exclusions, an invalid `guest.rootPath`, a clean checkpoint that is not recorded in the ownership journal or whose live Id differs from the record, an unresolved earlier attempt, or too little guest or host space (including a VM with other than one virtual disk). Attempt markers are created once and never overwritten. Prepare records the EULA receipt and driver state before and after each call, and an unexpected reboot leaves the attempt unresolved. Crash rechecks the EULA receipt and exe hash right before the trigger, runs the trigger once, supervises recovery in a child process with a deadline, and on timeout keeps partial files labeled and the outcome Unknown. Event 41 (decimal code, hex or decimal parameters) and event 1001 parsing, the cdb dump reader and complete-dump check (full address space only; .bugcheck and DUMP_HEADER64 must agree; a Complete dump must be at least guest memory, and a Bitmap dump at least its HeaderSize plus its page count and its pages at least 99% of guest memory; cdb truncation or corruption warnings and non-local extension repositories fail), the dump/event cross-check, evidence paths confined to the run folder, and Defender detection (full identity tuple) and log-continuity checks, all mocked. |
 | `PilotCoordinator.Tests.ps1` | `src\PilotCoordinator.ps1` | The client starts only after recent server-listener evidence; stale or missing readiness prevents launch. The coordinator enforces enough server time for the client plus startup allowance and a safety margin, permits matching guest-local directories on distinct VMs, persists ordered worker events, and reports incomplete when either worker's result is incomplete. The production server and client pair passes with the production 30-second startup allowance. |
 | `PilotCrash.Tests.ps1` | `src\PilotCrash.ps1` | Crash-event XML parsing and process-identity correlation, empty or truncated searches, changed boot, malformed events, query failure, and timed collection. Mocks do not establish guest crash-event semantics. |
 | `PilotGuardianStop.Tests.ps1` | `src\PilotGuardianStop.ps1` | A local guardian receives a one-shot request only through its tracked, pinned process record and matching staged specification. Mocked transport checks validate receipts and retain uncertain outcomes without retry. |
 | `PilotSystemDump.Tests.ps1` | `src\PilotSystemDump.ps1` | Configured dump-path comparisons identify new/changed candidates, retain removed files and reboot state as incomplete evidence, and reject changed paths or malformed inventories. Cleanup attempts one exclusive guest copy and verified host transfer per candidate, retains unknown outcomes without retry, and refuses mismatched guests or source/destination paths. Host transfers verify length and SHA-256. |
 | `PilotRunCloseout.Tests.ps1` | `src\PilotRunCloseout.ps1` | Closeout enumerates expected traffic/guardian files, worker events, WER and system dumps; verifies guest and host transfers; writes a no-overwrite manifest; and records missing or unknown files as incomplete. It accepts matching local paths on distinct guest sessions, rejects aliased sessions or mismatched VM identities, refuses guest collection while workers are unsettled, and does not retry the same run directory. |
+| `CanonicalJson.Tests.ps1` | `src\CanonicalJson.ps1` | Slice S13. Canonical JSON writer: byte-exact golden file, scalars and layout, integers, UTF-8 key order, case-colliding keys, lone surrogates, depth and cycles, RFC 6901 pointers. Count: see the runner. |
+| `SafePath.Tests.ps1` | `src\SafePath.ps1` | Slice S13. Path segment rules, contained-path resolution (names, shape, reparse points) and pinned-handle opens (digest and size limit, release on failure, writers/deleters/renamers blocked). Count: see the runner. |
+| `ScenarioSchema.Tests.ps1` | `Test-CtsScenarioSchema` in `src\ScenarioSchema.ps1` | Slice S3. Result shape, legacy `schemaVersion 1`, the negative table (exact code and JSON pointer, all faults reported), the accept table, removed members, lab-dependent and multi-address lab checks. Count: see the runner. |
+| `ScenarioSchemaHardening.Tests.ps1` | `src\ScenarioSchema.ps1` | Slice S3 hardening. Fatal parse caps, `SCN-LIMIT` list limits and the 100-fault cap, bounded cost on hostile documents, RFC 6901 pointer escaping, wildcard and listen rules, id grammar. Count: see the runner. |
+| `ScenarioSchemaV2.Tests.ps1` | Schema v2 fixtures and `Resolve-CtsScenarioPlan` | Slice S2/S4 data and translator tables (tags `SchemaV2Data`, `SchemaV2Translator`): base scenario, field-effect manifest, negative table, canonical JSON and approval reference vectors, accept rows. Count: see the runner. |
+| `ScenarioTranslator.Tests.ps1` | `Resolve-CtsScenarioPlan` in `src\ScenarioTranslator.ps1` | Slice S4. Identity, hashing and determinism, every bound input flipping `planSha256` and the approvals, ports and the 64-port cap, explicit wildcard listen, firewall rule set, approvals preimage and replay. Count: see the runner. |
+| `ScenarioEquivalence.Tests.ps1` | `Resolve-CtsScenarioPlan` and `Get-CtsG1bBaselinePlan` | Slice S9a. G1B equivalence vectors, legacy builder and translator against them, the classified legacy-versus-translator difference set, the 3-VM participant subset, arm64/amd64 parity, determinism. Count 51 (full sweep 2026-12-29). |
+| `ScenarioLegacyPreset.Tests.ps1` | `src\ScenarioLegacyPreset.ps1` | Private legacy G1B preset check, kept until S11 retires it; ordinal text comparison (SEC-S5-03). Count: see the runner. |
+| `ScenarioOrdinal.Tests.ps1` | `Test-CtsScenario` and the scenario translator | `schemaVersion 2` enum, mode, family, listen and id text comparisons are ordinal (SEC-S5-03). Count: see the runner. |
+| `CtsTrafficArguments.Tests.ps1` | `src\CtsTrafficArguments.ps1` | Slices S4 and S15. Argument registry data, `extraArguments` classification, names and values, result shape and determinism, and the launch boundary (`Test-CtsTrafficLaunchArgv` default deny, host-owned output paths). Count 365 (full sweep 2026-12-29). |
+| `LabAddresses.Tests.ps1` | `src\Lab.ps1` | Slice S1. `New-CtsTestLab` 2-VM fixture, checked-in `lab.v1.json`, address derivation vectors, no collisions across VMs or links, scalar fields equal index 0, explicit overrides, definition rules, reader cap (scalar 64; 24 IPv4 / 64 IPv6). Count 313 (full sweep 2026-12-29). |
+| `SnapshotAddresses.Tests.ps1` | `src\Snapshot.ps1` | Slice S7. One address subtree per address in comparison, hostile strings neutralised in report tables, Markdown cell escaping, `schemaVersion` stamp and versions. Count: see the runner. |
+| `ScenarioMultiAddress.Tests.ps1` | `Resolve-CtsScenarioPlan` on an in-memory 3-VM lab | Slice S9b. One multi-address scenario over links AB, AC and BC: default layout, collected-complete-no-verdict, mesh opt-in, table-driven listen layouts, index selection, ports, `-LL` rules, participant reduction, the 24 IPv4 / 64 IPv6 boundary and S4 negative rows. Tagged `S9b`. Count 93 (full sweep 2026-12-29). |
+| `ApprovalEnvelope.Tests.ps1` | `src\ApprovalEnvelope.ps1` | Slice S14 (not closed). Envelope build and strict canonical reader, verification order and every signed member, the enrolled key store, the validity window, the single-use ledger (replay, reparse points, a failure after creation, concurrent consumers in separate processes), the plan gate, the `networkApply` digest, drift refusal and the `Set-CtsTestNetwork` approval context. Tagged `S14`, `S14Approval` (`S14Concurrency` for the concurrent-consumer block). Count 678 plus 2 intentional skips (full sweep 2026-12-29). |
 | `Prototypes.Tests.ps1` | `TestScripts\ctsTraffic_reliability_*.ps1` | The device profile and scenario template scripts fill every token, refuse to overwrite a file, refuse a missing directory or a bad VHDX path, and fail when no processor inventory is returned. |
 | `Invoke-CtsReliabilityTests.ps1` | — | The runner. It is not itself under test; its output is checked by reading `summary.md` after each run. |
+
+Support files in `Tests\` (dot-sourced, not suites): `SchemaV2.Support.ps1`
+(independent canonical-JSON writer, JSON-pointer edits and plan diffing, written
+from the spec and sharing no code with `src\`, so a product defect cannot hide
+behind the same test defect) and `CtsTestLab.Fixture.ps1` (`New-CtsTestLab`,
+`New-CtsTestLabBytes`, `New-CtsTestSnapshot`: in-memory lab definitions, lab bytes
+and synthetic snapshots, so no test depends on the VM count of the checked-in
+`lab.v1.json`). `Fixtures\` holds `canonical-json-golden.bin` (byte-exact; marked
+binary in `Fixtures\.gitattributes`), `LegacyG1b\` (the legacy G1B v1/v2 presets,
+kept until S11), `SchemaV2\` (base and multi-address scenarios, the G1B v3
+fixture, the field-effect manifest, negative and S3 schema tables, canonical-JSON,
+approval and equivalence vectors) and two recorded debugger and reboot fixtures.
+`EntryScripts.Tests.ps1` requires a `Tests\<BaseName>.Tests.ps1` for every
+`src\*.ps1`, so a stray script in `TestScripts\Reliability` fails it.
 
 ## Recorded results
 
@@ -127,6 +155,38 @@ Results and defects found are recorded in
 [tooling test results](history/tooling-results.md). Latest full suite:
 `20261206T062044Z` (`-ExcludeLive`), 663 passed and 0 failed in each
 PowerShell edition.
+
+**Full offline sweep, 2026-12-29 (ARM64 laptop, ARM64 handoff).** 96 test files,
+`-ExcludeLive`, each file run alone and sequentially:
+
+| Edition | Passed | Failed | Skipped | NotRun |
+| --- | --- | --- | --- | --- |
+| pwsh 7.7.1 | 8749 | 0 | 194 | 25 |
+| Windows PowerShell 5.1 | 8746 | 0 | 197 | 25 |
+
+Intended edition differences: `ScenarioSchemaV2` 581 versus 579 (2 skipped on 5.1
+for `-AsHashtable`), `SafePath` 358 versus 356 (2 symlink tests skipped on 5.1),
+`PilotOfflinePipe` 5 passed and 13 skipped on pwsh versus 6 and 12 on 5.1. The 25
+NotRun are the `-ExcludeLive` tag exclusion: `Credential` 5, `DebuggerCache` 3,
+`GuestConfig` 1 (the live dry-run at `GuestConfig.Tests.ps1:3126`), `Inventory` 9,
+`PilotListener` 1, `PoolTag` 1, `Snapshot` 5; the `Clock` test passed.
+
+Per-file counts, identical on both editions unless stated above:
+`ApprovalEnvelope` 678 (plus 2 intentional skips), `TestNetwork` 749,
+`EntryScripts` 64, `LabAddresses` 313, `ScenarioMultiAddress` 93,
+`ScenarioEquivalence` 51, `CtsTrafficArguments` 365, `PilotSuspendedLaunch` 121,
+`PilotConnectedLaunch` 73, `G1bLiveSeriesAdapter` 86, `GuestConfig` 585,
+`Provision` 173, `Lab` 168, `ScenarioTranslator` 433, `ScenarioSchema` 522,
+`GoldenImage` 21. Other counts: see the runner. The earlier combined run of seven
+suites at the S6 close (2441 passed, 0 failed, 1 NotRun) predates S14 and is
+superseded by this sweep. The 663-pass result above predates the S-slice work; later
+runs are in [STATUS](STATUS.md#tests-offline-arm64-unless-noted).
+
+`PilotOfflineAdmission` is not a failure: its `Describe` (about line 511, 6 tests)
+is skipped unless `$env:CTS_ADMISSION_SCRATCH` is set, which only the dedicated
+launcher sets. The launcher requires PowerShell `7.6.*` (about lines 405 and 423),
+so it was not run on this 7.7.1 host; the pin relaxation (decision F) is queued and
+must be proven on the ARM64 laptop (7.7.1).
 
 ## Manual verification not automated
 

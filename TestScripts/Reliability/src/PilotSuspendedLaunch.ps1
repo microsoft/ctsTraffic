@@ -11,11 +11,16 @@ Purpose:
     opt-in CREATE_NEW_PROCESS_GROUP and inheritable stdout/stderr file redirection
     strictly inside WorkingDirectory without altering LaunchSpec.SpecSha256, and
     fails closed on any mismatch, watchdog loss, or uncertain resume/termination
-    state. Defines functions only on import.
+    state. Also defines ConvertTo-CtsWindowsCommandLine, the single argv-to-command-line
+    join (MSVCRT / CommandLineToArgvW quoting, control-character rejection, optional
+    ctsTraffic registry gate) that the live adapter, the connected launch and the
+    guardian use to build LaunchSpec arguments. Defines functions only on import.
 Preconditions:
     Windows PowerShell 5.1 / .NET Framework 4.8 or PowerShell 7+ on Windows, with
     Add-Type available. PilotCustodyNative.ps1, PilotFiniteFence.ps1, and
     PilotOriginalProcessHandle.ps1 must be dot-sourced before invoking functions.
+    ConvertTo-CtsWindowsCommandLine -CtsTrafficRegistry additionally requires
+    CtsTrafficArguments.ps1 to be loaded (it fails closed when it is not).
     Callers must supply an active executable FileCustody, a valid CtsFiniteBinding
     whose SpecHash and ExecutableHash match the LaunchSpec and FileCustody, and
     non-empty StartId/ChildPin GUIDs. ApplicationPath and WorkingDirectory must be
@@ -1978,6 +1983,74 @@ function New-CtsPilotSuspendedResumeArbitrator {
 
     Initialize-CtsPilotSuspendedLaunchType
     return [CtsReliability.PilotSuspended.ResumeArbitrator]::new()
+}
+
+function ConvertTo-CtsWindowsCommandLine {
+    <#
+    .SYNOPSIS
+    Joins an approved argv array into the argument part of a Windows command line (the only join used at launch).
+    .DESCRIPTION
+    Quoting follows the MSVCRT / CommandLineToArgvW rules so that parsing the result yields exactly the input array: an
+    empty token becomes "", a token with a space or a double quote is wrapped in double quotes, every run of backslashes
+    that precedes a double quote (or the closing quote) is doubled and each embedded double quote gets one more backslash;
+    all other tokens are copied unchanged. The result excludes the program name: LaunchSpec.Create adds the quoted
+    ApplicationPath. Rejected with ArgumentException (the message never contains the token): a null or non-array Argv, a
+    non-string token, a control character (U+0000-U+001F, U+007F-U+009F, so NUL, CR, LF and TAB), and an unpaired
+    surrogate. With -CtsTrafficRegistry the argv must also pass Test-CtsTrafficLaunchArgv (CtsTrafficArguments.ps1, which
+    must be loaded); a missing registry function is a failure, never a skip. With -ApplicationPath the command line that
+    LaunchSpec.Create will build ("<ApplicationPath>" <result>) must be strictly shorter than 32767 characters, else
+    ArgumentException; LaunchSpec.Create still enforces the same limit on the normalized path, so this is an early,
+    caller-visible check and not a replacement.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyCollection()][object]$Argv,
+        [switch]$CtsTrafficRegistry,
+        [AllowNull()][AllowEmptyString()][string]$ApplicationPath = $null
+    )
+
+    if ($Argv -isnot [array]) { throw [System.ArgumentException]::new('The argument vector must be an array of strings.') }
+    $tokens = @($Argv)
+    for ($i = 0; $i -lt $tokens.Count; $i++) {
+        if ($tokens[$i] -isnot [string]) { throw [System.ArgumentException]::new("argv[$i] is not a string.") }
+        if ([regex]::IsMatch($tokens[$i], '[\x00-\x1f\x7f-\x9f]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]')) {
+            throw [System.ArgumentException]::new("argv[$i] contains a control character or an unpaired surrogate.")
+        }
+    }
+    if ($CtsTrafficRegistry) {
+        if ($null -eq (Get-Command -Name 'Test-CtsTrafficLaunchArgv' -CommandType Function -ErrorAction SilentlyContinue)) {
+            throw [System.ArgumentException]::new('The ctsTraffic argument registry is not loaded; the argument vector cannot be approved.')
+        }
+        $verdict = Test-CtsTrafficLaunchArgv -Argv $tokens
+        if (-not $verdict.Ok) { throw [System.ArgumentException]::new("$($verdict.Code): $($verdict.Message)") }
+    }
+
+    $backslash = [char]92
+    $quote = [char]34
+    $sb = [System.Text.StringBuilder]::new()
+    for ($i = 0; $i -lt $tokens.Count; $i++) {
+        if ($i -gt 0) { [void]$sb.Append(' ') }
+        $token = [string]$tokens[$i]
+        if ($token.Length -gt 0 -and $token.IndexOfAny([char[]]@(' ', $quote)) -lt 0) { [void]$sb.Append($token); continue }
+        [void]$sb.Append($quote)
+        $slashes = 0
+        foreach ($c in $token.ToCharArray()) {
+            if ($c -ceq $backslash) { $slashes++; continue }
+            if ($c -ceq $quote) { [void]$sb.Append($backslash, (2 * $slashes) + 1) }
+            elseif ($slashes -gt 0) { [void]$sb.Append($backslash, $slashes) }
+            [void]$sb.Append($c)
+            $slashes = 0
+        }
+        if ($slashes -gt 0) { [void]$sb.Append($backslash, 2 * $slashes) }
+        [void]$sb.Append($quote)
+    }
+    $line = $sb.ToString()
+    if ($PSBoundParameters.ContainsKey('ApplicationPath')) {
+        $total = 2 + $ApplicationPath.Length + $(if ($line.Length -gt 0) { 1 + $line.Length } else { 0 })
+        if ($total -ge 32767) { throw [System.ArgumentException]::new('The command line must be strictly less than 32767 characters.') }
+    }
+    return $line
 }
 
 function New-CtsPilotLaunchSpec {

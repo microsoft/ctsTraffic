@@ -1,168 +1,115 @@
 # Reliability Automation Status
 
-Last reviewed: **2026-12-26**, base `6c75b76de2eced39776c9b590853be2fa5d65084` on
-`docs/windows-networking-reliability-plan` (which committed Step 3B, Step 4 G1B live
-series adapter, and the Series 1 calibration-readiness fixes), plus uncommitted
-Step 5 calibration-readiness hardening:
-- **`-TreatAbsentTagInCompleteSnapshotAsZero` & `G1B06-01` metadata guard**
-  (`src/G1bSnapshotQuiescence.ps1`, `src/G1bSeriesOrchestrator.ps1`,
-  `src/G1bLiveSeriesAdapter.ps1`, and their `Tests\*.Tests.ps1`).
-- **Timestamp-corroborated `-TimeLimit` `ErrorNotAllDataTransferred` server
-  provenance, bounded artifact readers (`MaxArtifactBytes`/`MaxLineChars` +
-  `MaxResets` CSV cap + `$protoAddrSet` filter), and compiled C#
-  `Add-Type` readers (`CtsTrafficBoundedLineReader` & `CtsTrafficTcpSummaryReader`)**
-  (`src/TrafficOutput.ps1`, `src/G1bLiveSeriesAdapter.ps1`,
-  `Tests/TrafficOutput.Tests.ps1`, `Tests/G1bLiveSeriesAdapter.Tests.ps1`).
+Last reviewed: **2026-12-29** (run IDs are UTC), branch
+`docs/windows-networking-reliability-plan` at `4bd3a8c`, with **uncommitted**
+documentation and `TestScripts\Reliability` code and test edits from the
+implementation slices. Nothing is committed. The work so far was done on an **ARM64
+host (`DESKTOP-BCUQIHL`)**; all earlier live evidence is AMD64. The branch is
+being moved to an AMD64 workstation: **start with
+[HANDOFF-amd64](HANDOFF-amd64.md)** (what is finished, what is not, what must
+still be done on an ARM64 device). Frozen slice contract:
+[design/plan-reconciled.md](design/plan-reconciled.md).
 
-**Offline verification passed (`CtsReliability.psm1` `68` exports unchanged, `0` `D:` usage):**
-- **`absent-tag-zero-r2` (`20261226T071940Z`, unelevated, Pester `6.2.0`):**
-  `205/205 passed` (`0` failed/skipped) in both `pwsh` 7.7.1 and `powershell` 5.1;
-  unanimous `PASS` (`Vault`, `bug-hunter`, `security-sdl`, `security-review`).
-- **`r4` bounded readers + `-TimeLimit` `FIN` provenance (`2026-12-26`, Medium-IL
-  unelevated via `explorer.exe` token duplication, Pester `6.2.0`):**
-  `82/82 passed` (`TrafficOutput.Tests.ps1` `15/15` + `G1bLiveSeriesAdapter.Tests.ps1`
-  `67/67`, `0` failed/skipped) in both `pwsh` 7.7.1 and `powershell` 5.1.29728.1003;
-  unanimous `PASS` (`security-sdl` `F-1` closed, `Vault`, `bug-hunter`, `security-review`);
-  `Agency review: not run (advisory)` (`agency 2026.12.19.1`, `No plugins installed`).
-  Earlier `r1` full suite (`Invoke-CtsReliabilityTests.ps1`, default `Share`
-  exclusion without `-ExcludeLive`) had `0` offline failures (`2464/2465 Passed`;
-  3 pre-existing unelevated `Live`-tag HKLM registry checks in
-  `GuestConfig.Tests.ps1` and `Inventory.Tests.ps1`).
+Pointers: goal, owner decisions A-F, equivalence proof and slice status are in the
+[completion roadmap](completion-roadmap.md); phases and gates in the
+[readiness plan](end-to-end-readiness-plan.md); dated evidence in
+[tooling results](history/tooling-results.md); outcomes rule in
+[run outcomes](goals-and-scenarios.md#run-outcomes-mandatory-incidents-versus-optional-verdicts).
 
-**Live Step 5 Calibration (`ctsRel-A` `192.168.1.1` / `ctsRel-B` `192.168.1.2`, PowerShell Direct, `2.0.4.0\x64\ctsTraffic.exe` `9AC0F6A1...`) — `3` Valid Clean-Boot Series Collected (`validForCalibration = true`):**
-- **Valid Series 1 (`afc4ceb3-4d0d-46e5-8034-346a1f0c888c`, `snap-20261226T083053Z`):**
-  `validForCalibration = true`, `0` disqualifiers, `0` missing samples, `S0..S5` all
-  `Quiescent`, `6,680` server ok (`5,850` measured client conns, `48× 10054`,
-  `ProtocolErrors=0`), cleanly reconciled & unregistered.
-- **Valid Series 2 (`09b83ae0-eb43-4bcc-8f5e-136ad031bdea`, `snap-20261226T222615Z`, on `10053`-proven code):**
-  `validForCalibration = true`, `0` disqualifiers, `0` missing samples, `S0..S5` all
-  `Quiescent`, `5,870` server ok (`4,637` measured client conns, `44× Net + 2× Proto = 46`,
-  `StoppedClean`), cleanly reconciled & unregistered.
-- **Valid Series 3 (`4bbc652d-4ab7-4f1c-95c5-d1aaa826545d`, `snap-20261226T232449Z`, on `10053`-proven code):**
-  `validForCalibration = true`, `0` disqualifiers, `0` missing samples, `S0..S5` all
-  `Quiescent`, `6,348` server ok (`5,302` measured client conns, `46× Net + 2× Proto = 48`,
-  `StoppedClean`), cleanly reconciled & unregistered.
-- **Prior invalid/diagnostic runs (retained & excluded per `goal1b-calibration.md`):**
-  `cbfd56ad...` / `4cebfa0d...` / `fa8c5eb0...` / `7e8a2df0...` (ran before `10053`
-  + C# reader fixes), `d0f83dcd...` / `ec6c2488...` / `f4c288c3...` (`311–313.5 s`
-  `10060` + `NotQuiescent`), and `b52d0066...` (`+18.91 s` `10060`).
-- **Retained lab state:** Cleanly unregistered (`HostEnrollment` absent, `0`
-  processes, `0` port `4444` listeners, `IPv4 Ready`/`Isolated`/`Reachable`).
-  **Step 5 Threshold Proposal ready for lab-owner approval (`m`, `k`, `M = 2`,
-  independent class floors, and Client `AfdB` `S3` confirmation vs override)** before
-  wiring Acceptance values or starting Step 6 planning.
+## Goal and decisions (owner, 2026-12-27 and 2026-12-28)
 
-Current handoff only; dated
-evidence belongs in [tooling results](history/tooling-results.md). The
-[readiness plan](end-to-end-readiness-plan.md) owns phases and gates; the
-[completion roadmap](completion-roadmap.md) orders the remaining work.
-Product design goals and component contracts are in the
-[ctsTraffic architecture](../ctsTraffic_Architecture.md).
+Reliable infrastructure for any schema-defined scenario; G1B plus one
+other shape are example fixtures; nothing is calibrated; no verdict unless a
+scenario supplies criteria. Approval gates still apply under
+`--allow-all` / `--autopilot`.
 
-## Current lab
+## Slices ([roadmap](completion-roadmap.md#implementation-slice-status-2026-12-28-updated-2026-12-29-nothing-here-is-committed))
 
-A **two-VM AMD64 lab (`ctsRel-A` / `ctsRel-B`) is provisioned and validated on
-`DESKTOP-3QI97NR`** (`31.08 GiB` host RAM).
-
-| Item | Current state |
+| Slice | Status |
 | --- | --- |
-| Host lab definition | `TestScripts\Reliability\lab.v1.json` (`labRoot: C:\ctsReliability`); pass `-LabDefinitionPath` explicitly if using another root |
-| Host lab storage | `C:\ctsReliability` (`iso`, `golden`, `vms`, `snapshots`, `admission`, `runs`) |
-| Guest lab directory | `C:\ctsReliability` inside each guest (`ctsRel-A`, `ctsRel-B`) |
-| Guest image | Windows 11 Pro AMD64 `10.0.26100.9444` / `26300.9457` (`DynamicMemoryEnabled = True`, 4–8 GiB) |
-| VM resources | Each guest: Generation 2, 4 vCPU, 4–8 GiB Dynamic Memory (`4 GiB` min/startup, `8 GiB` max); Secure Boot On |
-| Management | Internal `ctsRel-Mgmt`; host `192.168.250.254/24`, A `.1`, B `.2`; PowerShell Direct active |
-| Test link | Private `ctsRel-Private-AB`; A `192.168.1.1` / `fd00:1::1`, B `192.168.1.2` / `fd00:1::2` |
-| Guest credential | `ctsadmin` stored locally in Windows Credential Manager as `ctsReliability/guest` |
-| Staged binary | `C:\ctsReliability\tools\ctsTraffic.exe` (inside each guest; `2.0.4.0\x64`, `SHA256 = 9AC0F6A19DA355343133F658C6E5D0DC40919F9A13020F86621194C31CE20B12`) |
-| Retained lab state | Cleanly unregistered (`HostEnrollment` absent, `0` leftover processes/listeners, `IPv4 Ready` / `Isolated` / `Reachable`) |
+| S0 | Contract frozen ([design/plan-reconciled.md](design/plan-reconciled.md)) |
+| S1, S2, S3, S4, S5, S6, S7, S13, S15, S17 | **Closed** (`security-sdl` and Vault PASS per the handoff brief; S17 offline only) |
+| S9a, S9b | **Closed** (tests only; S9b Vault PASS, no security gate needed) |
+| **S14** | **Implemented and tested, NOT closed.** Approval envelope, trusted-key verify, single-use ledger, `networkApply` binding (`src\ApprovalEnvelope.ps1`, optional `-ApprovalEnvelope` / `-ApprovalContext` on `Set-CtsTestNetwork`). Vault PASS on the pre-fix code; `security-sdl` returned NEEDS-ITERATION (SEC-S14-01..05, -07 fixed; tests green: `ApprovalEnvelope` 678 (+2 skipped), `TestNetwork` 749, `EntryScripts` 64). Remaining: `security-sdl` re-review and Vault re-check of the fixed code pending; S14 OPEN; SEC-S14-06 |
+| S8 | Not started (link-local resolver, blocking `security-sdl`); after S14 |
+| S10 | Not started (adapter and approval wiring); after S8 |
+| S16, S11 | Not started; after S10 (S16 also needs S14, S15, S9a, and S8 for link-local) |
+| S12 | Not started (independent validation); last |
+| S16 rule | Refuse any plan with non-empty blockers (UDP plans carry `UDP-NOT-LAUNCHABLE`) |
 
-| VM | Current VM ID | Recorded `ctsReliability-clean` checkpoint ID |
-| --- | --- | --- |
-| `ctsRel-A` | `7aa740c8-6443-422e-a459-6e021308ef4a` | `f0b28e17-297f-4dd1-bdb4-eadaa366e302` |
-| `ctsRel-B` | `fbf5720b-7f6e-4efa-92ec-dcc210f74f66` | `8c34c255-55b8-4126-87d9-3bcebc9522d6` |
+Order: S14 close, S8, S10, then S16 and S11, then S12. Carry-forward
+ledger: [HANDOFF-amd64](HANDOFF-amd64.md#f-carry-forward-ledger).
 
-These are identity records, not authorization to restore, replace or crash
-either VM.
+## Lab (ARM64 laptop, provisioned 2026-12-27)
 
-**Memory policy (`4–8 GiB Dynamic Memory`):** Host RAM (`~31 GiB`) prevented
-booting two `8 GiB` static VMs concurrently (`0x800705AA`), so both VMs run
-`4–8 GiB` Dynamic Memory (`10/10` telemetry points stayed at `4096 MiB` assigned
-with `memoryStatus = OK` across all valid G1B calibration series).
+3 VMs `ctsRel-A`/`B`/`C` on lab root `C:\ctsReliability` (a parameter; the AMD64
+host used `D:`), guest image `10.0.26300.9457`, host build `29728`, all
+Running. Links A-B `192.168.1.x`, A-C `192.168.2.x`, B-C `192.168.3.x`;
+management `192.168.250.0/24`. Clean checkpoints stay untouched; after each
+revert re-stage the ARM64 `ctsTraffic.exe` `2.0.4.0` (SHA256
+`B25DC19081F21248769B9125ABE645E31F3D2CAEC54FC6C34223E2E008694FA4`) and verify
+it in every guest (decision D). VM and checkpoint IDs are in
+[tooling results](history/tooling-results.md). IDs are identity records, not
+authorization to restore or crash a VM. The working tree raises `lab.v1.json`
+to `vm.count = 3` (committed value 2; docs list in the
+[roadmap](completion-roadmap.md#docs-to-update-when-labv1json-goes-to-3)).
 
-## Completed vs remaining work
+Read-only checks passed (2026-12-28): IPv4 and IPv6 verify Ready, isolated, all
+3 pairs reachable both ways; clock `ReadyWithWarnings`; snapshot complete;
+pool-tag capture on host and all three guests. IPv6 and 3-VM **traffic** have not run.
 
-- **Done (AMD64 2-VM IPv4 over PowerShell Direct):**
-  - **Steps 1–2 (Offline suite & custody primitives):** Host singleton store,
-    HKLM anti-rollback anchor, `CREATE_SUSPENDED` section/PEB verification,
-    mutual-auth guest guardian (`PilotConnectedGuardian.ps1`), `PreLaunchAborted`
-    handling, and `CtsReliability.psm1` (`68` exports) dual-edition verified.
-  - **Step 3B (Live qualification Gates 1–3):** Benign worker clean exit,
-    bounded stop, heartbeat self-fence/denial, `2.0.4.0\x64` natural &
-    `-TimeLimit` cutoffs, and `1,024 / 1,024` finite IPv4 pilot **PASSED**.
-  - **Step 4 (G1B live series adapter & cleanup rehearsal):** `CTRL_BREAK_EVENT`
-    persistent server, `5 s` sampler (`0` missing samples), native `GetSystemTimes`
-    quiescence probe, O(N) pool-tag indexing, `WarmupAndAbort` cleanup rehearsal,
-    bounded C# `Add-Type` artifact readers, `-TreatAbsentTagInCompleteSnapshotAsZero`,
-    and `-TimeLimit` `10053`/`ErrorNotAllDataTransferred` provenance **PASSED**
-    (`98/98` Medium-IL dual-edition; unanimous `PASS` across `security-sdl`,
-    `Vault`, `bug-hunter`, `security-review`).
-  - **Step 5 (Pre-hardening AMD64 characterization):** Collected **3 valid
-    clean-boot series** (`afc4ceb3`, `09b83ae0`, `4bbc652d`; `validForCalibration = true`,
-    `hostReconciled = true`, `S0..S5` all `Quiescent`, `0` missing samples) and
-    computed provisional leave-one-out statistics (`Cmin = 532`, `spread = 90.73%`,
-    `M = 2`, Client `AfdB +16.39 MB` in `S3`).
-- **Remaining (ARM64 + Production `ctsTraffic` + Step 6):**
-  1. **ARM64 machine verification:** Pull repo on ARM64 host, run offline suite
-     in both PowerShell editions, provision ARM64 2-VM (and 3-VM) lab (`lab.v1.json`
-     + ARM64 debugger MSI + pool-tag tool verification), and validate live
-     custody/pilot/G1B execution on ARM64.
-  2. **Production `ctsTraffic` calibration & Step 5 closure:** Stage the
-     updated production `ctsTraffic` binary (with hardened `-TimeLimit` behavior),
-     re-run 3 valid G1B calibration series per architecture/topology, approve and
-     wire Acceptance thresholds (`WorkTarget`, `WorkRateTolerance`, `LeakThresholds`)
-     into `g1b-clean-baseline.v2.json` / `ScenarioPlan.ps1`, run Acceptance,
-     and close Phase 3B (`WinRM` vs PowerShell Direct comparison) + 3-VM topology
-     + second-operator runbook verification.
-  3. **Step 6 scenario-matrix planning & expansion:** Plan and implement the
-     wider reliability matrix (IPv6 G1B baseline, 3-VM meshes, 1A correctness
-     with `AV-DV-CORRECTNESS`, Goal 2 stress/recovery, Goal 3 control-path churn,
-     and RIO / `ReadWriteFile` / UDP presets).
+Local to this ARM64 host and not reproducible from the repository:
+`C:\ctsReliability\postprov-20261228`, `lab.3vm.json` (to be retired),
+`%TEMP%\ctsarm64-*`, `ctsarm64-gated2`.
 
-**Offline clock evidence replacement resilience:** `Write-CtsClockEvidence`
-now retries transient sharing/lock/access-denied contention (`0x80070020`,
-`0x80070021`, `0x80070005`) up to 5 attempts with bounded backoff
-(`25`, `50`, `75`, `100` ms), revalidates both the `.writing` temporary
-path and target path before every attempt, and preserves the `.writing`
-file untouched on exhaustion so `Get-CtsClockClaims` continues to fail
-closed on interrupted replacements. The 2-vs-5 guest burst test in
-`Tests/Clock.Tests.ps1` now uses deterministic sample spacing. Historical
-diagnostic artifacts under `D:\ctsReliability\validation\clock-fix` remain
-unreferenced by production code; no WPR capture started.
+## Host state (factual)
 
-**Path selection & DISM log note:** Scripts select the root through
-`-LabDefinitionPath` (omitting it selects `TestScripts\Reliability\lab.v1.json`,
-defaulting to `C:\ctsReliability`); a convenience `-LabRoot` option was
-proposed, not implemented. Golden-image creation (`New-CtsGoldenImage.ps1`)
-does not explicitly redirect DISM's own log path (`C:\Windows\Logs\DISM\dism.log`).
-Check Insider build expiry before unattended multi-day testing.
+An unmocked S5 test applied guest configuration to this **host**. Group 1 was
+reverted. Groups 2 and 3 remain as left: page file, CrashControl, Windows Update
+policy, power plan, WinRM start type, and the marker, directories and WER key.
+They have not been reverted or reviewed; treat the host as modified.
 
-## Next steps
+## Tests (offline, ARM64 unless noted)
 
-1. Commit and push the uncommitted Step 5 hardening, test, and doc updates on
-   `6c75b76` (`docs/windows-networking-reliability-plan`), then `git pull` on
-   the ARM64 host.
-2. On ARM64, run the offline dual-edition Pester suite, provision the ARM64
-   2-VM (and 3-VM) lab (`lab.v1.json` + ARM64 ISO/debugger MSI), and verify
-   `Get-CtsPoolTagSnapshot` plus live custody/pilot/G1B operation.
-3. Once the updated production `ctsTraffic` binary is ready, collect 3 valid
-   calibration series per architecture/topology, approve and wire Acceptance
-   thresholds into `g1b-clean-baseline.v2.json` / `ScenarioPlan.ps1`, close
-   Phase 3B (Direct vs WinRM) + second-operator runbook checks, and proceed
-   to **Roadmap Step 6** scenario-matrix expansion.
+| Date (UTC) | Host | Run ID | pwsh 7.7.1 pass/fail/skip | PS 5.1 pass/fail/skip |
+| --- | --- | --- | --- | --- |
+| 2026-12-24 | AMD64 (older) | `20261224T044017Z` | 2530 / 0 / 16 | 2531 / 0 / 15 |
+| 2026-12-28 | ARM64 | `20261228T053656Z` | 2480 / 0 / 166 | 2481 / 0 / 165 |
+| 2026-12-28 | ARM64 gated harness | `20261228T065928Z` | 39 / 0 / 0 | 39 / 0 / 0 |
+| 2026-12-28 | ARM64 later suite (Vault) | n/a | 3085 passed, 3 load-artifact failures passed on rerun | 3087 / 0 |
+| 2026-12-29 | ARM64 full offline sweep, 96 files, `-ExcludeLive`, each file alone | n/a | 8749 / 0 / 194 (+25 NotRun) | 8746 / 0 / 197 (+25 NotRun) |
 
-Earlier reference-lab work, including successful finite pilots and crash
-capture, remains historical. See [tooling results](history/tooling-results.md)
-and [readiness history](history/readiness-log-2026-11.md); the prior STATUS
-at source revision `749d3b36800dbf38c15bd58bb09757905a6e59ea` preserves its
-older handoff details.
+The 25 NotRun are the `-ExcludeLive` tag exclusion (`Credential` 5, `DebuggerCache` 3,
+`GuestConfig` 1, `Inventory` 9, `PilotListener` 1, `PoolTag` 1, `Snapshot` 5); the
+`Clock` test passed. Intended edition differences: `ScenarioSchemaV2` 581 versus 579,
+`SafePath` 358 versus 356, `PilotOfflinePipe` 5/13 versus 6/12 (passed/skipped).
+Per-file counts: [tooling-tests](tooling-tests.md#recorded-results).
+
+`PilotOfflineAdmission` is skipped (6 tests) unless `$env:CTS_ADMISSION_SCRATCH` is
+set. Its launcher requires PowerShell `7.6.*` and was not run on this 7.7.1 host; the
+pin relaxation (decision F) is queued and must be proven on the ARM64 laptop. The
+`ctsarm64-gated2` rerun result is pending from the owner. Detail:
+[tooling results](history/tooling-results.md).
+
+## Open / blocked
+
+- **Must be done on an ARM64 device:** see
+  [HANDOFF-amd64 section h](HANDOFF-amd64.md#h-must-be-done-on-an-arm64-device).
+  Nothing else requires one.
+- **Not yet run on ARM64:** custody/guardian live gates, benign worker, finite
+  pilot, G1B example cleanup rehearsal and series, 3-VM traffic runs. No
+  checked-in driver for live gates exists yet.
+- ARM64 bugcheck tooling (S17) is closed but no live ARM64 bugcheck has run.
+- Phase 3B (Direct vs WinRM, second-operator runbook) is in the first release.
+- Check Insider build expiry before unattended multi-day testing.
+
+## Next
+
+Remaining slices (above) and Steps 6-14 of the roadmap (all **plan, not done**).
+Resume checklist: [HANDOFF-amd64](HANDOFF-amd64.md#c-resume-checklist-amd64-workstation).
+Commit and push only when the owner asks.
+
+## Operating notes
+
+- Pass `-LabDefinitionPath` explicitly. Evidence paths must not be under
+  `<labRoot>\lab\`. Provisioning has no plan hash; `Set-CtsTestNetwork` does.

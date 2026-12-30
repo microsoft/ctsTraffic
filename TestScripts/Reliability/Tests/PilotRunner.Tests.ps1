@@ -2,6 +2,7 @@
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
+    . (Join-Path $PSScriptRoot 'CtsTestLab.Fixture.ps1')
     $script:HasHostDirectoryGuard = InModuleScope CtsReliability {
         $null -ne (Get-Command Assert-CtsPilotHostDirectory -CommandType Function -ErrorAction SilentlyContinue)
     }
@@ -39,9 +40,10 @@ BeforeAll {
         [string]$Executable = 'C:\ctsReliability\tools\ctsTraffic.exe', [string]$GuestRoot = 'C:\ctsReliability') {
         InModuleScope CtsReliability -Parameters @{
             Approval = $Approval; Credential = $Credential; Apply = $Apply; Exe = $Executable; GuestRoot = $GuestRoot
+            LabDefinition = (New-CtsTestLab -VmCount 2)
         } {
-            param($Approval, $Credential, $Apply, $Exe, $GuestRoot)
-            $definition = Get-CtsLabDefinition
+            param($Approval, $Credential, $Apply, $Exe, $GuestRoot, $LabDefinition)
+            $definition = $LabDefinition
             $definition.labRoot = 'D:\ctsReliability'
             $definition.guest.rootPath = $GuestRoot
             Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential -Definition $definition -Executable $Exe `
@@ -128,7 +130,7 @@ Describe 'finite pilot execution refusal' {
         @{ Schema = 'v2'; HostRoot = 'D:\ctsReliability' }
     ) {
         $approval = if ($Schema -eq 'v2') { New-SplitRunnerApproval } else { New-RunnerApproval }
-        $definition = Get-CtsLabDefinition -LocalPath $PSScriptRoot
+        $definition = New-CtsTestLab -VmCount 2
         $definition.labRoot = $HostRoot
         $definition.guest.rootPath = 'C:\ctsReliability'
         $credential = [PSCredential]::new('test', [Security.SecureString]::new())
@@ -184,6 +186,8 @@ Describe 'finite pilot runner with the execution guard mocked' {
     }
 
     BeforeEach {
+        $script:PinnedLabJson = New-CtsTestLab -VmCount 2 | ConvertTo-Json -Depth 20
+        Mock -ModuleName CtsReliability Get-CtsLabDefinition { $script:PinnedLabJson | ConvertFrom-Json }
         if ($script:HasExecutionGuard) { Mock -ModuleName CtsReliability Assert-CtsFinitePilotExecutionSupported { } }
         $script:Approval = New-RunnerApproval
         $script:Credential = [PSCredential]::new('test', [Security.SecureString]::new())
@@ -320,9 +324,10 @@ Describe 'finite pilot runner with the execution guard mocked' {
     ) {
         InModuleScope CtsReliability -Parameters @{
             Approval = $script:Approval; Credential = $script:Credential; HostRoot = $HostRoot; GuestRoot = $GuestRoot
+            LabDefinition = (New-CtsTestLab -VmCount 2)
         } {
-            param($Approval, $Credential, $HostRoot, $GuestRoot)
-            $definition = Get-CtsLabDefinition
+            param($Approval, $Credential, $HostRoot, $GuestRoot, $LabDefinition)
+            $definition = $LabDefinition
             $definition.labRoot = $HostRoot
             $definition.guest.rootPath = $GuestRoot
             $result = Invoke-CtsFinitePilotRun -Approval $Approval -Credential $Credential -Definition $definition `
@@ -627,11 +632,7 @@ Describe 'finite pilot runner with the execution guard mocked' {
         @{ Coverage = 'missing C'; ThirdName = $null; Dispatch = $false }
         @{ Coverage = 'unknown guest instead of C'; ThirdName = 'ctsRel-D'; Dispatch = $false }
     ) {
-        $definition = InModuleScope CtsReliability -Parameters @{ FixtureDirectory = $PSScriptRoot } {
-            param($FixtureDirectory)
-            Get-CtsLabDefinition -LocalPath $FixtureDirectory
-        }
-        $definition.vm.count = 3
+        $definition = New-CtsTestLab -VmCount 3
         $script:Ids['ctsRel-C'] = [guid]::NewGuid()
         if ($ThirdName) {
             $script:ClockEvidence.targets += [pscustomobject]@{
@@ -705,7 +706,7 @@ Describe 'finite pilot runner with the execution guard mocked' {
         @{ ClockResult = 'Ambiguous' }, @{ ClockResult = 'Wrong VM identity' }
     ) {
         $script:ClockResult = $ClockResult
-        $definition = InModuleScope CtsReliability { Get-CtsLabDefinition }
+        $definition = New-CtsTestLab -VmCount 2
         Mock -ModuleName CtsReliability Test-CtsGuestClock {
             switch ($script:ClockResult) {
                 'Blocked' { [ordered]@{ status = 'Blocked'; operation = 'validatePreTraffic'; failure = 'Clock uncertainty exceeded tolerance.' } }

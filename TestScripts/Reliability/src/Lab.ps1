@@ -3,7 +3,9 @@
 Purpose:
     Dot-sourced helper library for loading and validating the ctsTraffic reliability
     lab definition (lab.v1.json plus optional lab.local.json override), validating
-    IPv4 management subnets, normalizing guest.rootPath, and deriving the lab VM,
+    IPv4 management subnets, normalizing guest.rootPath, validating the optional
+    test.addresses member, deriving the authoritative test address plan
+    (Get-CtsTestAddressPlan and its addressPlanSha256), and deriving the lab VM,
     switch, NIC, static MAC, and address topology.
 
 Preconditions:
@@ -11,15 +13,34 @@ Preconditions:
     - Compatible with Set-StrictMode -Version Latest.
     - When Get-CtsLabDefinition runs against disk, the definition JSON file (and any
       existing local override JSON file) must be readable UTF-8/ASCII JSON.
+    - Loaded as part of CtsReliability.psm1: address validation calls
+      ConvertTo-CtsTestAddress and Test-CtsAddressInPrefix from TestNetwork.ps1; the
+      address plan hash uses ConvertTo-CtsCanonicalJson from CanonicalJson.ps1.
 
 Post-conditions:
     - Dot-sourcing defines functions and the reserved guest-root list without creating
       files, Hyper-V objects, or network state.
     - Get-CtsLabDefinition validates all required fields, integral numeric ranges
       (1..1024 GiB for VM memory settings), dynamic/static memory bounds, and
-      guest.rootPath constraints, throwing on any invalid configuration.
-    - Get-CtsLabTopology returns a pure derived topology object with no side effects.
+      guest.rootPath constraints, throwing on any invalid configuration. It also
+      validates test.addresses (up to 24 IPv4 and 64 IPv6 addresses per test NIC, with
+      explicit overrides): a count above its family limit is LAB-ADDR-COUNT-RANGE, and
+      a count above $script:CtsMaxAddrEnabled (64) but within the family limit would be
+      LAB-ADDR-NOTENABLED.
+    - Get-CtsTestAddressPlan and Get-CtsLabTopology are pure: no side effects; they
+      throw (error codes LAB-ADDR-*) on an invalid in-memory definition.
 #>
+
+# Address limits per test NIC and family, and the count the reader accepts. The network tool and guest
+# configuration now apply N addresses end to end, so the reader cap equals the larger family limit; the
+# per-family limits (CtsAddrLimit) still bound each family (24 IPv4, 64 IPv6).
+$script:CtsMaxAddrEnabled = 64
+$script:CtsAddressPlanSchema = 'ctsReliability.addressPlan/1'
+$script:CtsAddrLimit = @{ IPv4 = 24; IPv6 = 64 }
+$script:CtsAddrPrefixLength = @{ IPv4 = 24; IPv6 = 64 }
+$script:CtsLabLetters = @('A', 'B', 'C', 'D', 'E')
+$script:CtsAddressesMembers = @('ipv4Count', 'ipv6Count', 'overrides')
+$script:CtsAddressOverrideMembers = @('vm', 'link', 'addresses')
 
 
 function Test-CtsElevated {
@@ -48,6 +69,54 @@ $script:CtsGuestRootPathReserved = @(
     'System Volume Information', 'Recovery', 'Boot', 'EFI', 'PerfLogs', 'Config.Msi'
 )
 
+$script:CtsEscapedCategories = @([System.Globalization.UnicodeCategory]::Format, [System.Globalization.UnicodeCategory]::LineSeparator, [System.Globalization.UnicodeCategory]::ParagraphSeparator)
+
+$script:CtsPrintableAsciiRegex = [regex]::new('\A[\x20-\x7e]*\z')
+
+function Test-CtsScnInvisibleCodeUnit {
+    # Format characters that older .NET Framework category tables report as another category (U+00AD is a dash there),
+    # listed by code point so the answer does not depend on the edition. Shared by Format-CtsMessageValue and the
+    # scenario free-text check.
+    param([int]$Code)
+    return ($Code -eq 0xAD) -or ($Code -eq 0x61C) -or ($Code -eq 0x180E) -or ($Code -ge 0x200B -and $Code -le 0x200F) -or
+    ($Code -ge 0x202A -and $Code -le 0x202E) -or ($Code -ge 0x2060 -and $Code -le 0x206F) -or ($Code -eq 0xFEFF) -or ($Code -ge 0xFFF9 -and $Code -le 0xFFFB)
+}
+
+function Format-CtsMessageValue {
+    # Renders an operator-supplied value for an error message: control characters (below 0x20, 0x7F-0x9F) and
+    # unpaired surrogates, and Unicode format (Cf, such as bidi and zero-width) and line/paragraph separator (Zl, Zp)
+    # characters become \uXXXX escapes, and the text is cut to MaxLength characters plus '...'.
+    # A literal backslash is not escaped.
+    # Printable text is returned unchanged so messages stay readable and greppable.
+    param([AllowNull()]$Value, [int]$MaxLength = 80)
+    # Fast path with identical output: printable ASCII needs no escaping, only the cut.
+    $text = [string]$Value
+    if ($MaxLength -ge 0) {
+        $head = if ($text.Length -gt $MaxLength) { $text.Substring(0, $MaxLength) } else { $text }
+        if ($script:CtsPrintableAsciiRegex.IsMatch($head)) {
+            if ($text.Length -gt $MaxLength) { return $head + '...' }
+            return $head
+        }
+    }
+    $chars = $text.ToCharArray()
+    $builder = [System.Text.StringBuilder]::new()
+    $limit = [Math]::Min($chars.Length, $MaxLength)
+    for ($i = 0; $i -lt $limit; $i++) {
+        $c = $chars[$i]
+        if ([char]::IsHighSurrogate($c) -and $i + 1 -lt $chars.Length -and [char]::IsLowSurrogate($chars[$i + 1])) {
+            [void]$builder.Append($c).Append($chars[$i + 1])
+            $i++
+            if ($i + 1 -ge $limit) { $limit = $i + 1 }
+        }
+        elseif ([int]$c -lt 0x20 -or ([int]$c -ge 0x7F -and [int]$c -le 0x9F) -or [char]::IsSurrogate($c) -or ($script:CtsEscapedCategories -contains [char]::GetUnicodeCategory($c)) -or ([int]$c -ge 0xAD -and (Test-CtsScnInvisibleCodeUnit ([int]$c)))) {
+            [void]$builder.AppendFormat('\u{0:x4}', [int]$c)
+        }
+        else { [void]$builder.Append($c) }
+    }
+    if ($chars.Length -gt $limit) { [void]$builder.Append('...') }
+    return $builder.ToString()
+}
+
 function ConvertTo-CtsGuestRootPath {
     # Returns guest.rootPath in canonical form (no trailing separator) or throws. Its tools, dumps and runs
     # folders become Defender exclusions, so it must be a dedicated folder on a drive letter: not a drive root,
@@ -55,13 +124,13 @@ function ConvertTo-CtsGuestRootPath {
     # system folder or under one. The guest drive type cannot be read from the host; lab guests have one disk.
     param([AllowNull()][AllowEmptyString()][string]$Path)
     $text = [string]$Path
-    $bad = "guest.rootPath '$text' must be a dedicated folder below a drive root, such as C:\ctsReliability"
+    $bad = "guest.rootPath '$(Format-CtsMessageValue $text)' must be a dedicated folder below a drive root, such as C:\ctsReliability"
     # '$' also rules out $Recycle.Bin, $WinREAgent and similar; '~' rules out 8.3 aliases such as PROGRA~1.
     if ($text -notmatch '^[A-Za-z]:\\[^\\]' -or $text.Substring(2) -match '[\x00-\x1f"<>|?*%$~/:]') { throw $bad }
     $canonical = $text.Substring(0, 1).ToUpperInvariant() + $text.Substring(1).TrimEnd('\')
     $segments = $canonical.Substring(3).Split('\')
     if (@($segments | Where-Object { $_ -eq '' -or $_ -cne $_.Trim().TrimEnd('.') }).Count -gt 0) { throw $bad }
-    if ($segments[0] -in $script:CtsGuestRootPathReserved) { throw "$bad; '$($segments[0])' is a system folder" }
+    if ($segments[0] -in $script:CtsGuestRootPathReserved) { throw "$bad; '$(Format-CtsMessageValue $segments[0])' is a system folder" }
     return $canonical
 }
 
@@ -83,7 +152,7 @@ function Get-CtsLabDefinition {
     if (-not $LocalPath -and $definition.PSObject.Properties['labRoot']) { $LocalPath = Join-Path $definition.labRoot 'lab.local.json' }
     if ($LocalPath -and (Test-Path -LiteralPath $LocalPath -PathType Leaf)) {
         $local = Get-Content -LiteralPath $LocalPath -Raw | ConvertFrom-Json
-        if ($local.PSObject.Properties['labRoot']) { throw "labRoot cannot be set in the local override file '$LocalPath'." }
+        if ($local.PSObject.Properties['labRoot']) { throw "labRoot cannot be set in the local override file '$(Format-CtsMessageValue $LocalPath)'." }
         Merge-CtsObject -Base $definition -Overlay $local
     }
     $errors = [System.Collections.Generic.List[string]]::new()
@@ -92,7 +161,7 @@ function Get-CtsLabDefinition {
         if (-not ($definition.PSObject.Properties.Name -contains $name)) { $errors.Add("missing field '$name'") }
     }
     if ($errors.Count -eq 0) {
-        if ($definition.schemaVersion -ne 1) { $errors.Add("unsupported schemaVersion '$($definition.schemaVersion)'") }
+        if ($definition.schemaVersion -ne 1) { $errors.Add("unsupported schemaVersion '$(Format-CtsMessageValue $definition.schemaVersion)'") }
         if ($definition.vm.count -lt 2 -or $definition.vm.count -gt 5) { $errors.Add('vm.count must be 2 through 5') }
         $procProp = $definition.vm.PSObject.Properties['processorCount']
         if (-not $procProp -or -not ($procProp.Value -is [int] -or $procProp.Value -is [long]) -or [long]$procProp.Value -lt 1) {
@@ -171,6 +240,11 @@ function Get-CtsLabDefinition {
         $testIPv6Prefix = $definition.test.PSObject.Properties['ipv6Prefix']
         if (-not $testIPv4Prefix -or [string]$testIPv4Prefix.Value -cne '24') { $errors.Add('test.ipv4Prefix must be 24') }
         if (-not $testIPv6Prefix -or [string]$testIPv6Prefix.Value -cne '64') { $errors.Add('test.ipv6Prefix must be 64') }
+        if ($errors.Count -eq 0) {
+            foreach ($addressError in @((Resolve-CtsLabAddressPlan -Definition $definition -VmCount ([int]$definition.vm.count)).Errors) + @(Get-CtsLabAddressCapErrors -Definition $definition)) {
+                $errors.Add("$($addressError.Code) $($addressError.Path): $($addressError.Message)")
+            }
+        }
     }
     if ($errors.Count -gt 0) {
         throw "Invalid lab definition '$Path': $($errors -join '; ')"
@@ -181,11 +255,12 @@ function Get-CtsLabDefinition {
 function ConvertTo-CtsIPv4Network {
     param([Parameter(Mandatory)][string]$Cidr)
     $parts = $Cidr.Split('/')
-    if ($parts.Count -ne 2) { throw "'$Cidr' is not in address/prefix form" }
+    if ($parts.Count -ne 2) { throw "'$(Format-CtsMessageValue $Cidr)' is not in address/prefix form" }
     $address = [System.Net.IPAddress]::Parse($parts[0])
-    if ($address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { throw "'$Cidr' is not IPv4" }
-    $prefix = [int]$parts[1]
-    if ($prefix -lt 0 -or $prefix -gt 32) { throw "'$Cidr' has an invalid prefix length" }
+    if ($address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { throw "'$(Format-CtsMessageValue $Cidr)' is not IPv4" }
+    $prefix = 0
+    if (-not [int]::TryParse($parts[1], [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$prefix)) { throw "'$(Format-CtsMessageValue $Cidr)' has an invalid prefix length" }
+    if ($prefix -lt 0 -or $prefix -gt 32) { throw "'$(Format-CtsMessageValue $Cidr)' has an invalid prefix length" }
     $bytes = $address.GetAddressBytes(); [Array]::Reverse($bytes)
     $value = [BitConverter]::ToUInt32($bytes, 0)
     $mask = [uint32]([uint64]4294967296 - [uint64][math]::Pow(2, 32 - $prefix))
@@ -220,19 +295,369 @@ function Test-CtsSubnetOverlap {
     }
 }
 
+function New-CtsLabAddressError {
+    param([string]$Code, [string]$Path, [string]$Message)
+    [pscustomobject]@{ Code = $Code; Path = $Path; Message = $Message }
+}
+
+function Get-CtsLabMemberMap {
+    # Returns the members of a custom object (ConvertFrom-Json) or dictionary (in-memory fixture) as an
+    # ordinal name -> value map, or $null for anything else.
+    param([AllowNull()]$Object)
+    if ($Object -isnot [System.Management.Automation.PSCustomObject] -and $Object -isnot [System.Collections.IDictionary]) { return $null }
+    $map = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
+    if ($Object -is [System.Collections.IDictionary]) { foreach ($key in $Object.Keys) { $map[[string]$key] = $Object[$key] } }
+    else { foreach ($p in $Object.PSObject.Properties) { $map[$p.Name] = $p.Value } }
+    return , $map
+}
+
+function Get-CtsLabAddressCountValue {
+    param($Members, [string]$Name, [int]$Limit, $Errors)
+    if (-not $Members.ContainsKey($Name)) { return 1 }
+    $value = $Members[$Name]
+    if (-not ($value -is [int] -or $value -is [long])) {
+        $Errors.Add((New-CtsLabAddressError 'LAB-ADDR-TYPE' "test.addresses.$Name" "$Name must be a JSON integer."))
+        return 1
+    }
+    if ($value -lt 1 -or $value -gt $Limit) {
+        $Errors.Add((New-CtsLabAddressError 'LAB-ADDR-COUNT-RANGE' "test.addresses.$Name" "$Name must be from 1 through $Limit."))
+        return 1
+    }
+    return [int]$value
+}
+
+function Compare-CtsAddressBytes {
+    param([byte[]]$Left, [byte[]]$Right)
+    for ($i = 0; $i -lt $Left.Length; $i++) {
+        if ($Left[$i] -ne $Right[$i]) { return [int]$Left[$i] - [int]$Right[$i] }
+    }
+    return 0
+}
+
+function Get-CtsDerivedLabAddress {
+    # Index 0 is the primary address (192.168.L.V, fd00:L::V); each further index adds 10 to the IPv4 host
+    # octet or inserts the index (hex) as an extra IPv6 group. Returns $null when the index leaves the link
+    # prefix (IPv4 host octet outside 1..254, IPv6 index above 0xFFFF). The 24/64 count limits never reach that
+    # guard, so it is exercised by calling this function directly with an explicit -Index.
+    param([ValidateSet('IPv4', 'IPv6')][string]$Family, [int]$LinkNumber, [int]$VmNumber, [int]$Index)
+    if ($Index -lt 0) { return $null }
+    if ($Family -eq 'IPv4') {
+        $host_ = [long]$VmNumber + 10L * $Index
+        if ($host_ -lt 1 -or $host_ -gt 254) { return $null }
+        return "192.168.$LinkNumber.$host_"
+    }
+    if ($Index -gt 0xFFFF) { return $null }
+    $text = if ($Index -eq 0) { "fd00:${LinkNumber}::$VmNumber" } else { 'fd00:{0}::{1:x}:{2}' -f $LinkNumber, $Index, $VmNumber }
+    return [System.Net.IPAddress]::Parse($text).ToString()
+}
+
+function Resolve-CtsLabAddressPlan {
+    <#
+    .SYNOPSIS
+    Validates test.addresses of a lab definition and derives the address plan; returns { Errors; Plan }.
+    .DESCRIPTION
+    Pure and fail closed: every problem is reported as { Code; Path; Message }, and Plan is $null unless Errors
+    is empty. This function does not apply the enabled-count cap (see Get-CtsLabAddressCapErrors).
+    #>
+    param([Parameter(Mandatory)]$Definition, [Parameter(Mandatory)][int]$VmCount)
+    $errors = [System.Collections.Generic.List[object]]::new()
+    $result = { param($plan) [pscustomobject]@{ Errors = @($errors); Plan = $plan } }
+    if ($VmCount -lt 2 -or $VmCount -gt 5) {
+        $errors.Add((New-CtsLabAddressError 'LAB-ADDR-VMCOUNT' 'vm.count' 'vm.count must be 2 through 5.'))
+        return (& $result $null)
+    }
+    $definitionMembers = Get-CtsLabMemberMap $Definition
+    $test = if ($definitionMembers -and $definitionMembers.ContainsKey('test')) { Get-CtsLabMemberMap $definitionMembers['test'] }
+    if ($null -eq $test) {
+        $errors.Add((New-CtsLabAddressError 'LAB-ADDR-TYPE' 'test' 'test must be an object.'))
+        return (& $result $null)
+    }
+    foreach ($family in 'IPv4', 'IPv6') {
+        $name = "$($family.ToLowerInvariant())Prefix"
+        if (-not $test.ContainsKey($name) -or [string]$test[$name] -cne [string]$script:CtsAddrPrefixLength[$family]) {
+            $errors.Add((New-CtsLabAddressError 'LAB-ADDR-PREFIX' "test.$name" "test.$name must be $($script:CtsAddrPrefixLength[$family])."))
+        }
+    }
+    $mgmtNet = $null
+    try {
+        $mgmtNet = ConvertTo-CtsIPv4Network ([string]$Definition.management.subnet)
+    }
+    catch { $errors.Add((New-CtsLabAddressError 'LAB-ADDR-INVALID' 'management.subnet' "management.subnet is not a valid IPv4 CIDR: $($_.Exception.Message)")) }
+
+    $ipv4Count = 1; $ipv6Count = 1; $overrideItems = @()
+    if ($test.ContainsKey('addresses')) {
+        $block = Get-CtsLabMemberMap $test['addresses']
+        if ($null -eq $block) {
+            $errors.Add((New-CtsLabAddressError 'LAB-ADDR-TYPE' 'test.addresses' 'test.addresses must be an object.'))
+        }
+        else {
+            foreach ($member in $block.Keys) {
+                if ($member -cnotin $script:CtsAddressesMembers) {
+                    $errors.Add((New-CtsLabAddressError 'LAB-ADDR-UNKNOWN-MEMBER' "test.addresses.$(Format-CtsMessageValue $member)" "Unknown member '$(Format-CtsMessageValue $member)'."))
+                }
+            }
+            $ipv4Count = Get-CtsLabAddressCountValue -Members $block -Name 'ipv4Count' -Limit $script:CtsAddrLimit.IPv4 -Errors $errors
+            $ipv6Count = Get-CtsLabAddressCountValue -Members $block -Name 'ipv6Count' -Limit $script:CtsAddrLimit.IPv6 -Errors $errors
+            if ($block.ContainsKey('overrides')) {
+                if ($block['overrides'] -is [array]) { $overrideItems = @($block['overrides']) }
+                else { $errors.Add((New-CtsLabAddressError 'LAB-ADDR-TYPE' 'test.addresses.overrides' 'overrides must be an array.')) }
+            }
+        }
+    }
+    $counts = @{ IPv4 = $ipv4Count; IPv6 = $ipv6Count }
+
+    $letters = @($script:CtsLabLetters[0..($VmCount - 1)])
+    $links = [System.Collections.Generic.List[object]]::new()
+    $number = 0
+    for ($j = 1; $j -lt $VmCount; $j++) {
+        for ($i = 0; $i -lt $j; $i++) {
+            $number++
+            $links.Add([pscustomobject]@{
+                    Number = $number; Pair = "$($letters[$i])$($letters[$j])"; Members = @($letters[$i], $letters[$j])
+                    IPv4Prefix = "192.168.$number.0/24"; IPv6Prefix = "fd00:${number}::/64"
+                })
+        }
+    }
+    foreach ($link in $links) {
+        if ($mgmtNet) {
+            $linkNet = ConvertTo-CtsIPv4Network $link.IPv4Prefix
+            $commonMask = if ($mgmtNet.Prefix -lt $linkNet.Prefix) { $mgmtNet.Mask } else { $linkNet.Mask }
+            if (($mgmtNet.Network -band $commonMask) -eq ($linkNet.Network -band $commonMask)) {
+                $errors.Add((New-CtsLabAddressError 'LAB-ADDR-MGMT-OVERLAP' 'management.subnet' "Link $($link.Pair) prefix $($link.IPv4Prefix) overlaps management.subnet $(Format-CtsMessageValue $Definition.management.subnet)."))
+            }
+        }
+    }
+
+    # Explicit lists, keyed "vm|link|family": the complete set for that family on that NIC.
+    $explicit = @{}
+    $seenOverrides = @{}
+    for ($n = 0; $n -lt $overrideItems.Count; $n++) {
+        $item = $overrideItems[$n]
+        $path = "test.addresses.overrides[$n]"
+        $itemMembers = Get-CtsLabMemberMap $item
+        if ($null -eq $itemMembers) {
+            $errors.Add((New-CtsLabAddressError 'LAB-ADDR-TYPE' $path 'Each override must be an object.'))
+            continue
+        }
+        foreach ($member in $itemMembers.Keys) {
+            if ($member -cnotin $script:CtsAddressOverrideMembers) {
+                $errors.Add((New-CtsLabAddressError 'LAB-ADDR-UNKNOWN-MEMBER' "$path.$(Format-CtsMessageValue $member)" "Unknown member '$(Format-CtsMessageValue $member)'."))
+            }
+        }
+        $vmValue = $null; $linkValue = $null; $listValue = $null
+        foreach ($member in $script:CtsAddressOverrideMembers) {
+            if (-not $itemMembers.ContainsKey($member) -or ($member -ne 'addresses' -and $itemMembers[$member] -isnot [string])) {
+                $errors.Add((New-CtsLabAddressError 'LAB-ADDR-TYPE' "$path.$member" "$member is required$(if ($member -ne 'addresses') { ' and must be a string' })."))
+            }
+            elseif ($member -eq 'vm') { $vmValue = $itemMembers[$member] }
+            elseif ($member -eq 'link') { $linkValue = $itemMembers[$member] }
+            else { $listValue = $itemMembers[$member] }
+        }
+        if ($null -eq $vmValue -or $null -eq $linkValue) { continue }
+        $linkEntry = $links | Where-Object { $_.Pair -ceq $linkValue } | Select-Object -First 1
+        $vmKnown = $vmValue -cin $letters
+        if (-not $vmKnown) { $errors.Add((New-CtsLabAddressError 'LAB-ADDR-OVERRIDE-VM' "$path.vm" "vm '$(Format-CtsMessageValue $vmValue)' is not one of $($letters -join ', ').")) }
+        if (-not $linkEntry) { $errors.Add((New-CtsLabAddressError 'LAB-ADDR-OVERRIDE-LINK' "$path.link" "link '$(Format-CtsMessageValue $linkValue)' is not a lab link.")) }
+        if (-not $vmKnown -or -not $linkEntry) { continue }
+        if ($vmValue -cnotin $linkEntry.Members) {
+            $errors.Add((New-CtsLabAddressError 'LAB-ADDR-OVERRIDE-NOT-ATTACHED' $path "vm '$(Format-CtsMessageValue $vmValue)' has no NIC on link $(Format-CtsMessageValue $linkValue)."))
+            continue
+        }
+        $key = "$vmValue|$linkValue"
+        if ($seenOverrides.ContainsKey($key)) {
+            $errors.Add((New-CtsLabAddressError 'LAB-ADDR-OVERRIDE-DUPLICATE' $path "More than one override for vm '$(Format-CtsMessageValue $vmValue)' on link $(Format-CtsMessageValue $linkValue)."))
+            continue
+        }
+        $seenOverrides[$key] = $true
+        # A missing member was already reported as TYPE above; a present non-array is TYPE; only a present empty array is EMPTY.
+        if (-not $itemMembers.ContainsKey('addresses')) { continue }
+        if ($listValue -isnot [array]) {
+            $errors.Add((New-CtsLabAddressError 'LAB-ADDR-TYPE' "$path.addresses" 'addresses must be an array of "address/prefix" strings.'))
+            continue
+        }
+        if (@($listValue).Count -eq 0) {
+            $errors.Add((New-CtsLabAddressError 'LAB-ADDR-OVERRIDE-EMPTY' "$path.addresses" 'addresses must be a non-empty array of "address/prefix" strings.'))
+            continue
+        }
+        $parsed = @{ IPv4 = [System.Collections.Generic.List[object]]::new(); IPv6 = [System.Collections.Generic.List[object]]::new() }
+        for ($a = 0; $a -lt @($listValue).Count; $a++) {
+            $entryPath = "$path.addresses[$a]"
+            $text = @($listValue)[$a]
+            if ($text -isnot [string]) { $errors.Add((New-CtsLabAddressError 'LAB-ADDR-TYPE' $entryPath 'Each address must be an "address/prefix" string.')); continue }
+            $pieces = $text.Split('/')
+            if ($pieces.Count -ne 2 -or $pieces[1] -cnotmatch '\A(0|[1-9][0-9]{0,2})\z') {
+                $errors.Add((New-CtsLabAddressError 'LAB-ADDR-PREFIX' $entryPath "'$(Format-CtsMessageValue $text)' must be a canonical address followed by /<prefix length>."))
+                continue
+            }
+            $address = $null
+            try { $address = ConvertTo-CtsTestAddress -Address $pieces[0] }
+            catch { $errors.Add((New-CtsLabAddressError 'LAB-ADDR-INVALID' $entryPath $_.Exception.Message)); continue }
+            if ([int]$pieces[1] -ne $script:CtsAddrPrefixLength[$address.AddressFamily]) {
+                $errors.Add((New-CtsLabAddressError 'LAB-ADDR-PREFIX' $entryPath "'$(Format-CtsMessageValue $text)' must use prefix length $($script:CtsAddrPrefixLength[$address.AddressFamily])."))
+                continue
+            }
+            $linkPrefix = if ($address.AddressFamily -eq 'IPv4') { $linkEntry.IPv4Prefix } else { $linkEntry.IPv6Prefix }
+            if (-not (Test-CtsAddressInPrefix -Address $address.Address -Prefix $linkPrefix)) {
+                $errors.Add((New-CtsLabAddressError 'LAB-ADDR-OUTSIDE-LINK' $entryPath "'$(Format-CtsMessageValue $text)' is outside link $(Format-CtsMessageValue $linkValue) prefix $linkPrefix."))
+                continue
+            }
+            $bytes = $address.Bytes
+            $reserved = if ($address.AddressFamily -eq 'IPv4') { $bytes[3] -eq 0 -or $bytes[3] -eq 255 } else { @($bytes[8..15] | Where-Object { $_ -ne 0 }).Count -eq 0 }
+            if ($reserved) {
+                $errors.Add((New-CtsLabAddressError 'LAB-ADDR-RESERVED' $entryPath "'$(Format-CtsMessageValue $text)' is a network, broadcast or subnet-router anycast address."))
+                continue
+            }
+            $parsed[$address.AddressFamily].Add($address)
+        }
+        foreach ($family in 'IPv4', 'IPv6') {
+            if ($parsed[$family].Count -eq 0) { continue }
+            if ($parsed[$family].Count -gt $script:CtsAddrLimit[$family]) {
+                $errors.Add((New-CtsLabAddressError 'LAB-ADDR-COUNT-RANGE' "$path.addresses" "$family list has $($parsed[$family].Count) entries; the limit is $($script:CtsAddrLimit[$family])."))
+                continue
+            }
+            # Index 0 is the lowest address by unsigned byte order, so the same list in any order gives one plan.
+            $sorted = [System.Collections.Generic.List[object]]::new($parsed[$family])
+            $sorted.Sort([System.Comparison[object]] { param($x, $y) Compare-CtsAddressBytes $x.Bytes $y.Bytes })
+            $explicit["$key|$family"] = $sorted
+        }
+    }
+
+    $entries = [System.Collections.Generic.List[object]]::new()
+    $owners = @{}
+    foreach ($link in $links) {
+        foreach ($letter in $link.Members) {
+            $vmNumber = [array]::IndexOf($script:CtsLabLetters, $letter) + 1
+            foreach ($family in 'IPv4', 'IPv6') {
+                $addresses = [System.Collections.Generic.List[object]]::new()
+                $listKey = "$letter|$($link.Pair)|$family"
+                if ($explicit.ContainsKey($listKey)) {
+                    foreach ($item in $explicit[$listKey]) { $addresses.Add(@($item.Address, 'Explicit')) }
+                }
+                else {
+                    for ($k = 0; $k -lt $counts[$family]; $k++) {
+                        $derived = Get-CtsDerivedLabAddress -Family $family -LinkNumber $link.Number -VmNumber $vmNumber -Index $k
+                        if ($null -eq $derived) {
+                            $errors.Add((New-CtsLabAddressError 'LAB-ADDR-OVERFLOW' "test.addresses.$($family.ToLowerInvariant())Count" "Derived $family address index $k for vm $letter on link $($link.Pair) overflows the link prefix."))
+                            break
+                        }
+                        $addresses.Add(@($derived, 'Derived'))
+                    }
+                }
+                for ($k = 0; $k -lt $addresses.Count; $k++) {
+                    $address = $addresses[$k][0]
+                    $where = "vm $letter on link $($link.Pair)"
+                    if ($owners.ContainsKey($address)) {
+                        $errors.Add((New-CtsLabAddressError 'LAB-ADDR-DUPLICATE' 'test.addresses' "Address $address is planned for both $($owners[$address]) and $where."))
+                        continue
+                    }
+                    $owners[$address] = $where
+                    $entries.Add([pscustomobject]@{
+                            Vm = $letter; Link = $link.Pair; LinkNumber = $link.Number; Family = $family; Address = $address
+                            PrefixLength = [int]$script:CtsAddrPrefixLength[$family]; Index = $k; Source = $addresses[$k][1]
+                        })
+                }
+            }
+        }
+    }
+    if ($errors.Count -gt 0) { return (& $result $null) }
+
+    $entries.Sort([System.Comparison[object]] {
+            param($x, $y)
+            foreach ($field in 'Vm', 'Link', 'Family') {
+                $c = [string]::CompareOrdinal($x.$field, $y.$field)
+                if ($c -ne 0) { return $c }
+            }
+            return $x.Index - $y.Index
+        })
+    $sortedLinks = [System.Collections.Generic.List[object]]::new($links)
+    $sortedLinks.Sort([System.Comparison[object]] { param($x, $y) [string]::CompareOrdinal($x.Pair, $y.Pair) })
+    # The schema tag is part of the hashed document so the hash binds to the format it was computed over.
+    $document = @{
+        schema       = $script:CtsAddressPlanSchema
+        addresses    = @($entries | ForEach-Object {
+                @{ vm = $_.Vm; link = $_.Link; family = $_.Family; address = $_.Address; prefixLength = $_.PrefixLength; index = $_.Index; source = $_.Source }
+            })
+        linkPrefixes = @($sortedLinks | ForEach-Object { @{ link = $_.Pair; number = $_.Number; ipv4Prefix = $_.IPv4Prefix; ipv6Prefix = $_.IPv6Prefix } })
+    }
+    $canonical = ConvertTo-CtsCanonicalJson $document
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash([System.Text.UTF8Encoding]::new($false).GetBytes($canonical)) } finally { $sha.Dispose() }
+    return (& $result ([pscustomobject]@{
+                Schema            = $script:CtsAddressPlanSchema
+                LabId             = [string]$Definition.labId
+                VmCount           = $VmCount
+                Links             = @($sortedLinks | ForEach-Object { [pscustomobject]@{ Number = $_.Number; Pair = $_.Pair; IPv4Prefix = $_.IPv4Prefix; IPv6Prefix = $_.IPv6Prefix } })
+                Entries           = @($entries)
+                CanonicalJson     = $canonical
+                AddressPlanSha256 = (($hash | ForEach-Object { $_.ToString('x2') }) -join '')
+            }))
+}
+
+function Get-CtsLabAddressCapErrors {
+    # The reader accepts at most CtsMaxAddrEnabled addresses per NIC and family; a count above the family limit is
+    # reported once, as LAB-ADDR-COUNT-RANGE, by the count reader. Explicit overrides are accepted
+    # (they are validated by Resolve-CtsLabAddressPlan). With CtsMaxAddrEnabled equal to the IPv6 family limit (64) this
+    # check can no longer fire; it is still called by the reader and kept so a future cap change has one place to start.
+    param([Parameter(Mandatory)]$Definition)
+    $property = $Definition.test.PSObject.Properties['addresses']
+    if (-not $property -or $property.Value -isnot [System.Management.Automation.PSCustomObject]) { return }
+    $block = $property.Value
+    foreach ($name in 'ipv4Count', 'ipv6Count') {
+        $count = $block.PSObject.Properties[$name]
+        if ($count -and ($count.Value -is [int] -or $count.Value -is [long]) -and $count.Value -gt $script:CtsMaxAddrEnabled -and $count.Value -le $script:CtsAddrLimit[$(if ($name -ceq 'ipv4Count') { 'IPv4' } else { 'IPv6' })]) {
+            New-CtsLabAddressError 'LAB-ADDR-NOTENABLED' "test.addresses.$name" "$name above $($script:CtsMaxAddrEnabled) is not enabled yet."
+        }
+    }
+}
+
+function Get-CtsTestAddressPlan {
+    <#
+    .SYNOPSIS
+    Returns the authoritative, validated address plan of the lab: every test NIC address and its link prefixes.
+    .DESCRIPTION
+    Derivation: IPv4 192.168.L.(V+10k), IPv6 fd00:L::V for k=0 and fd00:L::<k hex>:V otherwise, where L is the
+    link number, V the VM number and k the address index (0 is the primary address). Explicit test.addresses
+    overrides replace the derived set of one family on one NIC; their indexes follow ascending address order.
+    The result has Entries (sorted by Vm, Link, Family, Index; each Vm, Link, LinkNumber, Family, Address,
+    PrefixLength, Index, Source), Links, CanonicalJson, and AddressPlanSha256 (SHA-256 of CanonicalJson, lower-case
+    hex). Pure; throws with LAB-ADDR-* codes (exception Data['Codes']) on any invalid definition. It does not
+    apply the reader's enabled-count cap, so an in-memory definition may use any count up to 24 IPv4 / 64 IPv6.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Definition,
+        $Topology,
+        [ValidateRange(2, 5)][int]$VmCount
+    )
+    if (-not $PSBoundParameters.ContainsKey('VmCount')) {
+        $VmCount = if ($null -ne $Topology) { [int]$Topology.VmCount } else { [int]$Definition.vm.count }
+    }
+    $resolved = Resolve-CtsLabAddressPlan -Definition $Definition -VmCount $VmCount
+    if ($resolved.Errors.Count -gt 0) {
+        $exception = [System.InvalidOperationException]::new('Invalid lab address plan: ' + ((@($resolved.Errors) | ForEach-Object { "$($_.Code) $($_.Path): $($_.Message)" }) -join '; '))
+        $exception.Data['Codes'] = [string[]]@($resolved.Errors | ForEach-Object { $_.Code })
+        throw $exception
+    }
+    return $resolved.Plan
+}
+
 function Get-CtsLabTopology {
     <#
     .SYNOPSIS
     Derives VM names, links, NICs, static MACs, and addresses from the lab definition.
     .DESCRIPTION
     Link numbers follow topologies.md: AB=1, AC=2, BC=3, AD=4, BD=5, CD=6, AE=7, BE=8, CE=9, DE=10.
-    Test NIC addresses are 192.168.L.V and fd00:L::V; management is <management subnet>.V.
+    The scalar test NIC addresses (IPv4Address, IPv6Address, PeerIPv4, PeerIPv6) are address index 0 of the
+    address plan: 192.168.L.V and fd00:L::V unless test.addresses overrides them. Addresses lists every
+    planned address of the NIC; AddressPlanSha256 identifies the whole plan. Management is <management subnet>.V.
+    An invalid in-memory definition throws LAB-ADDR-* errors.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$Definition,
         [ValidateRange(2, 5)][int]$VmCount = $Definition.vm.count
     )
+    $addressPlan = Get-CtsTestAddressPlan -Definition $Definition -VmCount $VmCount
     $letters = 'A', 'B', 'C', 'D', 'E'
     $prefix = $Definition.namePrefix
     $mgmtNet = ConvertTo-CtsIPv4Network $Definition.management.subnet
@@ -268,6 +693,8 @@ function Get-CtsLabTopology {
             $links.Add([pscustomobject]@{ Number = $linkNumber; Pair = $pair; SwitchName = $switchName; Vms = @($vms[$a].Name, $vms[$b].Name) })
             foreach ($end in @(@{ Self = $a; Peer = $b }, @{ Self = $b; Peer = $a })) {
                 $self = $vms[$end.Self]; $peer = $vms[$end.Peer]
+                $selfAddresses = @($addressPlan.Entries | Where-Object { $_.Vm -ceq $end.Self -and $_.Link -ceq $pair })
+                $peerAddresses = @($addressPlan.Entries | Where-Object { $_.Vm -ceq $end.Peer -and $_.Link -ceq $pair })
                 $self.TestNics.Add([pscustomobject]@{
                         Name        = "NIC-$($end.Self)$($end.Peer)"
                         Link        = $pair
@@ -275,12 +702,13 @@ function Get-CtsLabTopology {
                         SwitchName  = $switchName
                         PeerVm      = $peer.Name
                         MacAddress  = ('00155DCE{0:X2}{1:X2}' -f $self.Number, $linkNumber)
-                        IPv4Address = "192.168.$linkNumber.$($self.Number)"
+                        IPv4Address = @($selfAddresses | Where-Object { $_.Family -ceq 'IPv4' -and $_.Index -eq 0 })[0].Address
                         IPv4Prefix  = [int]$Definition.test.ipv4Prefix
-                        IPv6Address = "fd00:$linkNumber::$($self.Number)"
+                        IPv6Address = @($selfAddresses | Where-Object { $_.Family -ceq 'IPv6' -and $_.Index -eq 0 })[0].Address
                         IPv6Prefix  = [int]$Definition.test.ipv6Prefix
-                        PeerIPv4    = "192.168.$linkNumber.$($peer.Number)"
-                        PeerIPv6    = "fd00:$linkNumber::$($peer.Number)"
+                        PeerIPv4    = @($peerAddresses | Where-Object { $_.Family -ceq 'IPv4' -and $_.Index -eq 0 })[0].Address
+                        PeerIPv6    = @($peerAddresses | Where-Object { $_.Family -ceq 'IPv6' -and $_.Index -eq 0 })[0].Address
+                        Addresses   = $selfAddresses
                     })
             }
         }
@@ -289,6 +717,7 @@ function Get-CtsLabTopology {
     return [pscustomobject]@{
         LabId      = $Definition.labId
         VmCount    = $VmCount
+        AddressPlanSha256 = $addressPlan.AddressPlanSha256
         Vms        = @($vms.Values)
         Links      = @($links)
         Management = [pscustomobject]@{

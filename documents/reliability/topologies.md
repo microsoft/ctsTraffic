@@ -1,8 +1,8 @@
 # Initial VM Topology
 
 Status: **Draft**. The first topology is two Windows VMs on Hyper-V joined by
-one Private switch, then grows to three. The runbook should support a mesh of
-up to five VMs. This is not yet an
+one Private switch, then grows to three. The runbook should support a pairwise
+topology of up to five VMs (every VM pair has its own private link). This is not yet an
 executable network configuration; validate the
 required IP families before implementation.
 
@@ -101,18 +101,22 @@ VM number `V` (VM-A = 1 through VM-E = 5). A test NIC's address is
 AB = 1, AC = 2, BC = 3, then AD = 4, BD = 5, CD = 6, AE = 7, BE = 8, CE = 9,
 DE = 10. Test NICs have no default gateway and no DNS servers. The management
 subnet (`192.168.250.0/24`, see [lab configuration](lab-configuration.md#management-path))
-is outside this range. A run uses one address family (see
-[goals and scenarios](goals-and-scenarios.md)). Both families are
-configured on the test NICs by provisioning; test-network setup verifies and
-repairs one family at a time and never changes the other family's addresses,
-and each run records its family. IPv6
-link-local addresses remain but are never used for test traffic. The
+is outside this range. A dual-stack deployment is always required (see
+[goals and scenarios](goals-and-scenarios.md)). The table above shows the
+default of one routable IPv4 and one routable IPv6 address per test NIC;
+a scenario may declare any number of routable addresses per family (counts, and
+optionally explicit address/prefix values; see the
+[scenario template](scenario-template.md)), and provisioning and test-network
+setup must support that. Test-network setup verifies and
+repairs one family per tool invocation (not a one-family run or lab) and never changes the other family's addresses.
+IPv6 link-local addresses always exist and a scenario may use them for traffic
+(they are on-link between the peer VMs). The
 `fd00:L::/64` prefixes omit the random global ID that RFC 4193 recommends;
 this deviation is accepted because the links are isolated private switches
 (see [test network](deliverables/test-network.md#addressing)).
 
 Addresses must be usable and routable
-between the intended test peers, and IPv6 test addresses must not be
+between the intended test peers, and routable IPv6 test addresses must not be
 link-local. Each private switch connects only the two peer NICs for its link.
 For each enabled address family, those endpoint NICs must have matching
 subnet prefixes. Do not attach unrelated NICs to a link switch or mix
@@ -175,6 +179,25 @@ The topology runbook must define how to handle a failed link check, a failed
 VM, a partially configured switch, and cleanup/recreation of the isolated
 switches. It must not continue with a partially built mesh.
 
+## Link and address model decisions (owner, 2026-12-28)
+
+These are the authoritative statements; other documents link here.
+
+- **Each link is its own private switch.** There is no cross-link routing and
+  no routed or shared switch in this topology.
+- **Reachability is diagonal by default:** address k on one VM reaches address
+  k on its peer (k<->k). A full mesh of address pairs is opt-in per scenario.
+- **Limits per NIC:** at most 24 routable IPv4 and 64 routable IPv6 addresses.
+- **Explicit addresses** are all-or-nothing per family and must lie inside
+  `192.168.L.0/24` and `fd00:L::/64` for now.
+- **Link-local** addresses are observed, not pinned; they are recorded in the
+  snapshot. The firewall rules for them are separate `-LL` rules.
+- Provisioning compliance becomes N-address aware, so existing clean
+  checkpoints read as drifted once N > 1. The snapshot flatten-key change is
+  accepted with a one-time re-baseline.
+
+All of this is plan, not done; see the [completion roadmap](completion-roadmap.md).
+
 ## Scaling and future topologies
 
 The pairwise mesh requires `N * (N - 1) / 2` virtual switches and `N - 1`
@@ -188,5 +211,5 @@ criteria rather than a silent variation of this baseline.
 
 Test addressing is set above; the management switch and its addressing are in
 [lab configuration](lab-configuration.md#management-path). The address-family
-matrix, including the deferred dual-stack runs, is defined in
+matrix is defined in
 [goals and scenarios](goals-and-scenarios.md).

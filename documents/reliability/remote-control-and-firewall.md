@@ -242,11 +242,40 @@ be listed, verified, and removed together.
 
 | Rule | Direction | Scope | Purpose |
 | --- | --- | --- | --- |
-| ctsTraffic TCP | Inbound, allow | Protocol TCP; local ports from the scenario; local test IP addresses; remote test IP subnets | Server listeners |
-| ctsTraffic UDP (deferred) | Inbound, allow | Protocol UDP; scenario ports; local test IP addresses; remote test IP subnets | Added with UDP scenarios |
-| ICMPv4 echo | Inbound, allow | Echo request; local and remote test IPv4 addresses/subnets | Reachability checks |
-| ICMPv6 echo | Inbound, allow | Echo request; local and remote test IPv6 addresses/subnets | Reachability checks |
-| WinRM | Inbound, allow | TCP 5985 or 5986; local management IP addresses; remote management subnet | Only when the WinRM channel is used |
+| ctsTraffic TCP / UDP | Inbound, allow | One rule per protocol, port and test link, named `ctsRel-ctsTraffic-<TCP\|UDP>-<port>-<link>`; local addresses = that NIC's IPv4 and IPv6 addresses on the link; remote = that link's IPv4 and IPv6 prefixes (never every NIC address against every prefix). Link-local access is a separate `ctsRel-ctsTraffic-<TCP\|UDP>-<port>-LL` rule (local = remote = `fe80::/64`) | Server listeners |
+| ICMPv4 echo | Inbound, allow | `ctsRel-ICMPv4-Echo-<link>`, one per link: echo request; local and remote IPv4 address/prefix of that link | Reachability checks |
+| ICMPv6 echo | Inbound, allow | `ctsRel-ICMPv6-Echo-<link>`, one per link: echo request; local and remote IPv6 address/prefix of that link. Optionally `ctsRel-ICMPv6-Echo-LL`, one per VM: local = remote = `fe80::/64` (the IPv6 link-local range, not limited to one link) | Reachability checks |
+| WinRM | Inbound, allow | `ctsRel-WinRM-HTTP`: TCP 5985 (HTTP; the tooling hardcodes this port and does not generate a 5986 rule); local management IP addresses; remote management subnet. Not owned by the per-link rule set; it is never removed by stale-rule cleanup | Only when the WinRM channel is used |
+
+Addresses come from the lab address plan (`Get-CtsTestAddressPlan`), the single
+source of truth, so each rule pairs a NIC's local addresses with the remote
+prefixes of the same link only. The guest recomputes and validates the address
+plan (`Assert-CtsFirewallAddressPlan`): canonical JSON and hash must agree, every
+link prefix must be a canonical, non-/0 CIDR of its family and disjoint from the
+management subnet, and every planned address must lie inside the prefix of its
+own link. The pre-S5 names `ctsRel-ctsTraffic-TCP`,
+`ctsRel-ICMPv4-Echo` and `ctsRel-ICMPv6-Echo` are removed as stale on the next
+provisioning pass. Removal is only of explicitly listed `ctsRel-*` names that
+are in the lab group, never by group, wildcard or prefix; other rules in the
+group that are not in the plan are reported as drift (Blocked) and left alone.
+Planned names must match the owned-name grammar (documented in the `GuestConfig.ps1`
+file header and enforced by `Test-CtsOwnedFirewallRuleName`), a same-name rule in
+another group is Blocked drift, and a port list holds at most 64 entries
+(`CtsFirewallMaxPortEntries`), at most 8 members per entry, and reports at most
+16 problems. The guest refuses to apply on a Hyper-V host (`Guard:HyperVHost`,
+`Test-CtsGuestIsHyperVHost`) unless `-AllowHyperVHost` is passed, which is never
+defaulted; `Invoke-CtsLabProvision` treats the refusal as fatal and also stops
+when the apply result has an unexpected shape.
+
+Residual risks, accepted by design:
+
+- Link-local (`-LL`) rules are one per VM with `fe80::/64` on both sides and no
+  interface filter, as specified. They admit any on-link IPv6 peer on the
+  rule's ports, including a peer on a link other than the one under test
+  (SEC-S5-07).
+- The Hyper-V host guard is an accident guard for an elevated caller, not a
+  security boundary. An elevated caller can pass `-AllowHyperVHost`, run the
+  guest script directly, or change the host by other means (SEC-S5-09).
 
 Outbound traffic is allowed by the default policy and needs no rule. IPv6
 Neighbor Discovery is covered by the built-in Core Networking rules; verify

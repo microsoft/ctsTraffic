@@ -6,7 +6,7 @@ Purpose:
     (`src\G1bLiveSeriesAdapter.ps1`, plus Step 4 opt-in updates in
     `src\PilotSuspendedLaunch.ps1` and `support\PilotConnectedGuardian.ps1`).
     Covers:
-    - CtsReliability.psm1 export boundary (exact 68 exports, 0 G1bLive* exports)
+    - CtsReliability.psm1 export boundary (exact pinned 77-name export list incl. Get-CtsTestAddressPlan, 0 G1bLive* exports)
       and zero D: references in src\G1bLiveSeriesAdapter.ps1.
     - Opt-in CreateNewProcessGroup + StdoutPath/StderrPath redirection and
       graceful CTRL_BREAK_EVENT shutdown over real NamedPipe
@@ -730,8 +730,40 @@ AfterAll {
 }
 
 Context 'Module & Legacy Invariants' {
-    It 'keeps exact 68 exports in CtsReliability.psm1 with 0 G1bLive* exports' {
-        $script:ProductModule.ExportedCommands.Count | Should -Be 68
+    It 'pins the exact 77-name export list of CtsReliability.psm1 (including Get-CtsTestAddressPlan) with 0 G1bLive* exports' {
+        $expectedExports = @(
+            'Compare-CtsPoolTagSnapshot', 'Compare-CtsSnapshot', 'Compare-CtsVersion',
+            'ConvertTo-CtsGuestFirewallPortSpec', 'ConvertTo-CtsSnapshotReport', 'Copy-CtsFromGuest',
+            'Copy-CtsToGuest', 'Get-CtsDebuggerCacheEntry', 'Get-CtsDebuggerPackageScript',
+            'Get-CtsDeviceInventory', 'Get-CtsDeviceInventoryScript', 'Get-CtsG1bBaselinePlan',
+            'Get-CtsG1bLeakSeriesAnalysis', 'Get-CtsGuestBcdDebugState', 'Get-CtsGuestClockPlan',
+            'Get-CtsGuestConfigScript', 'Get-CtsGuestConfiguration', 'Get-CtsGuestFirewallRules',
+            'Get-CtsGuestFirewallStaleRuleNames', 'Get-CtsGuestNicAddresses', 'Get-CtsHostArchitecture',
+            'Get-CtsHyperVInventory', 'Get-CtsHyperVState', 'Get-CtsIsoCacheEntry',
+            'Get-CtsLabDefinition', 'Get-CtsLabTopology', 'Get-CtsMsiProperty',
+            'Get-CtsOwnershipJournal', 'Get-CtsPilotGuestSample', 'Get-CtsPilotLiveBinary',
+            'Get-CtsPoolTagSnapshot', 'Get-CtsProvisionPlan', 'Get-CtsSettingsEvidenceFindings',
+            'Get-CtsStoredCredential', 'Get-CtsTestAddressPlan', 'Get-CtsTestNetworkPlan',
+            'Get-CtsTrafficTcpConnectionResults', 'Get-CtsTrafficTcpStatus', 'Get-CtsTrafficTcpSummary',
+            'Get-CtsWindowsIso', 'Install-CtsDebuggerPackage', 'Invoke-CtsBugcheckCaptureTest',
+            'Invoke-CtsG1bIdleNoiseSchedule', 'Invoke-CtsG1bOfflineSeries', 'Invoke-CtsGuestCommand',
+            'Invoke-CtsGuestConfiguration', 'Invoke-CtsLabProvision', 'New-CtsG1bSnapshotBundle',
+            'New-CtsGoldenImage', 'New-CtsGuestSession', 'New-CtsSnapshot',
+            'New-CtsUnattendXml', 'Remove-CtsStoredCredential', 'Resolve-CtsScenarioPlan',
+            'Resolve-CtsTestEndpoint', 'Save-CtsGuestClockPlan', 'Save-CtsTestNetworkPlan',
+            'Set-CtsGuestClock', 'Set-CtsLocalConfig', 'Set-CtsStoredCredential',
+            'Set-CtsTestNetwork', 'Test-CtsElevated', 'Test-CtsExternalIsolation',
+            'Test-CtsG1bQuiescence', 'Test-CtsGuestClock', 'Test-CtsGuestFirewallPortSpec',
+            'Test-CtsGuestIsHyperVHost', 'Test-CtsOwnedFirewallRuleName', 'Test-CtsPilotGuestSample',
+            'Test-CtsPilotPreflight', 'Test-CtsPilotRunReview', 'Test-CtsScenario',
+            'Test-CtsSnapshot', 'Test-CtsSubnetOverlap', 'Test-CtsTestNetwork',
+            'Update-CtsDebuggerCache', 'Write-CtsLogEntry'
+        )
+        $expectedExports.Count | Should -Be 77
+        $script:ProductModule.ExportedCommands.Count | Should -Be 77
+        $diff = @(Compare-Object -ReferenceObject $expectedExports -DifferenceObject @($script:ProductModule.ExportedCommands.Keys) -CaseSensitive)
+        ($diff | ForEach-Object { '{0}{1}' -f $_.SideIndicator, $_.InputObject }) -join ',' | Should -BeNullOrEmpty -Because 'any added, removed or renamed export must be a deliberate change to this pinned list'
+        $script:ProductModule.ExportedCommands.ContainsKey('Get-CtsTestAddressPlan') | Should -BeTrue
         @($script:ProductModule.ExportedCommands.Keys | Where-Object { $_ -like '*G1bLive*' }).Count | Should -Be 0
         @($script:ProductModule.ExportedCommands.Keys | Where-Object { $_ -like '*PilotConnected*' }).Count | Should -Be 0
     }
@@ -2781,6 +2813,408 @@ Context 'Series 1 calibration-readiness fixes' {
                 $ac.stdoutGuest | Should -BeExactly "$guestRunDir\$($slotPair.Name)-stdout.txt"
                 $ac.stderrGuest | Should -BeExactly "$guestRunDir\$($slotPair.Name)-stderr.txt"
             }
+        }
+    }
+
+    It 'S15: Invoke-CtsG1bLiveStartClient joins argv with the canonical helper under the registry gate, tells the guardian argumentPolicy ctsTraffic, and refuses a forbidden argv before any admission or stage' {
+        $fx = New-Step4V2SnapshotFixture -LabRoot $case.Work
+        $runsOut = Join-Path $case.Work 'runs-startclient-s15'
+        $null = [IO.Directory]::CreateDirectory($runsOut)
+        Set-TestProtectedDirAcl -Path $runsOut
+
+        InModuleScope CtsReliability -Parameters @{
+            Case         = $case
+            Fx           = $fx
+            RunsOut      = $runsOut
+            WorkerSha256 = $script:WorkerSha256
+            WorkerPath   = $script:WorkerExePath
+        } {
+            param($Case, $Fx, $RunsOut, $WorkerSha256, $WorkerPath)
+
+            $signer = New-CtsPilotAuthoritySigner
+            $Case.Disposables.Add($signer)
+            $runId = [guid]::NewGuid()
+            $attemptId = [guid]::NewGuid()
+            $app = New-CtsG1bLiveApproval -Signer $signer -Definition $Fx.Definition -SnapshotBytes $Fx.SnapshotBytes `
+                -RunId $runId -AttemptId $attemptId -BinarySha256 $WorkerSha256 -RequireMachineScope $false -AllowOfflineTestScope
+
+            $hostRunDir = Join-Path $RunsOut "baseline-$($runId.ToString('D'))"
+            $evDir = Join-Path $hostRunDir 'evidence'
+            $slotsDir = Join-Path $hostRunDir 'slots'
+            $null = [IO.Directory]::CreateDirectory($evDir)
+            $null = [IO.Directory]::CreateDirectory($slotsDir)
+
+            $srvVm = [guid]::NewGuid(); $cliVm = [guid]::NewGuid()
+            $srvBoot = [guid]::NewGuid(); $cliBoot = [guid]::NewGuid()
+            $hostInstallId = [guid]::NewGuid()
+            $srvStartedBinding = [pscustomobject]@{
+                Binding = [pscustomobject]@{
+                    Run = $runId.ToString('D'); Attempt = $attemptId.ToString('D'); Epoch = 1L
+                    Vm = $srvVm.ToString('D'); Boot = $srvBoot.ToString('D'); SpecHash = ('A' * 64)
+                    ExecutableHash = $WorkerSha256; GuardianPin = [guid]::NewGuid().ToString('D'); Reservation = [guid]::NewGuid().ToString('D')
+                }
+                Start = [guid]::NewGuid().ToString('D'); ChildPin = [guid]::NewGuid().ToString('D'); Created = 1000L
+            }
+
+            $global:S15Cap = @{ Stage = @(); Admission = @(); Rpc = @(); Closeout = 0 }
+            $newMockDisposable = {
+                $obj = [pscustomobject]@{}
+                Add-Member -InputObject $obj -MemberType ScriptMethod -Name Dispose -Value { }
+                $obj
+            }
+            $newMockAuth = {
+                $obj = [pscustomobject]@{ Authenticated = $true }
+                Add-Member -InputObject $obj -MemberType ScriptMethod -Name Dispose -Value { }
+                $obj
+            }
+            $newMockSigner = {
+                $obj = [pscustomobject]@{ PublicKeySha256 = ('D' * 64) }
+                Add-Member -InputObject $obj -MemberType ScriptMethod -Name Dispose -Value { }
+                $obj
+            }
+
+            Mock Invoke-CtsG1bLiveEnsureHostAuxDirs { }
+            Mock Invoke-CtsG1bLiveRenewServerLease { }
+            Mock Invoke-CtsG1bLiveCloseoutClientSlot { $global:S15Cap.Closeout++ }
+            Mock Invoke-CtsPilotConnectedServerProbe {
+                [pscustomobject]@{ HostObservedTicks = [long][System.Diagnostics.Stopwatch]::GetTimestamp() }
+            }
+            Mock Use-CtsPilotGuestReservationHostDispatchFence {
+                [pscustomobject]@{ Outcome = [PilotGuestReservationOutcome]::LeaseValid; Reason = 'None' }
+            }
+            Mock New-CtsPilotConnectedProtectedDirectory { & $newMockDisposable }.GetNewClosure()
+            Mock New-CtsPilotHostAdmissionStoreOffline { @{ Enrollment = @{ StoreId = [guid]::NewGuid() } } }
+            Mock New-CtsPilotAuthoritySigner { & $newMockSigner }.GetNewClosure()
+            Mock New-CtsPilotHostAuthorityBinding { @{ MockBinding = $true } }
+            Mock Invoke-CtsPilotAnchoredAdmission {
+                param($Binding, $Operation, $Data, $AttemptSession)
+                $global:S15Cap.Admission += , @{ Operation = [string]$Operation; Data = $Data }
+                @{ AttemptSession = @{ MockSession = $true } }
+            }
+            Mock ConvertTo-CtsPilotConnectedHostUseReceipt { @{ MockReceipt = $true } }
+            Mock Invoke-CtsG1bDirectJob {
+                param($GuestSession, $TimeoutSeconds, $Operation, $ScriptBlock, $ArgumentList)
+                $global:S15Cap.Stage += , @($ArgumentList)
+                @{
+                    BundleDirectory    = 'C:\ctsReliability\runs\mock\bundle'
+                    GuardianScriptPath = 'C:\ctsReliability\runs\mock\PilotConnectedGuardian.ps1'
+                    SpecPath           = 'C:\ctsReliability\runs\mock\spec.json'
+                }
+            }
+            Mock New-CtsPilotPeerAuthSession { & $newMockAuth }.GetNewClosure()
+            Mock Start-CtsPilotConnectedGuestGuardian { @{ Token = 'mock-cli-token' } }
+            Mock Invoke-CtsPilotConnectedAuthHandshake { }
+            Mock Invoke-CtsPilotConnectedClientProbe { }
+            Mock Send-CtsPilotConnectedAuthFrameRpc {
+                param($HostAuthSession, $FrameType, $Body, $Token, $TimeoutSeconds, $GuestSession)
+                $global:S15Cap.Rpc += , [string]$FrameType
+                if ($FrameType -ceq 'SpendAndLaunch') {
+                    return @{ Body = @{ startedBinding = @{ Created = 2000L; Binding = @{ SpecHash = ('B' * 64) } }; childProcessId = 7100 } }
+                }
+                return @{ Body = @{} }
+            }
+
+            $childEnv = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+            $childEnv['SystemRoot'] = 'C:\Windows'
+            $guestRunDir = [string]$app['guestRunDirectory']
+            $newState = {
+                @{
+                    approval             = $app
+                    requireMachineScope  = $false
+                    authorityBinding     = @{ StoreEnrollment = @{ HostInstallation = $hostInstallId; SupervisorPin = [guid]::NewGuid() } }
+                    hostInstallId        = $hostInstallId
+                    runId                = $runId
+                    attemptId            = $attemptId
+                    epoch                = 1L
+                    serverPort           = 4444
+                    serverAddress        = [string]$app['serverAddress']
+                    clientAddress        = [string]$app['clientAddress']
+                    executable           = $WorkerPath
+                    binarySha256         = $WorkerSha256
+                    guestRunDir          = $guestRunDir
+                    hostRunDir           = $hostRunDir
+                    evidenceDir          = $evDir
+                    slotsRootDir         = $slotsDir
+                    childEnv             = $childEnv
+                    depManifest          = @{ Base64Files = @{}; Hashes = @{} }
+                    ticksPerMs           = 10000L
+                    maxListenerAgeMs     = 15000L
+                    gracefulStopTimeoutMs = 30000
+                    powerShellPath       = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+                    vmIds                = @{ Server = $srvVm; Client = $cliVm }
+                    bootGuids            = @{ Server = $srvBoot; Client = $cliBoot }
+                    guestInstallIds      = @{ Server = [guid]::NewGuid(); Client = [guid]::NewGuid() }
+                    serverStartedBinding = $srvStartedBinding
+                    serverHostAuth       = [pscustomobject]@{ Authenticated = $true }
+                    serverGuardian       = @{ Token = 'mock-srv-token' }
+                    serverPid            = 5150
+                    serverLastProbe      = $null
+                    sessions             = @{
+                        Server = [pscustomobject]@{ Channel = 'Direct'; Target = 'ctsRel-A'; Session = [pscustomobject]@{ Id = 1 }; LogPath = '' }
+                        Client = [pscustomobject]@{ Channel = 'Direct'; Target = 'ctsRel-B'; Session = [pscustomobject]@{ Id = 2 }; LogPath = '' }
+                    }
+                    activeClient         = $null
+                    slotResults          = @{}
+                    clientWorkCumulative = @{ completedConnections = 0L; bytesSent = 0L; bytesRecv = 0L }
+                    errors               = [Collections.Generic.List[string]]::new()
+                }
+            }.GetNewClosure()
+
+            # In-memory slot 0 whose host-owned path contains a space: the canonical join quotes it, a plain space join would not.
+            $orig = @($app['clientSlots'][0])
+            $spaced = [string[]]@($orig | ForEach-Object {
+                if ($_ -clike '-ConnectionFilename:*') { '-ConnectionFilename:' + (Split-Path -Parent $_.Substring(20)) + '\sp ace\' + (Split-Path -Leaf $_.Substring(20)) } else { $_ }
+            })
+            ($spaced -join ' ') | Should -Not -BeExactly ($orig -join ' ')
+            (Test-CtsTrafficLaunchArgv -Argv $spaced).Ok | Should -BeTrue
+            $app['clientSlots'][0] = $spaced
+            $canonicalLine = ConvertTo-CtsWindowsCommandLine -Argv $spaced -ApplicationPath $WorkerPath
+            $plainLine = $spaced -join ' '
+            $canonicalLine | Should -Not -BeExactly $plainLine
+            $canonicalHash = [CtsReliability.PilotSuspended.LaunchSpec]::Create($WorkerPath, $canonicalLine, $guestRunDir, $childEnv).SpecSha256
+            $plainHash = [CtsReliability.PilotSuspended.LaunchSpec]::Create($WorkerPath, $plainLine, $guestRunDir, $childEnv).SpecSha256
+            $canonicalHash | Should -Not -BeExactly $plainHash
+
+            $state = & $newState
+            $res = Invoke-CtsG1bLiveStartClient -State $state -SlotIndex 0 -SlotName 'warmup' -NowMs 1000L -DeadlineMs 31000L
+            $res.started | Should -BeTrue -Because "detail=$($res['detail'])"
+            if ($null -ne $state.activeClient.secret) { $Case.Disposables.Add($state.activeClient.secret) }
+
+            $tmpl = $global:S15Cap.Stage[0][5]
+            $tmpl['argumentPolicy'] | Should -BeExactly 'ctsTraffic'
+            @($tmpl['arguments']) | Should -BeExactly $spaced
+            $tmpl['specHash'] | Should -BeExactly $canonicalHash
+            $rb = $global:S15Cap.Stage[0][6]
+            $rb['SpecHash'] | Should -BeExactly $canonicalHash
+            $startAdm = @($global:S15Cap.Admission | Where-Object { $_.Operation -ceq 'Start' })[0]
+            $startAdm.Data.ExpectedRoles[0].SpecHash | Should -BeExactly $canonicalHash
+            $reserveAdm = @($global:S15Cap.Admission | Where-Object { $_.Operation -ceq 'Reserve' })[0]
+            $reserveAdm.Data.SpecHash | Should -BeExactly $canonicalHash
+
+            # A forbidden option in the approved slot never reaches admission, staging or the guardian.
+            $global:S15Cap = @{ Stage = @(); Admission = @(); Rpc = @(); Closeout = 0 }
+            $app['clientSlots'][1] = [string[]]@($app['clientSlots'][1] + '-Iterations:1')
+            (Test-CtsTrafficLaunchArgv -Argv @($app['clientSlots'][1])).Ok | Should -BeFalse
+            $state2 = & $newState
+            $res2 = Invoke-CtsG1bLiveStartClient -State $state2 -SlotIndex 1 -SlotName 'iter1' -NowMs 1000L -DeadlineMs 31000L
+            $res2.started | Should -BeFalse
+            $res2.detail | Should -Match 'LAUNCH-ARGV-FORBIDDEN'
+            $global:S15Cap.Stage.Count | Should -Be 0
+            $global:S15Cap.Admission.Count | Should -Be 0
+            $global:S15Cap.Rpc.Count | Should -Be 0
+            $global:S15Cap.Closeout | Should -Be 1
+            Remove-Variable -Name S15Cap -Scope Global
+        }
+    }
+
+    It 'S15: Invoke-CtsG1bLiveStartServer joins argv with the canonical helper under the registry gate, tells the guardian argumentPolicy ctsTraffic, and refuses a forbidden argv before any admission or stage' {
+        $fx = New-Step4V2SnapshotFixture -LabRoot $case.Work
+        $runsOut = Join-Path $case.Work 'runs-startserver-s15'
+        $null = [IO.Directory]::CreateDirectory($runsOut)
+        Set-TestProtectedDirAcl -Path $runsOut
+
+        InModuleScope CtsReliability -Parameters @{
+            Case         = $case
+            Fx           = $fx
+            RunsOut      = $runsOut
+            WorkerSha256 = $script:WorkerSha256
+            WorkerPath   = $script:WorkerExePath
+        } {
+            param($Case, $Fx, $RunsOut, $WorkerSha256, $WorkerPath)
+
+            $signer = New-CtsPilotAuthoritySigner
+            $Case.Disposables.Add($signer)
+            $runId = [guid]::NewGuid()
+            $attemptId = [guid]::NewGuid()
+            $app = New-CtsG1bLiveApproval -Signer $signer -Definition $Fx.Definition -SnapshotBytes $Fx.SnapshotBytes `
+                -RunId $runId -AttemptId $attemptId -BinarySha256 $WorkerSha256 -RequireMachineScope $false -AllowOfflineTestScope
+
+            $hostRunDir = Join-Path $RunsOut "baseline-$($runId.ToString('D'))"
+            $evDir = Join-Path $hostRunDir 'evidence'
+            $null = [IO.Directory]::CreateDirectory($evDir)
+            $null = [IO.Directory]::CreateDirectory((Join-Path $hostRunDir 'slots'))
+
+            $vmA = [guid]::NewGuid(); $vmB = [guid]::NewGuid()
+            $mgA = [guid]::NewGuid().ToString('D'); $mgB = [guid]::NewGuid().ToString('D')
+            $srvVmName = [string]$app['serverVMName']
+            $cliVmName = [string]$app['clientVMName']
+            $global:S15Cap = @{ Stage = @(); Admission = @(); Rpc = @(); Closeout = 0 }
+            $newMockAuth = {
+                $obj = [pscustomobject]@{ Authenticated = $true }
+                Add-Member -InputObject $obj -MemberType ScriptMethod -Name Dispose -Value { }
+                $obj
+            }
+
+            Mock Invoke-CtsG1bLiveEnsureHostAuxDirs { }
+            Mock Invoke-CtsG1bLiveRenewServerLease { }
+            Mock Invoke-CtsG1bLiveCloseoutServerForAbort { $global:S15Cap.Closeout++ }
+            Mock Get-VM {
+                param([string[]]$Name)
+                $n = @($Name)[0]
+                if ($n -ceq $srvVmName) { [pscustomobject]@{ Name = $n; Id = $vmA } } else { [pscustomobject]@{ Name = $n; Id = $vmB } }
+            }.GetNewClosure()
+            Mock New-CtsGuestSession {
+                param($VMName, $Channel, $Credential, $LogPath)
+                [pscustomobject]@{ Channel = $Channel; VMName = $VMName; Target = $VMName; LogPath = $LogPath; Session = [pscustomobject]@{ Id = 1 } }
+            }
+            Mock Get-CtsPilotLiveBinary { [pscustomobject]@{ WorkloadAuthorized = $false } }
+            Mock Assert-CtsPilotServerPortFree { }
+            Mock Test-CtsG1bLiveHealth {
+                [pscustomobject]@{
+                    rebooted = $false; crashed = $false; healthProbeFailed = $false; detail = $null
+                    bootIds = @{
+                        server     = 'A' * 64
+                        client     = 'B' * 64
+                        server_raw = [pscustomobject]@{ machineGuid = $mgA; bootUtc = '2026-12-23T00:00:00Z'; dumps = @(); systemDump = $null }
+                        client_raw = [pscustomobject]@{ machineGuid = $mgB; bootUtc = '2026-12-23T00:00:00Z'; dumps = @(); systemDump = $null }
+                    }
+                }
+            }.GetNewClosure()
+            Mock Invoke-CtsPilotAnchoredAdmission {
+                param($Binding, $Operation, $Data, $AttemptSession)
+                $global:S15Cap.Admission += , @{ Operation = [string]$Operation; Data = $Data }
+                @{ AttemptSession = @{ MockSession = $true } }
+            }
+            Mock ConvertTo-CtsPilotConnectedHostUseReceipt { @{ MockReceipt = $true } }
+            Mock Invoke-CtsG1bDirectJob {
+                param($GuestSession, $TimeoutSeconds, $Operation, $ScriptBlock, $ArgumentList)
+                $global:S15Cap.Stage += , @($ArgumentList)
+                @{
+                    BundleDirectory    = 'C:\ctsReliability\runs\mock\bundle'
+                    GuardianScriptPath = 'C:\ctsReliability\runs\mock\PilotConnectedGuardian.ps1'
+                    SpecPath           = 'C:\ctsReliability\runs\mock\spec.json'
+                }
+            }
+            Mock New-CtsPilotPeerAuthSession { & $newMockAuth }.GetNewClosure()
+            Mock Start-CtsPilotConnectedGuestGuardian { @{ Token = 'mock-srv-token' } }
+            Mock Invoke-CtsPilotConnectedAuthHandshake { }
+            Mock Invoke-CtsPilotConnectedServerProbe {
+                [pscustomobject]@{ Listening = $true; HostObservedTicks = [long][System.Diagnostics.Stopwatch]::GetTimestamp() }
+            }
+            Mock Send-CtsPilotConnectedAuthFrameRpc {
+                param($HostAuthSession, $FrameType, $Body, $Token, $TimeoutSeconds, $GuestSession)
+                $global:S15Cap.Rpc += , [string]$FrameType
+                if ($FrameType -ceq 'SpendAndLaunch') {
+                    return @{ Body = @{ startedBinding = @{ Created = 2000L; Binding = @{ SpecHash = ('B' * 64) } }; childProcessId = 7100 } }
+                }
+                return @{ Body = @{} }
+            }
+
+            $childEnv = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+            $childEnv['SystemRoot'] = 'C:\Windows'
+            $guestRunDir = [string]$app['guestRunDirectory']
+            $hostInstallId = [guid]::NewGuid()
+            $cred = [pscredential]::new('offline', (ConvertTo-SecureString 'offline' -AsPlainText -Force))
+            $newState = {
+                @{
+                    approval              = $app
+                    credential            = $cred
+                    clock                 = [pscustomobject]@{ GetElapsedMs = { 0L } }
+                    requireMachineScope   = $false
+                    authorityBinding      = @{ MockBinding = $true }
+                    hostInstallId         = $hostInstallId
+                    runId                 = $runId
+                    attemptId             = $attemptId
+                    epoch                 = 1L
+                    serverPort            = 4444
+                    serverVmName          = $srvVmName
+                    clientVmName          = $cliVmName
+                    serverDeviceId        = $srvVmName.ToUpperInvariant()
+                    clientDeviceId        = $cliVmName.ToUpperInvariant()
+                    serverAddress         = [string]$app['serverAddress']
+                    clientAddress         = [string]$app['clientAddress']
+                    executable            = $WorkerPath
+                    binarySha256          = $WorkerSha256
+                    guestRunDir           = $guestRunDir
+                    hostRunDir            = $hostRunDir
+                    evidenceDir           = $evDir
+                    childEnv              = $childEnv
+                    depManifest           = @{ Base64Files = @{}; Hashes = @{} }
+                    serverLeaseMs         = 60000
+                    serverMaxLeaseMs      = 6500000L
+                    maxListenerAgeMs      = 15000L
+                    gracefulStopTimeoutMs = 30000
+                    powerShellPath        = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+                    sessions              = @{}
+                    vmIds                 = @{}
+                    bootGuids             = @{}
+                    bootAnchors           = @{}
+                    guestInstallIds       = @{}
+                    serverAttemptStarted  = $false
+                    serverGuardianPin     = [guid]::NewGuid()
+                    serverReservationId   = [guid]::NewGuid()
+                    serverStartId         = [guid]::NewGuid()
+                    serverChildPin        = [guid]::NewGuid()
+                    serverStdoutGuest     = "$guestRunDir\server-stdout.txt"
+                    serverStderrGuest     = "$guestRunDir\server-stderr.txt"
+                    bootstrapFailed       = $false
+                    healthProbeFailed     = $false
+                }
+            }.GetNewClosure()
+
+            # In-memory server argv with a spaced host-owned path: the canonical join quotes it, a plain space join would not.
+            $spaced = [string[]]@(@($app['serverArguments']) | ForEach-Object {
+                if ($_ -clike '-ConnectionFilename:*') { '-ConnectionFilename:' + $guestRunDir + '\sp ace\server-connection.csv' } else { $_ }
+            })
+            ($spaced -join ' ') | Should -Not -BeExactly (@($app['serverArguments']) -join ' ')
+            (Test-CtsTrafficLaunchArgv -Argv $spaced).Ok | Should -BeTrue -Because ($spaced -join ' | ')
+            $app['serverArguments'] = $spaced
+            $canonicalLine = ConvertTo-CtsWindowsCommandLine -Argv $spaced -ApplicationPath $WorkerPath
+            $plainLine = $spaced -join ' '
+            $canonicalLine | Should -Not -BeExactly $plainLine
+            $canonicalHash = [CtsReliability.PilotSuspended.LaunchSpec]::Create($WorkerPath, $canonicalLine, $guestRunDir, $childEnv).SpecSha256
+            $plainHash = [CtsReliability.PilotSuspended.LaunchSpec]::Create($WorkerPath, $plainLine, $guestRunDir, $childEnv).SpecSha256
+            $canonicalHash | Should -Not -BeExactly $plainHash
+
+            $state = & $newState
+            $res = Invoke-CtsG1bLiveStartServer -State $state -NowMs 1000L -DeadlineMs 31000L
+            $res.started | Should -BeTrue -Because "detail=$($res['detail'])"
+            if ($null -ne $state.serverSecret) { $Case.Disposables.Add($state.serverSecret) }
+
+            $tmpl = $global:S15Cap.Stage[0][5]
+            $tmpl['role'] | Should -BeExactly 'Server'
+            $tmpl['argumentPolicy'] | Should -BeExactly 'ctsTraffic'
+            @($tmpl['arguments']) | Should -BeExactly $spaced
+            $tmpl['specHash'] | Should -BeExactly $canonicalHash
+            $global:S15Cap.Stage[0][6]['SpecHash'] | Should -BeExactly $canonicalHash
+            $startAdm = @($global:S15Cap.Admission | Where-Object { $_.Operation -ceq 'Start' })[0]
+            $startAdm.Data.ExpectedRoles[0].SpecHash | Should -BeExactly $canonicalHash
+            $reserveAdm = @($global:S15Cap.Admission | Where-Object { $_.Operation -ceq 'Reserve' })[0]
+            $reserveAdm.Data.SpecHash | Should -BeExactly $canonicalHash
+
+            # A forbidden option in the approved server argv never reaches admission, staging or the guardian.
+            $global:S15Cap = @{ Stage = @(); Admission = @(); Rpc = @(); Closeout = 0 }
+            $app['serverArguments'] = [string[]]@($spaced + '-Iterations:1')
+            (Test-CtsTrafficLaunchArgv -Argv @($app['serverArguments'])).Ok | Should -BeFalse
+            $state2 = & $newState
+            $res2 = Invoke-CtsG1bLiveStartServer -State $state2 -NowMs 1000L -DeadlineMs 31000L
+            $res2.started | Should -BeFalse
+            $res2.detail | Should -Match 'LAUNCH-ARGV-FORBIDDEN'
+            $state2.bootstrapFailed | Should -BeTrue
+            $global:S15Cap.Stage.Count | Should -Be 0
+            $global:S15Cap.Admission.Count | Should -Be 0
+            $global:S15Cap.Rpc.Count | Should -Be 0
+            Remove-Variable -Name S15Cap -Scope Global
+        }
+    }
+
+    It 'S15: the live adapter has exactly two argv joins, both ConvertTo-CtsWindowsCommandLine -CtsTrafficRegistry, and both guardian specs carry argumentPolicy ctsTraffic' {
+        $path = Join-Path $script:ReliabilityRoot 'src\G1bLiveSeriesAdapter.ps1'
+        $tokens = $null; $errs = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errs)
+        $errs.Count | Should -Be 0
+        $calls = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'ConvertTo-CtsWindowsCommandLine' }, $true))
+        $calls.Count | Should -Be 2
+        foreach ($c in $calls) {
+            @($c.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -ceq 'CtsTrafficRegistry' }).Count | Should -Be 1
+            @($c.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -ceq 'ApplicationPath' }).Count | Should -Be 1
+        }
+        $policy = @($ast.FindAll({ param($n)
+            $n -is [System.Management.Automation.Language.HashtableAst] -and @($n.KeyValuePairs | Where-Object { $_.Item1.Extent.Text -ceq 'argumentPolicy' }).Count -gt 0 }, $true))
+        $policy.Count | Should -Be 2
+        foreach ($h in $policy) {
+            $kv = @($h.KeyValuePairs | Where-Object { $_.Item1.Extent.Text -ceq 'argumentPolicy' })[0]
+            $kv.Item2.Extent.Text | Should -BeExactly "'ctsTraffic'"
         }
     }
 

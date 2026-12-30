@@ -101,7 +101,7 @@ $script:CtsDeviceInventoryScript = {
     $sections.ipAddresses = Section 'Get-NetIPAddress' {
         @(Get-NetIPAddress | Where-Object { $_.InterfaceAlias -notlike 'Loopback*' } | Sort-Object InterfaceAlias, AddressFamily, IPAddress | ForEach-Object {
                 [ordered]@{
-                    interfaceAlias = $_.InterfaceAlias; addressFamily = [string]$_.AddressFamily; ipAddress = $_.IPAddress
+                    interfaceAlias = $_.InterfaceAlias; interfaceIndex = [int]$_.InterfaceIndex; addressFamily = [string]$_.AddressFamily; ipAddress = $_.IPAddress
                     prefixLength = $_.PrefixLength; prefixOrigin = [string]$_.PrefixOrigin; suffixOrigin = [string]$_.SuffixOrigin
                     addressState = [string]$_.AddressState
                 }

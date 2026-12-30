@@ -1,4 +1,4 @@
-#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
+﻿#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0' }
 # Tests for the thin entry scripts in TestScripts\Reliability. Module functions are mocked; these tests prove
 # each script loads the lab definition, passes the right arguments, and plans by default.
 
@@ -6,6 +6,18 @@ BeforeAll {
     $script:Root = Split-Path $PSScriptRoot -Parent
     Import-Module (Join-Path $script:Root 'CtsReliability.psm1') -Force
     function Invoke-Entry([string]$Name, [hashtable]$Arguments = @{}) { & (Join-Path $script:Root $Name) @Arguments }
+    # The entry scripts call Get-CtsLabDefinition with no -LocalPath, which would merge the host's
+    # <labRoot>\lab.local.json. Every call is redirected to the real loader with a nonexistent -LocalPath, so the
+    # checked-in definition (or the -LabDefinitionPath file) loads and no host file is ever read.
+    $realGetLabDefinition = Get-Command Get-CtsLabDefinition -Module CtsReliability
+    $noLocalLab = Join-Path ([IO.Path]::GetTempPath()) ('cts-entry-no-local-{0}\lab.local.json' -f [guid]::NewGuid().ToString('N'))
+    # A closure, because the mock body runs in the caller's session state and cannot see $script: variables.
+    Mock Get-CtsLabDefinition ({
+            param($Path)
+            $loadArguments = @{ LocalPath = $noLocalLab }
+            if ($Path) { $loadArguments['Path'] = $Path }
+            & $realGetLabDefinition @loadArguments
+        }.GetNewClosure())
     function New-TestCredential([string]$User = 'ctsadmin', [string]$Password = 'unused-Pw1') {
         $secure = New-Object System.Security.SecureString
         foreach ($ch in $Password.ToCharArray()) { $secure.AppendChar($ch) }
@@ -74,6 +86,7 @@ Describe 'New-CtsGoldenImage.ps1' {
     It 'plans by default' {
         Invoke-Entry 'New-CtsGoldenImage.ps1' @{ IsoPath = 'D:\x.iso' } | Should -Be 'result'
         Should -Invoke New-CtsGoldenImage -Times 1 -Exactly -ParameterFilter { $IsoPath -eq 'D:\x.iso' -and -not $Apply -and $Definition.labId -eq 'ctsrel-v1' }
+        Should -Invoke Get-CtsLabDefinition -Times 1 -Exactly -ParameterFilter { -not $Path } -Because 'the default read must go through the isolated loader, never the host lab.local.json'
     }
     It 'passes -Apply and -LogPath' {
         Invoke-Entry 'New-CtsGoldenImage.ps1' @{ IsoPath = 'D:\x.iso'; Apply = $true; LogPath = 'C:\l.jsonl' } | Out-Null
@@ -332,6 +345,25 @@ Describe 'Invoke-CtsBugcheckCaptureTest.ps1' {
             $DebuggerPath -eq 'C:\d\cdb.exe' -and $PreviousAttemptReviewed -eq 'C:\e\bugcheck-x'
         }
     }
+    It 'forwards -Architecture <Value> to the capture test' -ForEach @(@{ Value = 'arm64' }, @{ Value = 'amd64' }) {
+        Invoke-Entry 'Invoke-CtsBugcheckCaptureTest.ps1' @{ VMName = 'ctsRel-A'; Stage = 'Prepare'; NotMyFaultPath = 'C:\n.exe'; Architecture = $Value } | Out-Null
+        Should -Invoke Invoke-CtsBugcheckCaptureTest -Times 1 -Exactly -ParameterFilter { $Architecture -eq $Value }
+    }
+    It 'defaults to amd64: it forwards nothing or amd64 when -Architecture is omitted' {
+        Invoke-Entry 'Invoke-CtsBugcheckCaptureTest.ps1' @{ VMName = 'ctsRel-A'; Stage = 'Prepare'; NotMyFaultPath = 'C:\n.exe' } | Out-Null
+        Should -Invoke Invoke-CtsBugcheckCaptureTest -Times 1 -Exactly -ParameterFilter { -not $PSBoundParameters.ContainsKey('Architecture') -or $Architecture -eq 'amd64' }
+    }
+    It 'rejects the invalid -Architecture value <Value>' -ForEach @(@{ Value = 'x86' }, @{ Value = 'arm' }, @{ Value = '' }) {
+        { Invoke-Entry 'Invoke-CtsBugcheckCaptureTest.ps1' @{ VMName = 'ctsRel-A'; Stage = 'Prepare'; NotMyFaultPath = 'C:\n.exe'; Architecture = $Value } } |
+            Should -Throw -ExpectedMessage "*'Architecture'*does not belong to the set*amd64,arm64*"
+        Should -Invoke Invoke-CtsBugcheckCaptureTest -Times 0
+    }
+    It 'declares -Architecture on the Run parameter set with ValidateSet amd64, arm64' {
+        $parameter = (Get-Command (Join-Path $script:Root 'Invoke-CtsBugcheckCaptureTest.ps1')).Parameters['Architecture']
+        $parameter | Should -Not -BeNullOrEmpty
+        @($parameter.Attributes | Where-Object { $_ -is [Management.Automation.ValidateSetAttribute] } | ForEach-Object { $_.ValidValues }) | Should -Be @('amd64', 'arm64')
+        $parameter.Attributes.Where({ $_ -is [Management.Automation.ParameterAttribute] }).ParameterSetName | Should -Be 'Run'
+    }
     It 'runs the supervisor mode without a credential' {
         Invoke-Entry 'Invoke-CtsBugcheckCaptureTest.ps1' @{ SupervisedRecovery = $true; EvidenceDirectory = 'C:\e\bugcheck-x' } | Out-Null
         Should -Invoke Get-CtsStoredCredential -Times 0
@@ -462,6 +494,31 @@ Describe 'Set-CtsTestNetwork.ps1' {
         Mock Test-CtsTestNetwork { [pscustomobject]@{ status = 'InsufficientEvidence' } }
         { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv6'; Verify = $true; EvidencePath = 'C:\v.json' } } | Should -Throw '*InsufficientEvidence*'
         Should -Invoke Test-CtsTestNetwork -Times 2 -Exactly -Scope It
+    }
+    It 'accepts -Mesh only with -Apply or -Verify, and -AddressFamily Both only with -Verify, and passes them through' {
+        Mock Get-CtsLabDefinition { [pscustomobject]@{ labId = 'ctsrel-v1' } }
+        { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv4'; Mesh = $true } } | Should -Throw '*-Mesh is only valid with -Apply or -Verify*'
+        { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv4'; Mesh = $true; PlanPath = 'C:\p.json' } } | Should -Throw '*-Mesh is only valid*'
+        foreach ($mode in @{ }, @{ PlanPath = 'C:\p.json' }, @{ Apply = $true; PlanPath = 'C:\p.json'; ApprovedPlanSha256 = 'A' * 64; EvidencePath = 'C:\j.jsonl' }) {
+            $arguments = @{ AddressFamily = 'Both' } + $mode
+            { Invoke-Entry 'Set-CtsTestNetwork.ps1' $arguments } | Should -Throw '*Both is valid only with -Verify*'
+        }
+        # ValidateSet is case-insensitive, so the spelling of Both must not bypass the rule.
+        foreach ($spelling in 'both', 'BOTH', 'bOTh') {
+            { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = $spelling } } | Should -Throw '*Both is valid only with -Verify*'
+            { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = $spelling; PlanPath = 'C:\p.json' } } | Should -Throw '*Both is valid only with -Verify*'
+        }
+        Should -Invoke Get-CtsLabDefinition -Times 0 -Scope It
+        Should -Invoke Get-CtsTestNetworkPlan -Times 0 -Scope It
+        Should -Invoke Set-CtsTestNetwork -Times 0 -Scope It
+        Should -Invoke Test-CtsTestNetwork -Times 0 -Scope It
+
+        Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'Both'; Verify = $true; Mesh = $true; EvidencePath = 'C:\v.json' } | Out-Null
+        Should -Invoke Test-CtsTestNetwork -Times 1 -Exactly -Scope It -ParameterFilter { $AddressFamily -eq 'Both' -and $Mesh -and $EvidencePath -eq 'C:\v.json' }
+        Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv4'; Verify = $true; EvidencePath = 'C:\v.json' } | Out-Null
+        Should -Invoke Test-CtsTestNetwork -Times 1 -Exactly -Scope It -ParameterFilter { $AddressFamily -eq 'IPv4' -and -not $Mesh }
+        Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv6'; Apply = $true; Mesh = $true; PlanPath = 'C:\p.json'; ApprovedPlanSha256 = 'A' * 64; EvidencePath = 'C:\j.jsonl' } | Out-Null
+        Should -Invoke Set-CtsTestNetwork -Times 1 -Exactly -Scope It -ParameterFilter { $Apply -and $Mesh -and $AddressFamily -eq 'IPv6' }
     }
     It 'rejects -Apply with -Verify, and approval or evidence parameters when planning' {
         { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv4'; Apply = $true; Verify = $true; PlanPath = 'C:\p.json'; ApprovedPlanSha256 = 'A' * 64; EvidencePath = 'C:\j.jsonl' } } |

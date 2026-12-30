@@ -14,21 +14,37 @@ and the guest-side check of the
 - **Plan (default, read-only).** For one address family, it observes the
   host and every declared lab VM over PowerShell Direct, evaluates the
   isolation rules, and computes the test-NIC address changes. It writes a
-  new plan file and prints its SHA-256.
+  new plan file (schema `ctsReliability.testNetworkPlan/2`) and prints its
+  SHA-256.
 - **Apply (`-Apply`).** Needs the plan, the approved SHA-256 and a new
-  evidence (journal) path. It changes only guests: test-NIC addresses for
-  the selected family, and the guest RRAS remediation (GR1) if the plan
-  contains it. It then verifies readiness, isolation and reachability.
+  evidence (journal) path. Running a family needs that family's approved
+  plan hash; there is no apply without it. It changes only guests: test-NIC
+  addresses for the selected family, and the guest RRAS remediation (GR1) if
+  the plan contains it. It then verifies readiness, isolation and
+  reachability.
 - **Verify (`-Verify`, read-only).** Checks isolation, readiness, TCP 5985
   to each guest management address, and test-link reachability in both
-  directions. It writes new evidence.
+  directions. It writes new evidence. `-AddressFamily Both` is valid only
+  here (see [Verify evidence](#verify-evidence)).
+- **`-Mesh` (apply and verify).** Reachability pairs address k with address k
+  by default (diagonal). `-Mesh` checks every source address against every
+  peer address. The 1024-pair cap and the 1800-second deadline are
+  infrastructure safety limits, not scenario thresholds (see
+  [Reachability](#apply-preconditions-and-readiness)).
 
 Plan, journal and evidence files are always created new; nothing is
 overwritten. A non-`Ready` apply or verify throws. Running the tool needs
 Hyper-V Administrators, not host elevation.
 
-Both families are configured on the test NICs. Each run uses one family.
-Applying a family never touches the other family's addresses.
+Both families are always configured on the test NICs (dual-stack deployment is
+required). Plan and apply handle one family per invocation, and applying a
+family never touches the other family's addresses; that is a tool safety
+boundary, not a statement that a lab or a scenario run is single-family. A
+dual-stack run applies once per family, each journal recorded separately, and
+may verify both families in one evidence file with `-Verify -AddressFamily
+Both`; the scenario template declares address counts. Address count,
+link-local handling and the link model are in
+[topologies](../topologies.md#link-and-address-model-decisions-owner-2026-12-28).
 
 ## Claim and accepted risk
 
@@ -89,6 +105,15 @@ open item is a planned GR1).
 | G7 | RemoteAccess is Stopped and Disabled. G7-Transitional: RemoteAccess or a dependent in a pending or paused state blocks with no remediation |
 | G8 | The existing guest firewall compliance check passes |
 
+### Cross-link gates (I6, `Test-CtsExternalIsolation`)
+
+| Gate | Check |
+| --- | --- |
+| I6-Fwd | Not a separate finding: it is G4 plus G5 (forwarding, advertising and router discovery disabled), reported under those rule names |
+| I6-Route | The route lookup toward probe addresses on a link the VM is not attached to finds no route; toward an attached link it selects only that link's NICs and is on-link (no next hop). An unrecognized lookup failure is `InsufficientEvidence` |
+| I6-Active | Echo probes (the .NET ping API, returning an `IPStatus` value, not localized text) toward non-attached-link addresses. **Corroboration only**: a reply fails the check, but a missing reply never proves isolation; no usable echo result is `InsufficientEvidence` |
+| I6-Mgmt | Static: no enabled inbound allow rule, generated or pre-existing, admits a test port from the management range; unobserved rules are `InsufficientEvidence`. Management TCP 5985 evidence is separate (see Verify) |
+
 ### Hyper-V and host rules (read-only)
 
 | Rule | Check | Severity |
@@ -117,22 +142,145 @@ not change the status.
 
   A missing planned address is a planned add; an extra manual address of the
   selected family is a planned remove.
-- **V1-V6 (after apply and in verify):**
-  - each planned address is present exactly once, Preferred, with the planned
-    prefix
-  - no other routable address of the family on test NICs
-  - the on-link route
-  - firewall compliance
-  - (IPv6) Neighbor Discovery inbound rules
-  - (verify) TCP 5985 to each management address
+- **V1-V6 (after apply and in verify; per test NIC and family, for every
+  planned address):**
+  - V1: each planned address is present exactly once in the lab, Preferred,
+    with the planned prefix
+  - V2: no other routable address of the family on the test NIC
+  - V3: the on-link route of each planned prefix
+  - V4: firewall compliance
+  - V5: (IPv6) Neighbor Discovery inbound rules
+  - V6: (IPv6) a Preferred link-local address, its on-link `fe80::/64` route
+    and no link-local route through a next hop
+
+  TCP 5985 to each management address is separate management evidence in
+  verify, not a V rule; an unreachable management address makes the verify
+  status `Blocked`.
 - **Reachability (RCH), both directions:**
-  - the route lookup selects the test NIC and the planned source
+  - the route lookup selects the test NIC and the planned source, with no
+    next hop
   - an echo to the peer succeeds
   - the peer's neighbor entry is on the test NIC
+
+Pairing is diagonal by default (address k to address k); an address with no
+counterpart on the other side is `Unpaired` (evidence, not a failure).
+`-Mesh` checks every source with every peer address and is refused before
+any guest call when a family would need more than 1024 pairs; no pair
+starts after 1800 seconds (`Test-CtsTestNetworkReachability`). Both are
+infrastructure safety limits, not scenario thresholds. Each link direction
+needs at least one reachable pair; no pair, or only unpaired addresses, is
+`InsufficientEvidence`.
+
+**Reach culture gate.** The forced-source echo uses `ping.exe` (full path),
+and its wording is only understood for an English UI culture. With another
+culture and no parsed reply, `Test-CtsReachResult` reports `Insufficient`
+with the culture recorded, not `Failed`.
+
+**I6-Active is corroboration only** (see the cross-link gates above): it uses
+the .NET ping API with a locale-independent `IPStatus`, and only adds
+evidence to the static I6 checks (routes, firewall, DNS, tunnels).
 
 A route lookup failure is `NoRoute` only when it exactly matches a no-match
 pattern captured in the lab (L0), including the CIM `MessageId`; any other
 failure makes G3 and RCH report `InsufficientEvidence`.
+
+## Plan, approval binding and guest apply
+
+**Plan schema `ctsReliability.testNetworkPlan/2`.** `Read-CtsApprovedTestNetworkPlan`
+rejects any other schema, including `/1`; re-plan. Each address operation
+(`New-CtsTestNetworkPlanObject`, `Get-CtsTestNetworkChange`) carries `before`,
+`remove` (addresses), `adds[]` (objects with `address` and `prefixLength`) and
+`expected`. The planned, `before`, `remove` and `adds[]` lists are sorted
+by ordinal key, so the steps do not depend on observation order.
+
+**Hash binding.** The approved SHA-256 is of the plan file bytes. Inside the
+file:
+
+- `addressPlanSha256` (from `Lab.ps1`) hashes the canonical address plan: the
+  schema, every test address (VM, link, family, address, prefix length, index,
+  source) and the link prefixes. It does not include the lab id or the
+  host, observations or status.
+- `applyPlanSha256` (`Get-CtsApplyPlanSha256`) hashes the host name, `vms`,
+  `operations`, `guestSteps` and `addressPlanSha256`. It does **not** hash
+  `createdUtc`, `labId`, `addressFamily`, `blockers`, `isolation` or `status`;
+  the reader checks the lab id, family and `ApplyRequired` status separately.
+
+Apply refuses unless the file hash matches, both digests are valid and match
+the plan content, the lab's current address plan equals `addressPlanSha256`,
+and a fresh observation reproduces the same `vms`, `operations`,
+`guestSteps`, address plan hash and apply plan hash with no blockers.
+
+**Address caps.** At most 24 IPv4 and 64 IPv6 addresses per test NIC and
+family, set in `Lab.ps1` (`$script:CtsAddrLimit`). A larger
+`test.addresses` count is `LAB-ADDR-COUNT-RANGE`. The reader's separate
+enabled-count cap equals 64 now, so `LAB-ADDR-NOTENABLED` can no longer
+fire (`Get-CtsLabAddressCapErrors`). The guest apply script repeats the
+24 / 64 limit on each step.
+
+**Optional approval gate (slice S14, not closed).** `Set-CtsTestNetwork` also accepts
+`-ApprovalEnvelope` and `-ApprovalContext`, given together. Omitted, behaviour is
+unchanged and the plan-hash binding above is the only gate. Given, a signed,
+single-use approval from an enrolled authority must verify against the plan, the
+apply plan and its file bytes, the host and the time window, and is consumed in a
+ledger file under `<HostLabRoot>\approvals\consumed\` immediately before the first
+change; a refusal changes nothing, and an approval consumed by an unknown outcome
+is never retried. The `Set-CtsTestNetwork.ps1` wrapper does not pass these
+parameters. See [INTERNALS](../../../TestScripts/Reliability/INTERNALS.md#approvalenvelope-s14-approval-gate).
+
+**Guest apply script** (`$script:CtsTestNetworkApplyScript`; one step per call):
+
+- **Hyper-V host guard.** Before any change it runs the host probe and guard
+  (`Test-CtsGuestApplyBlockedByHyperVHost`) and returns `Refused` on a
+  Hyper-V host or when that cannot be ruled out. There is no override
+  switch.
+- **Address step validation (nothing changes unless all pass).** The NIC
+  is found by MAC and name; its current addresses equal the step's `before`;
+  `adds` exists; every added address is canonical text (no brackets, scope,
+  prefix or spaces), a unicast non-wildcard address of the right family
+  (no loopback, link-local, site-local, multicast, mapped or wildcard), with
+  a valid prefix length, inside `192.168.0.0/16` (IPv4) or `fd00::/8` (IPv6);
+  no duplicate adds; every removal is an address in `before`; an add that
+  shares an address with `before` is allowed only if that address is removed;
+  the expected set is not empty, not over the family limit and equals the
+  recomputed set. Oversize, duplicate, empty or inconsistent steps are
+  `Refused`.
+- **Apply and wait.** Removals, then adds in ordinal order, then polling
+  until the address set equals `expected` and every expected address is
+  `Preferred`. A timeout is `Unknown`. An error after a change is `Unknown`;
+  before any change it is `Refused`.
+- **GR1 step.** Guarded the same way; see the next section.
+
+**Journal** (`Set-CtsTestNetwork`, `ctsReliability.testNetworkJournal/1`,
+created before any change). Record order: `start` (plan path and hashes,
+host, family, prior state), then `intent` and `result` for each step (GR1
+steps, then address steps, per VM in plan order), then `applied` (written
+before the verification reads, with the step outcome status), `verify`,
+`final`. A plan refused before any step is `start`, `refused`, `final`. Apply
+stops at the first step that does not complete. A `Refused` step before any
+completed step leaves the guests unchanged (`Blocked`); any other
+non-`Completed` outcome is `Unknown`. The final status is `Ready`,
+`Blocked` or `Unknown`.
+
+The guest is not trusted for step results. `Set-CtsTestNetwork` accepts only
+the case-sensitive outcomes `Completed`, `Refused` and `Unknown`; any other
+value becomes `Unknown` with the fixed detail "The guest returned an
+unrecognized outcome." The returned step `Detail` is escaped and cut to 200
+characters (the raw `result` record is still journaled).
+`Get-CtsTestNetworkJournalState` returns the `final` status; with no `final`
+record it returns `AppliedUnverified` when an `applied` record exists and
+`Unknown` otherwise. Consumers treat `AppliedUnverified` like `Unknown` (not
+`Ready`).
+
+## Verify evidence
+
+A single family writes `ctsReliability.testNetworkVerify/1`. With
+`-AddressFamily Both` (verify only) the evidence is
+`ctsReliability.testNetworkVerify/2` with `families` containing `IPv4` and
+`IPv6` sections, each with its own `readiness` and `reachability`; the
+`isolation`, `management` and `observation` sections are shared. `Ready`
+needs isolation `Isolated`, every requested family `Ready` and `Reachable`,
+and every management address connected. `-Mesh` with `Both` checks the
+1024-pair cap for each family first.
 
 ## Guest RRAS remediation (GR1)
 
@@ -161,6 +309,11 @@ is acceptable on isolated private switches; a randomized prefix is needed
 only if lab segments are ever joined to another ULA network. The
 harness emits IPv6 literals without brackets, for example
 `-Target:fd00:1::1`; it does not rely on ctsTraffic accepting brackets.
+The primary address is index 0; further derived addresses add 10 to the IPv4
+host octet (`192.168.L.(V+10k)`) or insert the index as a hex group in IPv6
+(`fd00:L::k:V`), and explicit `test.addresses` overrides are validated in
+`Lab.ps1` (`Get-CtsTestAddressPlan`). Caps: 24 IPv4 and 64 IPv6 per NIC and
+family (see [Plan, approval binding and guest apply](#plan-approval-binding-and-guest-apply)).
 
 ## Operator procedure (per family)
 
@@ -170,7 +323,8 @@ harness emits IPv6 literals without brackets, for example
 3. `Set-CtsTestNetwork.ps1 -AddressFamily IPv4 -Apply -PlanPath <plan>
    -ApprovedPlanSha256 <hash> -EvidencePath <new journal>`.
 4. `Set-CtsTestNetwork.ps1 -AddressFamily IPv4 -Verify -EvidencePath <new
-   file>` until `Ready`.
+   file>` until `Ready`. `-AddressFamily Both` verifies both families in one
+   evidence file; add `-Mesh` to check every address pair.
 5. Run the pilot. Its review repeats isolation, readiness and reachability
    for the pilot's link immediately before any ctsTraffic start. The client
    binds to its planned source address (`-Bind`).

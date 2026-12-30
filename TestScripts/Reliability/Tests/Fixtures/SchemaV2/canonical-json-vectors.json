@@ -1,0 +1,26 @@
+{
+  "vectorsVersion": 1,
+  "note": "Hand-derived from the S13 canonical-JSON rules: UTF-8 no BOM, object keys sorted by ordinal UTF-8 bytes, no insignificant whitespace, integers within +-2^53, minimal escapes (quote, backslash, C0 controls as lowercase \\u00xx), non-ASCII raw. 'input' is JSON text, 'canonical' is the exact expected string (JSON-escaped here).",
+  "accept": [
+    { "id": "keys-sorted-case-sensitive", "input": "{\"b\":1,\"a\":2,\"B\":3}", "canonical": "{\"B\":3,\"a\":2,\"b\":1}" },
+    { "id": "whitespace-and-nesting", "input": "{ \"z\": [ 1, 2, {\"b\": null, \"a\": true} ], \"y\": false }", "canonical": "{\"y\":false,\"z\":[1,2,{\"a\":true,\"b\":null}]}" },
+    { "id": "empty-containers", "input": "{\"b\":[],\"a\":{}}", "canonical": "{\"a\":{},\"b\":[]}" },
+    { "id": "keys-ordered-by-utf8-bytes-not-utf16", "input": "{\"\ud800\udc00\":2,\"\uff5e\":1}", "canonical": "{\"\uff5e\":1,\"\ud800\udc00\":2}",
+      "note": "U+FF5E is EF BD 9E and U+10000 is F0 90 80 80 in UTF-8 (FF5E first) but D800 sorts before FF5E in UTF-16." },
+    { "id": "latin-key-after-ascii", "input": "{\"\u00e9\":1,\"z\":2}", "canonical": "{\"z\":2,\"\u00e9\":1}" },
+    { "id": "quote-backslash-and-solidus", "input": "{\"a\":\"x\\/y\\\"\\\\\"}", "canonical": "{\"a\":\"x/y\\\"\\\\\"}" },
+    { "id": "control-characters-lowercase-hex", "input": "{\"a\":\"\\u0001\\u001F\"}", "canonical": "{\"a\":\"\\u0001\\u001f\"}" },
+    { "id": "non-ascii-is-raw", "input": "{\"a\":\"\\u00e9\\u20ac\"}", "canonical": "{\"a\":\"\u00e9\u20ac\"}" },
+    { "id": "del-is-raw", "input": "{\"a\":\"\\u007f\"}", "canonical": "{\"a\":\"\u007f\"}" },
+    { "id": "integers-at-the-2^53-boundary", "input": "{\"a\":9007199254740992,\"b\":-9007199254740992,\"c\":0}", "canonical": "{\"a\":9007199254740992,\"b\":-9007199254740992,\"c\":0}" },
+    { "id": "array-order-preserved", "input": "[3,1,2,{\"b\":1,\"a\":2}]", "canonical": "[3,1,2,{\"a\":2,\"b\":1}]" }
+  ],
+  "rejectNumbers": [
+    { "id": "fraction", "value": 1.5 },
+    { "id": "beyond-2^53", "value": 9007199254740993 },
+    { "id": "negative-beyond-2^53", "value": -9007199254740993 }
+  ],
+  "ambiguousNotAsserted": [
+    { "id": "newline-short-or-u000a", "input": "{\"a\":\"\\n\"}", "note": "spec says escapes are minimal and lowercase \\u00xx; unclear whether \\n, \\t, \\b, \\f, \\r keep their short forms." }
+  ]
+}

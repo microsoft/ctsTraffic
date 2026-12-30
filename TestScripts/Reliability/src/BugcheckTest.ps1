@@ -7,10 +7,17 @@ $script:CtsBugcheckDefenderLog = 'Microsoft-Windows-Windows Defender/Operational
 $script:CtsBugcheckDefenderFailIds = @(1006, 1007, 1008, 1015, 1116, 1117, 1118, 1119)
 $script:CtsBugcheckFinalPrepare = @('EulaVerified', 'EulaNotAccepted', 'AcceptanceTimedOut', 'ProbeTimedOut')
 $script:CtsBugcheckFinalCrash = @('Passed', 'Failed')
-$script:CtsBugcheckDebuggerCandidates = @(
-    'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
-    'C:\Debuggers\cdb.exe'
-)
+# Expected PE machine and metadata.json peMachine spelling per architecture. The NotMyFault tool follows -Architecture
+# (the guest); the debugger follows the host, which reads the dump (see Resolve-CtsBugcheckDebugger).
+$script:CtsBugcheckPeMachine = @{ amd64 = 0x8664; arm64 = 0xAA64 }
+$script:CtsBugcheckPeMachinePattern = @{ amd64 = '^((?i:0x8664)|AMD64)\z'; arm64 = '^((?i:0xAA64)|ARM64)\z' }
+$script:CtsBugcheckPeMachineName = @{ amd64 = 'AMD64'; arm64 = 'ARM64' }
+$script:CtsBugcheckDebuggerRoot = @{ amd64 = 'x64'; arm64 = 'arm64' }
+# Principals that may own or write the debugger directory: SYSTEM, Administrators, TrustedInstaller.
+$script:CtsBugcheckTrustedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+# FileSystemRights bits that let a principal change the file or its directory: WriteData/CreateFiles, AppendData,
+# DeleteSubdirectoriesAndFiles, Delete, ChangePermissions, TakeOwnership, and the unmapped generic all/write bits.
+$script:CtsBugcheckWriteRightsMask = 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
 
 # Read-only guest state used by plan checks, baselines and post checks (Windows PowerShell 5.1 compatible).
 # Only missing required exclusions are returned; other exclusions never leave the guest.
@@ -22,9 +29,12 @@ $script:CtsBugcheckGuestStateScript = {
         SystemStartOptions = $null; Defender = $null; DefenderError = $null; DefenderLogState = $null
         DefenderLogError = $null; NewDefenderRecords = $null; Threats = $null; ThreatsError = $null
         ClearedChannels = $null; ClearedError = $null; Sysinternals = @(); DriverState = $null
-        ExeSha256 = $null; Trigger = $null; TriggerError = $null
+        ExeSha256 = $null; Trigger = $null; TriggerError = $null; ProcessorArchitecture = $null
     }
     $state.TotalMemoryBytes = [long](Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+    # Win32_Processor.Architecture reports the machine, not the PowerShell process (9 = x64, 12 = ARM64).
+    $cpu = @(Get-CimInstance Win32_Processor | Select-Object -First 1)
+    $state.ProcessorArchitecture = if ($cpu.Count -eq 1) { switch ([int]$cpu[0].Architecture) { 9 { 'amd64' } 12 { 'arm64' } default { "other:$($cpu[0].Architecture)" } } } else { $null }
     $state.SystemStartOptions = [string](Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name SystemStartOptions).SystemStartOptions
     try {
         $cs = Get-MpComputerStatus
@@ -279,33 +289,142 @@ function Get-CtsPeMachine {
     finally { $stream.Dispose() }
 }
 
+function Get-CtsBugcheckSubjectField {
+    # Values of one attribute (for example O) in an X.500 subject, split on commas outside quotes. Quoted values are unquoted.
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Subject, [Parameter(Mandatory)][string]$Name)
+    $parts = [Collections.Generic.List[string]]::new()
+    $current = [Text.StringBuilder]::new()
+    $quoted = $false
+    foreach ($c in $Subject.ToCharArray()) {
+        if ($c -eq '"') { $quoted = -not $quoted }
+        if ($c -eq ',' -and -not $quoted) { $parts.Add($current.ToString()); $null = $current.Clear() }
+        else { $null = $current.Append($c) }
+    }
+    $parts.Add($current.ToString())
+    foreach ($part in $parts) {
+        $text = $part.Trim()
+        if ($text.StartsWith("$Name=", [StringComparison]::OrdinalIgnoreCase)) {
+            $value = $text.Substring($Name.Length + 1).Trim()
+            if ($value.Length -ge 2 -and $value.StartsWith('"') -and $value.EndsWith('"')) { $value = $value.Substring(1, $value.Length - 2).Replace('""', '"') }
+            $value
+        }
+    }
+}
+
 function Test-CtsBugcheckSignedBinary {
-    # Findings for an executable that must be Authenticode-valid, Microsoft-signed and AMD64.
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Label)
+    # Findings for an executable that must be Authenticode-valid, Microsoft-signed and one of the given architectures.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Label, [ValidateSet('amd64', 'arm64')][string[]]$Architecture = 'amd64')
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "$Label is missing: $Path" }
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     if ($signature.Status -ne 'Valid') { "$Label signature is $($signature.Status)" }
-    elseif ([string]$signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { "$Label is not signed by Microsoft" }
-    try { if ((Get-CtsPeMachine -Path $Path) -ne 0x8664) { "$Label is not AMD64" } }
+    elseif (@(Get-CtsBugcheckSubjectField -Subject ([string]$signature.SignerCertificate.Subject) -Name 'O' | Where-Object { $_ -ceq 'Microsoft Corporation' }).Count -eq 0) { "$Label is not signed by Microsoft" }
+    try {
+        $machine = Get-CtsPeMachine -Path $Path
+        if (@($Architecture | Where-Object { $machine -eq $script:CtsBugcheckPeMachine[$_] }).Count -eq 0) {
+            "$Label is not $((@($Architecture | ForEach-Object { $script:CtsBugcheckPeMachineName[$_] })) -join ' or ')"
+        }
+    }
     catch { "$Label PE header is unreadable: $($_.Exception.Message)" }
 }
 
-function Resolve-CtsBugcheckDebugger {
-    param([string]$DebuggerPath)
-    $candidates = if ($DebuggerPath) { @($DebuggerPath) } else { $script:CtsBugcheckDebuggerCandidates }
-    foreach ($candidate in $candidates) {
-        if (@(Test-CtsBugcheckSignedBinary -Path $candidate -Label 'Debugger').Count -eq 0) {
-            return [pscustomobject]@{ Path = $candidate; FileVersion = (Get-Item -LiteralPath $candidate).VersionInfo.FileVersion }
+function Get-CtsBugcheckPathAcl {
+    # Seam for the ACL read: owner SID plus the explicit and inherited access rules as plain data (SIDs, not names).
+    param([Parameter(Mandatory)][string]$Path)
+    $sidType = [Security.Principal.SecurityIdentifier]
+    $acl = Get-Acl -LiteralPath $Path
+    $owner = $acl.GetOwner($sidType)
+    [pscustomobject]@{
+        OwnerSid = if ($null -ne $owner) { [string]$owner.Value } else { $null }
+        Rules    = @($acl.GetAccessRules($true, $true, $sidType) | ForEach-Object {
+                [pscustomobject]@{
+                    Sid = [string]$_.IdentityReference.Value; Allow = ([string]$_.AccessControlType -eq 'Allow')
+                    Rights = [int]$_.FileSystemRights; InheritOnly = (([int]$_.PropagationFlags -band 2) -ne 0)
+                }
+            })
+    }
+}
+
+function Test-CtsBugcheckTrustedPath {
+    # Findings when the file or its containing directory could be changed by a non-administrator: an owner other than
+    # SYSTEM, Administrators or TrustedInstaller, or an Allow rule granting write, append, create, delete, ACL or owner
+    # rights to anyone else. A reparse point is refused. Inherit-only rules do not apply to the object itself.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Label)
+    try { $full = [IO.Path]::GetFullPath($Path); $dir = Split-Path -Parent $full }
+    catch { return "$Label path is invalid: $(Format-CtsMessageValue $Path)" }
+    foreach ($target in @([pscustomobject]@{ Kind = 'directory'; Path = $dir }, [pscustomobject]@{ Kind = 'file'; Path = $full })) {
+        $shown = "$Label $($target.Kind) '$(Format-CtsMessageValue $target.Path)'"
+        try {
+            if (([int][IO.File]::GetAttributes($target.Path) -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) { "$shown is a reparse point"; continue }
+            $acl = Get-CtsBugcheckPathAcl -Path $target.Path
+        }
+        catch { "$shown ACL is unreadable: $($_.Exception.Message)"; continue }
+        if (-not $acl.OwnerSid -or $acl.OwnerSid -notin $script:CtsBugcheckTrustedSids) { "$shown is owned by non-administrator '$($acl.OwnerSid)'" }
+        foreach ($rule in @($acl.Rules)) {
+            if ($rule.Allow -and -not $rule.InheritOnly -and ($rule.Rights -band $script:CtsBugcheckWriteRightsMask) -ne 0 -and $rule.Sid -notin $script:CtsBugcheckTrustedSids) {
+                "$shown is writable by non-administrator $($rule.Sid) (rights 0x$(([int]$rule.Rights).ToString('X8')))"
+            }
         }
     }
+}
+
+function Get-CtsBugcheckDebuggerArchitecture {
+    # Machines the host-side debugger may have: the host's own, plus AMD64 (runs emulated on an ARM64 host). Nothing when the host is unsupported.
+    $hostArchitecture = try { Get-CtsHostArchitecture } catch { $null }
+    if (-not $hostArchitecture) { return }
+    @($hostArchitecture) + @('amd64' | Where-Object { $_ -ne $hostArchitecture })
+}
+
+function Test-CtsBugcheckDebuggerFile {
+    # Findings for a debugger exe: Microsoft-signed, host-matched PE machine, directory and file not writable by
+    # non-administrators (findings start 'Blocked: DebuggerUntrusted'), and, with -Expected (the plan-time record),
+    # unchanged length and SHA-256.
+    param([Parameter(Mandatory)][string]$Path, $Expected)
+    $accepted = @(Get-CtsBugcheckDebuggerArchitecture)
+    if ($accepted.Count -eq 0) { return 'Debugger host architecture is not supported' }
+    $findings = [Collections.Generic.List[string]]::new()
+    foreach ($f in @(Test-CtsBugcheckSignedBinary -Path $Path -Label 'Debugger' -Architecture $accepted)) { $findings.Add($f) }
+    if ($findings.Count -gt 0) { return @($findings) }
+    foreach ($f in @(Test-CtsBugcheckTrustedPath -Path $Path -Label 'Debugger')) { $findings.Add("Blocked: DebuggerUntrusted $f") }
+    if ($null -ne $Expected) {
+        $length = (Get-Item -LiteralPath $Path).Length
+        $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+        if ([long]$Expected.Length -ne $length -or [string]$Expected.Sha256 -ine $hash) { $findings.Add('Debugger changed since the plan (length or SHA-256 differs)') }
+    }
+    @($findings)
+}
+
+function Resolve-CtsBugcheckDebugger {
+    # The debugger runs on the host, so it is qualified against the HOST architecture, never -Architecture (the guest).
+    # An AMD64 debugger stays accepted on an ARM64 host (it runs emulated); the default cdb path is the host-selected root.
+    # A candidate is accepted only when neither it nor its directory is writable by non-administrators; when no candidate
+    # qualifies, the untrusted-path findings are added to -Findings.
+    param([string]$DebuggerPath, [Collections.Generic.List[string]]$Findings)
+    $accepted = @(Get-CtsBugcheckDebuggerArchitecture)
+    if ($accepted.Count -eq 0) { return $null }
+    $candidates = if ($DebuggerPath) { @($DebuggerPath) }
+    else {
+        @("C:\Program Files (x86)\Windows Kits\10\Debuggers\$($script:CtsBugcheckDebuggerRoot[$accepted[0]])\cdb.exe", 'C:\Debuggers\cdb.exe')
+    }
+    $untrusted = [Collections.Generic.List[string]]::new()
+    foreach ($candidate in $candidates) {
+        $problems = @(Test-CtsBugcheckDebuggerFile -Path $candidate)
+        if ($problems.Count -eq 0) {
+            return [pscustomobject]@{
+                Path = $candidate; FileVersion = (Get-Item -LiteralPath $candidate).VersionInfo.FileVersion
+                Length = (Get-Item -LiteralPath $candidate).Length; Sha256 = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash
+            }
+        }
+        foreach ($p in $problems) { if ($p.StartsWith('Blocked: DebuggerUntrusted')) { $untrusted.Add($p) } }
+    }
+    if ($null -ne $Findings) { foreach ($u in $untrusted) { $Findings.Add($u) } }
     return $null
 }
 
 function Test-CtsBugcheckToolFile {
-    # The host exe must match metadata.json written at acquisition (same folder or its parent).
-    param([Parameter(Mandatory)][string]$Path)
+    # The host exe must match metadata.json written at acquisition (same folder or its parent) and the guest -Architecture.
+    param([Parameter(Mandatory)][string]$Path, [ValidateSet('amd64', 'arm64')][string]$Architecture = 'amd64')
     $findings = [Collections.Generic.List[string]]::new()
-    foreach ($f in @(Test-CtsBugcheckSignedBinary -Path $Path -Label 'NotMyFault')) { $findings.Add($f) }
+    foreach ($f in @(Test-CtsBugcheckSignedBinary -Path $Path -Label 'NotMyFault' -Architecture $Architecture)) { $findings.Add($f) }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return [pscustomobject]@{ Findings = @($findings); Sha256 = $null; Metadata = $null } }
     $dir = Split-Path -Parent $Path
     $metadataPath = @((Join-Path $dir 'metadata.json'), (Join-Path (Split-Path -Parent $dir) 'metadata.json')) |
@@ -318,7 +437,7 @@ function Test-CtsBugcheckToolFile {
         if ([string](Get-CtsProp $metadata 'exeSha256') -ine $hash) { $findings.Add('NotMyFault SHA-256 does not match metadata.json') }
         if ([string](Get-CtsProp $metadata 'exeName') -ine (Split-Path -Leaf $Path)) { $findings.Add('NotMyFault file name does not match metadata.json') }
         $machine = [string](Get-CtsProp $metadata 'peMachine')
-        if ($machine -notmatch '^(0x8664|AMD64)$') { $findings.Add('NotMyFault metadata.json peMachine is not AMD64') }
+        if ($machine -cnotmatch $script:CtsBugcheckPeMachinePattern[$Architecture]) { $findings.Add("NotMyFault metadata.json peMachine is not $($script:CtsBugcheckPeMachineName[$Architecture])") }
     }
     [pscustomobject]@{ Findings = @($findings); Sha256 = $hash; Metadata = $metadata }
 }
@@ -586,18 +705,30 @@ function ConvertTo-CtsBugcheckCommandLine {
 }
 
 function Invoke-CtsBugcheckDebugger {
+    # Re-validates the debugger (signature, PE machine, ACLs, and with -Expected the plan-time length and SHA-256) while
+    # holding a no-write/no-delete handle on the exe, then starts it; the handle is held until the process ends so the
+    # file cannot be replaced in between. A rejected debugger is returned as Rejected with Findings and is never started.
     param([Parameter(Mandatory)][string]$DebuggerPath, [Parameter(Mandatory)][string]$DumpPath, [Parameter(Mandatory)][string]$EvidenceDirectory,
-        [ValidateRange(1, 3600)][int]$TimeoutSeconds = 600)
+        [ValidateRange(1, 3600)][int]$TimeoutSeconds = 600, $Expected)
     $symbols = [IO.Path]::Combine($EvidenceDirectory, 'empty-symbols')
     $null = New-Item -ItemType Directory -Path $symbols -Force
     $output = [IO.Path]::Combine($EvidenceDirectory, 'cdb-output.txt')
-    $process = Start-Process -FilePath $DebuggerPath -ArgumentList (ConvertTo-CtsBugcheckCommandLine @('-z', $DumpPath, '-y', $symbols, '-c', '.bugcheck; .dumpdebug; q')) `
-        -RedirectStandardOutput $output -RedirectStandardError ([IO.Path]::Combine($EvidenceDirectory, 'cdb-error.txt')) -NoNewWindow -PassThru
-    if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-        try { $process.Kill() } catch { }
-        return [pscustomobject]@{ TimedOut = $true; Parsed = $null; OutputPath = $output }
+    $reject = { param($findings) [pscustomobject]@{ TimedOut = $false; Parsed = $null; OutputPath = $output; Rejected = $true; Findings = @($findings) } }
+    $lock = $null
+    try {
+        try { $lock = [IO.File]::Open($DebuggerPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read) }
+        catch { return & $reject @("Debugger cannot be opened for validation: $($_.Exception.Message)") }
+        $problems = @(Test-CtsBugcheckDebuggerFile -Path $DebuggerPath -Expected $Expected)
+        if ($problems.Count -gt 0) { return & $reject $problems }
+        $process = Start-Process -FilePath $DebuggerPath -ArgumentList (ConvertTo-CtsBugcheckCommandLine @('-z', $DumpPath, '-y', $symbols, '-c', '.bugcheck; .dumpdebug; q')) `
+            -RedirectStandardOutput $output -RedirectStandardError ([IO.Path]::Combine($EvidenceDirectory, 'cdb-error.txt')) -NoNewWindow -PassThru
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            try { $process.Kill() } catch { }
+            return [pscustomobject]@{ TimedOut = $true; Parsed = $null; OutputPath = $output }
+        }
+        [pscustomobject]@{ TimedOut = $false; Parsed = ConvertFrom-CtsBugcheckDebuggerOutput -Text ([IO.File]::ReadAllText($output)); OutputPath = $output }
     }
-    [pscustomobject]@{ TimedOut = $false; Parsed = ConvertFrom-CtsBugcheckDebuggerOutput -Text ([IO.File]::ReadAllText($output)); OutputPath = $output }
+    finally { if ($null -ne $lock) { $lock.Dispose() } }
 }
 
 function Compare-CtsBugcheckEvidence {
@@ -764,7 +895,7 @@ function Test-CtsBugcheckPlan {
     param(
         [Parameter(Mandatory)]$Definition, [Parameter(Mandatory)][pscredential]$Credential, [Parameter(Mandatory)][string]$VMName,
         [Parameter(Mandatory)][string]$NotMyFaultPath, [Parameter(Mandatory)][ValidateSet('Prepare', 'Crash')][string]$Stage,
-        [string]$DebuggerPath, [string]$PreviousAttemptReviewed, [int]$TimeoutSeconds = 120
+        [string]$DebuggerPath, [string]$PreviousAttemptReviewed, [int]$TimeoutSeconds = 120, [ValidateSet('amd64', 'arm64')][string]$Architecture = 'amd64'
     )
     $findings = [Collections.Generic.List[string]]::new()
     $labDirectory = Join-Path $Definition.labRoot 'lab'
@@ -777,6 +908,10 @@ function Test-CtsBugcheckPlan {
         GuestState = $null; CrashCapture = $null; Space = $null; Attempts = @(); Prepared = $null; MemoryBytes = $null
     }
     if (-not (Test-CtsElevated)) { $findings.Add('Host session is not elevated') }
+    # Hyper-V guests match the host architecture, so -Architecture must equal it.
+    $hostArchitecture = try { Get-CtsHostArchitecture } catch { $null }
+    if (-not $hostArchitecture) { $findings.Add('Host architecture is not supported') }
+    elseif ($hostArchitecture -ne $Architecture) { $findings.Add("-Architecture $Architecture does not match the host architecture $hostArchitecture (Hyper-V guests match the host)") }
     $topology = Get-CtsLabTopology -Definition $Definition
     if (@($topology.Vms | Where-Object { $_.Name -eq $VMName }).Count -ne 1) { $findings.Add("VM '$VMName' is not in the lab topology") }
     $vm = Get-VM -Name $VMName -ErrorAction SilentlyContinue
@@ -787,9 +922,9 @@ function Test-CtsBugcheckPlan {
         elseif ([string]$vm.Heartbeat -notlike 'Ok*') { $findings.Add("VM '$VMName' heartbeat is not OK") }
         foreach ($f in @(Test-CtsBugcheckCleanCheckpoint -Definition $Definition -VMName $VMName)) { $findings.Add($f) }
     }
-    $context.Tool = Test-CtsBugcheckToolFile -Path $NotMyFaultPath
+    $context.Tool = Test-CtsBugcheckToolFile -Path $NotMyFaultPath -Architecture $Architecture
     foreach ($f in $context.Tool.Findings) { $findings.Add($f) }
-    $context.Debugger = Resolve-CtsBugcheckDebugger -DebuggerPath $DebuggerPath
+    $context.Debugger = Resolve-CtsBugcheckDebugger -DebuggerPath $DebuggerPath -Findings $findings
     if ($null -eq $context.Debugger) { $findings.Add('Blocked: DebuggerUnavailable') }
     $context.Attempts = @(Get-CtsBugcheckAttempt -LabDirectory $labDirectory -VMName $VMName)
     foreach ($a in @($context.Attempts | Where-Object { $_.Unresolved })) {
@@ -813,6 +948,12 @@ function Test-CtsBugcheckPlan {
             $state = Get-CtsBugcheckGuestState -GuestSession $session -Required $required -ExePath $exe -TimeoutSeconds $TimeoutSeconds
             $context.GuestState = $state
             $context.MemoryBytes = [long]$state.TotalMemoryBytes
+            # Guest architecture is checked on its own, independent of the host that selects the debugger.
+            $guestArchitecture = [string](Get-CtsProp $state 'ProcessorArchitecture')
+            if (-not $guestArchitecture) { $findings.Add('Guest architecture was not reported') }
+            elseif ($guestArchitecture -cne $Architecture) {
+                $findings.Add("Guest architecture '$(Format-CtsMessageValue $guestArchitecture)' does not match -Architecture $Architecture")
+            }
             $tokens = @(([string]$state.SystemStartOptions).Trim() -split '\s+' | Where-Object { $_ })
             if (@($tokens | Where-Object { $_ -match '^/?DEBUG(=|$)' }).Count -gt 0) { $findings.Add('Kernel debugging is enabled in the guest (SystemStartOptions DEBUG)') }
             if ($null -eq $state.Defender) { $findings.Add("Defender state is unreadable: $($state.DefenderError)") }
@@ -1166,9 +1307,10 @@ function Invoke-CtsBugcheckCrash {
                 if (-not $hostDump) { $failed.Add('Failed: no host dump copy for the debugger') }
                 elseif (-not (Test-CtsBugcheckEvidencePath -Path $hostDump -EvidenceDirectory $evidence)) { $failed.Add('Failed: host dump copy is outside the evidence folder') }
                 else {
-                    $run = Invoke-CtsBugcheckDebugger -DebuggerPath $ctx.Debugger.Path -DumpPath $hostDump -EvidenceDirectory $evidence
+                    $run = Invoke-CtsBugcheckDebugger -DebuggerPath $ctx.Debugger.Path -DumpPath $hostDump -EvidenceDirectory $evidence -Expected $ctx.Debugger
                     $result.debugger = $run
-                    if ($run.TimedOut) { $unknown.Add('DumpReaderTimedOut') }
+                    if (Get-CtsProp $run 'Rejected') { foreach ($f in @($run.Findings)) { $failed.Add("Failed: debugger rejected: $f") } }
+                    elseif ($run.TimedOut) { $unknown.Add('DumpReaderTimedOut') }
                     else {
                         $debugger = $run.Parsed
                         foreach ($f in $debugger.Findings) { $failed.Add($f) }
@@ -1260,13 +1402,14 @@ function Invoke-CtsBugcheckCaptureTest {
         [Parameter(ParameterSetName = 'Run')][ValidateRange(1, 600)][int]$StepTimeoutSeconds = 600,
         [Parameter(ParameterSetName = 'Run')][ValidateRange(300, 14400)][int]$RecoveryDeadlineSeconds = 3600,
         [Parameter(ParameterSetName = 'Run')][string]$DebuggerPath,
+        [Parameter(ParameterSetName = 'Run')][ValidateSet('amd64', 'arm64')][string]$Architecture = 'amd64',
         [Parameter(ParameterSetName = 'Run')][string]$PreviousAttemptReviewed,
         [Parameter(Mandatory, ParameterSetName = 'Supervisor')][switch]$SupervisedRecovery,
         [Parameter(Mandatory, ParameterSetName = 'Supervisor')][string]$EvidenceDirectory
     )
     if ($SupervisedRecovery) { return Invoke-CtsBugcheckSupervisedRecovery -EvidenceDirectory $EvidenceDirectory }
     $plan = Test-CtsBugcheckPlan -Definition $Definition -Credential $Credential -VMName $VMName -NotMyFaultPath $NotMyFaultPath `
-        -Stage $Stage -DebuggerPath $DebuggerPath -PreviousAttemptReviewed $PreviousAttemptReviewed
+        -Stage $Stage -DebuggerPath $DebuggerPath -PreviousAttemptReviewed $PreviousAttemptReviewed -Architecture $Architecture
     if (-not $Apply -or $plan.Status -ne 'Ready') {
         return [pscustomobject]@{ Stage = $Stage; Status = $plan.Status; Findings = $plan.Findings; Applied = $false; Result = $null }
     }
