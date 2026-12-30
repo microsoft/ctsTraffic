@@ -15,13 +15,14 @@
 - **Open.** Open and decided questions are listed in the final section (§14).
   Questions marked decided there are implemented as stated; the remaining
   ones need the user's agreement before the work they gate.
-- **Status.** The template TCP engine and the UDP engine classes (unhooked
+- **Status.** The template TCP and UDP engines (reachable
   from the factory and config) are implemented. The
   [refactor plan](ctsIoPatternT_RefactorPlan.md#remaining-work-and-exit-criteria)
   owns the current sequence, acceptance evidence and remaining gates. The
   legacy subsections describe the code at this contract's pinned revision;
   see the [wire protocol](ctsTraffic_WireProtocol.md) for the later template
   TCP ACK and Compatibility modes.
+  The final production gate is a reliability and performance test suite; that suite has not yet been defined.
 - **Separation of legacy and proposal.** Each area has a **Legacy (current)**
   subsection and, where relevant, a **Proposed contract** subsection.
   Pre-existing legacy defects are listed separately (§13) and are not folded
@@ -255,8 +256,12 @@ FIN after sending `ACK!`, then receives the returned `ACK!` followed by the
 server FIN. In rude mode it validates the returned `ACK!`, then resets
 without waiting for FIN. The server waits for the client's FIN or RST
 rather than initiating shutdown.
-Control receives accept split TCP segments. Legacy keeps its existing
-framing and does not accept `-ListenCompat`.
+Template control fragmentation is required only for ReadWriteFile: the
+37-byte connection GUID, 4-byte `DONE` and 4-byte `ACK!` must be reassembled.
+IOCP/RIO force `MSG_WAITALL` for fixed-size control receives and cannot expose
+these fragments; ACK-mode helper tests do not prove live ReadWriteFile behavior.
+The separate non-ACK/Compatibility policy is unchanged; normal clients select ACK.
+Legacy keeps its existing framing and does not accept `-ListenCompat`.
 | SX | total > maximum | any | → ErrorIoFailed; TooManyBytes (`:492-501`) | none | FailedIo |
 
 #### TCP client
@@ -275,7 +280,7 @@ framing and does not accept `-ListenCompat`.
 | C8 | FIN Recv completes | RequestFin | as S7 / S7b | | |
 | C8f | FIN Recv fails | RequestFin | → ErrorIoFailed (**no** reset tolerance on the client) | | FailedIo |
 
-There is no reassembly of a split "DONE": a short first piece fails (C6e).
+Legacy has no reassembly of a split "DONE": a short first piece fails (C6e).
 This is characterized by the Duplex tests
 `Duplex_Client_CompletionDoneSplitRecv_*` (`ctsIOPatternUnitTest_Duplex.cpp:1178-1213`).
 The server side is the opposite: a short "DONE" send is accepted (S6), as
@@ -1605,10 +1610,7 @@ this also changes legacy.
 - **Q6. Decided 2026-12-08:** role selection is compile-time specialization
   per role (as the draft does). Behavior must match legacy, and the factory
   picks the role from `IsListening()` at construction.
-- **Q7. Decided 2026-12-06:** UDP is excluded from the first milestone
-  (legacy-only; template selection rejected). The common interface must still
-  carry out-of-band callbacks, Abort and FatalAbort. **Superseded (OW-33b):** the
-  template UDP engines now exist and the factory builds them; template selection is not rejected for UDP.
+- **Q7.** The first milestone was TCP-first; UDP is now selectable via `-PatternEngine:template`; legacy remains the default. The common interface carries out-of-band callbacks, Abort and FatalAbort.
 - **U1. Decided 2026-12-09:** the template Protocol policy uses the legacy
   error codes directly (legacy `ctsIoPatternError`, values and text, from
   `ctsIOPattern.h`); this replaces Q3's "map at the engine boundary", and the
