@@ -64,7 +64,7 @@ class ctsIoPatternPatternPolicy
     static constexpr bool c_pushPull = std::is_same_v<PatternTag, ctsIoPatternPatternPushPull>;
     static constexpr bool c_duplex = std::is_same_v<PatternTag, ctsIoPatternPatternDuplex>;
 
-    // Push: the client sends and the server receives; Pull is the mirror (ctsIOPattern.cpp:796-903)
+    // Push: the client sends and the server receives; Pull is the mirror
     static constexpr bool c_streamSends = (c_push && !c_listening) || (c_pull && c_listening);
 
 public:
@@ -79,12 +79,12 @@ public:
         {
             m_pushSegmentSize = ctsConfig::g_configSettings->PushBytes;
             m_pullSegmentSize = ctsConfig::g_configSettings->PullBytes;
-            // clients start sending, servers start receiving (ctsIOPattern.cpp:906-912)
+            // clients start sending, servers start receiving
             m_sending = !c_listening;
         }
         else if constexpr (c_duplex)
         {
-            // the total must be even so send and receive are balanced (ctsIOPattern.cpp:1004-1009)
+            // the total must be even so send and receive are balanced
             if (m_totalTransfer % 2 != 0)
             {
                 ++m_totalTransfer;
@@ -109,11 +109,6 @@ public:
     [[nodiscard]] uint32_t ReceiveSlotCount() const noexcept
     {
         return m_receiveSlotCount;
-    }
-
-    [[nodiscard]] uint32_t GetIdealSendBacklog() const noexcept
-    {
-        return m_idealSendBacklog;
     }
 
     // stores the new value only: it never initiates IO (Q8); a larger ISB takes effect at the next InitiateIo
@@ -158,7 +153,7 @@ public:
         }
         else
         {
-            // receives are preferred (ctsIOPattern.cpp:1032-1060)
+            // receives are preferred
             if (m_remainingRecvBytes > 0 && m_freeReceiveSlots > 0)
             {
                 return ctsIoPatternRequest{ctsTaskAction::Recv, CapAtMaxLong(m_remainingRecvBytes)};
@@ -239,8 +234,8 @@ public:
             }
             else if (ctsTaskAction::Send == task.m_ioAction)
             {
-                // the backlog is reduced by the issued length, not the completed bytes (Q4c):
-                // legacy reduces it by completed bytes, so a partial send leaves residue (P4)
+                // the backlog is reduced by the issued length, not the completed bytes,
+                // so a partial send leaves no residue
                 CTS_FAIL_FAST_IF_MSG(
                     task.m_bufferLength > m_sendBytesInFlight,
                     "ctsIoPatternPatternPolicy::Completed: send length (%u) exceeds the send backlog (%u)",
@@ -250,7 +245,7 @@ public:
 
             if constexpr (c_duplex)
             {
-                // restore what was reserved at issue but not transferred (ctsIOPattern.cpp:1068-1092)
+                // restore what was reserved at issue but not transferred
                 uint64_t& remaining = ctsTaskAction::Recv == task.m_ioAction ? m_remainingRecvBytes : m_remainingSendBytes;
                 remaining += task.m_bufferLength - completedBytes;
             }
@@ -260,7 +255,6 @@ public:
 private:
     static uint32_t InitialIdealSendBacklog() noexcept
     {
-        // ctsIOPatternState.hpp:78-80
         // widened before multiplying: a uint32 product could wrap to a tiny (or zero) backlog
         const uint64_t backlog = ctsConfig::g_configSettings->PrePostSends == 0 ?
                                      ctsConfig::GetMaxBufferSize() :
@@ -270,7 +264,6 @@ private:
 
     static uint32_t InitialReceiveSlotCount() noexcept
     {
-        // ctsIOPattern.cpp:797, :850, :907, :1001
         if constexpr (c_push || c_pull)
         {
             return c_streamSends ? 0 : ctsConfig::g_configSettings->PrePostRecvs;
@@ -287,7 +280,6 @@ private:
 
     static uint32_t CapAtMaxLong(uint64_t value) noexcept
     {
-        // ctsIOPattern.cpp:1037-1040, :1053-1055
         // PP12 decision: kept; no single IO exceeds MAXLONG bytes,
         // the signed range that Winsock and ReadFile/WriteFile lengths must respect
         return value > MAXLONG ? MAXLONG : static_cast<uint32_t>(value);
@@ -295,7 +287,7 @@ private:
 
     [[nodiscard]] uint32_t CurrentSegmentSize() const noexcept
     {
-        // the server's roles are the opposite of the client's (ctsIOPattern.cpp:921-930)
+        // the server's roles are the opposite of the client's
         if constexpr (c_listening)
         {
             return m_sending ? m_pullSegmentSize : m_pushSegmentSize;

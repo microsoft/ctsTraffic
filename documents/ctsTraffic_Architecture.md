@@ -222,19 +222,16 @@ pure virtual (`= 0`) so every engine and test fake implements them explicitly:
   uninitialized.
 
 Structure:
-- Legacy abstract base `ctsIoPattern` (`ctsIOPattern.{h,cpp}`) and concrete
-  patterns (`ctsIoPatternPull`, `ctsIoPatternPush`, `ctsIoPatternPushPull`,
-  `ctsIoPatternDuplex`, `ctsIoPatternMediaStreamServer`,
-  `ctsIoPatternMediaStreamClient`).
-- Template engines: `ctsIoPatternTcp` (`ctsIOPatternTcp.h`) and
+- Engines: `ctsIoPatternTcp` (`ctsIOPatternTcp.h`) and
   `ctsIoPatternUdpClient` / `ctsIoPatternUdpServer` (`ctsIOPatternUdp*.h`,
   `ctsIOPatternUdpServices.{h,cpp}`).
 - `ctsIoPatternInterface::MakeIoPattern()` (`ctsIOPatternFactory.cpp`) selects
-  the legacy or template pattern from `PatternEngine`, `IoPattern`, and role.
+  the engine and policies from the protocol, `IoPattern`, and role.
+- `ctsIOPatternBufferPolicy.hpp` owns the process-wide shared send/receive buffers.
 
 The **protocol state machine** lives in the policy headers, driving the framing
 around raw data transfer:
-- `ctsIOPatternProtocolPolicy.hpp` / `ctsIOPatternState.hpp`: sequence of
+- `ctsIOPatternProtocolPolicy.hpp`: sequence of
   `ctsIoPatternType` values — send/recv connection GUID, MoreIo (bulk data),
   send/recv completion message, graceful/hard shutdown, request-FIN. This is how
   both sides agree on exact byte counts and detect protocol errors.
@@ -244,15 +241,14 @@ around raw data transfer:
 - `ctsIOPatternVerificationPolicy.hpp`: receive-data verification (verify or
   not) against the shared send pattern.
 
-#### Receive verification with several pended receives (template engine, `-PatternEngine:template`)
+#### Receive verification with several pended receives
 - Verification policies: `ctsIoPatternVerifyNone`; the **queued** `ctsIoPatternVerifyData`
   (`-MsgWaitAll:off`); and `ctsIoPatternVerifyDataWaitAll` (`-MsgWaitAll:on` with `-io:iocp` or
   `-io:rioiocp`). The factory (`ctsIOPatternFactory.cpp`) selects one.
-- `-MsgWaitAll` default for template payload receives: off, except on when `-Verify:data`, `-PrePostRecvs` > 1 and the
+- `-MsgWaitAll` default for payload receives: off, except on when `-Verify:data`, `-PrePostRecvs` > 1 and the
   IO function is not `-io:ReadWriteFile` (`ApplyMsgWaitAllDefault`, `ctsConfig.cpp`); explicit on/off is
   always honored. With ReadWriteFile the default is off, so `-Verify:data -PrePostRecvs` > 1 uses the
-  queued policy and the 2N pool (the banner says so). Legacy always forces the flag on; compare engines
-  with `-MsgWaitAll` explicit. Template TCP separately requests wait-all for the fixed-size
+  queued policy and the 2N pool (the banner says so). TCP separately requests wait-all for the fixed-size
   connection ID and completion message receives on IOCP and RIO.
 - Queued policy: each posted receive is registered in posting order. A receive that completes before
   an earlier one is *held*, not copied: it keeps its receive slot leased and is verified when every
@@ -268,8 +264,8 @@ around raw data transfer:
 - WaitAll policy: the offset is stamped at post time and each completion is verified immediately in any
   order; no queue, no held slots, pool stays `-PrePostRecvs`. A short completion (end of stream, failure)
   verifies the bytes it has. `ReadFile` cannot pass MSG_WAITALL, so `-MsgWaitAll:on` with
-  `-io:ReadWriteFile` is rejected at the command line for the template engine.
-- Details and legacy comparison: `ctsIoPattern_BehaviorContract.md` section 11.
+  `-io:ReadWriteFile` is rejected at the command line.
+- Details: `ctsIoPattern_BehaviorContract.md` section 11.
 ### 3.7 The IO task — `ctsIOTask.hpp`
 `ctsTask` is the unit of work passed between pattern and functor: an action
 (`Send`/`Recv`/`GracefulShutdown`/`HardShutdown`/`Abort`/`FatalAbort`/`None`), a
@@ -410,10 +406,10 @@ A custom UDP protocol for measuring frame loss/jitter (see also
 | `ctsSocketBroker.{h,cpp}` | Connection pool, throttling, completion signaling |
 | `ctsSocketState.{h,cpp}` | Per-connection state machine on the threadpool |
 | `ctsSocket.{h,cpp}` | Safe SOCKET container, locking, IO accounting, `ShutdownState` & `ShutdownAsync` (inline timer drain, async IOCP rundown) |
-| `ctsIOPatternInterface.h`, `ctsIOPatternFactory.cpp` | Pure-virtual `= 0` pattern interface + legacy/template factory |
-| `ctsIOPattern.{h,cpp}` | Legacy IO pattern engine + per-epoch shared IO buffers (`ctsIoPatternSharedBuffersGuard`) |
-| `ctsIOPatternTcp.h`, `ctsIOPatternUdp*.h`, `ctsIOPatternUdpServices.{h,cpp}` | Template TCP & UDP engines and production UDP timer/services |
-| `ctsIOPatternState.hpp`, `ctsIOPattern*Policy.hpp` | Protocol/rate/buffer/verification state machines |
+| `ctsIOPatternInterface.h`, `ctsIOPatternFactory.cpp` | Pure-virtual `= 0` pattern interface + factory |
+| `ctsIOPatternBufferPolicy.hpp` | Buffer policy + per-epoch shared IO buffers (`ctsIoPatternSharedBuffersGuard`) |
+| `ctsIOPatternTcp.h`, `ctsIOPatternUdp*.h`, `ctsIOPatternUdpServices.{h,cpp}` | TCP & UDP engines and production UDP timer/services |
+| `ctsIOPattern*Policy.hpp` | Protocol/rate/buffer/verification state machines |
 | `ctsIOTask.hpp` | Unit of IO work |
 | `ctsWSASocket / ctsConnectEx / ctsSimpleConnect / ctsConnectByName` | Create + connect functors |
 | `ctsAcceptEx / ctsSimpleAccept` | Accept functors (`Inactive -> [Initializing ->] Running -> ShuttingDown -> Inactive`) |

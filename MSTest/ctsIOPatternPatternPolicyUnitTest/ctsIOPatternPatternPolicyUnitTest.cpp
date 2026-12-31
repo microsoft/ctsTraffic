@@ -12,8 +12,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 */
 
 // ReSharper disable CppInconsistentNaming
-// CTSTRAFFIC_UNIT_TESTS is defined project-wide (vcxproj PreprocessorDefinitions) so every TU in this
-// DLL, including the legacy ctsIOPattern.cpp compiled into it as the oracle, agrees on the ctTimer clock.
+// CTSTRAFFIC_UNIT_TESTS is defined project-wide (vcxproj PreprocessorDefinitions) so ctTimer uses the test clock
 #include <sdkddkver.h>
 #include "CppUnitTest.h"
 
@@ -29,8 +28,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsStatistics.hpp"
 #include "ctsIOPatternProtocolPolicy.hpp"
 #include "ctsIOPatternPatternPolicy.hpp"
-// legacy header: the oracle for the pattern comparisons
-#include "ctsIOPattern.h"
+#include "ctsIOPatternBufferPolicy.hpp"
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/network.h>
@@ -42,17 +40,25 @@ namespace Microsoft::VisualStudio::CppUnitTestFramework
 template <>
 inline std::wstring ToString<ctsTraffic::ctsTaskAction>(const ctsTraffic::ctsTaskAction& action)
 {
-    return ctsTraffic::ctsTask::PrintTaskAction(action);
+    switch (action)
+    {
+        case ctsTraffic::ctsTaskAction::None: return L"None";
+        case ctsTraffic::ctsTaskAction::Send: return L"Send";
+        case ctsTraffic::ctsTaskAction::Recv: return L"Recv";
+        case ctsTraffic::ctsTaskAction::GracefulShutdown: return L"GracefulShutdown";
+        case ctsTraffic::ctsTaskAction::HardShutdown: return L"HardShutdown";
+        case ctsTraffic::ctsTaskAction::Abort: return L"Abort";
+        case ctsTraffic::ctsTaskAction::FatalAbort: return L"FatalAbort";
+    }
+    return L"Unknown";
 }
 }
 
 uint64_t g_transferSize = 0ULL;
 uint32_t g_bufferSize = 0UL;
 bool g_isListening = false;
-// nonzero base clock: a 0 clock degenerates the legacy statistics' SetConditionally(now, 0)
 constexpr int64_t c_testBaseTimeMs = 1000LL;
-// one buffer capacity for the whole DLL: legacy sizes its shared buffers once per process (INIT_ONCE,
-// first pattern wins), so this must never vary per test. Per-IO lengths come from g_bufferSize.
+// one shared buffer capacity for the whole DLL; per-IO lengths come from g_bufferSize
 constexpr uint32_t c_maxTestBufferSize = 64UL * 1024UL;
 constexpr uint32_t c_minTestBufferSize = 1UL;
 static ctsTraffic::ctsConfig::MediaStreamSettings g_mediaStreamSettings;
@@ -84,7 +90,7 @@ void PrintException(const std::exception&) noexcept
 {
 }
 
-void PrintJitterUpdate(const JitterFrameEntry&, const JitterFrameEntry&) noexcept
+void PrintJitterUpdate(const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&, const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&) noexcept
 {
 }
 
@@ -253,40 +259,6 @@ ctsTask Issue(Pattern<PatternTag, Role>& pattern, uint64_t remaining, const wcha
     return task;
 }
 
-//
-// The legacy engine (MakeIoPattern) past its connection ID exchange: the oracle for the pattern comparisons
-// (only payload tasks reach the derived pattern classes)
-//
-class LegacyPattern
-{
-public:
-    LegacyPattern() :
-        m_legacy(ctsIoPattern::MakeIoPattern())
-    {
-        const auto id = m_legacy->InitiateIo();
-        Assert::AreEqual(g_isListening ? ctsTaskAction::Send : ctsTaskAction::Recv, id.m_ioAction, L"legacy connection ID");
-        Assert::IsTrue(ctsIoStatus::ContinueIo == m_legacy->CompleteIo(id, ctsStatistics::ConnectionIdLength, NO_ERROR), L"legacy connection ID completes");
-    }
-
-    ctsTask Next() const
-    {
-        return m_legacy->InitiateIo();
-    }
-
-    ctsIoStatus Complete(const ctsTask& task, uint32_t bytes) const
-    {
-        return m_legacy->CompleteIo(task, bytes, NO_ERROR);
-    }
-
-    ctsIoPattern& operator*() const noexcept
-    {
-        return *m_legacy;
-    }
-
-private:
-    std::shared_ptr<ctsIoPattern> m_legacy;
-};
-
 TEST_CLASS(ctsIOPatternPatternPolicyUnitTest)
 {
 public:
@@ -359,91 +331,70 @@ public:
         Assert::AreEqual(3u, Pattern<Duplex, Server>(1000).ReceiveSlotCount(), L"Duplex server");
     }
 
-    TEST_METHOD(ReceiverPostsOneRecvPerSlotThenNothing_MatchesLegacyPush)
+    TEST_METHOD(ReceiverPostsOneRecvPerSlotThenNothing_Push)
     {
         Configure(true, ctsConfig::IoPatternType::Push, 100000, 100);
         ctsConfig::g_configSettings->PrePostRecvs = 3;
         Pattern<Push, Server> pattern(g_transferSize);
-        LegacyPattern legacy;
         for (uint32_t slot = 0; slot < pattern.ReceiveSlotCount(); ++slot)
         {
-            Assert::AreEqual(ctsTaskAction::Recv, legacy.Next().m_ioAction, L"legacy Recv");
             (void)Issue(pattern, 100000, L"policy Recv");
         }
-        Assert::AreEqual(ctsTaskAction::None, legacy.Next().m_ioAction, L"legacy: every slot in use");
         AssertNoRequest(pattern.NextRequest(), L"policy: every slot in use");
     }
 
-    TEST_METHOD(ReceiverPostsOneRecvPerSlotThenNothing_MatchesLegacyPull)
+    TEST_METHOD(ReceiverPostsOneRecvPerSlotThenNothing_Pull)
     {
         Configure(false, ctsConfig::IoPatternType::Pull, 100000, 100);
         ctsConfig::g_configSettings->PrePostRecvs = 2;
         Pattern<Pull, Client> pattern(g_transferSize);
-        LegacyPattern legacy;
         for (uint32_t slot = 0; slot < pattern.ReceiveSlotCount(); ++slot)
         {
-            Assert::AreEqual(ctsTaskAction::Recv, legacy.Next().m_ioAction, L"legacy Recv");
             (void)Issue(pattern, 100000, L"policy Recv");
         }
-        Assert::AreEqual(ctsTaskAction::None, legacy.Next().m_ioAction, L"legacy: every slot in use");
         AssertNoRequest(pattern.NextRequest(), L"policy: every slot in use");
     }
 
-    TEST_METHOD(DuplexPostsOneRecvPerSlotThenSends_MatchesLegacy)
+    TEST_METHOD(DuplexPostsOneRecvPerSlotThenSends)
     {
         Configure(false, ctsConfig::IoPatternType::Duplex, 100000, 100);
         ctsConfig::g_configSettings->PrePostRecvs = 3;
         Pattern<Duplex, Client> pattern(g_transferSize);
-        LegacyPattern legacy;
         for (uint32_t slot = 0; slot < pattern.ReceiveSlotCount(); ++slot)
         {
-            Assert::AreEqual(ctsTaskAction::Recv, legacy.Next().m_ioAction, L"legacy Recv");
             Assert::AreEqual(ctsTaskAction::Recv, Issue(pattern, 100000, L"policy Recv").m_ioAction, L"policy Recv");
         }
-        Assert::AreEqual(ctsTaskAction::Send, legacy.Next().m_ioAction, L"legacy: slots full, so Send");
         AssertRequest(pattern.NextRequest(), ctsTaskAction::Send, 50000, L"policy: slots full, so Send");
     }
 
     //
     // ideal send backlog
     //
-    TEST_METHOD(InitialIdealSendBacklogIsMaxBufferTimesPrePostSends)
-    {
-        ctsConfig::g_configSettings->PrePostSends = 3;
-        Assert::AreEqual(3u * c_maxTestBufferSize, Pattern<Push, Client>(1000).GetIdealSendBacklog());
-        Assert::AreEqual(3u * c_maxTestBufferSize, Pattern<Duplex, Server>(1000).GetIdealSendBacklog());
-    }
-
-    TEST_METHOD(InitialIdealSendBacklogIsMaxBufferWhenPrePostSendsIsZero)
-    {
-        ctsConfig::g_configSettings->PrePostSends = 0;
-        Assert::AreEqual(c_maxTestBufferSize, Pattern<Push, Client>(1000).GetIdealSendBacklog());
-        Assert::AreEqual(c_maxTestBufferSize, Pattern<Pull, Server>(1000).GetIdealSendBacklog());
-    }
-
     TEST_METHOD(InitialIdealSendBacklogDoesNotWrapForLargePrePostSends)
     {
         // 64 KiB * 65536 == 2^32 wrapped to a zero backlog (no sends ever allowed) before the product was widened
+        Configure(false, ctsConfig::IoPatternType::Push, 100ULL * c_maxTestBufferSize, c_maxTestBufferSize);
         ctsConfig::g_configSettings->PrePostSends = 65536;
-        Assert::AreEqual(static_cast<uint32_t>(MAXLONG), Pattern<Push, Client>(1000).GetIdealSendBacklog());
+        Pattern<Push, Client> pattern(g_transferSize);
+        for (uint32_t send = 0; send < 3; ++send)
+        {
+            (void)Issue(pattern, g_transferSize, L"policy Send");
+        }
     }
 
-    TEST_METHOD(InitialIdealSendBacklogAllowsTheSameSendsAsLegacy)
+    TEST_METHOD(InitialIdealSendBacklogAllowsTheConfiguredSends)
     {
-        for (const uint32_t prePostSends : {0u, 1u, 2u})
+        for (const uint32_t prePostSends : {0u, 1u, 2u, 3u})
         {
             ResetPatternTestState();
             Configure(false, ctsConfig::IoPatternType::Push, 100ULL * c_maxTestBufferSize, c_maxTestBufferSize);
             ctsConfig::g_configSettings->PrePostSends = prePostSends;
             Pattern<Push, Client> pattern(g_transferSize);
-            LegacyPattern legacy;
             const uint32_t expectedSends = prePostSends == 0 ? 1 : prePostSends;
             for (uint32_t send = 0; send < expectedSends; ++send)
             {
-                Assert::AreEqual(ctsTaskAction::Send, legacy.Next().m_ioAction, L"legacy Send");
                 (void)Issue(pattern, g_transferSize, L"policy Send");
             }
-            Assert::AreEqual(ctsTaskAction::None, legacy.Next().m_ioAction, L"legacy: backlog reached the ISB");
             AssertNoRequest(pattern.NextRequest(), L"policy: backlog reached the ISB");
         }
     }
@@ -468,29 +419,21 @@ public:
     {
         Pattern<Pull, Server> pattern(1000);
         pattern.SetIdealSendBacklog(0);
-        Assert::AreEqual(0u, pattern.GetIdealSendBacklog());
         AssertNoRequest(pattern.NextRequest(), L"an ISB of 0 allows no Send");
         AssertNoRequest(pattern.NextRequest(), L"still no Send");
         pattern.SetIdealSendBacklog(1);
-        Assert::AreEqual(1u, pattern.GetIdealSendBacklog());
         AssertRequest(pattern.NextRequest(), ctsTaskAction::Send, 0, L"the larger ISB applies at the next request");
     }
 
     TEST_METHOD(SetIdealSendBacklogAfterIssueAppliesToTheNextRequest)
     {
-        // as legacy: a smaller ISB stops further sends, but sends already issued are kept
         Configure(false, ctsConfig::IoPatternType::Push, 100000, 100);
         Pattern<Push, Client> pattern(g_transferSize);
-        LegacyPattern legacy;
-        const auto legacySend = legacy.Next();
+
         const auto policySend = Issue(pattern, g_transferSize, L"policy Send");
-        (*legacy).SetIdealSendBacklog(100);
         pattern.SetIdealSendBacklog(100);
-        Assert::AreEqual(ctsTaskAction::None, legacy.Next().m_ioAction, L"legacy: backlog 100 is not below 100");
         AssertNoRequest(pattern.NextRequest(), L"policy: backlog 100 is not below 100");
-        Assert::IsTrue(ctsIoStatus::ContinueIo == legacy.Complete(legacySend, 100));
         pattern.Completed(policySend, 100);
-        Assert::AreEqual(ctsTaskAction::Send, legacy.Next().m_ioAction, L"legacy: resumes after the completion");
         AssertRequest(pattern.NextRequest(), ctsTaskAction::Send, 0, L"policy: resumes after the completion");
     }
 
@@ -567,24 +510,12 @@ public:
     // P4 / Q4c: a completed send reduces the backlog by the issued length, so partial sends never stall the sender.
     // The worked example of contract section 3: ISB 1024, two 1024-byte sends each completing 1 byte.
     //
-    TEST_METHOD(P4_PartialSendsDoNotStallThePolicyWhereLegacyStalls)
+    TEST_METHOD(P4_PartialSendsDoNotStallThePolicy)
     {
         Configure(false, ctsConfig::IoPatternType::Push, 100000, 1024);
-        LegacyPattern legacy;
-        (*legacy).SetIdealSendBacklog(1024);
         Pattern<Push, Client> pattern(g_transferSize);
         pattern.SetIdealSendBacklog(1024);
 
-        // legacy: backlog 1024 -> 1023 after 1 byte -> a second send (2047) -> 2046 after 1 byte -> None with nothing in flight
-        auto legacySend = legacy.Next();
-        Assert::AreEqual(ctsTaskAction::Send, legacySend.m_ioAction);
-        Assert::AreEqual(1024u, legacySend.m_bufferLength);
-        Assert::IsTrue(ctsIoStatus::ContinueIo == legacy.Complete(legacySend, 1));
-        legacySend = legacy.Next();
-        Assert::AreEqual(ctsTaskAction::Send, legacySend.m_ioAction, L"legacy: backlog 1023 is below 1024");
-        Assert::IsTrue(ctsIoStatus::ContinueIo == legacy.Complete(legacySend, 1));
-        Assert::AreEqual(ctsTaskAction::None, legacy.Next().m_ioAction, L"legacy stalls: backlog 2046 with no IO outstanding");
-        Assert::AreEqual(static_cast<uint32_t>(c_statusIoRunning), (*legacy).GetLastPatternError(), L"legacy is still running");
 
         // the policy: each completed send removes its issued length, so the sender keeps issuing
         for (int send = 0; send < 4; ++send)
@@ -681,7 +612,7 @@ public:
         AssertRequest(pattern.NextRequest(), ctsTaskAction::Recv, 200, L"flip after 300 bytes");
     }
 
-    TEST_METHOD(PushPull_MatchesLegacyIncludingPartialCompletions)
+    TEST_METHOD(PushPull_IncludingPartialCompletions)
     {
         for (const bool listening : {false, true})
         {
@@ -689,16 +620,10 @@ public:
             Configure(listening, ctsConfig::IoPatternType::PushPull, 1000, 1000);
             ctsConfig::g_configSettings->PushBytes = 300;
             ctsConfig::g_configSettings->PullBytes = 200;
-            LegacyPattern legacy;
             uint64_t remaining = g_transferSize;
             const auto runStep = [&](auto& pattern, uint32_t completedBytes) {
-                const auto legacyTask = legacy.Next();
                 const auto policyTask = Issue(pattern, remaining, L"policy IO");
-                Assert::AreEqual(legacyTask.m_ioAction, policyTask.m_ioAction, L"action");
-                Assert::AreEqual(legacyTask.m_bufferLength, policyTask.m_bufferLength, L"length");
-                Assert::AreEqual(ctsTaskAction::None, legacy.Next().m_ioAction, L"legacy: one IO at a time");
                 AssertNoRequest(pattern.NextRequest(), L"policy: one IO at a time");
-                (void)legacy.Complete(legacyTask, completedBytes);
                 pattern.Completed(policyTask, completedBytes);
                 remaining -= completedBytes;
             };
@@ -721,8 +646,6 @@ public:
                 run(pattern);
             }
             Assert::AreEqual(0ULL, remaining);
-            Assert::AreEqual(
-                listening ? ctsTaskAction::Send : ctsTaskAction::Recv, legacy.Next().m_ioAction, L"legacy moves on to the completion message");
         }
     }
 
@@ -741,19 +664,13 @@ public:
         Assert::AreEqual(301ULL, Pattern<PushPull, Server>(301).TotalTransfer(), L"only Duplex rounds");
     }
 
-    TEST_METHOD(Duplex_OddTotalMatchesLegacy)
+    TEST_METHOD(Duplex_OddTotalReservesBothBudgets)
     {
         Configure(false, ctsConfig::IoPatternType::Duplex, 301, 1000);
         ctsConfig::g_configSettings->PrePostRecvs = 1;
-        LegacyPattern legacy;
         Pattern<Duplex, Client> pattern(g_transferSize);
-        const auto legacyRecv = legacy.Next();
-        const auto legacySend = legacy.Next();
-        Assert::AreEqual(ctsTaskAction::Recv, legacyRecv.m_ioAction);
-        Assert::AreEqual(151u, legacyRecv.m_bufferLength, L"legacy: half of the rounded total");
-        Assert::AreEqual(ctsTaskAction::Send, legacySend.m_ioAction);
-        Assert::AreEqual(151u, legacySend.m_bufferLength, L"legacy: half of the rounded total");
-        Assert::AreEqual(ctsTaskAction::None, legacy.Next().m_ioAction, L"legacy: both budgets reserved");
+
+
 
         const auto recv = Issue(pattern, pattern.TotalTransfer(), L"policy Recv");
         const auto send = Issue(pattern, pattern.TotalTransfer() - 151, L"policy Send");

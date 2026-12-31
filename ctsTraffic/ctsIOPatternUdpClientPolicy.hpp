@@ -17,11 +17,11 @@ namespace ctsTraffic::details::pattern
 {
 //
 // The UDP client media policy (behavior contract section 8): the START resend, the renderer timer loop, the
-// receive classification and the frame accounting of the legacy ctsIoPatternMediaStreamClient. It holds no lock: the
+// receive classification and the frame accounting. It holds no lock: the
 // caller holds the socket lock around every entry point except Stop. Timers, callbacks and counters are reached only
 // through the seams in ctsIOPatternUdp.h, so a fake clock and fake timers drive the whole policy.
 //
-// Q20: Stop closes legacy's teardown race. After Stop returns, no entry point arms a timer or sends a callback task.
+// Stop closes the teardown race. After Stop returns, no entry point arms a timer or sends a callback task.
 //
 struct ctsIoPatternUdpClientSettings
 {
@@ -31,7 +31,7 @@ struct ctsIoPatternUdpClientSettings
     uint32_t m_framesPerSecond{0};
     uint32_t m_frameSizeBytes{0};
     uint32_t m_maxDatagramBytes{0};
-    // the number of receives the client keeps posted (legacy PrePostRecvs)
+    // the number of receives the client keeps posted (-PrePostRecvs)
     uint32_t m_receivesToPost{0};
 };
 
@@ -39,9 +39,9 @@ enum class ctsIoPatternUdpReceiveKind : uint8_t
 {
     // a zero-byte receive after the stream finished (loopback artifact): ignored, not an error
     ZeroByteAfterFinish,
-    // a zero-byte receive before the stream finished: ctsIoPatternUdpResult::TooFewBytes
+    // a zero-byte receive before the stream finished: ctsIoPatternError::TooFewBytes
     ZeroByte,
-    // the datagram failed the framing validation: ctsIoPatternUdpResult::TooFewBytes
+    // the datagram failed the framing validation: ctsIoPatternError::TooFewBytes
     Invalid,
     // the connection-ID datagram: the engine copies the ID out of the datagram
     ConnectionId,
@@ -93,11 +93,6 @@ public:
         return m_stopped.load();
     }
 
-    [[nodiscard]] bool Finished() const noexcept
-    {
-        return m_finished;
-    }
-
     [[nodiscard]] const ctsIoPatternUdpFrameQueue& Queue() const noexcept
     {
         return m_queue;
@@ -108,12 +103,7 @@ public:
         return m_schedule;
     }
 
-    [[nodiscard]] uint32_t ReceivesNeeded() const noexcept
-    {
-        return m_recvNeeded;
-    }
-
-    // Legacy GetNextTaskFromPattern. The first call records the base time and arms the START resend and renderer
+    // The first call records the base time and arms the START resend and renderer
     // timers. Returns the length of the receive to post, or nullopt when no receive is needed.
     [[nodiscard]] std::optional<uint32_t> NextReceiveLength() noexcept
     {
@@ -132,13 +122,13 @@ public:
         return std::nullopt;
     }
 
-    // Legacy Abort completion: the stream must have finished before the Abort task is returned.
+    // Abort completion: the stream must have finished before the Abort task is returned.
     [[nodiscard]] bool AbortCompletedAfterFinish() const noexcept
     {
         return m_finished;
     }
 
-    // Legacy CompleteTaskBackToPattern for a Recv, up to (not including) payload verification. A connection-ID
+    // Completion of a Recv, up to (not including) payload verification. A connection-ID
     // datagram also asks for the next receive.
     [[nodiscard]] ctsIoPatternUdpReceiveKind ClassifyReceive(std::span<const char> datagram) noexcept
     {
@@ -148,14 +138,14 @@ public:
             {
                 return ctsIoPatternUdpReceiveKind::ZeroByteAfterFinish;
             }
-            m_observer.PrintError(L"ctsIOPatternMediaStreamClient received a zero-byte datagram");
+            m_observer.PrintError(L"ctsIoPatternUdpClient received a zero-byte datagram");
             return ctsIoPatternUdpReceiveKind::ZeroByte;
         }
 
         switch (ctsIoPatternUdpFraming::Classify(datagram))
         {
             case ctsIoPatternUdpDatagramKind::Invalid:
-                m_observer.PrintError(L"ctsIoPatternMediaStreamClient received an invalid datagram trying to parse the protocol header");
+                m_observer.PrintError(L"ctsIoPatternUdpClient received an invalid datagram trying to parse the protocol header");
                 return ctsIoPatternUdpReceiveKind::Invalid;
 
             case ctsIoPatternUdpDatagramKind::ConnectionId:
@@ -168,8 +158,8 @@ public:
         return ctsIoPatternUdpReceiveKind::Invalid;
     }
 
-    // The payload failed verification: legacy returns without asking for another receive.
-    // Otherwise a verified data datagram is recorded here (legacy CompleteTaskBackToPattern after verification).
+    // The payload failed verification: the caller does not ask for another receive.
+    // Otherwise a verified data datagram is recorded here.
     // Returns true when the datagram was the final frame (the caller ends the statistics).
     [[nodiscard]] bool RecordData(std::span<const char> datagram) noexcept
     {
@@ -202,7 +192,7 @@ public:
         return finalFrame;
     }
 
-    // The START resend timer fired (legacy StartCallback).
+    // The START resend timer fired.
     void OnStartTimer() noexcept
     {
         if (m_finished || m_stopped.load())
@@ -217,7 +207,7 @@ public:
         }
     }
 
-    // One iteration of the legacy renderer timer loop (TimerCallback). The engine takes the lock for each iteration.
+    // One iteration of the renderer timer loop. The engine takes the lock for each iteration.
     // Returns true when the loop is over: the next timer is armed, or the stream finished, or the policy stopped.
     [[nodiscard]] bool RendererStep() noexcept
     {
@@ -232,7 +222,7 @@ public:
             if (!m_queue.ReceivedBufferedFrames())
             {
                 m_observer.PrintError(
-                    L"ctsIOPatternMediaStreamClient - issuing a FATALABORT to close the connection - have received nothing from the server");
+                    L"ctsIoPatternUdpClient - issuing a FATALABORT to close the connection - have received nothing from the server");
                 m_observer.AddDroppedFrames(m_queue.FinalFrame());
                 m_finished = true;
                 m_sink.SendFatalAbort();
@@ -250,16 +240,6 @@ public:
         m_finished = true;
         m_sink.SendAbort();
         return false;
-    }
-
-    // The whole renderer timer callback without the lock handoff between iterations.
-    void OnRendererTimer() noexcept
-    {
-        auto done = false;
-        while (!done)
-        {
-            done = RendererStep();
-        }
     }
 
 private:

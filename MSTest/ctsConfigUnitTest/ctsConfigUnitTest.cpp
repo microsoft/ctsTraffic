@@ -12,8 +12,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 */
 
 // ReSharper disable CppInconsistentNaming
-// Batch 5+6 independent tests: -PatternEngine:legacy|template parsing and validation, and the rate-limit
-// predicate the engine factory uses. These run the real ctsConfig::Startup (argument parsing only; nothing
+// Independent tests: removed option parsing and validation, and the rate-limit
+// predicate the pattern factory uses. These run the real ctsConfig::Startup (argument parsing only; nothing
 // connects or listens), so no network traffic is generated.
 // ctsConfig is process-wide state: arguments that were parsed stay in effect for later Startup calls, so tests
 // that depend on a clean rate or burst configuration are kept in one ordered test method.
@@ -23,7 +23,9 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <fcntl.h>
 #include <io.h>
 #include <array>
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -38,7 +40,6 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 #include "ctTimer.hpp"
 #include "ctsConfig.h"
-#include "ctsIOPattern.h"
 #include "ctsIOPatternBufferPolicy.hpp"
 #include "ctsMediaStreamProtocol.hpp"
 #include "ctsMediaStreamServer.h"
@@ -117,13 +118,6 @@ void ResetBurstSettings()
     ctsConfig::g_configSettings->BurstDelay.reset();
 }
 
-int Engine()
-{
-    return static_cast<int>(ctsConfig::g_configSettings->PatternEngine);
-}
-
-constexpr int c_legacy = static_cast<int>(ctsConfig::PatternEngineType::Legacy);
-constexpr int c_template = static_cast<int>(ctsConfig::PatternEngineType::Template);
 
 wil::network::socket_address MakeLoopbackAddress(uint16_t port)
 {
@@ -582,13 +576,13 @@ uint32_t WaitForAtLeast(const std::atomic<uint32_t>& counter, uint32_t target, D
 
 }
 
-TEST_CLASS(ctsConfigPatternEngineUnitTest)
+TEST_CLASS(ctsConfigUnitTest)
 {
 public:
-    TEST_METHOD(PatternEngine_DefaultIsLegacy)
+    TEST_METHOD(Listen_DefaultsToPushPattern)
     {
         Assert::IsTrue(StartupWith({L"-listen:127.0.0.1"}));
-        Assert::AreEqual(c_legacy, Engine());
+        Assert::IsTrue(ctsConfig::IoPatternType::Push == ctsConfig::g_configSettings->IoPattern);
     }
 
     TEST_METHOD(ConnectByName_HonorsShutdownMode)
@@ -620,7 +614,7 @@ public:
     TEST_METHOD(ListenCompat_UsesDistinctEndpointsInOneServer)
     {
         Assert::IsTrue(StartupWith({L"-Listen:127.0.0.1:4444", L"-Listen:[::1]:4448", L"-Port:12345",
-            L"-ListenCompat:127.0.0.1:4445", L"-ListenCompat:[::1]:4446", L"-ListenCompat:::1", L"-PatternEngine:template"}));
+            L"-ListenCompat:127.0.0.1:4445", L"-ListenCompat:[::1]:4446", L"-ListenCompat:::1"}));
         const auto& endpoints = ctsConfig::g_configSettings->ListenAddresses;
         Assert::AreEqual(size_t{5}, endpoints.size());
         Assert::IsTrue(endpoints[0].RequireAck);
@@ -634,7 +628,7 @@ public:
         Assert::IsFalse(endpoints[4].RequireAck);
         Assert::AreEqual(uint16_t{12345}, endpoints[4].Address.port());
 
-        Assert::IsTrue(StartupWith({L"-ListenCompat:127.0.0.1", L"-Port:4447", L"-PatternEngine:template"}));
+        Assert::IsTrue(StartupWith({L"-ListenCompat:127.0.0.1", L"-Port:4447"}));
         Assert::IsTrue(ctsConfig::IsListening());
         Assert::AreEqual(size_t{1}, endpoints.size());
         Assert::IsFalse(endpoints[0].RequireAck);
@@ -654,7 +648,7 @@ public:
     {
         Assert::ExpectException<std::invalid_argument>([] { StartupWith({L"-Listen:127.0.0.1[:4444]"}); });
         Assert::ExpectException<std::invalid_argument>([] {
-            StartupWith({L"-ListenCompat:::1:[4444]", L"-PatternEngine:template"});
+            StartupWith({L"-ListenCompat:::1:[4444]"});
         });
         Assert::ExpectException<std::invalid_argument>([] { StartupWith({L"-Listen:[::1]:"}); });
         Assert::ExpectException<std::invalid_argument>([] { StartupWith({L"-Listen:127.0.0.1:0"}); });
@@ -664,52 +658,35 @@ public:
     TEST_METHOD(ListenCompat_RejectsOverlapAndClientUse)
     {
         Assert::ExpectException<std::invalid_argument>([] {
-            StartupWith({L"-Listen:*", L"-ListenCompat:127.0.0.1", L"-PatternEngine:template"});
+            StartupWith({L"-Listen:*", L"-ListenCompat:127.0.0.1"});
         });
         Assert::ExpectException<std::invalid_argument>([] {
-            StartupWith({L"-Listen:127.0.0.1", L"-ListenCompat:127.0.0.1:4445", L"-Acc:accept", L"-PatternEngine:template"});
+            StartupWith({L"-Listen:127.0.0.1", L"-ListenCompat:127.0.0.1:4445", L"-Acc:accept"});
         });
         Assert::ExpectException<std::invalid_argument>([] {
-            StartupWith({L"-Target:127.0.0.1", L"-ListenCompat:127.0.0.1", L"-PatternEngine:template"});
+            StartupWith({L"-Target:127.0.0.1", L"-ListenCompat:127.0.0.1"});
         });
         Assert::ExpectException<std::invalid_argument>([] {
-            StartupWith({L"-ListenCompat:127.0.0.1", L"-PatternEngine:legacy"});
-        });
-        Assert::ExpectException<std::invalid_argument>([] {
-            StartupWith({L"-Target:127.0.0.1", L"-CompletionMode:compatibility", L"-PatternEngine:template"});
+            StartupWith({L"-Target:127.0.0.1", L"-CompletionMode:compatibility"});
         });
     }
 
-    TEST_METHOD(PatternEngine_LegacyAndTemplateAreAccepted)
+    TEST_METHOD(RemovedPatternEngineOption_LegacyAndTemplateValuesAreRejected)
     {
-        Assert::IsTrue(StartupWith({L"-listen:127.0.0.1", L"-patternengine:template"}));
-        Assert::AreEqual(c_template, Engine());
-
-        Assert::IsTrue(StartupWith({L"-listen:127.0.0.1", L"-patternengine:legacy"}));
-        Assert::AreEqual(c_legacy, Engine());
+        ExpectEngineRejection({L"-listen:127.0.0.1", L"-patternengine:template"});
+        ExpectEngineRejection({L"-listen:127.0.0.1", L"-patternengine:legacy"});
     }
 
-    TEST_METHOD(PatternEngine_ValueAndOptionAreCaseInsensitive)
+    TEST_METHOD(RemovedPatternEngineOption_IsRejectedRegardlessOfCase)
     {
-        Assert::IsTrue(StartupWith({L"-listen:127.0.0.1", L"-PatternEngine:TEMPLATE"}));
-        Assert::AreEqual(c_template, Engine());
-        Assert::IsTrue(StartupWith({L"-listen:127.0.0.1", L"-PATTERNENGINE:Legacy"}));
-        Assert::AreEqual(c_legacy, Engine());
+        ExpectEngineRejection({L"-listen:127.0.0.1", L"-PatternEngine:TEMPLATE"});
+        ExpectEngineRejection({L"-listen:127.0.0.1", L"-PATTERNENGINE:Legacy"});
     }
-
-    TEST_METHOD(PatternEngine_OmittingTheOptionAfterTemplateGoesBackToLegacy)
-    {
-        Assert::IsTrue(StartupWith({L"-listen:127.0.0.1", L"-patternengine:template"}));
-        Assert::IsTrue(StartupWith({L"-listen:127.0.0.1"}));
-        Assert::AreEqual(c_legacy, Engine());
-    }
-
-    TEST_METHOD(PatternEngine_TemplateIsAcceptedForEveryTcpPattern)
+    TEST_METHOD(Listen_EveryTcpPatternIsAccepted)
     {
         for (const auto* pattern : {L"-pattern:push", L"-pattern:pull", L"-pattern:pushpull", L"-pattern:duplex"})
         {
-            Assert::IsTrue(StartupWith({L"-listen:127.0.0.1", pattern, L"-patternengine:template"}), pattern);
-            Assert::AreEqual(c_template, Engine(), pattern);
+            Assert::IsTrue(StartupWith({L"-listen:127.0.0.1", pattern}), pattern);
         }
     }
 
@@ -722,92 +699,73 @@ public:
         }
         catch (const std::invalid_argument& e)
         {
-            Assert::IsNotNull(strstr(e.what(), "-PatternEngine"), std::wstring(L"the rejection must name -PatternEngine: ")
+            std::string error(e.what());
+            std::transform(error.begin(), error.end(), error.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            Assert::IsTrue(error.find("-patternengine") != std::string::npos, std::wstring(L"the rejection must name -PatternEngine: ")
                 .append(std::wstring(e.what(), e.what() + strlen(e.what()))).c_str());
             return;
         }
         Assert::Fail(L"expected std::invalid_argument");
     }
 
-    TEST_METHOD(PatternEngine_UnknownValueThrows)
+    TEST_METHOD(RemovedPatternEngineOption_UnknownValuesThrow)
     {
         ExpectEngineRejection({L"-listen:127.0.0.1", L"-patternengine:bogus"});
         ExpectEngineRejection({L"-listen:127.0.0.1", L"-patternengine:legacytemplate"});
-        // an empty value is rejected by the generic argument parser, before the engine value is read
+        // An empty option value is rejected by the generic argument parser.
         Assert::ExpectException<std::invalid_argument>([] { StartupWith({L"-listen:127.0.0.1", L"-patternengine:"}); });
     }
 
-    TEST_METHOD(PatternEngine_TemplateWithUdpIsAcceptedForServers)
+    TEST_METHOD(Udp_ServerDefaultsAreAccepted)
     {
-        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5", L"-patternengine:template"}));
-        Assert::AreEqual(c_template, Engine());
+        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5"}));
         Assert::IsTrue(ctsConfig::ProtocolType::UDP == ctsConfig::g_configSettings->Protocol);
         Assert::IsTrue(ctsConfig::IoPatternType::MediaStream == ctsConfig::g_configSettings->IoPattern);
         Assert::AreEqual(1u, ctsConfig::GetMediaStream().BufferDepthSeconds, L"-BufferDepth should default to 1");
         const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
     }
 
-    TEST_METHOD(PatternEngine_TemplateWithUdpIsAcceptedForClientsToo)
+    TEST_METHOD(Udp_ClientDefaultsAreAccepted)
     {
-        Assert::IsTrue(MustStart({L"-target:127.0.0.1", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5", L"-patternengine:template"}));
-        Assert::AreEqual(c_template, Engine());
+        Assert::IsTrue(MustStart({L"-target:127.0.0.1", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5"}));
         Assert::IsTrue(ctsConfig::ProtocolType::UDP == ctsConfig::g_configSettings->Protocol);
         Assert::IsTrue(ctsConfig::IoPatternType::MediaStream == ctsConfig::g_configSettings->IoPattern);
         Assert::AreEqual(1u, ctsConfig::GetMediaStream().BufferDepthSeconds, L"-BufferDepth should default to 1");
         const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
     }
 
-    // On TCP, MediaStream and NoIoSet are rejected for both engines through -pattern
-    TEST_METHOD(PatternEngine_TemplateWithMediaStreamOrNoIoSetOnTcpIsRejectedAndLegacyDoesNotAcceptThemEither)
+    // On TCP, MediaStream and NoIoSet are rejected through -pattern.
+    TEST_METHOD(Tcp_MediaStreamOrNoIoSetPatternIsRejected)
     {
         for (const auto* pattern : {L"-pattern:mediastream", L"-pattern:noioset"})
         {
-            for (const auto* engine : {L"-patternengine:template", L"-patternengine:legacy"})
-            {
-                Assert::ExpectException<std::invalid_argument>(
-                    [&] { StartupWith({L"-listen:127.0.0.1", L"-protocol:tcp", pattern, engine}); }, pattern);
-                Assert::ExpectException<std::invalid_argument>(
-                    [&] { StartupWith({L"-target:127.0.0.1", L"-protocol:tcp", pattern, engine}); }, pattern);
-            }
+            Assert::ExpectException<std::invalid_argument>(
+                [&] { StartupWith({L"-listen:127.0.0.1", L"-protocol:tcp", pattern}); }, pattern);
+            Assert::ExpectException<std::invalid_argument>(
+                [&] { StartupWith({L"-target:127.0.0.1", L"-protocol:tcp", pattern}); }, pattern);
         }
     }
 
-    // UDP defaults to legacy when -PatternEngine is omitted, and accepts both legacy and template with MediaStream
-    TEST_METHOD(PatternEngine_UdpDefaultRemainsLegacyAndBothEnginesAcceptMediaStream)
+    // UDP defaults to MediaStream.
+    TEST_METHOD(Udp_DefaultsToMediaStreamPattern)
     {
         const std::vector<std::wstring> udp{L"-target:127.0.0.1", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5"};
 
         Assert::IsTrue(MustStart(udp));
-        Assert::AreEqual(c_legacy, Engine(), L"UDP must still default to legacy when -PatternEngine is omitted");
-        Assert::IsTrue(ctsConfig::IoPatternType::MediaStream == ctsConfig::g_configSettings->IoPattern);
-
-        auto legacy = udp;
-        legacy.emplace_back(L"-patternengine:legacy");
-        Assert::IsTrue(MustStart(legacy));
-        Assert::AreEqual(c_legacy, Engine());
-        Assert::IsTrue(ctsConfig::IoPatternType::MediaStream == ctsConfig::g_configSettings->IoPattern);
-
-        auto tmpl = udp;
-        tmpl.emplace_back(L"-patternengine:template");
-        Assert::IsTrue(MustStart(tmpl));
-        Assert::AreEqual(c_template, Engine());
         Assert::IsTrue(ctsConfig::IoPatternType::MediaStream == ctsConfig::g_configSettings->IoPattern);
 
         const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
     }
 
     // BH3: shared receive buffer + data verification. -verify makes the two mutually exclusive, so test what is reachable
-    TEST_METHOD(PatternEngine_TemplateAcceptsEveryReachableVerifyAndSharedBufferCombination)
+    TEST_METHOD(VerifyData_NeverUsesASharedReceiveBuffer)
     {
-        for (const auto* engine : {L"-patternengine:template", L"-patternengine:legacy"})
+        for (const auto* verify : {L"-verify:data", L"-verify:connection", L"-verify:always", L"-verify:never"})
         {
-            for (const auto* verify : {L"-verify:data", L"-verify:connection", L"-verify:always", L"-verify:never"})
-            {
-                Assert::IsTrue(StartupWith({L"-listen:127.0.0.1", verify, engine}), verify);
-                const auto& settings = *ctsConfig::g_configSettings;
-                const bool verifying = settings.ShouldVerifyBuffers;
-                Assert::IsFalse(verifying && settings.UseSharedBuffer, L"data verification and a shared receive buffer must never both be set");
-            }
+            Assert::IsTrue(StartupWith({L"-listen:127.0.0.1", verify}), verify);
+            const auto& settings = *ctsConfig::g_configSettings;
+            const bool verifying = settings.ShouldVerifyBuffers;
+            Assert::IsFalse(verifying && settings.UseSharedBuffer, L"data verification and a shared receive buffer must never both be set");
         }
     }
 
@@ -827,63 +785,73 @@ public:
         Assert::Fail(L"expected std::invalid_argument");
     }
 
-    // Both legacy and template enforce the 40-byte minimum frame size for UDP server and client
+    // Both roles enforce the 40-byte minimum frame size.
     TEST_METHOD(MediaStream_FrameSizeMinimumIs40BytesForBothRoles)
     {
-        for (const auto* engine : {L"-patternengine:legacy", L"-patternengine:template"})
+        for (const auto* role : {L"-target:127.0.0.1", L"-listen:127.0.0.1"})
         {
-            for (const auto* role : {L"-target:127.0.0.1", L"-listen:127.0.0.1"})
+            // 3120 bits/second at 10 frames/second is 39 bytes per frame; 3200 is 40
+            for (const auto* belowMinimum : {L"-bitspersecond:3120", L"-bitspersecond:80", L"-bitspersecond:2400"})
             {
-                // 3120 bits/second at 10 frames/second is 39 bytes per frame; 3200 is 40
-                for (const auto* belowMinimum : {L"-bitspersecond:3120", L"-bitspersecond:80", L"-bitspersecond:2400"})
-                {
-                    ExpectFrameSizeRejection({role, L"-protocol:udp", belowMinimum, L"-framerate:10", L"-streamlength:5", engine});
-                }
-                Assert::IsTrue(MustStart({role, L"-protocol:udp", L"-bitspersecond:3200", L"-framerate:10", L"-streamlength:5", engine}), role);
-                Assert::AreEqual(40u, ctsConfig::GetMediaStream().FrameSizeBytes);
-                Assert::IsTrue(MustStart({role, L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5", engine}), role);
+                ExpectFrameSizeRejection({role, L"-protocol:udp", belowMinimum, L"-framerate:10", L"-streamlength:5"});
             }
+            Assert::IsTrue(MustStart({role, L"-protocol:udp", L"-bitspersecond:3200", L"-framerate:10", L"-streamlength:5"}), role);
+            Assert::AreEqual(40u, ctsConfig::GetMediaStream().FrameSizeBytes);
+            Assert::IsTrue(MustStart({role, L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5"}), role);
         }
         // leave no media stream frame size behind in the process-wide config
         const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
     }
 
-    TEST_METHOD(PatternEngine_TemplateUdpWithPrePostRecvsDoesNotDefaultMsgWaitAll)
+    TEST_METHOD(Udp_PrePostRecvsDoesNotDefaultMsgWaitAll)
     {
         RateStateRestorer cleanStart;
         for (const auto* role : {L"-target:127.0.0.1", L"-listen:127.0.0.1"})
         {
             Assert::IsTrue(MustStart({
                 role, L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5",
-                L"-patternengine:template", L"-prepostrecvs:2"}), role);
+                L"-prepostrecvs:2"}), role);
             Assert::AreEqual(2u, ctsConfig::g_configSettings->PrePostRecvs);
-            Assert::IsFalse(MsgWaitAllIsSet(), L"UDP template must not enable MsgWaitAll by default when PrePostRecvs > 1");
+            Assert::IsFalse(MsgWaitAllIsSet(), L"UDP must not enable MsgWaitAll by default when PrePostRecvs > 1");
         }
         const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
     }
 
-    TEST_METHOD(PatternEngine_TemplateUdpRejectsListenCompat)
+    TEST_METHOD(Udp_RejectsListenCompat)
     {
         Assert::ExpectException<std::invalid_argument>([] {
             StartupWith({
-                L"-listencompat:127.0.0.1", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5",
-                L"-patternengine:template"});
+                L"-listencompat:127.0.0.1", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5"});
         });
     }
 
-    TEST_METHOD(PatternEngine_LegacyWithUdpIsNotRejectedByTheEngineCheck)
+    TEST_METHOD(DatagramByteSize_MustExceedTheDataHeader)
     {
-        // legacy + UDP must not fail on the engine rule; it may still fail on other UDP argument rules,
-        // but never with the engine message
-        try
+        for (const auto* role : {L"-target:127.0.0.1", L"-listen:127.0.0.1"})
         {
-            StartupWith({L"-listen:127.0.0.1", L"-protocol:udp", L"-patternengine:legacy"});
+            const std::vector<std::wstring> udp{role, L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5"};
+
+            auto headerOnly = udp;
+            headerOnly.emplace_back(L"-datagrambytesize:26");
+            try
+            {
+                StartupWith(headerOnly);
+                Assert::Fail(L"a 26 byte datagram has no room for payload");
+            }
+            catch (const std::invalid_argument& e)
+            {
+                Assert::IsNotNull(strstr(e.what(), "-DatagramByteSize"), L"the rejection must name the option");
+            }
+
+            auto onePayloadByte = udp;
+            onePayloadByte.emplace_back(L"-datagrambytesize:27");
+            Assert::IsTrue(MustStart(onePayloadByte), role);
+            Assert::AreEqual(27u, ctsConfig::GetMediaStream().DatagramMaxSize);
         }
-        catch (const std::invalid_argument& e)
-        {
-            Assert::IsTrue(nullptr == strstr(e.what(), "-PatternEngine"), L"legacy must not trip the PatternEngine UDP rule");
-        }
+        const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
     }
+
+
 
     // one ordered sequence: parsed rate and burst values persist across Startup calls
     static bool MustStart(const std::vector<std::wstring>& arguments)
@@ -905,16 +873,16 @@ public:
         // no rate, burst configured: not rate limited
         RateStateRestorer cleanStart;
         ResetBurstSettings();
-        Assert::IsTrue(MustStart({L"-target:127.0.0.1", L"-patternengine:template", L"-burstcount:3", L"-burstdelay:10"}));
+        Assert::IsTrue(MustStart({L"-target:127.0.0.1", L"-burstcount:3", L"-burstdelay:10"}));
         Assert::IsFalse(ctsConfig::IsTcpRateLimited());
         ResetBurstSettings();
 
         // single positive rate
-        Assert::IsTrue(MustStart({L"-target:127.0.0.1", L"-patternengine:template", L"-ratelimit:100000"}));
+        Assert::IsTrue(MustStart({L"-target:127.0.0.1", L"-ratelimit:100000"}));
         Assert::IsTrue(ctsConfig::IsTcpRateLimited());
 
         // positive range
-        Assert::IsTrue(MustStart({L"-target:127.0.0.1", L"-patternengine:template", L"-ratelimit:[100000,200000]"}));
+        Assert::IsTrue(MustStart({L"-target:127.0.0.1", L"-ratelimit:[100000,200000]"}));
         Assert::IsTrue(ctsConfig::IsTcpRateLimited());
 
         ExpectZeroSpanningRatesRejected();
@@ -965,103 +933,94 @@ public:
         Assert::Fail(L"expected std::invalid_argument");
     }
 
-    static std::vector<std::wstring> BurstArgs(const wchar_t* delay, const wchar_t* engine)
+    static std::vector<std::wstring> BurstArgs(const wchar_t* delay)
     {
-        return {L"-target:127.0.0.1", L"-burstcount:3", std::wstring(L"-burstdelay:") + delay, engine};
+        return {L"-target:127.0.0.1", L"-burstcount:3", std::wstring(L"-burstdelay:") + delay};
     }
 
-    static std::vector<std::wstring> RateArgs(
-        const wchar_t* rate, const wchar_t* period, const wchar_t* buffer, const wchar_t* engine)
+    static std::vector<std::wstring> RateArgs(const wchar_t* rate, const wchar_t* period, const wchar_t* buffer)
     {
         return {
             L"-target:127.0.0.1", std::wstring(L"-ratelimit:") + rate, std::wstring(L"-ratelimitperiod:") + period,
-            std::wstring(L"-buffer:") + buffer, engine};
+            std::wstring(L"-buffer:") + buffer};
     }
 
-    TEST_METHOD(TemplateSendDelayCeiling_BurstDelayAtOneHourAcceptedAndOneMsOverRejected)
+    TEST_METHOD(SendDelayCeiling_BurstDelayAtOneHourAcceptedAndOneMsOverRejected)
     {
         ClearRateLimit();
-        Assert::IsTrue(MustStart(BurstArgs(L"3600000", L"-patternengine:template")));
-        ExpectRejectionNaming(BurstArgs(L"3600001", L"-patternengine:template"), "-BurstDelay");
+        Assert::IsTrue(MustStart(BurstArgs(L"3600000")));
+        ExpectRejectionNaming(BurstArgs(L"3600001"), "-BurstDelay");
     }
 
-    TEST_METHOD(TemplateSendDelayCeiling_LegacyAcceptsLargeBurstDelay)
-    {
-        ClearRateLimit();
-        Assert::IsTrue(MustStart(BurstArgs(L"3600001", L"-patternengine:legacy")));
-        Assert::IsTrue(MustStart(BurstArgs(L"4000000000", L"-patternengine:legacy")));
-    }
+
 
     // period 1000 ms, rate 1 byte/s: budget is 1 byte per quantum, so a 3600-byte buffer needs exactly 3600 quanta of 1000 ms
-    TEST_METHOD(TemplateSendDelayCeiling_RateLimitWorstCaseAtOneHourAcceptedAndOneQuantumOverRejected)
+    TEST_METHOD(SendDelayCeiling_RateLimitWorstCaseAtOneHourAcceptedAndOneQuantumOverRejected)
     {
         RateStateRestorer restore;
-        Assert::IsTrue(MustStart(RateArgs(L"1", L"1000", L"3600", L"-patternengine:template")));
-        ExpectRejectionNaming(RateArgs(L"1", L"1000", L"3601", L"-patternengine:template"), "-RateLimit");
+        Assert::IsTrue(MustStart(RateArgs(L"1", L"1000", L"3600")));
+        ExpectRejectionNaming(RateArgs(L"1", L"1000", L"3601"), "-RateLimit");
     }
 
     // the quantum length is the period: 1 quantum of 3600000 ms is accepted, one of 3600001 ms is not (budget covers the buffer)
-    TEST_METHOD(TemplateSendDelayCeiling_RateLimitPeriodAtOneHourAcceptedAndOneMsOverRejected)
+    TEST_METHOD(SendDelayCeiling_RateLimitPeriodAtOneHourAcceptedAndOneMsOverRejected)
     {
         RateStateRestorer restore;
-        Assert::IsTrue(MustStart(RateArgs(L"1000", L"3600000", L"65536", L"-patternengine:template")));
-        ExpectRejectionNaming(RateArgs(L"1000", L"3600001", L"65536", L"-patternengine:template"), "-RateLimit");
+        Assert::IsTrue(MustStart(RateArgs(L"1000", L"3600000", L"65536")));
+        ExpectRejectionNaming(RateArgs(L"1000", L"3600001", L"65536"), "-RateLimit");
     }
 
     // ceil: 7 bytes per quantum with 25200 bytes is exactly 3600 quanta, 25201 bytes rounds up to 3601
-    TEST_METHOD(TemplateSendDelayCeiling_RateLimitRoundsQuantaUp)
+    TEST_METHOD(SendDelayCeiling_RateLimitRoundsQuantaUp)
     {
         RateStateRestorer restore;
-        Assert::IsTrue(MustStart(RateArgs(L"7", L"1000", L"25200", L"-patternengine:template")));
-        ExpectRejectionNaming(RateArgs(L"7", L"1000", L"25201", L"-patternengine:template"), "-RateLimit");
+        Assert::IsTrue(MustStart(RateArgs(L"7", L"1000", L"25200")));
+        ExpectRejectionNaming(RateArgs(L"7", L"1000", L"25201"), "-RateLimit");
     }
 
-    TEST_METHOD(TemplateSendDelayCeiling_RateLimitRangeUsesTheLowEnd)
+    TEST_METHOD(SendDelayCeiling_RateLimitRangeUsesTheLowEnd)
     {
         RateStateRestorer restore;
         // low end 1 byte/s decides, not the high end
-        Assert::IsTrue(MustStart(RateArgs(L"[1,5000]", L"1000", L"3600", L"-patternengine:template")));
-        ExpectRejectionNaming(RateArgs(L"[1,5000]", L"1000", L"3601", L"-patternengine:template"), "-RateLimit");
+        Assert::IsTrue(MustStart(RateArgs(L"[1,5000]", L"1000", L"3600")));
+        ExpectRejectionNaming(RateArgs(L"[1,5000]", L"1000", L"3601"), "-RateLimit");
         // a rate range does not rescue a buffer that is only fine at the high rate
-        ExpectRejectionNaming(RateArgs(L"[1,100000]", L"1000", L"65536", L"-patternengine:template"), "-RateLimit");
-        Assert::IsTrue(MustStart(RateArgs(L"[100,100000]", L"1000", L"65536", L"-patternengine:template")));
+        ExpectRejectionNaming(RateArgs(L"[1,100000]", L"1000", L"65536"), "-RateLimit");
+        Assert::IsTrue(MustStart(RateArgs(L"[100,100000]", L"1000", L"65536")));
     }
 
-    TEST_METHOD(TemplateSendDelayCeiling_RateLimitUsesTheLargestBufferOfARange)
+    TEST_METHOD(SendDelayCeiling_RateLimitUsesTheLargestBufferOfARange)
     {
         RateStateRestorer restore;
-        Assert::IsTrue(MustStart(RateArgs(L"1", L"1000", L"[10,3600]", L"-patternengine:template")));
-        ExpectRejectionNaming(RateArgs(L"1", L"1000", L"[10,3601]", L"-patternengine:template"), "-RateLimit");
+        Assert::IsTrue(MustStart(RateArgs(L"1", L"1000", L"[10,3600]")));
+        ExpectRejectionNaming(RateArgs(L"1", L"1000", L"[10,3601]"), "-RateLimit");
     }
 
     // a non-positive rate means unpaced (the zero-budget case a positive rate cannot reach: it is rejected earlier)
-    TEST_METHOD(TemplateSendDelayCeiling_UnpacedRateLimitIsNotRejected)
+    TEST_METHOD(SendDelayCeiling_UnpacedRateLimitIsNotRejected)
     {
         RateStateRestorer restore;
         // a range, so that a stale upper bound from an earlier test cannot make a single negative value span zero
-        Assert::IsTrue(MustStart(RateArgs(L"[-10,-5]", L"1000", L"1000000", L"-patternengine:template")));
+        Assert::IsTrue(MustStart(RateArgs(L"[-10,-5]", L"1000", L"1000000")));
         Assert::IsFalse(ctsConfig::IsTcpRateLimited());
     }
 
-    // the zero-budget (rate * period / 1000 == 0) command line is rejected for BOTH engines by the pre-existing
-    // "must be greater than zero" rule, so the template ceiling never sees it; this pins that behavior
-    TEST_METHOD(TemplateSendDelayCeiling_PositiveRateWithZeroBudgetIsRejectedByBothEnginesNotByTheCeiling)
+    // the zero-budget (rate * period / 1000 == 0) command line is rejected by the pre-existing
+    // "must be greater than zero" rule, so the send delay ceiling never sees it; this pins that behavior
+    TEST_METHOD(SendDelayCeiling_PositiveRateWithZeroBudgetIsRejectedNotByTheCeiling)
     {
         RateStateRestorer restore;
-        for (const auto* engine : {L"-patternengine:template", L"-patternengine:legacy"})
+        for (const auto* rate : {L"1", L"[1,100000]"})
         {
-            for (const auto* rate : {L"1", L"[1,100000]"})
+            try
             {
-                try
-                {
-                    StartupWith(RateArgs(rate, L"100", L"65536", engine));
-                    Assert::Fail(L"expected std::invalid_argument");
-                }
-                catch (const std::invalid_argument& e)
-                {
-                    Assert::IsNotNull(strstr(e.what(), "greater than zero"), L"the zero-budget rule must reject it");
-                    Assert::IsNull(strstr(e.what(), "3600000"), L"it must not be the send delay ceiling");
-                }
+                StartupWith(RateArgs(rate, L"100", L"65536"));
+                Assert::Fail(L"expected std::invalid_argument");
+            }
+            catch (const std::invalid_argument& e)
+            {
+                Assert::IsNotNull(strstr(e.what(), "greater than zero"), L"the zero-budget rule must reject it");
+                Assert::IsNull(strstr(e.what(), "3600000"), L"it must not be the send delay ceiling");
             }
         }
     }
@@ -1081,99 +1040,84 @@ public:
         Assert::Fail(L"expected std::invalid_argument");
     }
 
-    // 2^40 bytes/second is the template's -RateLimit cap: it keeps the Throttle policy's int64_t arithmetic overflow free
-    TEST_METHOD(TemplateRateCap_RateAtTheCapAcceptedAndOneOverRejected)
+    // 2^40 bytes/second is the -RateLimit cap: it keeps the Throttle policy's int64_t arithmetic overflow free
+    TEST_METHOD(RateCap_RateAtTheCapAcceptedAndOneOverRejected)
     {
         RateStateRestorer restore;
-        Assert::IsTrue(MustStart(RateArgs(L"1099511627776", L"1000", L"65536", L"-patternengine:template")));
-        ExpectRateCapRejection(RateArgs(L"1099511627777", L"1000", L"65536", L"-patternengine:template"));
+        Assert::IsTrue(MustStart(RateArgs(L"1099511627776", L"1000", L"65536")));
+        ExpectRateCapRejection(RateArgs(L"1099511627777", L"1000", L"65536"));
     }
 
-    TEST_METHOD(TemplateRateCap_RangeWithHighEndOverTheCapIsRejected)
+    TEST_METHOD(RateCap_RangeWithHighEndOverTheCapIsRejected)
     {
         RateStateRestorer restore;
-        Assert::IsTrue(MustStart(RateArgs(L"[1000000,1099511627776]", L"1000", L"65536", L"-patternengine:template")));
-        ExpectRateCapRejection(RateArgs(L"[1000000,1099511627777]", L"1000", L"65536", L"-patternengine:template"));
+        Assert::IsTrue(MustStart(RateArgs(L"[1000000,1099511627776]", L"1000", L"65536")));
+        ExpectRateCapRejection(RateArgs(L"[1000000,1099511627777]", L"1000", L"65536"));
     }
 
-    TEST_METHOD(TemplateRateCap_LegacyAcceptsRatesOverTheCap)
-    {
-        RateStateRestorer restore;
-        Assert::IsTrue(MustStart(RateArgs(L"1099511627777", L"1000", L"65536", L"-patternengine:legacy")));
-        Assert::IsTrue(MustStart(RateArgs(L"[1000000,9000000000000]", L"1000", L"65536", L"-patternengine:legacy")));
-    }
+
 
     // very large period: one quantum alone exceeds the ceiling; no overflow involved
-    TEST_METHOD(TemplateSendDelayCeiling_HugePeriodRejectedByTemplateAcceptedByLegacy)
+    TEST_METHOD(SendDelayCeiling_HugePeriodRejected)
     {
         RateStateRestorer restore;
-        ExpectRejectionNaming(RateArgs(L"1000", L"9000000000000", L"65536", L"-patternengine:template"), "-RateLimit");
-        Assert::IsTrue(MustStart(RateArgs(L"1000", L"9000000000000", L"65536", L"-patternengine:legacy")));
+        ExpectRejectionNaming(RateArgs(L"1000", L"9000000000000", L"65536"), "-RateLimit");
     }
 
-    TEST_METHOD(TemplateSendDelayCeiling_LegacyAcceptsTheRateLimitsTemplateRejects)
-    {
-        RateStateRestorer restore;
-        Assert::IsTrue(MustStart(RateArgs(L"1", L"1000", L"3601", L"-patternengine:legacy")));
-        Assert::IsTrue(MustStart(RateArgs(L"1000", L"3600001", L"65536", L"-patternengine:legacy")));
-        Assert::IsTrue(MustStart(RateArgs(L"[1,100000]", L"1000", L"65536", L"-patternengine:legacy")));
-    }
+
 
     static bool MsgWaitAllIsSet()
     {
         return 0 != (ctsConfig::g_configSettings->Options & ctsConfig::MsgWaitAll);
     }
 
-    TEST_METHOD(MsgWaitAll_TemplateRejectsOnWithReadWriteFileInEitherArgumentOrder)
+    TEST_METHOD(MsgWaitAll_RejectsOnWithReadWriteFileInEitherArgumentOrder)
     {
-        for (const auto* engine : {L"-patternengine:template"})
+        for (const bool onFirst : {true, false})
         {
-            for (const bool onFirst : {true, false})
+            try
             {
-                try
+                if (onFirst)
                 {
-                    if (onFirst)
-                    {
-                        StartupWith({L"-listen:127.0.0.1", engine, L"-msgwaitall:on", L"-io:ReadWriteFile"});
-                    }
-                    else
-                    {
-                        StartupWith({L"-listen:127.0.0.1", engine, L"-io:ReadWriteFile", L"-msgwaitall:on"});
-                    }
+                    StartupWith({L"-listen:127.0.0.1", L"-msgwaitall:on", L"-io:ReadWriteFile"});
                 }
-                catch (const std::invalid_argument& e)
+                else
                 {
-                    Assert::IsNotNull(strstr(e.what(), "-MsgWaitAll"), L"names the option");
-                    Assert::IsNotNull(strstr(e.what(), "ReadWriteFile"), L"names the IO function");
-                    continue;
+                    StartupWith({L"-listen:127.0.0.1", L"-io:ReadWriteFile", L"-msgwaitall:on"});
                 }
-                Assert::Fail(L"expected std::invalid_argument");
             }
+            catch (const std::invalid_argument& e)
+            {
+                Assert::IsNotNull(strstr(e.what(), "-MsgWaitAll"), L"names the option");
+                Assert::IsNotNull(strstr(e.what(), "ReadWriteFile"), L"names the IO function");
+                continue;
+            }
+            Assert::Fail(L"expected std::invalid_argument");
         }
     }
 
-    TEST_METHOD(MsgWaitAll_TemplateAcceptsOnWithIocpAndRioIocp)
+    TEST_METHOD(MsgWaitAll_AcceptsOnWithIocpAndRioIocp)
     {
         for (const auto* io : {L"-io:iocp", L"-io:rioiocp"})
         {
-            Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:template", L"-msgwaitall:on", io}), io);
+            Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-msgwaitall:on", io}), io);
             Assert::IsTrue(MsgWaitAllIsSet(), io);
         }
     }
 
-    TEST_METHOD(MsgWaitAll_TemplateHonorsOffAndDefaultsOffForReadWriteFileOnOtherwise)
+    TEST_METHOD(MsgWaitAll_HonorsOffAndDefaultsOffForReadWriteFileOnOtherwise)
     {
-        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:template", L"-msgwaitall:off", L"-io:ReadWriteFile"}));
+        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-msgwaitall:off", L"-io:ReadWriteFile"}));
         Assert::IsFalse(MsgWaitAllIsSet());
-        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:template", L"-io:ReadWriteFile"}));
+        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-io:ReadWriteFile"}));
         Assert::IsFalse(MsgWaitAllIsSet(), L"the default is off when the IO function cannot honor it");
-        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:template", L"-msgwaitall:off", L"-io:iocp"}));
-        Assert::IsFalse(MsgWaitAllIsSet(), L"an explicit off is honored by the template engine");
-        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:template", L"-io:iocp"}));
-        Assert::IsFalse(MsgWaitAllIsSet(), L"the template default is off unless -Verify:data and -PrePostRecvs > 1");
+        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-msgwaitall:off", L"-io:iocp"}));
+        Assert::IsFalse(MsgWaitAllIsSet(), L"an explicit off is honored");
+        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-io:iocp"}));
+        Assert::IsFalse(MsgWaitAllIsSet(), L"the default is off unless -Verify:data and -PrePostRecvs > 1");
     }
 
-    TEST_METHOD(MsgWaitAll_TemplateDefaultMatrix)
+    TEST_METHOD(MsgWaitAll_DefaultMatrix)
     {
         // default on only with -Verify:data, -PrePostRecvs > 1 and an IO function that can pass MSG_WAITALL; explicit values always win
         for (const auto* io : {L"-io:iocp", L"-io:rioiocp", L"-io:ReadWriteFile"})
@@ -1190,12 +1134,12 @@ public:
                         const bool specified = waitAll != nullptr;
                         if (specified && readWrite && std::wstring(waitAll) == L"-msgwaitall:on")
                         {
-                            continue; // rejected: see MsgWaitAll_TemplateRejectsOnWithReadWriteFileInEitherArgumentOrder
+                            continue; // rejected: see MsgWaitAll_RejectsOnWithReadWriteFileInEitherArgumentOrder
                         }
 
                         // the banner only prints the receive-memory and policy lines with -PrePostRecvs > 1
                         std::vector<std::wstring> arguments{
-                            L"-listen:127.0.0.1", L"-patternengine:template", L"-buffer:65536", io, verify, recvs};
+                            L"-listen:127.0.0.1", L"-buffer:65536", io, verify, recvs};
                         if (specified)
                         {
                             arguments.emplace_back(waitAll);
@@ -1225,30 +1169,17 @@ public:
         }
     }
 
-    TEST_METHOD(MsgWaitAll_TemplateDefaultDoesNotDependOnArgumentOrder)
+    TEST_METHOD(MsgWaitAll_DefaultDoesNotDependOnArgumentOrder)
     {
-        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:template", L"-prepostrecvs:4", L"-verify:data", L"-io:iocp"}));
+        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-prepostrecvs:4", L"-verify:data", L"-io:iocp"}));
         Assert::IsTrue(MsgWaitAllIsSet());
-        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-io:rioiocp", L"-verify:data", L"-prepostrecvs:4", L"-patternengine:template"}));
+        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-io:rioiocp", L"-verify:data", L"-prepostrecvs:4"}));
         Assert::IsTrue(MsgWaitAllIsSet());
     }
 
-    TEST_METHOD(MsgWaitAll_LegacyDefaultIsStillAlwaysOn)
-    {
-        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:legacy", L"-verify:connection", L"-prepostrecvs:1", L"-io:iocp"}));
-        Assert::IsTrue(MsgWaitAllIsSet());
-        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:legacy", L"-verify:connection", L"-prepostrecvs:4", L"-io:ReadWriteFile"}));
-        Assert::IsTrue(MsgWaitAllIsSet());
-    }
 
-    TEST_METHOD(MsgWaitAll_LegacyIsUnchanged)
-    {
-        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:legacy", L"-msgwaitall:on", L"-io:ReadWriteFile"}));
-        Assert::IsTrue(MsgWaitAllIsSet());
-        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:legacy", L"-msgwaitall:off", L"-io:iocp"}));
-        Assert::IsTrue(MsgWaitAllIsSet(), L"legacy always sets the flag, as before");
-        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-msgwaitall:on", L"-io:ReadWriteFile"}));
-    }
+
+
 
     // ---- configuration banner: receive memory per connection ----
     // PrintSettings / PrintUsage write to stdout; point stdout at a pipe for the call
@@ -1414,7 +1345,7 @@ public:
     {
         RateStateRestorer cleanStart;
         // earlier UDP cases leave a media stream frame size in the process-wide config, and Startup turns it into the TCP buffer size;
-        // a legacy UDP start guarantees GetMediaStream is valid to clear
+        // A UDP start guarantees GetMediaStream is valid to clear.
         Assert::IsTrue(MustStart({L"-target:127.0.0.1", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5"}));
         const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
         // omitting -Buffer resets a range left in the process-wide config by an earlier test (a single -Buffer value keeps the old range's high end)
@@ -1443,21 +1374,18 @@ public:
     {
         // Push server posts PrePostRecvs receives; the queued verifier doubles the pool: 2 x 4 x 65536
         AssertBanner(
-            {L"-listen:127.0.0.1", L"-patternengine:template", L"-verify:data", L"-msgwaitall:off", L"-prepostrecvs:4", L"-buffer:65536"},
-            "524288", "queued verification", L"template, verify:data, MsgWaitAll off");
+            {L"-listen:127.0.0.1", L"-verify:data", L"-msgwaitall:off", L"-prepostrecvs:4", L"-buffer:65536"},
+            "524288", "queued verification", L"verify:data, MsgWaitAll off");
     }
 
-    TEST_METHOD(Banner_ReportsUndoubledReceiveMemoryForWaitAllNoVerifyAndLegacy)
+    TEST_METHOD(Banner_ReportsUndoubledReceiveMemoryForWaitAllAndNoVerify)
     {
         AssertBanner(
-            {L"-listen:127.0.0.1", L"-patternengine:template", L"-verify:data", L"-msgwaitall:on", L"-prepostrecvs:4", L"-buffer:65536"},
-            "262144", "MsgWaitAll verification", L"template, verify:data, MsgWaitAll on");
+            {L"-listen:127.0.0.1", L"-verify:data", L"-msgwaitall:on", L"-prepostrecvs:4", L"-buffer:65536"},
+            "262144", "MsgWaitAll verification", L"verify:data, MsgWaitAll on");
         AssertBanner(
-            {L"-listen:127.0.0.1", L"-patternengine:template", L"-verify:connection", L"-msgwaitall:off", L"-prepostrecvs:4", L"-buffer:65536"},
-            "262144", "no data verification", L"template without data verification is never doubled");
-        AssertBanner(
-            {L"-listen:127.0.0.1", L"-patternengine:legacy", L"-verify:connection", L"-prepostrecvs:4", L"-buffer:65536"},
-            "262144", "legacy engine", L"legacy");
+            {L"-listen:127.0.0.1", L"-verify:connection", L"-msgwaitall:off", L"-prepostrecvs:4", L"-buffer:65536"},
+            "262144", "no data verification", L"without data verification the pool is never doubled");
     }
 
     TEST_METHOD(Banner_NotesMsgWaitAllDefaultedOffOnlyForUnspecifiedReadWriteFile)
@@ -1465,7 +1393,7 @@ public:
         const char* note = "MsgWaitAll defaulted off";
         const auto bannerFor = [](const wchar_t* io, const wchar_t* waitAll) {
             std::vector<std::wstring> args{
-                L"-listen:127.0.0.1", L"-patternengine:template", L"-verify:data", L"-prepostrecvs:4", L"-buffer:65536", io};
+                L"-listen:127.0.0.1", L"-verify:data", L"-prepostrecvs:4", L"-buffer:65536", io};
             if (waitAll != nullptr)
             {
                 args.emplace_back(waitAll);
@@ -1485,7 +1413,7 @@ public:
     TEST_METHOD(Banner_UsesTheLargestBufferOfARange)
     {
         AssertBanner(
-            {L"-listen:127.0.0.1", L"-patternengine:template", L"-verify:data", L"-msgwaitall:off", L"-prepostrecvs:2", L"-buffer:[4096,65536]"},
+            {L"-listen:127.0.0.1", L"-verify:data", L"-msgwaitall:off", L"-prepostrecvs:2", L"-buffer:[4096,65536]"},
             "262144", "queued verification", L"2 x 2 x 65536");
     }
 
@@ -1493,7 +1421,7 @@ public:
     {
         const auto queued = [](const wchar_t* connect, const wchar_t* pattern) {
             return std::vector<std::wstring>{
-                connect, L"-patternengine:template", pattern, L"-verify:data", L"-msgwaitall:off", L"-prepostrecvs:4", L"-buffer:65536"};
+                connect, pattern, L"-verify:data", L"-msgwaitall:off", L"-prepostrecvs:4", L"-buffer:65536"};
         };
         // the stream-sending side posts no receives: Push client, Pull server
         AssertBanner(queued(L"-target:127.0.0.1", L"-pattern:push"), "0", "queued verification", L"Push client");
@@ -1509,27 +1437,39 @@ public:
     TEST_METHOD(Banner_OmitsTheReceiveMemoryLineForASingleReceive)
     {
         const auto banner = BannerFor(
-            {L"-listen:127.0.0.1", L"-patternengine:template", L"-verify:data", L"-msgwaitall:off", L"-prepostrecvs:1", L"-buffer:65536"});
-        Assert::IsTrue(banner.find("PatternEngine: template") != std::string::npos);
+            {L"-listen:127.0.0.1", L"-verify:data", L"-msgwaitall:off", L"-prepostrecvs:1", L"-buffer:65536"});
+        Assert::IsTrue(banner.find("PatternEngine:") == std::string::npos);
         Assert::IsTrue(banner.find("receive buffers per connection") == std::string::npos);
-        Assert::IsTrue(BannerFor({L"-listen:127.0.0.1", L"-patternengine:legacy"}).find("PatternEngine: legacy") != std::string::npos);
     }
 
-    TEST_METHOD(Banner_UdpTemplateReportsPatternEngineAndMediaStreamAndOmitsCompletionMode)
+    TEST_METHOD(Banner_UdpReportsMediaStreamAndOmitsCompletionMode)
     {
         for (const auto* role : {L"-listen:127.0.0.1", L"-target:127.0.0.1"})
         {
             const auto banner = BannerFor({
-                role, L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5",
-                L"-patternengine:template"});
-            Assert::IsTrue(banner.find("PatternEngine: template") != std::string::npos, L"UDP template banner must contain PatternEngine: template");
-            Assert::IsTrue(banner.find("IoPattern: MediaStream") != std::string::npos, L"UDP template banner must contain IoPattern: MediaStream");
-            Assert::IsTrue(banner.find("CompletionMode:") == std::string::npos, L"UDP template banner must omit TCP-only CompletionMode:");
+                role, L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5"});
+            Assert::IsTrue(banner.find("PatternEngine:") == std::string::npos);
+            Assert::IsTrue(banner.find("IoPattern: MediaStream") != std::string::npos, L"UDP banner must contain IoPattern: MediaStream");
+            Assert::IsTrue(banner.find("CompletionMode:") == std::string::npos, L"UDP banner must omit TCP-only CompletionMode:");
         }
         const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
     }
 
-    TEST_METHOD(Help_PatternEngineDoesNotClaimUdpUnsupported)
+    TEST_METHOD(Banner_ListenProtocolLabelIsTcpOnly)
+    {
+        const auto tcp = BannerFor({L"-listen:127.0.0.1:4444", L"-listencompat:127.0.0.1:4445"});
+        Assert::IsTrue(tcp.find("127.0.0.1:4444 (ack)") != std::string::npos);
+        Assert::IsTrue(tcp.find("127.0.0.1:4445 (compatibility)") != std::string::npos);
+
+        const auto udp = BannerFor({
+            L"-listen:127.0.0.1:4444", L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5"});
+        Assert::IsTrue(udp.find("127.0.0.1:4444") != std::string::npos);
+        Assert::IsTrue(udp.find(" (ack)") == std::string::npos);
+        Assert::IsTrue(udp.find(" (compatibility)") == std::string::npos);
+        const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
+    }
+
+    TEST_METHOD(Help_OmitsRemovedPatternEngine)
     {
         const auto allHelp = CaptureStdout([] {
             for (const auto option : {
@@ -1542,26 +1482,23 @@ public:
                 ctsConfig::PrintUsage(option);
             }
         });
-        Assert::IsTrue(allHelp.find("-PatternEngine") != std::string::npos, L"help text must document -PatternEngine");
+        Assert::IsTrue(allHelp.find("-PatternEngine") == std::string::npos, L"help text must omit the removed -PatternEngine");
         Assert::IsTrue(allHelp.find("(not supported with UDP)") == std::string::npos,
             L"-Help text for -PatternEngine must no longer claim '(not supported with UDP)'");
     }
 
-    TEST_METHOD(VerifyData_WithMoreThanOneReceive_TemplateAcceptsAndLegacyRejects)
+    TEST_METHOD(VerifyData_WithMoreThanOneReceiveIsAccepted)
     {
         RateStateRestorer cleanStart;
-        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:template", L"-verify:data", L"-prepostrecvs:4"}));
+        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-verify:data", L"-prepostrecvs:4"}));
         Assert::AreEqual(4u, ctsConfig::g_configSettings->PrePostRecvs);
         Assert::IsTrue(ctsConfig::g_configSettings->ShouldVerifyBuffers);
 
-        Assert::ExpectException<std::invalid_argument>(
-            [] { StartupWith({L"-listen:127.0.0.1", L"-patternengine:legacy", L"-verify:data", L"-prepostrecvs:4"}); });
-        // one receive stays valid for both engines
-        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-patternengine:legacy", L"-verify:data", L"-prepostrecvs:1"}));
+        Assert::IsTrue(MustStart({L"-listen:127.0.0.1", L"-verify:data", L"-prepostrecvs:1"}));
     }
 
     // Forge-noted edge case: a rate range with low <= 0 < high combined with -BurstDelay. The factory would pick Throttle
-    // (the range's upper bound is positive) where legacy bursts when it draws a non-positive rate. The tree under test
+    // (the range's upper bound is positive) where a non-positive rate would otherwise select the burst policy. The tree under test
     // closes it at parse time: a range spanning zero is rejected, and -RateLimit:0 is rejected.
     // Runs last in the ordered sequence: a rejected -RateLimit leaves its values in the process-wide config.
     static void ExpectZeroSpanningRatesRejected()
@@ -1822,7 +1759,7 @@ public:
 
             wil::unique_socket client(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT));
             Assert::IsTrue(!!client, L"fixture: client WSASocketW failed");
-            const DWORD clientTimeoutMs = 2000;
+            constexpr DWORD clientTimeoutMs = 2000;
             Assert::AreEqual(0, setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO,
                 reinterpret_cast<const char*>(&clientTimeoutMs), sizeof clientTimeoutMs));
 
@@ -1850,7 +1787,7 @@ public:
                 Assert::AreNotEqual(INVALID_SOCKET, rawAccepted, L"accepted SOCKET must be valid");
 
                 // Verify real bidirectional blocking TCP data transfer on the accepted socket.
-                const DWORD transferTimeoutMs = 2000;
+                constexpr DWORD transferTimeoutMs = 2000;
                 Assert::AreEqual(0, setsockopt(rawAccepted, SOL_SOCKET, SO_RCVTIMEO,
                     reinterpret_cast<const char*>(&transferTimeoutMs), sizeof transferTimeoutMs));
 
@@ -1869,7 +1806,7 @@ public:
                 // Verify blocking mode was restored (FIONBIO == 0) before touching ioctlsocket:
                 // with no further bytes sent by client, a blocking socket times out (WSAETIMEDOUT),
                 // whereas a socket left non-blocking by WSAEventSelect fails immediately with WSAEWOULDBLOCK.
-                const DWORD probeTimeoutMs = 50;
+                constexpr DWORD probeTimeoutMs = 50;
                 Assert::AreEqual(0, setsockopt(rawAccepted, SOL_SOCKET, SO_RCVTIMEO,
                     reinterpret_cast<const char*>(&probeTimeoutMs), sizeof probeTimeoutMs));
                 char extraByte = 0;
@@ -3203,7 +3140,7 @@ public:
                             if (lockedPattern)
                             {
                                 ioTracker->m_hasPattern.store(true, std::memory_order_release);
-                                // Advance ctsIoPatternMediaStreamServer past UdpConnectionId + first frame Send
+                                // Advance the UDP server past UdpConnectionId + first frame Send
                                 // so subsequent InitiateIo() calls return ctsTaskAction::None.
                                 (void)lockedPattern->InitiateIo();
                                 (void)lockedPattern->InitiateIo();
@@ -3394,12 +3331,12 @@ public:
             const auto serverAddr = MakeLoopbackAddress(port1);
             const int sent = sendto(
                 udpClient.get(),
-                g_udpDatagramStartString,
-                static_cast<int>(c_udpDatagramStartStringLength),
+                details::pattern::c_udpFramingStartString,
+                static_cast<int>(details::pattern::c_udpFramingStartBytes),
                 0,
                 serverAddr.sockaddr(),
                 serverAddr.size());
-            Assert::AreEqual(static_cast<int>(c_udpDatagramStartStringLength), sent,
+            Assert::AreEqual(static_cast<int>(details::pattern::c_udpFramingStartBytes), sent,
                 wil::str_printf<std::wstring>(L"fixture: UDP START sendto failed (gle %d)", WSAGetLastError()).c_str());
 
             Assert::IsTrue(tracker->m_accepted.wait(5000), L"MediaStreamServer did not accept UDP START");
@@ -3684,7 +3621,8 @@ public:
 
             std::thread peerReader([peerSock = std::move(peer), peerBytes]() mutable noexcept {
                 // Server wire protocol for Push client:
-                // 1) send 36-byte ConnectionId; 2) recv 1024 payload bytes; 3) send "DONE" + FIN.
+                // 1) send 36-byte ConnectionId; 2) recv 1024 payload bytes; 3) send "DONE";
+                // 4) recv the client's "ACK!"; 5) send "ACK!" + FIN.
                 constexpr char c_connId[ctsStatistics::ConnectionIdLength] = {
                     '0','0','0','0','0','0','0','0','-','0','0','0','0','-','0','0','0','0',
                     '-','0','0','0','0','-','0','0','0','0','0','0','0','0','0','0','0','1'
@@ -3710,6 +3648,12 @@ public:
                 if (total >= c_expectedPayload)
                 {
                     (void)send(peerSock.get(), "DONE", 4, 0);
+                    char ack[4]{};
+                    if (recv(peerSock.get(), ack, sizeof ack, MSG_WAITALL) == static_cast<int>(sizeof ack) &&
+                        memcmp(ack, "ACK!", sizeof ack) == 0)
+                    {
+                        (void)send(peerSock.get(), "ACK!", 4, 0);
+                    }
                     (void)shutdown(peerSock.get(), SD_SEND);
                     // Wait for client FIN so close does not race with RIO completion.
                     while (recv(peerSock.get(), buf, sizeof buf, 0) > 0)
@@ -4547,6 +4491,11 @@ public:
         // Configure TCP duplex IOCP with -PrePostSends:0 so ctsSocket::SetIoPattern() also arms
         // InitiateIsbNotification() on the socket's ctThreadIocp, and pass an explicit unpaced
         // -RateLimit:[-1,-1] so earlier tests' RateStateRestorer cannot leave low > high.
+        // A frame size left by an earlier UDP test would replace -Buffer.
+        // It can only be reset after a UDP Startup.
+        Assert::IsTrue(MustStart(RoleProtocolArgs(false, true)));
+        cleanup.m_usedUdp = true;
+        ResetMediaStreamFrameSize();
         Assert::IsTrue(MustStart({
             L"-Listen:127.0.0.1",
             L"-Pattern:duplex",
@@ -4556,6 +4505,9 @@ public:
             L"-Buffer:[65536,65536]",
             L"-RateLimit:[-1,-1]",
         }));
+
+        // SocketFlags carries over between Startup calls; the pattern and shared buffers must not pick RIO.
+        WI_ClearFlag(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO);
 
         const auto sharedBuffersGuard = ctsIoPatternSharedBuffersGuard::Initialize();
 
@@ -4732,9 +4684,24 @@ public:
             states.back()->Start();
         }
 
-        Assert::IsTrue(
-            tracker->m_allReadyForClose.wait(5000),
-            L"all ctsSocketState instances must reach InitiatedIo with pending overlapped WSARecv");
+        const bool allReadyForClose = tracker->m_allReadyForClose.wait(5000);
+        if (!allReadyForClose)
+        {
+            std::wstring stateValues;
+            for (const auto& state : states)
+            {
+                stateValues += std::to_wstring(static_cast<int>(state->GetCurrentState())) + L" ";
+            }
+            Assert::Fail(wil::str_printf<std::wstring>(
+                L"all ctsSocketState instances must reach InitiatedIo with pending overlapped WSARecv "
+                L"(created %u, recvs %u, ready %u, closing %u, ioError %u, states %ws)",
+                tracker->m_nextSocketIndex.load(),
+                tracker->m_pendingRecvCount.load(),
+                tracker->m_readyForCloseCount.load(),
+                tracker->m_closingEnteredCount.load(),
+                tracker->m_unexpectedIoError.load(),
+                stateValues.c_str()).c_str());
+        }
         Assert::AreEqual(
             0u,
             tracker->m_unexpectedIoError.load(std::memory_order_acquire),
@@ -5477,7 +5444,7 @@ public:
                     l1DuringOscillation, c_phase1L1Count, l2DuringOscillation).c_str());
 
             // Final drain: pop all remaining connections and verify zero loss across both listeners.
-            const uint32_t remaining = c_totalConnections - (c_trimToCapPops + c_oscillationSteps);
+            constexpr uint32_t remaining = c_totalConnections - (c_trimToCapPops + c_oscillationSteps);
             for (uint32_t i = 0; i < remaining; ++i)
             {
                 states.push_back(std::make_shared<ctsSocketState>(std::weak_ptr<ctsSocketBroker>{}));
@@ -6329,12 +6296,12 @@ public:
         Assert::AreEqual(static_cast<int64_t>(osQpf.QuadPart), qpf1,
             L"ctl::ctTimer::snap_qpf() must match OS QueryPerformanceFrequency");
 
-        // Verify g_udpDatagramStartString is inline constexpr with exact "START" value and length.
-        static_assert(sizeof(ctsTraffic::g_udpDatagramStartString) == 6);
-        static_assert(ctsTraffic::g_udpDatagramStartString[0] == 'S' &&
-                      ctsTraffic::g_udpDatagramStartString[4] == 'T' &&
-                      ctsTraffic::g_udpDatagramStartString[5] == '\0');
-        Assert::AreEqual(0, std::strcmp(ctsTraffic::g_udpDatagramStartString, "START"));
+        // Verify c_udpFramingStartString is inline constexpr with exact "START" value and length.
+        static_assert(sizeof(ctsTraffic::details::pattern::c_udpFramingStartString) == 6);
+        static_assert(ctsTraffic::details::pattern::c_udpFramingStartString[0] == 'S' &&
+                      ctsTraffic::details::pattern::c_udpFramingStartString[4] == 'T' &&
+                      ctsTraffic::details::pattern::c_udpFramingStartString[5] == '\0');
+        Assert::AreEqual(0, std::strcmp(ctsTraffic::details::pattern::c_udpFramingStartString, "START"));
     }
 
     TEST_METHOD(Timer_CrossTuSnapQpfUsesSingleExternalDefinitionAndMatchesOsFrequency)
@@ -6346,7 +6313,7 @@ public:
 
         // Verify both translation units resolve to the exact same external-linkage function in ctTimer.cpp
         // (would fail if ctl::ctTimer::snap_qpf had internal/per-TU linkage).
-        const SnapQpfFn localFn = &ctl::ctTimer::snap_qpf;
+        constexpr SnapQpfFn localFn = &ctl::ctTimer::snap_qpf;
         const SnapQpfFn secondTuFn = ProbeSnapQpfAddressFromSecondTu();
         Assert::IsTrue(localFn == secondTuFn,
             L"ctl::ctTimer::snap_qpf must resolve to a single external-linkage definition across translation units");

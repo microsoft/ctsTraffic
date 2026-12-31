@@ -198,13 +198,15 @@ completion and timer callbacks check it after releasing their own IO reference.
 If RIO setup fails before the pattern records a result, `CompleteState`
 forwards the setup error, not the pattern's running sentinel.
 
-## 5. The pattern engine: InitiateIo / CompleteIo (`ctsIOPattern.cpp`)
+## 5. The pattern engines: InitiateIo / CompleteIo
 
-`InitiateIo()` (`ctsIOPattern.cpp:341`) consults the protocol state machine
-(`m_patternState.GetNextPatternType()`) and returns the right task:
+`ctsIoPatternTcp` (`ctsIOPatternTcp.h`) and the UDP engines
+(`ctsIOPatternUdpClient.h`, `ctsIOPatternUdpServer.h`) implement
+`ctsIoPatternInterface`. For TCP, `InitiateIo()` asks the Protocol policy for the
+next step and returns the matching task:
 
 ```
-MoreIo            → GetNextTaskFromPattern()   // derived pattern picks send/recv
+MoreIo            → payload send/recv chosen by the Pattern policy
 SendConnectionId  → send the connection GUID (untracked)
 RecvConnectionId  → recv the connection GUID (untracked)
 SendCompletion    → EndStatistics(); send completion message
@@ -213,20 +215,14 @@ HardShutdown      → EndStatistics(); HardShutdown task
 GracefulShutdown  → EndStatistics(); GracefulShutdown task
 RequestFin        → EndStatistics(); one final zero-byte recv (FIN)
 NoIo              → empty task
-→ m_patternState.NotifyNextTask(task)
 ```
 
-`CompleteIo(task, bytes, status)` (`ctsIOPattern.cpp:454`):
-- Recycles dynamic recv buffers and RIO buffer-ids back to their free lists.
-- On error: sets last-error (unless it's an extra recv canceled after completion).
-- On success: `m_patternState.CompletedTask()` advances the protocol machine,
-  and — for tracked TCP recvs with `ShouldVerifyBuffers` — validates the received
-  bytes against the expected bit-pattern (data-integrity check).
-- Notifies the derived pattern via `CompleteTaskBackToPattern()`.
-- Returns `ContinueIo` / `CompletedIo` / `FailedIo` derived from the last-error.
+`CompleteIo(task, bytes, status)` returns leased buffers, records errors,
+advances the Protocol policy, verifies received bytes when `-Verify:data` is
+set, and returns `ContinueIo` / `CompletedIo` / `FailedIo`.
 
 The **TCP protocol handshake** (framing around bulk data), driven by
-`ctsIOPatternState`/`ctsIOPatternProtocolPolicy.hpp`, is roughly:
+`ctsIOPatternProtocolPolicy.hpp`, is roughly:
 `[send/recv connection GUID] → [MoreIo bulk data until byte total met] →
 [send/recv completion message] → [graceful/hard shutdown or FIN]`. This is how
 both peers agree on the exact number of bytes and detect protocol errors
@@ -236,7 +232,8 @@ both peers agree on the exact number of bytes and detect protocol errors
 
 - Pattern-level errors are encoded as sentinel status codes near `MAXINT`
   (`c_statusErrorNotAllDataTransferred`, `...TooMuchDataTransferred`,
-  `...DataDidNotMatchBitPattern`), recognized by `ctsIoPattern::IsProtocolError`.
+  `...DataDidNotMatchBitPattern`), recognized by
+  `ctsIoPatternInterface::IsProtocolError`.
 - On close, `ctsSocketState` classifies the connection outcome using
   `IsProtocolError(lastError)` into protocol-error vs connection-error vs
   success, and updates `ConnectionStatusDetails` counters.

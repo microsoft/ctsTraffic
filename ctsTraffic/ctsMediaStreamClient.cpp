@@ -23,7 +23,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsMediaStreamClient.h"
 #include "ctsWinsockLayer.h"
 #include "ctsIOTask.hpp"
-#include "ctsIOPattern.h"
+#include "ctsIOPatternBufferPolicy.hpp"
 #include "ctsSocket.h"
 #include "ctsConfig.h"
 // wil headers always included last
@@ -210,7 +210,7 @@ namespace ctsTraffic
             {
                 const auto socket = lockedSocket.GetSocket();
                 const wil::network::socket_address targetAddress(sharedSocket->GetRemoteSockaddr());
-                const ctsTask startTask = ctsMediaStreamMessage::Construct(MediaStreamAction::START);
+                const ctsTask startTask = details::pattern::ctsIoPatternUdpFraming::MakeStartTask();
 
                 // Not add-ref'ing the IO on the socket since this is a single send() simulating connect()
                 wsIOResult response;

@@ -31,7 +31,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <vector>
 
 #include "ctsSocket.h"
-#include "ctsIOPattern.h"
+#include "ctsIOPatternBufferPolicy.hpp"
 #include "ctsConfig.h"
 #include "ctsTCPFunctions.h"
 // wil headers always included last
@@ -47,7 +47,17 @@ namespace Microsoft::VisualStudio::CppUnitTestFramework
 template <>
 inline std::wstring ToString<ctsTraffic::ctsTaskAction>(const ctsTraffic::ctsTaskAction& action)
 {
-    return ctsTraffic::ctsTask::PrintTaskAction(action);
+    switch (action)
+    {
+        case ctsTraffic::ctsTaskAction::None: return L"None";
+        case ctsTraffic::ctsTaskAction::Send: return L"Send";
+        case ctsTraffic::ctsTaskAction::Recv: return L"Recv";
+        case ctsTraffic::ctsTaskAction::GracefulShutdown: return L"GracefulShutdown";
+        case ctsTraffic::ctsTaskAction::HardShutdown: return L"HardShutdown";
+        case ctsTraffic::ctsTaskAction::Abort: return L"Abort";
+        case ctsTraffic::ctsTaskAction::FatalAbort: return L"FatalAbort";
+    }
+    return L"Unknown";
 }
 }
 
@@ -146,13 +156,9 @@ BOOL PASCAL RecordRioReceive(RIO_RQ queue, PRIO_BUF buffer, ULONG count, DWORD f
 ///
 /// ctsIoPattern fakes
 ///
-class FakePattern final : public ctsIoPattern
+class FakePattern final : public ctsIoPatternInterface
 {
 public:
-    FakePattern() : ctsIoPattern(0)
-    {
-    }
-
     void PrintStatistics(const wil::network::socket_address&, const wil::network::socket_address&) noexcept override
     {
     }
@@ -167,42 +173,18 @@ public:
         return g_script->m_lastPatternError;
     }
 
-    [[nodiscard]] size_t GetRioBufferIdCount() const noexcept override
-    {
-        return 2; // The connection GUID and completion message registrations of a TCP pattern.
-    }
-
-private:
-    ctsTask GetNextTaskFromPattern() override
-    {
-        return {};
-    }
-
-    ctsIoPatternError CompleteTaskBackToPattern(const ctsTask&, uint32_t) noexcept override
-    {
-        return ctsIoPatternError::NoError;
-    }
-
-    void StartStatistics() noexcept override
-    {
-    }
-
-    void EndStatistics() noexcept override
-    {
-    }
-
-    char* GetConnectionIdentifier() noexcept override
-    {
-        return nullptr;
-    }
+    [[nodiscard]] size_t GetRioBufferIdCount() const noexcept override { return 2; }
+    DWORD RegisterCallback(ctsIoPatternCallback_t) noexcept override { return ERROR_SUCCESS; }
+    void ClearCallback() noexcept override {}
+    void SetParent(const std::shared_ptr<ctsSocket>&) noexcept override {}
+    void StopUnderLock() noexcept override {}
+    void DrainShutdown() noexcept override {}
+    void SetIdealSendBacklog(uint32_t) noexcept override {}
+    ctsTask InitiateIo() noexcept override;
+    ctsIoStatus CompleteIo(const ctsTask&, uint32_t, uint32_t) noexcept override;
 };
 
-ctsIoPattern::ctsIoPattern(uint32_t) :
-    m_bytesSendingPerQuantum(0)
-{
-}
-
-ctsTask ctsIoPattern::InitiateIo() noexcept
+ctsTask FakePattern::InitiateIo() noexcept
 {
     const auto lock = std::scoped_lock(g_script->m_lock);
     ++g_script->m_initiateCount;
@@ -216,7 +198,7 @@ ctsTask ctsIoPattern::InitiateIo() noexcept
     return task;
 }
 
-ctsIoStatus ctsIoPattern::CompleteIo(const ctsTask& originalTask, uint32_t currentTransfer, uint32_t statusCode) noexcept
+ctsIoStatus FakePattern::CompleteIo(const ctsTask& originalTask, uint32_t currentTransfer, uint32_t statusCode) noexcept
 {
     const auto lock = std::scoped_lock(g_script->m_lock);
     g_script->m_completions.push_back({.m_task = originalTask, .m_bytes = currentTransfer, .m_status = statusCode});

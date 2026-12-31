@@ -211,24 +211,17 @@ void ctsMediaStreamServerListeningSocket::RecvCompletion(OVERLAPPED* pOverlapped
             else
             {
                 m_priorFailureWasConnectionReset = false;
-                const ctsMediaStreamMessage message(ctsMediaStreamMessage::Extract(m_recvBuffer.data(), bytesReceived));
-                switch (message.m_action)
-                {
-                    case MediaStreamAction::START:
-                        PRINT_DEBUG_INFO(
-                            L"\t\tctsMediaStreamServer - processing START from %ws\n",
-                            m_remoteAddr.format_complete_address().c_str());
-                        IncrementConnectionCount();
+                // START is the only message a client sends; anything else throws
+                details::pattern::ctsIoPatternUdpFraming::ParseStartMessage(m_recvBuffer.data(), bytesReceived);
+                PRINT_DEBUG_INFO(
+                    L"\t\tctsMediaStreamServer - processing START from %ws\n",
+                    m_remoteAddr.format_complete_address().c_str());
+                IncrementConnectionCount();
 #ifndef TESTING_IGNORE_START
-                        localSocket = m_listeningSocket.get();
-                        localRemoteAddr = m_remoteAddr;
-                        shouldStart = (INVALID_SOCKET != localSocket);
+                localSocket = m_listeningSocket.get();
+                localRemoteAddr = m_remoteAddr;
+                shouldStart = (INVALID_SOCKET != localSocket);
 #endif
-                        break;
-
-                    default: // NOLINT(clang-diagnostic-covered-switch-default)
-                        FAIL_FAST_MSG("ctsMediaStreamServer - received an unexpected Action: %d (%p)\n", message.m_action, m_recvBuffer.data());
-                }
             }
         }
 

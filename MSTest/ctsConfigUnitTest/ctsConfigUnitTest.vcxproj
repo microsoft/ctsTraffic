@@ -40,11 +40,9 @@
     <ClCompile Include="..\..\ctsTraffic\ctsConfig.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsConnectByName.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsConnectEx.cpp" />
-    <ClCompile Include="..\..\ctsTraffic\ctsIOPattern.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsIOPatternFactory.cpp">
       <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
-    <ClCompile Include="..\..\ctsTraffic\ctsIOPatternMediaStream.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsIOPatternUdpServices.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsMediaStreamClient.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsMediaStreamServer.cpp" />
@@ -61,7 +59,7 @@
     <ClCompile Include="..\..\ctsTraffic\ctsWinsockLayer.cpp" />
     <ClCompile Include="..\..\ctsTraffic\ctsWSASocket.cpp" />
     <ClCompile Include="ctTimerCrossTuProbe.cpp" />
-    <ClCompile Include="ctsConfigPatternEngineUnitTest.cpp" />
+    <ClCompile Include="ctsConfigUnitTest.cpp" />
   </ItemGroup>
   <ItemGroup>
     <None Include="packages.config" />
@@ -69,8 +67,8 @@
   <PropertyGroup Label="Globals">
     <ProjectGuid>{3E9B6C41-8D27-4A5F-B0E3-61C4D9A2F785}</ProjectGuid>
     <Keyword>Win32Proj</Keyword>
-    <RootNamespace>ctsConfigPatternEngineUnitTest</RootNamespace>
-    <ProjectName>ctsConfigPatternEngineUnitTest</ProjectName>
+    <RootNamespace>ctsConfigUnitTest</RootNamespace>
+    <ProjectName>ctsConfigUnitTest</ProjectName>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />

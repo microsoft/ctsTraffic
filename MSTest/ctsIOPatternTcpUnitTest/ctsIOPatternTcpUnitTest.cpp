@@ -13,7 +13,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 // ReSharper disable CppInconsistentNaming
 // CTSTRAFFIC_UNIT_TESTS is defined project-wide (vcxproj PreprocessorDefinitions) so every TU in this
-// DLL, including the legacy ctsIOPattern.cpp compiled into it as the oracle, agrees on the ctTimer clock.
+// DLL agrees on the ctTimer clock.
 #include <sdkddkver.h>
 #include "CppUnitTest.h"
 
@@ -30,8 +30,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <ctTimer.hpp>
 #include "ctsStatistics.hpp"
 #include "ctsIOPatternTcp.h"
-// legacy header: the oracle for the engine comparisons
-#include "ctsIOPattern.h"
+#include "ctsIOPatternBufferPolicy.hpp"
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/network.h>
@@ -43,7 +42,17 @@ namespace Microsoft::VisualStudio::CppUnitTestFramework
 template <>
 inline std::wstring ToString<ctsTraffic::ctsTaskAction>(const ctsTraffic::ctsTaskAction& action)
 {
-    return ctsTraffic::ctsTask::PrintTaskAction(action);
+    switch (action)
+    {
+        case ctsTraffic::ctsTaskAction::None: return L"None";
+        case ctsTraffic::ctsTaskAction::Send: return L"Send";
+        case ctsTraffic::ctsTaskAction::Recv: return L"Recv";
+        case ctsTraffic::ctsTaskAction::GracefulShutdown: return L"GracefulShutdown";
+        case ctsTraffic::ctsTaskAction::HardShutdown: return L"HardShutdown";
+        case ctsTraffic::ctsTaskAction::Abort: return L"Abort";
+        case ctsTraffic::ctsTaskAction::FatalAbort: return L"FatalAbort";
+    }
+    return L"Unknown";
 }
 
 template <>
@@ -110,8 +119,8 @@ bool g_isListening = false;
 int64_t g_tcpBytesPerSecond = 0LL;
 // nonzero base clock: a 0 clock degenerates the statistics' SetConditionally(now, 0)
 constexpr int64_t c_testBaseTimeMs = 1000LL;
-// one buffer capacity for the whole DLL: legacy sizes its shared buffers once per process (INIT_ONCE,
-// first initializer wins), so these must never vary per test. Per-IO lengths come from g_bufferSize.
+// one buffer capacity for the whole DLL: the shared buffers are sized once, at module initialization,
+// so these must never vary per test. Per-IO lengths come from g_bufferSize.
 constexpr uint32_t c_maxTestBufferSize = 64UL * 1024UL;
 constexpr uint32_t c_minTestBufferSize = 64UL * 1024UL;
 constexpr uint32_t c_testRioSendIdCount = 8;
@@ -169,7 +178,7 @@ void PrintException(const std::exception&) noexcept
 {
 }
 
-void PrintJitterUpdate(const JitterFrameEntry&, const JitterFrameEntry&) noexcept
+void PrintJitterUpdate(const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&, const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&) noexcept
 {
 }
 
@@ -282,7 +291,7 @@ using namespace ctsTraffic;
 
 namespace ctsUnitTest
 {
-// the policy protocol step names; legacy ctsIOPatternState.hpp has a different ctsTraffic::ctsIoPatternType
+// the policy protocol step names
 using PType = ctsTraffic::details::pattern::ctsIoPatternType;
 
 using Client = ctsIoPatternProtocolTcpClient;
@@ -311,39 +320,16 @@ template <
     typename Protocol = ctsIoPatternProtocolPolicy<Role>>
 using Engine = ctsIoPatternTcp<ctsTcpStatistics, Role, PatternTag, ctsIoPatternBufferPolicy<Receive, Registration>, Verification, Rate, Protocol>;
 
-// the template's last-error values (details::pattern); the running value is shared with legacy
+// the engine's last-error values
 constexpr uint32_t c_lastErrorRunning = static_cast<uint32_t>(c_statusIoRunning);
-constexpr uint32_t c_lastErrorNoGuid = details::pattern::c_statusErrorNoConnectionGuid;
-constexpr uint32_t c_lastErrorNoData = details::pattern::c_statusErrorNoDataTransferred;
-constexpr uint32_t c_lastErrorTooFew = details::pattern::c_statusErrorNotAllDataTransferred;
-constexpr uint32_t c_lastErrorTooMany = details::pattern::c_statusErrorTooMuchDataTransferred;
-constexpr uint32_t c_lastErrorCorrupted = details::pattern::c_statusErrorDataDidNotMatchBitPattern;
+constexpr uint32_t c_lastErrorNoGuid = c_statusErrorNoConnectionGuid;
+constexpr uint32_t c_lastErrorNoData = c_statusErrorNoDataTransferred;
+constexpr uint32_t c_lastErrorTooFew = c_statusErrorNotAllDataTransferred;
+constexpr uint32_t c_lastErrorTooMany = c_statusErrorTooMuchDataTransferred;
+constexpr uint32_t c_lastErrorCorrupted = c_statusErrorDataDidNotMatchBitPattern;
 constexpr uint32_t c_success = 0;
 
-// the legacy code the template code corresponds to (NoGuid and NoData are both legacy's NotAllData)
-constexpr uint32_t ToLegacyLastError(uint32_t templateError) noexcept
-{
-    switch (templateError)
-    {
-    case c_lastErrorNoGuid:
-    case c_lastErrorNoData:
-    case c_lastErrorTooFew:
-        return static_cast<uint32_t>(c_statusErrorNotAllDataTransferred);
-    case c_lastErrorTooMany:
-        return static_cast<uint32_t>(c_statusErrorTooMuchDataTransferred);
-    case c_lastErrorCorrupted:
-        return static_cast<uint32_t>(c_statusErrorDataDidNotMatchBitPattern);
-    default:
-        return templateError;
-    }
-}
-
-inline void AssertSameLastError(uint32_t legacyError, uint32_t engineError, const wchar_t* message)
-{
-    Assert::AreEqual(legacyError, ToLegacyLastError(engineError), message);
-}
-
-static const wil::network::socket_address c_address{};
+static constexpr wil::network::socket_address c_address{};
 
 ///
 /// Protocol doubles, injected through the engine's last template parameter
@@ -542,28 +528,12 @@ static std::wstring Label(const wchar_t* step, const wchar_t* what)
     return std::wstring(step) + L": " + what;
 }
 
-// the engine task must match the legacy task in everything but addresses and RIO IDs
-static void AssertSameTask(const ctsTask& legacy, const ctsTask& engine, const wchar_t* step, bool rio = false)
-{
-    Assert::AreEqual(legacy.m_ioAction, engine.m_ioAction, Label(step, L"action").c_str());
-    Assert::AreEqual(legacy.m_bufferLength, engine.m_bufferLength, Label(step, L"length").c_str());
-    Assert::AreEqual(legacy.m_bufferOffset, engine.m_bufferOffset, Label(step, L"offset").c_str());
-    Assert::AreEqual(legacy.m_expectedPatternOffset, engine.m_expectedPatternOffset, Label(step, L"expected pattern offset").c_str());
-    Assert::AreEqual(legacy.m_bufferType, engine.m_bufferType, Label(step, L"buffer type").c_str());
-    // Legacy marks a send-pool exhaustion sentinel tracked; neither executor posts it.
-    if (!rio || engine.m_ioAction != ctsTaskAction::None)
-    {
-        Assert::AreEqual(legacy.m_trackIo, engine.m_trackIo, Label(step, L"trackIo").c_str());
-    }
-    Assert::AreEqual(legacy.m_timeOffsetMilliseconds, engine.m_timeOffsetMilliseconds, Label(step, L"time offset").c_str());
-}
-
 // what the peer would have sent into a payload receive: the shared pattern at the task's expected offset
 static void FillPeerData(const ctsTask& task, uint32_t bytes, bool matches)
 {
     if (ctsTaskAction::Recv == task.m_ioAction && ctsTask::BufferType::Dynamic == task.m_bufferType && bytes > 0)
     {
-        const char* const pattern = ctsIoPattern::AccessSharedBuffer() + task.m_expectedPatternOffset;
+        const char* const pattern = ctsIoPatternAccessSharedBuffers().m_sendBuffer + task.m_expectedPatternOffset;
         memcpy_s(task.m_buffer + task.m_bufferOffset, task.m_bufferLength, pattern, bytes);
         if (!matches)
         {
@@ -598,8 +568,7 @@ static uint32_t CompletionBytes(const ctsTask& task, bool partialRecvs)
 }
 
 //
-// Lockstep differential: the legacy engine (ctsIoPattern::MakeIoPattern) and the composed engine get the same
-// configuration, statuses and byte counts. Each side builds and owns its own tasks and buffers.
+// Drives the composed engine through scenarios with explicit task and completion expectations.
 //
 template <
     typename Role,
@@ -613,71 +582,44 @@ class EngineLockstep
 {
 public:
     using EngineType = Engine<Role, PatternTag, Verification, Receive, Rate, Registration, Protocol>;
-
     struct Pair
     {
-        ctsTask m_legacy;
         ctsTask m_engine;
     };
 
-    // The Burst pacing deliberately differs from legacy (U5-fix: delayed sends are N+1, 2N+1...; contract §11),
-    // and the delayed-send hold then changes which tasks are returned, so a Burst lockstep has no legacy side:
-    // both halves of each pair are the engine's task. The legacy burst behavior is covered by
-    // ctsIOPatternRateLimitPolicyUnitTest and ctsIOPatternUnitTest_Client.
-    static constexpr bool c_hasLegacy = !std::is_same_v<Rate, Burst>;
+    EngineLockstep() : m_engine(MakeEngine()) {}
 
-    EngineLockstep() :
-        m_legacy(MakeLegacy()),
-        m_engine(std::make_unique<EngineType>(ctsIoPatternAccessSharedBuffers(), false))
+    [[nodiscard]] static std::unique_ptr<EngineType> MakeEngine()
     {
+        if constexpr (Verification::c_verifiesData) { ctsConfig::g_configSettings->ShouldVerifyBuffers = true; }
+        if constexpr (Receive::c_shared) { ctsConfig::g_configSettings->UseSharedBuffer = true; }
+        if constexpr (Registration::c_rio) { ctsConfig::g_configSettings->SocketFlags |= WSA_FLAG_REGISTERED_IO; }
+        Assert::AreEqual(std::is_same_v<Role, Server>, g_isListening, L"the configured role must match the engine's role");
+        return std::make_unique<EngineType>(ctsIoPatternAccessSharedBuffers(), false);
     }
 
-    // InitiateIo on both; the tasks must match
-    Pair Post(const wchar_t* step)
+    Pair Post(const wchar_t*)
     {
-        Pair pair = PostUnchecked();
-        AssertSameTask(pair.m_legacy, pair.m_engine, step, Registration::c_rio);
-        return pair;
+        return PostUnchecked();
     }
 
     Pair PostUnchecked()
     {
-        if constexpr (c_hasLegacy)
-        {
-            return Pair{.m_legacy = m_legacy->InitiateIo(), .m_engine = m_engine->InitiateIo()};
-        }
-        else
-        {
-            const ctsTask task = m_engine->InitiateIo();
-            return Pair{.m_legacy = task, .m_engine = task};
-        }
+        const ctsTask task = m_engine->InitiateIo();
+        return Pair{.m_engine = task};
     }
 
     Pair Post(ctsTaskAction expected, const wchar_t* step)
     {
-        Pair pair = Post(step);
+        const auto pair = Post(step);
         Assert::AreEqual(expected, pair.m_engine.m_ioAction, Label(step, L"expected action").c_str());
         return pair;
     }
 
-    // CompleteIo on both; the statuses and last errors must match
-    ctsIoStatus Complete(const Pair& pair, uint32_t status, uint32_t bytes, bool matches, const wchar_t* step)
+    ctsIoStatus Complete(const Pair& pair, uint32_t status, uint32_t bytes, bool matches, const wchar_t*)
     {
-        if constexpr (c_hasLegacy)
-        {
-            FillPeerData(pair.m_legacy, bytes, matches);
-            const ctsIoStatus legacyStatus = m_legacy->CompleteIo(pair.m_legacy, bytes, status);
-            FillPeerData(pair.m_engine, bytes, matches);
-            const ctsIoStatus engineStatus = m_engine->CompleteIo(pair.m_engine, bytes, status);
-            Assert::AreEqual(legacyStatus, engineStatus, Label(step, L"CompleteIo status").c_str());
-            AssertSameLastError(m_legacy->GetLastPatternError(), m_engine->GetLastPatternError(), Label(step, L"last error").c_str());
-            return engineStatus;
-        }
-        else
-        {
-            FillPeerData(pair.m_engine, bytes, matches);
-            return m_engine->CompleteIo(pair.m_engine, bytes, status);
-        }
+        FillPeerData(pair.m_engine, bytes, matches);
+        return m_engine->CompleteIo(pair.m_engine, bytes, status);
     }
 
     ctsIoStatus Complete(const Pair& pair, uint32_t status, uint32_t bytes, const wchar_t* step)
@@ -685,88 +627,44 @@ public:
         return Complete(pair, status, bytes, true, step);
     }
 
-    // the completion message bytes the peer sent, into each side's own completion storage
     static void SetMessage(const Pair& pair, const char* message)
     {
-        memcpy_s(pair.m_legacy.m_buffer, pair.m_legacy.m_bufferLength, message, c_completionMessageSize);
         memcpy_s(pair.m_engine.m_buffer, pair.m_engine.m_bufferLength, message, c_completionMessageSize);
     }
 
     void AssertLastError(uint32_t expected, const wchar_t* step) const
     {
-        if constexpr (c_hasLegacy)
-        {
-            Assert::AreEqual(ToLegacyLastError(expected), m_legacy->GetLastPatternError(), Label(step, L"legacy last error").c_str());
-        }
         Assert::AreEqual(expected, m_engine->GetLastPatternError(), Label(step, L"engine last error").c_str());
     }
 
-    // engine only: legacy shows completion only through its last error
     void AssertEngineCompleted(bool expected, const wchar_t* step) const
     {
         Assert::AreEqual(expected, m_engine->Protocol().IsCompleted(), Label(step, L"engine protocol completed").c_str());
     }
 
-    // the statistics as each side reports them through PrintStatistics
-    void AssertSameStatistics(const wchar_t* step) const
+    // PrintStatistics must report the engine's current last error and statistics, once per call
+    void AssertPrintedStatistics(const wchar_t* step) const
     {
-        if constexpr (c_hasLegacy)
-        {
-            m_legacy->PrintStatistics(c_address, c_address);
-            const PrintCapture legacy = g_connectionResults;
-            m_engine->PrintStatistics(c_address, c_address);
-            const PrintCapture engine = g_connectionResults;
-            Assert::AreEqual(legacy.m_lastError, engine.m_lastError, Label(step, L"printed last error").c_str());
-            Assert::AreEqual(legacy.m_bytesSent, engine.m_bytesSent, Label(step, L"bytes sent").c_str());
-            Assert::AreEqual(legacy.m_bytesRecv, engine.m_bytesRecv, Label(step, L"bytes received").c_str());
-            Assert::AreEqual(legacy.m_startTime, engine.m_startTime, Label(step, L"start time").c_str());
-            Assert::AreEqual(legacy.m_endTime, engine.m_endTime, Label(step, L"end time").c_str());
-        }
+        const uint32_t printedBefore = g_connectionResults.m_count;
+        m_engine->PrintStatistics(c_address, c_address);
+
+        const auto& stats = m_engine->Statistics();
+        Assert::AreEqual(printedBefore + 1, g_connectionResults.m_count, Label(step, L"printed once").c_str());
+        Assert::AreEqual(m_engine->GetLastPatternError(), g_connectionResults.m_lastError, Label(step, L"printed last error").c_str());
+        Assert::AreEqual(int64_t{stats.m_bytesSent.GetValue()}, g_connectionResults.m_bytesSent, Label(step, L"printed bytes sent").c_str());
+        Assert::AreEqual(int64_t{stats.m_bytesRecv.GetValue()}, g_connectionResults.m_bytesRecv, Label(step, L"printed bytes received").c_str());
+        Assert::AreEqual(int64_t{stats.m_startTime.GetValue()}, g_connectionResults.m_startTime, Label(step, L"printed start time").c_str());
+        Assert::AreEqual(int64_t{stats.m_endTime.GetValue()}, g_connectionResults.m_endTime, Label(step, L"printed end time").c_str());
     }
 
-    [[nodiscard]] ctsIoPattern& Legacy() const noexcept
-    {
-        return *m_legacy;
-    }
-
-    [[nodiscard]] EngineType& Composed() const noexcept
-    {
-        return *m_engine;
-    }
+    [[nodiscard]] EngineType& Composed() const noexcept { return *m_engine; }
 
 private:
-    static std::shared_ptr<ctsIoPattern> MakeLegacy()
-    {
-        // the legacy engine reads these at run time; the composed engine has them as template arguments
-        if constexpr (Verification::c_verifiesData)
-        {
-            ctsConfig::g_configSettings->ShouldVerifyBuffers = true;
-        }
-        if constexpr (Receive::c_shared)
-        {
-            ctsConfig::g_configSettings->UseSharedBuffer = true;
-        }
-        if constexpr (Registration::c_rio)
-        {
-            ctsConfig::g_configSettings->SocketFlags |= WSA_FLAG_REGISTERED_IO;
-        }
-        Assert::AreEqual(std::is_same_v<Role, Server>, g_isListening, L"the configured role must match the engine's role");
-        if constexpr (c_hasLegacy)
-        {
-            return ctsIoPattern::MakeIoPattern();
-        }
-        else
-        {
-            return nullptr;
-        }
-    }
-
-    std::shared_ptr<ctsIoPattern> m_legacy;
     std::unique_ptr<EngineType> m_engine;
 };
 
 //
-// Drives both engines to the end of the transfer: posts until None, then completes the oldest in-flight task as a
+// Drives the engine to the end of the transfer: posts until None, then completes the oldest in-flight task as a
 // well-behaved peer would. Payload Sends always complete in full (partial sends diverge by design, Q4c).
 // Returns the engine's posted tasks.
 //
@@ -797,7 +695,7 @@ std::vector<ctsTask> RunToCompletion(Lockstep& lockstep, bool partialRecvs, cons
 
         const auto pair = inFlight.front();
         inFlight.pop_front();
-        status = lockstep.Complete(pair, NO_ERROR, CompletionBytes(pair.m_legacy, partialRecvs), name);
+        status = lockstep.Complete(pair, NO_ERROR, CompletionBytes(pair.m_engine, partialRecvs), name);
     }
 
     Assert::Fail(Label(name, L"the transfer did not finish").c_str());
@@ -805,7 +703,7 @@ std::vector<ctsTask> RunToCompletion(Lockstep& lockstep, bool partialRecvs, cons
 }
 
 //
-// P1 paced-send gate, checked on both engines in lockstep: while a Send with m_timeOffsetMilliseconds > 0 is in
+// P1 paced-send gate: while a Send with m_timeOffsetMilliseconds > 0 is in
 // flight (not yet returned through CompleteIo), InitiateIo must not return another Send; Recvs may still be returned.
 // Completes undelayed tasks before delayed ones (as an executor would: a delayed Send completes only after its
 // timer fires), advancing the fake clock to a delayed Send's due time when it completes.
@@ -844,11 +742,8 @@ PacedRunResult RunPacedToCompletion(Lockstep& lockstep, const wchar_t* name)
             if (gated)
             {
                 Assert::AreNotEqual(ctsTaskAction::Send, pair.m_engine.m_ioAction,
-                    Label(name, L"template engine returned a Send while a delayed Send was in flight").c_str());
-                Assert::AreNotEqual(ctsTaskAction::Send, pair.m_legacy.m_ioAction,
-                    Label(name, L"legacy engine returned a Send while a delayed Send was in flight").c_str());
+                    Label(name, L"engine returned a Send while a delayed Send was in flight").c_str());
             }
-            AssertSameTask(pair.m_legacy, pair.m_engine, name);
             if (ctsTaskAction::None == pair.m_engine.m_ioAction)
             {
                 break;
@@ -881,7 +776,7 @@ PacedRunResult RunPacedToCompletion(Lockstep& lockstep, const wchar_t* name)
         }
         const auto pair = next->m_pair;
         inFlight.erase(next);
-        status = lockstep.Complete(pair, NO_ERROR, CompletionBytes(pair.m_legacy, false), name);
+        status = lockstep.Complete(pair, NO_ERROR, CompletionBytes(pair.m_engine, false), name);
     }
 
     Assert::Fail(Label(name, L"the transfer did not finish").c_str());
@@ -893,7 +788,7 @@ void AssertPacedTransferComplete(Lockstep& lockstep, const PacedRunResult& resul
 {
     lockstep.AssertLastError(c_success, name);
     lockstep.AssertEngineCompleted(true, name);
-    lockstep.AssertSameStatistics(name);
+    lockstep.AssertPrintedStatistics(name);
     const auto& stats = lockstep.Composed().Statistics();
     Assert::AreEqual(
         lockstep.Composed().Protocol().GetMaxTransfer(),
@@ -902,8 +797,8 @@ void AssertPacedTransferComplete(Lockstep& lockstep, const PacedRunResult& resul
     Assert::IsTrue(result.m_delayedSends > 0, Label(name, L"fixture: the configuration produced no delayed Send").c_str());
 }
 
-// the differential configuration: Pull = server sends; Push = client sends; PushPull 300/200 segments
-static void ConfigureDifferential(bool listening, ctsConfig::IoPatternType ioPattern)
+// the full-transfer configuration: Pull = server sends; Push = client sends; PushPull 300/200 segments
+static void ConfigureTransfer(bool listening, ctsConfig::IoPatternType ioPattern)
 {
     const uint64_t transfer = ctsConfig::IoPatternType::Duplex == ioPattern ? 1001 : 1000;
     Configure(listening, ioPattern, transfer, 100);
@@ -913,10 +808,10 @@ static void ConfigureDifferential(bool listening, ctsConfig::IoPatternType ioPat
 }
 
 template <typename Role, typename PatternTag, typename Verification, typename Receive, typename Registration = Heap>
-void RunDifferentialCase(ctsConfig::IoPatternType ioPattern, bool partialRecvs, const wchar_t* name)
+void RunTransferCase(ctsConfig::IoPatternType ioPattern, bool partialRecvs, const wchar_t* name)
 {
     ResetTestState();
-    ConfigureDifferential(std::is_same_v<Role, Server>, ioPattern);
+    ConfigureTransfer(std::is_same_v<Role, Server>, ioPattern);
     if constexpr (Verification::c_verifiesData)
     {
         // ctsConfig rejects -PrePostRecvs > 1 with TCP buffer verification (receives must complete in pattern order)
@@ -926,7 +821,7 @@ void RunDifferentialCase(ctsConfig::IoPatternType ioPattern, bool partialRecvs, 
     RunToCompletion(lockstep, partialRecvs, name);
     lockstep.AssertLastError(c_success, name);
     lockstep.AssertEngineCompleted(true, name);
-    lockstep.AssertSameStatistics(name);
+    lockstep.AssertPrintedStatistics(name);
     const auto& stats = lockstep.Composed().Statistics();
     Assert::AreEqual(
         lockstep.Composed().Protocol().GetMaxTransfer(),
@@ -936,18 +831,18 @@ void RunDifferentialCase(ctsConfig::IoPatternType ioPattern, bool partialRecvs, 
 
 // {VerifyNone, VerifyData} with private receives, and VerifyNone with the shared receive buffer; full and partial receives
 template <typename Role, typename PatternTag>
-void RunDifferentialMatrix(ctsConfig::IoPatternType ioPattern)
+void RunTransferMatrix(ctsConfig::IoPatternType ioPattern)
 {
     for (const bool partial : {false, true})
     {
-        RunDifferentialCase<Role, PatternTag, VerifyNone, Private>(ioPattern, partial, partial ? L"VerifyNone private, partial receives" : L"VerifyNone private");
-        RunDifferentialCase<Role, PatternTag, VerifyData, Private>(ioPattern, partial, partial ? L"VerifyData private, partial receives" : L"VerifyData private");
-        RunDifferentialCase<Role, PatternTag, VerifyNone, Shared>(ioPattern, partial, partial ? L"VerifyNone shared, partial receives" : L"VerifyNone shared");
+        RunTransferCase<Role, PatternTag, VerifyNone, Private>(ioPattern, partial, partial ? L"VerifyNone private, partial receives" : L"VerifyNone private");
+        RunTransferCase<Role, PatternTag, VerifyData, Private>(ioPattern, partial, partial ? L"VerifyData private, partial receives" : L"VerifyData private");
+        RunTransferCase<Role, PatternTag, VerifyNone, Shared>(ioPattern, partial, partial ? L"VerifyNone shared, partial receives" : L"VerifyNone shared");
     }
 }
 
 ///
-/// Ported protocol scenarios (formerly DispatchCompletion + LockstepDifferential in the protocol test project)
+/// Protocol scenarios
 ///
 
 // completes the connection ID exchange (server Send / client Recv); both sides move to MoreIo
@@ -1001,8 +896,13 @@ typename Lockstep::Pair ClientToRequestFin(Lockstep& lockstep, ctsTaskAction pay
 {
     const auto message = ClientToRecvCompletion(lockstep, payloadAction);
     lockstep.Complete(message, NO_ERROR, c_completionMessageSize, L"completion message");
+    const auto ack = lockstep.Post(ctsTaskAction::Send, L"completion ACK");
+    lockstep.Complete(ack, NO_ERROR, c_completionMessageSize, L"completion ACK");
     const auto shutdown = lockstep.Post(ctsTaskAction::GracefulShutdown, L"graceful shutdown");
     lockstep.Complete(shutdown, NO_ERROR, 0, L"graceful shutdown");
+    const auto confirmation = lockstep.Post(ctsTaskAction::Recv, L"ACK confirmation");
+    lockstep.SetMessage(confirmation, "ACK!");
+    lockstep.Complete(confirmation, NO_ERROR, c_completionMessageSize, L"ACK confirmation");
     lockstep.AssertLastError(c_lastErrorRunning, L"before the FIN Recv");
     return lockstep.Post(ctsTaskAction::Recv, L"FIN Recv");
 }
@@ -1063,7 +963,7 @@ static void AssertServerResetOnTheFinRecvCompletes(DWORD status)
     lockstep.Post(ctsTaskAction::None, L"no IO after the reset FIN Recv");
 }
 
-// T12: a full-length completion message Send moves the server to RequestFin on both engines
+// T12: a full-length completion message Send moves the server to RequestFin
 static void AssertServerCompletionMessageSendAdvances(uint32_t bytes)
 {
     ResetTestState();
@@ -1092,7 +992,7 @@ void AssertCanceledPayloadFails(ctsConfig::IoPatternType ioPattern, ctsTaskActio
     lockstep.Post(ctsTaskAction::None, L"no IO after the cancel");
 }
 
-// Push client: completes the connection ID exchange of an engine driven by the real protocol, without legacy
+// Push client: completes the connection ID exchange of an engine driven by the real protocol
 template <typename EngineType>
 void EngineCompleteConnectionId(EngineType& engine)
 {
@@ -1131,7 +1031,7 @@ ctsTask PostAckSend(EngineType& engine, const char* message)
 {
     const auto task = PostAckControl(engine, ctsTaskAction::Send, ctsTask::BufferType::CompletionMessage);
     Assert::AreEqual(c_completionMessageSize, task.m_bufferLength);
-    Assert::IsTrue(memcmp(task.SendBuffer(), message, c_completionMessageSize) == 0, L"unexpected control bytes");
+    Assert::IsTrue(memcmp(task.m_buffer, message, c_completionMessageSize) == 0, L"unexpected control bytes");
     return task;
 }
 
@@ -1201,7 +1101,7 @@ constexpr uint32_t c_pp11BufferSize = 100;
 // the peer's bytes for a receive: the send pattern starting at the receive's actual stream offset
 static void FillStream(const ctsTask& task, uint32_t streamOffset, uint32_t bytes, bool matches = true)
 {
-    const char* const pattern = ctsIoPattern::AccessSharedBuffer() + streamOffset;
+    const char* const pattern = ctsIoPatternAccessSharedBuffers().m_sendBuffer + streamOffset;
     memcpy_s(task.m_buffer + task.m_bufferOffset, task.m_bufferLength, pattern, bytes);
     if (!matches)
     {
@@ -1420,7 +1320,7 @@ public:
         Assert::AreEqual(0x10000u + 0x100000u, ctsIoPatternSharedBufferSize(0x100000));
     }
 
-    TEST_METHOD(RowS_AccessorIsInitializedOnceAndSharesTheLegacyBuffers)
+    TEST_METHOD(RowS_AccessorIsInitializedOnceAndSharesBuffers)
     {
         const ctsIoPatternSharedBuffers first = ctsIoPatternAccessSharedBuffers();
         const ctsIoPatternSharedBuffers second = ctsIoPatternAccessSharedBuffers();
@@ -1429,7 +1329,6 @@ public:
         Assert::AreEqual(first.m_sharedBufferSize, second.m_sharedBufferSize);
         Assert::AreEqual(first.m_maxBufferSize, second.m_maxBufferSize);
 
-        Assert::IsTrue(ctsIoPattern::AccessSharedBuffer() == first.m_sendBuffer, L"the legacy send buffer");
         Assert::IsNotNull(first.m_receiveBuffer);
         Assert::IsTrue(first.m_receiveBuffer != first.m_sendBuffer, L"distinct receive buffer");
         Assert::AreEqual(c_maxTestBufferSize, first.m_maxBufferSize);
@@ -1437,71 +1336,71 @@ public:
     }
 
     //
-    // Lockstep differential against the legacy engine: every pattern, both roles,
+    // Full transfers: every pattern, both roles,
     // {VerifyNone, VerifyData} with private receives and VerifyNone with the shared receive buffer
     //
-    TEST_METHOD(Differential_PushClient)
+    TEST_METHOD(Transfer_PushClient)
     {
-        RunDifferentialMatrix<Client, Push>(ctsConfig::IoPatternType::Push);
+        RunTransferMatrix<Client, Push>(ctsConfig::IoPatternType::Push);
     }
 
-    TEST_METHOD(Differential_PushServer)
+    TEST_METHOD(Transfer_PushServer)
     {
-        RunDifferentialMatrix<Server, Push>(ctsConfig::IoPatternType::Push);
+        RunTransferMatrix<Server, Push>(ctsConfig::IoPatternType::Push);
     }
 
-    TEST_METHOD(Differential_PullClient)
+    TEST_METHOD(Transfer_PullClient)
     {
-        RunDifferentialMatrix<Client, Pull>(ctsConfig::IoPatternType::Pull);
+        RunTransferMatrix<Client, Pull>(ctsConfig::IoPatternType::Pull);
     }
 
-    TEST_METHOD(Differential_PullServer)
+    TEST_METHOD(Transfer_PullServer)
     {
-        RunDifferentialMatrix<Server, Pull>(ctsConfig::IoPatternType::Pull);
+        RunTransferMatrix<Server, Pull>(ctsConfig::IoPatternType::Pull);
     }
 
-    TEST_METHOD(Differential_PushPullClient)
+    TEST_METHOD(Transfer_PushPullClient)
     {
-        RunDifferentialMatrix<Client, PushPull>(ctsConfig::IoPatternType::PushPull);
+        RunTransferMatrix<Client, PushPull>(ctsConfig::IoPatternType::PushPull);
     }
 
-    TEST_METHOD(Differential_PushPullServer)
+    TEST_METHOD(Transfer_PushPullServer)
     {
-        RunDifferentialMatrix<Server, PushPull>(ctsConfig::IoPatternType::PushPull);
+        RunTransferMatrix<Server, PushPull>(ctsConfig::IoPatternType::PushPull);
     }
 
-    TEST_METHOD(Differential_DuplexClient)
+    TEST_METHOD(Transfer_DuplexClient)
     {
-        RunDifferentialMatrix<Client, Duplex>(ctsConfig::IoPatternType::Duplex);
+        RunTransferMatrix<Client, Duplex>(ctsConfig::IoPatternType::Duplex);
     }
 
-    TEST_METHOD(Differential_DuplexServer)
+    TEST_METHOD(Transfer_DuplexServer)
     {
-        RunDifferentialMatrix<Server, Duplex>(ctsConfig::IoPatternType::Duplex);
+        RunTransferMatrix<Server, Duplex>(ctsConfig::IoPatternType::Duplex);
     }
 
-    TEST_METHOD(Differential_RioBuffers)
+    TEST_METHOD(Transfer_RioBuffers)
     {
-        RunDifferentialCase<Client, Push, VerifyNone, Private, Rio>(ctsConfig::IoPatternType::Push, false, L"RIO Push client");
-        RunDifferentialCase<Server, Push, VerifyNone, Private, Rio>(ctsConfig::IoPatternType::Push, false, L"RIO Push server");
-        RunDifferentialCase<Client, PushPull, VerifyData, Private, Rio>(ctsConfig::IoPatternType::PushPull, true, L"RIO PushPull client");
-        RunDifferentialCase<Server, Duplex, VerifyData, Private, Rio>(ctsConfig::IoPatternType::Duplex, false, L"RIO Duplex server");
-        RunDifferentialCase<Client, Duplex, VerifyNone, Shared, Rio>(ctsConfig::IoPatternType::Duplex, true, L"RIO Duplex client shared");
+        RunTransferCase<Client, Push, VerifyNone, Private, Rio>(ctsConfig::IoPatternType::Push, false, L"RIO Push client");
+        RunTransferCase<Server, Push, VerifyNone, Private, Rio>(ctsConfig::IoPatternType::Push, false, L"RIO Push server");
+        RunTransferCase<Client, PushPull, VerifyData, Private, Rio>(ctsConfig::IoPatternType::PushPull, true, L"RIO PushPull client");
+        RunTransferCase<Server, Duplex, VerifyData, Private, Rio>(ctsConfig::IoPatternType::Duplex, false, L"RIO Duplex server");
+        RunTransferCase<Client, Duplex, VerifyNone, Shared, Rio>(ctsConfig::IoPatternType::Duplex, true, L"RIO Duplex client shared");
     }
 
-    TEST_METHOD(Differential_HardShutdownClient)
+    TEST_METHOD(Transfer_HardShutdownClient)
     {
         ctsConfig::g_configSettings->TcpShutdown = ctsConfig::TcpShutdownType::HardShutdown;
-        ConfigureDifferential(false, ctsConfig::IoPatternType::Pull);
+        ConfigureTransfer(false, ctsConfig::IoPatternType::Pull);
         EngineLockstep<Client, Pull> lockstep;
         const auto posted = RunToCompletion(lockstep, false, L"hard shutdown");
         lockstep.AssertLastError(c_success, L"hard shutdown");
-        lockstep.AssertSameStatistics(L"hard shutdown");
+        lockstep.AssertPrintedStatistics(L"hard shutdown");
         Assert::AreEqual(ctsTaskAction::HardShutdown, posted.back().m_ioAction, L"the last IO is the hard shutdown");
     }
 
     //
-    // Ported from the protocol test project (formerly DispatchCompletion / LockstepDifferential)
+    // Protocol scenarios
     //
     TEST_METHOD(D2_ClientHappyPathIsRunningUntilTheTailThenZero)
     {
@@ -1517,9 +1416,18 @@ public:
         Assert::AreEqual(ctsTask::BufferType::CompletionMessage, task.m_engine.m_bufferType);
         lockstep.Complete(task, NO_ERROR, c_completionMessageSize, L"completion message");
         lockstep.AssertLastError(c_lastErrorRunning, L"after the completion message");
+        task = lockstep.Post(ctsTaskAction::Send, L"completion ACK");
+        Assert::AreEqual(ctsTask::BufferType::CompletionMessage, task.m_engine.m_bufferType);
+        lockstep.Complete(task, NO_ERROR, c_completionMessageSize, L"completion ACK");
+        lockstep.AssertLastError(c_lastErrorRunning, L"after the completion ACK");
         task = lockstep.Post(ctsTaskAction::GracefulShutdown, L"graceful shutdown");
         lockstep.Complete(task, NO_ERROR, 0, L"graceful shutdown");
         lockstep.AssertLastError(c_lastErrorRunning, L"after the graceful shutdown");
+        task = lockstep.Post(ctsTaskAction::Recv, L"ACK confirmation");
+        Assert::AreEqual(ctsTask::BufferType::CompletionMessage, task.m_engine.m_bufferType);
+        lockstep.SetMessage(task, "ACK!");
+        lockstep.Complete(task, NO_ERROR, c_completionMessageSize, L"ACK confirmation");
+        lockstep.AssertLastError(c_lastErrorRunning, L"after the ACK confirmation");
         task = lockstep.Post(ctsTaskAction::Recv, L"FIN");
         Assert::AreEqual(ctsIoStatus::CompletedIo, lockstep.Complete(task, NO_ERROR, 0, L"FIN"));
         lockstep.AssertLastError(c_success, L"after the FIN");
@@ -1545,7 +1453,7 @@ public:
         RunClientPayloadTooFew(lockstep);
         lockstep.AssertLastError(c_lastErrorTooFew, L"after the 0-byte payload Recv");
         lockstep.AssertEngineCompleted(true, L"completed");
-        Assert::AreEqual(std::wstring(L"Protocol Error: Not All Data Transferred"), std::wstring(ctsIoPattern::BuildProtocolErrorString(lockstep.Composed().GetLastPatternError())));
+        Assert::AreEqual(std::wstring(L"Protocol Error: Not All Data Transferred"), std::wstring(ctsIoPatternInterface::BuildProtocolErrorString(lockstep.Composed().GetLastPatternError())));
         lockstep.Post(ctsTaskAction::None, L"no IO after the failure");
     }
 
@@ -1556,7 +1464,7 @@ public:
         RunClientFinTooMany(lockstep);
         lockstep.AssertLastError(c_lastErrorTooMany, L"after the FIN Recv");
         lockstep.AssertEngineCompleted(true, L"completed");
-        Assert::AreEqual(std::wstring(L"Protocol Error: Too Much Data Transferred"), std::wstring(ctsIoPattern::BuildProtocolErrorString(lockstep.Composed().GetLastPatternError())));
+        Assert::AreEqual(std::wstring(L"Protocol Error: Too Much Data Transferred"), std::wstring(ctsIoPatternInterface::BuildProtocolErrorString(lockstep.Composed().GetLastPatternError())));
     }
 
     TEST_METHOD(D5_CorruptedFinalPayloadReportsDataDidNotMatch)
@@ -1566,7 +1474,7 @@ public:
         RunServerPayloadCorrupted(lockstep);
         lockstep.AssertLastError(c_lastErrorCorrupted, L"after the corrupted payload Recv");
         lockstep.AssertEngineCompleted(true, L"completed");
-        Assert::AreEqual(std::wstring(L"Protocol Error: Data Did Not Match Bit Pattern"), std::wstring(ctsIoPattern::BuildProtocolErrorString(lockstep.Composed().GetLastPatternError())));
+        Assert::AreEqual(std::wstring(L"Protocol Error: Data Did Not Match Bit Pattern"), std::wstring(ctsIoPatternInterface::BuildProtocolErrorString(lockstep.Composed().GetLastPatternError())));
         lockstep.Post(ctsTaskAction::None, L"no completion message after corruption");
     }
 
@@ -1585,27 +1493,27 @@ public:
         lockstep.AssertLastError(WSAECONNRESET, L"after the short Recv");
     }
 
-    TEST_METHOD(D8_ProtocolErrorsAreRecognizedByLegacyIsProtocolError)
+    TEST_METHOD(D8_ProtocolErrorsAreRecognizedByIsProtocolError)
     {
         {
             Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
             EngineLockstep<Client, Pull> lockstep;
             RunClientPayloadTooFew(lockstep);
-            Assert::IsTrue(ctsIoPattern::IsProtocolError(lockstep.Composed().GetLastPatternError()), L"too few");
+            Assert::IsTrue(ctsIoPatternInterface::IsProtocolError(lockstep.Composed().GetLastPatternError()), L"too few");
         }
         {
             ResetTestState();
             Configure(false, ctsConfig::IoPatternType::Pull, 100, 100);
             EngineLockstep<Client, Pull> lockstep;
             RunClientFinTooMany(lockstep);
-            Assert::IsTrue(ctsIoPattern::IsProtocolError(lockstep.Composed().GetLastPatternError()), L"too many");
+            Assert::IsTrue(ctsIoPatternInterface::IsProtocolError(lockstep.Composed().GetLastPatternError()), L"too many");
         }
         {
             ResetTestState();
             Configure(true, ctsConfig::IoPatternType::Push, 100, 100);
             EngineLockstep<Server, Push, VerifyData> lockstep;
             RunServerPayloadCorrupted(lockstep);
-            Assert::IsTrue(ctsIoPattern::IsProtocolError(lockstep.Composed().GetLastPatternError()), L"corrupted");
+            Assert::IsTrue(ctsIoPatternInterface::IsProtocolError(lockstep.Composed().GetLastPatternError()), L"corrupted");
         }
     }
 
@@ -1660,7 +1568,7 @@ public:
 
     TEST_METHOD(D11_FailedRecvAfterCompletionIsRoutedToCompletedTask)
     {
-        // routing only (U3): legacy then FAIL_FASTs on its in-flight accounting, so there is no legacy half
+        // routing only (U3)
         Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
         g_script.m_nextType = PType::MoreIo;
         g_script.m_moreIo = true;
@@ -1676,8 +1584,7 @@ public:
         Assert::IsTrue(g_script.ReceivedPatternError(ctsIoPatternError::TooFewBytesNoData));
     }
 
-    // Q24: a completed connection that transferred zero bytes is a failure, never a success (legacy's equivalent check
-    // in PrintStatistics never takes effect)
+    // Q24: a completed connection that transferred zero bytes is a failure, never a success
     TEST_METHOD(Q24_ZeroByteCompletionRecordsNoDataTransferredNotSuccess)
     {
         Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
@@ -1765,8 +1672,21 @@ public:
 
     TEST_METHOD(T4_ClientCompletionMessageWithWrongLengthFails)
     {
-        AssertClientCompletionMessageFails("DONE", 3);
         AssertClientCompletionMessageFails("DONE", 5);
+
+        // 3 of the 4 bytes is only a partial receive; the peer's FIN before the last byte fails
+        ResetTestState();
+        Configure(false, ctsConfig::IoPatternType::Pull, 100, 100);
+        EngineLockstep<Client, Pull> lockstep;
+        auto task = ClientToRecvCompletion(lockstep, ctsTaskAction::Recv);
+        lockstep.SetMessage(task, "DONE");
+        Assert::AreEqual(ctsIoStatus::ContinueIo, lockstep.Complete(task, NO_ERROR, 3, L"partial completion message"));
+        lockstep.AssertLastError(c_lastErrorRunning, L"after the partial completion message");
+        task = lockstep.Post(ctsTaskAction::Recv, L"rest of the completion message");
+        Assert::AreEqual(ctsIoStatus::FailedIo, lockstep.Complete(task, NO_ERROR, 0, L"FIN before the last byte"));
+        lockstep.AssertLastError(c_lastErrorTooFew, L"after the early FIN");
+        lockstep.AssertEngineCompleted(true, L"completed after the early FIN");
+        lockstep.Post(ctsTaskAction::None, L"no IO after the early FIN");
     }
 
     TEST_METHOD(T5_ServerConnResetOnTheFinRecvCompletesWithSuccess)
@@ -1881,7 +1801,7 @@ public:
             Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(receive, 2, NO_ERROR));
             const auto confirmation = engine.InitiateIo();
             Assert::AreEqual(ctsTaskAction::Send, confirmation.m_ioAction);
-            Assert::IsTrue(memcmp(confirmation.SendBuffer(), "ACK!", 4) == 0);
+            Assert::IsTrue(memcmp(confirmation.m_buffer, "ACK!", 4) == 0);
             Assert::AreEqual(ctsIoStatus::ContinueIo, engine.CompleteIo(confirmation, 4, NO_ERROR));
             const auto fin = engine.InitiateIo();
             Assert::AreEqual(ctsTaskAction::Recv, fin.m_ioAction);
@@ -2193,7 +2113,7 @@ public:
         }
     }
 
-    TEST_METHOD(T7_PushClientMatchesTheLegacyEngine)
+    TEST_METHOD(T7_PushClientGracefulCompletion)
     {
         Configure(false, ctsConfig::IoPatternType::Push, 100, 100);
         EngineLockstep<Client, Push> lockstep;
@@ -2266,12 +2186,11 @@ public:
     }
 
     //
-    // Intentional differences from legacy
+    // Completion message and verification edge cases
     //
 
-    // U9: a short completion message Send fails the template server with TooFewBytes, like its other control
-    // sends; legacy does not check the count and moves to RequestFin
-    TEST_METHOD(U9_ServerShortCompletionMessageSendFailsOnlyOnTemplate)
+    // U9: a short completion message Send fails the server with TooFewBytes, like its other control sends
+    TEST_METHOD(U9_ServerShortCompletionMessageSendFails)
     {
         for (const uint32_t bytes : {0u, 1u, c_completionMessageSize - 1})
         {
@@ -2280,8 +2199,6 @@ public:
             EngineLockstep<Server, Push> lockstep;
             const auto message = ServerToSendCompletion(lockstep);
 
-            Assert::AreEqual(ctsIoStatus::ContinueIo, lockstep.Legacy().CompleteIo(message.m_legacy, bytes, NO_ERROR));
-            Assert::AreEqual(ctsTaskAction::Recv, lockstep.Legacy().InitiateIo().m_ioAction, L"legacy posts the FIN Recv");
 
             Assert::AreEqual(ctsIoStatus::FailedIo, lockstep.Composed().CompleteIo(message.m_engine, bytes, NO_ERROR));
             Assert::AreEqual(c_lastErrorTooFew, lockstep.Composed().GetLastPatternError());
@@ -2290,7 +2207,7 @@ public:
         }
     }
 
-    // U8: corruption reported after a success was recorded still fails the connection (legacy keeps the success)
+    // U8: corruption reported after a success was recorded still fails the connection
     TEST_METHOD(U8_CorruptionAfterARecordedSuccessReportsDataDidNotMatch)
     {
         Configure(false, ctsConfig::IoPatternType::Pull, 200, 100);
@@ -2348,7 +2265,7 @@ public:
 
         // routing is unchanged: the connection ID still completes, and the payload follows
         Assert::AreEqual(ctsIoStatus::CompletedIo, engine.CompleteIo(id, ctsStatistics::ConnectionIdLength, NO_ERROR));
-        // the protocol moves to MoreIo on the next GetNextPatternType, not on the completion (as legacy)
+        // the protocol moves to MoreIo on the next GetNextPatternType, not on the completion
         Assert::IsFalse(engine.Protocol().IsCurrentStateMoreIo(), L"still in the connection ID state");
         const ctsTask payload = engine.InitiateIo();
         Assert::IsTrue(engine.Protocol().IsCurrentStateMoreIo(), L"the protocol moved on to the payload");
@@ -2370,13 +2287,11 @@ public:
         Assert::AreEqual(ctsIoStatus::CompletedIo, engine.CompleteIo(ctsTask{}, 0, NO_ERROR), L"routing unchanged");
     }
 
-    // P4/Q4c: a completed send reduces the backlog by its issued length: partial sends never stall the template,
-    // where legacy (backlog reduced by completed bytes) returns None with no IO outstanding
-    TEST_METHOD(P4_PartialSendsStallLegacyButNotTheTemplate)
+    // P4/Q4c: a completed send reduces the backlog by its issued length: partial sends never stall the engine
+    TEST_METHOD(P4_PartialSendsDoNotStallTheEngine)
     {
         Configure(false, ctsConfig::IoPatternType::Push, 1'000'000, 1024);
         EngineLockstep<Client, Push> lockstep;
-        lockstep.Legacy().SetIdealSendBacklog(1024);
         lockstep.Composed().SetIdealSendBacklog(1024);
         CompleteConnectionId(lockstep);
 
@@ -2390,9 +2305,8 @@ public:
         lockstep.Complete(second, NO_ERROR, 1, L"second Send completes 1 byte");
 
         // nothing is outstanding now
-        Assert::AreEqual(ctsTaskAction::None, lockstep.Legacy().InitiateIo().m_ioAction, L"legacy stalls (backlog 2046 > ISB 1024)");
         const ctsTask third = lockstep.Composed().InitiateIo();
-        Assert::AreEqual(ctsTaskAction::Send, third.m_ioAction, L"the template keeps issuing");
+        Assert::AreEqual(ctsTaskAction::Send, third.m_ioAction, L"the engine keeps issuing");
         Assert::AreEqual(1024u, third.m_bufferLength);
         Assert::AreEqual(ctsIoStatus::ContinueIo, lockstep.Composed().CompleteIo(third, 1024, NO_ERROR));
     }
@@ -2427,7 +2341,7 @@ public:
         Assert::AreEqual(int64_t{4000}, lockstep.Composed().Statistics().m_endTime.GetValue(), L"ended once");
         Assert::AreEqual(int64_t{100}, lockstep.Composed().Statistics().m_bytesRecv.GetValue(), L"control bytes are not payload bytes");
         Assert::AreEqual(int64_t{0}, lockstep.Composed().Statistics().m_bytesSent.GetValue());
-        lockstep.AssertSameStatistics(L"server");
+        lockstep.AssertPrintedStatistics(L"server");
     }
 
     TEST_METHOD(Stats_FailureEndsTheStatistics)
@@ -2439,7 +2353,7 @@ public:
         ctl::ctTimer::g_unitTestQpcTimeMs = 6000;
         lockstep.Complete(payload, WSAECONNRESET, 0, L"reset payload");
         Assert::AreEqual(int64_t{6000}, lockstep.Composed().Statistics().m_endTime.GetValue(), L"ended when the protocol completed");
-        lockstep.AssertSameStatistics(L"failure");
+        lockstep.AssertPrintedStatistics(L"failure");
         Assert::AreEqual(static_cast<uint32_t>(WSAECONNRESET), g_connectionResults.m_lastError);
     }
 
@@ -2470,18 +2384,16 @@ public:
         Assert::IsTrue(g_script.m_updateLastErrorArgs.empty());
     }
 
-    TEST_METHOD(SetIdealSendBacklog_MatchesLegacyWhenChangedMidTransfer)
+    TEST_METHOD(SetIdealSendBacklog_WhenChangedMidTransfer)
     {
         Configure(false, ctsConfig::IoPatternType::Push, 1000, 100);
         EngineLockstep<Client, Push> lockstep;
-        lockstep.Legacy().SetIdealSendBacklog(200);
         lockstep.Composed().SetIdealSendBacklog(200);
         CompleteConnectionId(lockstep);
         const auto first = lockstep.Post(ctsTaskAction::Send, L"first Send");
         const auto second = lockstep.Post(ctsTaskAction::Send, L"second Send");
         lockstep.Post(ctsTaskAction::None, L"backlog at the ISB");
 
-        lockstep.Legacy().SetIdealSendBacklog(400);
         lockstep.Composed().SetIdealSendBacklog(400);
         lockstep.Post(ctsTaskAction::Send, L"third Send after raising the ISB");
         lockstep.Post(ctsTaskAction::Send, L"fourth Send after raising the ISB");
@@ -2519,7 +2431,7 @@ public:
     {
         ctsConfig::g_configSettings->BurstCount = 2;
         ctsConfig::g_configSettings->BurstDelay = 7;
-        ConfigureDifferential(true, ctsConfig::IoPatternType::Pull);
+        ConfigureTransfer(true, ctsConfig::IoPatternType::Pull);
         EngineLockstep<Server, Pull, VerifyNone, Private, Burst> lockstep;
         const auto posted = RunToCompletion(lockstep, false, L"burst");
         lockstep.AssertLastError(c_success, L"burst");
@@ -2547,7 +2459,7 @@ public:
     {
         ctsConfig::g_configSettings->BurstCount = N;
         ctsConfig::g_configSettings->BurstDelay = 7;
-        ConfigureDifferential(true, ctsConfig::IoPatternType::Pull);
+        ConfigureTransfer(true, ctsConfig::IoPatternType::Pull);
         EngineLockstep<Server, Pull, VerifyNone, Private, Burst> lockstep;
         const auto posted = RunToCompletion(lockstep, false, L"burst");
         lockstep.AssertLastError(c_success, L"burst");
@@ -2590,7 +2502,7 @@ public:
     TEST_METHOD(Pacing_ThrottleDelaysOnlyPayloadSends)
     {
         g_tcpBytesPerSecond = 1000; // 100 bytes per 100 ms quantum: one 100-byte Send per quantum
-        ConfigureDifferential(false, ctsConfig::IoPatternType::Push);
+        ConfigureTransfer(false, ctsConfig::IoPatternType::Push);
         EngineLockstep<Client, Push, VerifyNone, Private, Throttle> lockstep;
         const auto posted = RunToCompletion(lockstep, false, L"throttle");
         lockstep.AssertLastError(c_success, L"throttle");
@@ -2670,38 +2582,31 @@ public:
     //
     // RIO buffers and exactly-once lease return
     //
-    TEST_METHOD(Rio_BothEnginesRegisterOnlyTheConfiguredSendDepth)
+    TEST_METHOD(Rio_RegistersOnlyTheConfiguredSendDepth)
     {
-        ConfigureDifferential(false, ctsConfig::IoPatternType::Duplex);
+        ConfigureTransfer(false, ctsConfig::IoPatternType::Duplex);
         ctsConfig::g_configSettings->PrePostRecvs = 3;
         ctsConfig::g_configSettings->SocketFlags = WSA_FLAG_REGISTERED_IO;
         ctsConfig::g_configSettings->PrePostSends = c_testRioSendIdCount;
 
-        const size_t expected = 3 + c_testRioSendIdCount + 2;
-        {
-            const auto legacy = ctsIoPattern::MakeIoPattern();
-            Assert::AreEqual(expected, rio::g_registerCount, L"legacy registrations");
-            Assert::AreEqual(expected, legacy->GetRioBufferIdCount(), L"legacy RIO task capacity");
-        }
-        Assert::AreEqual(expected, rio::g_deregisterCount, L"legacy releases every registration");
-        rio::Reset();
+        constexpr size_t expected = 3 + c_testRioSendIdCount + 2;
         {
             Engine<Client, Duplex, VerifyNone, Private, DontThrottle, Rio> engine(ctsIoPatternAccessSharedBuffers());
-            Assert::AreEqual(expected, rio::g_registerCount, L"template registrations");
-            Assert::AreEqual(expected, engine.GetRioBufferIdCount(), L"template RIO task capacity");
+            Assert::AreEqual(expected, rio::g_registerCount, L"engine registrations");
+            Assert::AreEqual(expected, engine.GetRioBufferIdCount(), L"engine RIO task capacity");
         }
-        Assert::AreEqual(expected, rio::g_deregisterCount, L"template releases every registration");
+        Assert::AreEqual(expected, rio::g_deregisterCount, L"engine releases every registration");
     }
 
     TEST_METHOD(Rio_FullTransferReturnsEveryLease)
     {
-        ConfigureDifferential(true, ctsConfig::IoPatternType::Duplex);
+        ConfigureTransfer(true, ctsConfig::IoPatternType::Duplex);
         {
             EngineLockstep<Server, Duplex, VerifyNone, Private, DontThrottle, Rio> lockstep;
             RunToCompletion(lockstep, false, L"RIO Duplex server");
             lockstep.AssertLastError(c_success, L"RIO Duplex server");
         }
-        Assert::AreEqual(rio::g_registerCount, rio::g_deregisterCount, L"legacy and engine release every registration");
+        Assert::AreEqual(rio::g_registerCount, rio::g_deregisterCount, L"engine releases every registration");
     }
 
     TEST_METHOD(Heap_BufferIdCountIsZero)
@@ -2712,8 +2617,7 @@ public:
         Assert::AreEqual(size_t{0}, rio::g_registerCount);
     }
 
-    // with every RIO send ID in flight both engines return None without changing the pattern or the pacing;
-    // legacy marks that None task tracked, the template does not (an intentional difference).
+    // with every RIO send ID in flight the engine returns None without changing the pattern or the pacing.
     // D1: no Send is returned while a delayed Send is outstanding, so each delayed (4th, 7th, ...) Send is
     // completed at once, which also returns its send ID; only undelayed Sends are left holding IDs.
     TEST_METHOD(Rio_SendIdExhaustionReturnsNoneWithoutPatternOrPacingChange)
@@ -2746,7 +2650,7 @@ public:
 
         const ctsTask engineNone = lockstep.Composed().InitiateIo();
         Assert::AreEqual(ctsTaskAction::None, engineNone.m_ioAction, L"engine: no send ID");
-        Assert::IsFalse(engineNone.m_trackIo, L"the engine returns a default task (legacy marks its None task tracked, contract §11)");
+        Assert::IsFalse(engineNone.m_trackIo, L"the engine returns a default task");
         Assert::AreEqual(int64_t{0}, engineNone.m_timeOffsetMilliseconds);
         Assert::AreEqual(remaining, lockstep.Composed().Protocol().GetRemainingTransfer(), L"the protocol is unchanged");
 

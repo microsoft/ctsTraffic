@@ -14,23 +14,13 @@ namespace ctsTraffic::details::pattern
 {
 //
 // UDP completion status and byte accounting (behavior contract section 8, "Completion semantics"). Pure logic with no
-// locking: the caller holds the socket lock. It reproduces the legacy ctsIoPattern::CompleteIo status handling for UDP,
-// including the legacy int status codes (MAXINT-based), which the UDP engines keep (Q17-Q21).
+// locking: the caller holds the socket lock. Status codes are the c_status* set in ctsIOPatternInterface.h (Q17-Q21).
 //
-
-// The result a UDP media policy reports for one completed task (legacy ctsIoPatternError, UDP subset)
-enum class ctsIoPatternUdpResult : uint8_t
-{
-    NoError,
-    TooFewBytes,
-    CorruptedBytes,
-    SuccessfullyCompleted
-};
 
 class ctsIoPatternUdpStatus // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
-    // legacy m_lastError: running until the first error or the first success
+    // running until the first error or the first success
     [[nodiscard]] uint32_t LastError() const noexcept
     {
         return m_lastError;
@@ -43,7 +33,7 @@ public:
 
     [[nodiscard]] ctsIoStatus Current() const noexcept
     {
-        if (static_cast<uint32_t>(ctsTraffic::c_statusIoRunning) == m_lastError)
+        if (c_statusIoRunning == m_lastError)
         {
             return ctsIoStatus::ContinueIo;
         }
@@ -55,10 +45,10 @@ public:
     }
 
     // The first status wins: a nonzero error fails the pattern, zero completes it, and either is ignored once the
-    // status is no longer running (legacy UpdateLastError).
+    // status is no longer running.
     void UpdateError(uint32_t error) noexcept
     {
-        if (static_cast<uint32_t>(ctsTraffic::c_statusIoRunning) != m_lastError)
+        if (c_statusIoRunning != m_lastError)
         {
             return;
         }
@@ -67,31 +57,21 @@ public:
     }
 
     // A success with no bytes transferred is recorded as TooFewBytes instead: a connection that moved nothing never
-    // reports success (Q24; an intended difference from legacy, whose equivalent check in PrintStatistics never takes
-    // effect). An earlier error still wins.
-    void UpdateResult(ctsIoPatternUdpResult result, bool anyBytesTransferred) noexcept
+    // reports success (Q24). An earlier error still wins.
+    void UpdateResult(ctsIoPatternError result, bool anyBytesTransferred) noexcept
     {
-        switch (result)
+        if (ctsIoPatternError::SuccessfullyCompleted == result)
         {
-            case ctsIoPatternUdpResult::CorruptedBytes:
-                UpdateError(static_cast<uint32_t>(ctsTraffic::c_statusErrorDataDidNotMatchBitPattern));
-                break;
-
-            case ctsIoPatternUdpResult::TooFewBytes:
-                UpdateError(static_cast<uint32_t>(ctsTraffic::c_statusErrorNotAllDataTransferred));
-                break;
-
-            case ctsIoPatternUdpResult::SuccessfullyCompleted:
-                UpdateError(anyBytesTransferred ? NO_ERROR : static_cast<uint32_t>(ctsTraffic::c_statusErrorNotAllDataTransferred));
-                break;
-
-            case ctsIoPatternUdpResult::NoError:
-                break;
+            UpdateError(anyBytesTransferred ? NO_ERROR : c_statusErrorNotAllDataTransferred);
+        }
+        else if (ctsIoPatternError::NoError != result)
+        {
+            UpdateError(ctsIoPatternErrorStatus(result));
         }
     }
 
-    // Legacy's switch on the task action before the derived pattern sees the completion. Returns true when the
-    // completion goes on to the byte accounting (legacy verifyIo).
+    // The switch on the task action before the derived engine sees the completion. Returns true when the
+    // completion goes on to the byte accounting.
     //   FatalAbort: fails with c_statusErrorNotAllDataTransferred
     //   Abort and None: nothing
     //   Send, Recv and the shutdown actions: a nonzero status fails the pattern (a Recv that fails once the pattern
@@ -105,7 +85,7 @@ public:
                 return false;
 
             case ctsTaskAction::FatalAbort:
-                UpdateError(static_cast<uint32_t>(ctsTraffic::c_statusErrorNotAllDataTransferred));
+                UpdateError(c_statusErrorNotAllDataTransferred);
                 return false;
 
             case ctsTaskAction::Send:
@@ -126,14 +106,13 @@ public:
     }
 
 private:
-    uint32_t m_lastError{static_cast<uint32_t>(ctsTraffic::c_statusIoRunning)};
+    uint32_t m_lastError{c_statusIoRunning};
     bool m_failed{false};
 };
 
 //
-// The UDP byte accounting of the legacy pattern state: tracked tasks add their length in flight when issued and move
-// it to confirmed when they complete. UDP has no protocol state machine: the transfer completes when
-// confirmed + in flight equals the maximum.
+// UDP byte accounting: tracked tasks add their length in flight when issued and move it to confirmed when they
+// complete. UDP has no protocol state machine: the transfer completes when confirmed + in flight equals the maximum.
 //
 class ctsIoPatternUdpTransferTotals
 {
@@ -143,28 +122,17 @@ public:
     {
     }
 
-    [[nodiscard]] uint64_t MaxTransfer() const noexcept
-    {
-        return m_maxTransfer;
-    }
-
     [[nodiscard]] uint64_t ConfirmedBytes() const noexcept
     {
         return m_confirmedBytes;
     }
 
-    [[nodiscard]] uint64_t InFlightBytes() const noexcept
-    {
-        return m_inFlightBytes;
-    }
-
-    // legacy GetNextPatternType in the MoreIo state: more IO while confirmed + in flight is below the maximum
+    // more IO while confirmed + in flight is below the maximum
     [[nodiscard]] bool MoreIo() const noexcept
     {
         return m_confirmedBytes + m_inFlightBytes < m_maxTransfer;
     }
 
-    // legacy NotifyNextTask
     void TaskIssued(const ctsTask& task) noexcept
     {
         if (task.m_trackIo)
@@ -173,8 +141,8 @@ public:
         }
     }
 
-    // legacy CompletedTask for UDP. Fail-fasts on the same inconsistencies as legacy.
-    [[nodiscard]] ctsIoPatternUdpResult TaskCompleted(const ctsTask& task, uint32_t transferredBytes) noexcept
+    // Fail-fasts on byte-count inconsistencies.
+    [[nodiscard]] ctsIoPatternError TaskCompleted(const ctsTask& task, uint32_t transferredBytes) noexcept
     {
         if (task.m_trackIo)
         {
@@ -196,8 +164,8 @@ public:
         }
 
         return m_confirmedBytes + m_inFlightBytes == m_maxTransfer
-                   ? ctsIoPatternUdpResult::SuccessfullyCompleted
-                   : ctsIoPatternUdpResult::NoError;
+                   ? ctsIoPatternError::SuccessfullyCompleted
+                   : ctsIoPatternError::NoError;
     }
 
 private:

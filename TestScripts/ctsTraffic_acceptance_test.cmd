@@ -37,13 +37,11 @@ if not "%~2" == "" goto :usage
 
 set "TrafficExe=ctsTraffic.exe"
 if defined CTS_ACCEPTANCE_EXE set "TrafficExe=%CTS_ACCEPTANCE_EXE%"
-set "Engine=-PatternEngine:template"
 set "Listen=-Listen:*"
 if /i "%~1" == "compat" (
   set "Listen=-ListenCompat:*"
   if "%Role%" == "client" (
     set "TrafficExe=%~dp0..\Releases\2.0.4.0\x64\ctsTraffic.exe"
-    set "Engine="
   )
 ) else if /i not "%~1" == "ack" (
   if not "%~1" == "" goto :usage
@@ -91,12 +89,12 @@ REM Test : verify:data and a single pended send
 REM **********************************************************************************************
 Set ERRORLEVEL=
 if '%Role%' == 'server' (
-  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ServerOptions% -pattern:%1 -io:%2 -PrePostSends:1 -transfer:%NORMAL_TRANSFER%
+  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ServerOptions% -pattern:%1 -io:%2 -PrePostSends:1 -transfer:%NORMAL_TRANSFER%
 )
 if '%Role%' == 'client' (
    REM delay the client
    ping localhost -n 5 > nul
-  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ClientOptions% -pattern:%1 -io:%2 -PrePostSends:1 -transfer:%NORMAL_TRANSFER% -conn:%3
+  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ClientOptions% -pattern:%1 -io:%2 -PrePostSends:1 -transfer:%NORMAL_TRANSFER% -conn:%3
 )
 
 IF ERRORLEVEL 1 (
@@ -112,12 +110,12 @@ REM Test : verify:data with ISB controlling sends
 REM **********************************************************************************************
 Set ERRORLEVEL=
 if '%Role%' == 'server' (
-  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ServerOptions% -pattern:%1 -io:%2 -PrePostSends:0 -transfer:%NORMAL_TRANSFER%
+  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ServerOptions% -pattern:%1 -io:%2 -PrePostSends:0 -transfer:%NORMAL_TRANSFER%
 )
 if '%Role%' == 'client' (
    REM delay the client
    ping localhost -n 5 > nul
-   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ClientOptions% -pattern:%1 -io:%2 -PrePostSends:0 -transfer:%NORMAL_TRANSFER% -conn:%3
+   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ClientOptions% -pattern:%1 -io:%2 -PrePostSends:0 -transfer:%NORMAL_TRANSFER% -conn:%3
 )
 
 IF ERRORLEVEL 1 (
@@ -133,12 +131,12 @@ REM Test : verify:connection with multiple IO requests
 REM **********************************************************************************************
 Set ERRORLEVEL=
 if '%Role%' == 'server' (
-  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ServerOptions% -pattern:%1 -io:%2 -verify:connection -PrePostRecvs:3 -transfer:%NORMAL_TRANSFER%
+  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ServerOptions% -pattern:%1 -io:%2 -verify:connection -PrePostRecvs:3 -transfer:%NORMAL_TRANSFER%
 )
 if '%Role%' == 'client' (
    REM delay the client
    ping localhost -n 5 > nul
-   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ClientOptions% -pattern:%1 -io:%2 -verify:connection -PrePostRecvs:3 -transfer:%NORMAL_TRANSFER% -conn:%3
+   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ClientOptions% -pattern:%1 -io:%2 -verify:connection -PrePostRecvs:3 -transfer:%NORMAL_TRANSFER% -conn:%3
 )
 
 IF ERRORLEVEL 1 (
@@ -154,12 +152,12 @@ REM Test : verify:data with randomized buffers
 REM **********************************************************************************************
 Set ERRORLEVEL=
 if '%Role%' == 'server' (
-  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %Listen% -ServerExitLimit:%CONNECTIONS% -pattern:%1 -io:%2 -buffer:[32768,98304] -transfer:%NORMAL_TRANSFER%
+  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Listen% -ServerExitLimit:%CONNECTIONS% -pattern:%1 -io:%2 -buffer:[32768,98304] -transfer:%NORMAL_TRANSFER%
 )
 if '%Role%' == 'client' (
    REM delay the client
    ping localhost -n 5 > nul
-   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% -target:localhost -connections:%CONNECTIONS% -iterations:1 -pattern:%1 -io:%2 -Buffer:[32768,98304] -transfer:%NORMAL_TRANSFER% -conn:%3
+   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" -target:localhost -connections:%CONNECTIONS% -iterations:1 -pattern:%1 -io:%2 -Buffer:[32768,98304] -transfer:%NORMAL_TRANSFER% -conn:%3
 )
 
 IF ERRORLEVEL 1 (
@@ -176,12 +174,12 @@ REM        also testing highest verbosity level for all prints
 REM **********************************************************************************************
 Set ERRORLEVEL=
 if '%Role%' == 'server' (
-  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ServerOptions% -pattern:%1 -io:%2 -verify:data -ratelimit:10000 -transfer:%NORMAL_TRANSFER% -consoleverbosity:6
+  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ServerOptions% -pattern:%1 -io:%2 -verify:data -ratelimit:10000 -transfer:%NORMAL_TRANSFER% -consoleverbosity:6
 )
 if '%Role%' == 'client' (
    REM delay the client
    ping localhost -n 5 > nul
-   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ClientOptions% -pattern:%1 -io:%2 -verify:data -ratelimit:10000 -transfer:%NORMAL_TRANSFER% -consoleverbosity:6 -conn:%3
+   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ClientOptions% -pattern:%1 -io:%2 -verify:data -ratelimit:10000 -transfer:%NORMAL_TRANSFER% -consoleverbosity:6 -conn:%3
 )
 
 IF ERRORLEVEL 1 (
@@ -197,12 +195,12 @@ REM Test : verify:data with  connections terminated with a RST (rude)
 REM **********************************************************************************************
 Set ERRORLEVEL=
 if '%Role%' == 'server' (
-  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ServerOptions% -pattern:%1 -io:%2 -verify:data -transfer:%NORMAL_TRANSFER% -consoleverbosity:1
+  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ServerOptions% -pattern:%1 -io:%2 -verify:data -transfer:%NORMAL_TRANSFER% -consoleverbosity:1
 )
 if '%Role%' == 'client' (
    REM delay the client
    ping localhost -n 5 > nul
-   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ClientOptions% -pattern:%1 -io:%2 -verify:data -shutdown:rude -transfer:%NORMAL_TRANSFER% -consoleverbosity:1 -conn:%3
+   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ClientOptions% -pattern:%1 -io:%2 -verify:data -shutdown:rude -transfer:%NORMAL_TRANSFER% -consoleverbosity:1 -conn:%3
 )
 
 IF ERRORLEVEL 1 (
@@ -218,12 +216,12 @@ REM Test : verify:data with  connections terminated with a bursts
 REM **********************************************************************************************
 Set ERRORLEVEL=
 if '%Role%' == 'server' (
-  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ServerOptions% -pattern:%1 -io:%2 -verify:data -burstcount:2 -burstdelay:150 -transfer:%VERY_SMALL_TRANSFER% -consoleverbosity:1
+  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ServerOptions% -pattern:%1 -io:%2 -verify:data -burstcount:2 -burstdelay:150 -transfer:%VERY_SMALL_TRANSFER% -consoleverbosity:1
 )
 if '%Role%' == 'client' (
    REM delay the client
    ping localhost -n 5 > nul
-   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ClientOptions% -pattern:%1 -io:%2 -verify:data -burstcount:2 -burstdelay:150 -transfer:%VERY_SMALL_TRANSFER% -consoleverbosity:1 -conn:%3
+   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ClientOptions% -pattern:%1 -io:%2 -verify:data -burstcount:2 -burstdelay:150 -transfer:%VERY_SMALL_TRANSFER% -consoleverbosity:1 -conn:%3
 )
 
 IF ERRORLEVEL 1 (
@@ -239,12 +237,12 @@ REM Test : verify one extremely long transfer verifying data with msgwaitall
 REM **********************************************************************************************
 Set ERRORLEVEL=
 if '%Role%' == 'server' (
-  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %Listen% -ServerExitLimit:1 -pattern:%1 -io:%2 -msgwaitall:on -transfer:%VERY_LARGE_TRANSFER%
+  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Listen% -ServerExitLimit:1 -pattern:%1 -io:%2 -msgwaitall:on -transfer:%VERY_LARGE_TRANSFER%
 )
 if '%Role%' == 'client' (
    REM delay the client
    ping localhost -n 5 > nul
-   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% -target:localhost -connections:1 -iterations:1 -pattern:%1 -msgwaitall:on -io:%2 -transfer:%VERY_LARGE_TRANSFER% -conn:%3
+   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" -target:localhost -connections:1 -iterations:1 -pattern:%1 -msgwaitall:on -io:%2 -transfer:%VERY_LARGE_TRANSFER% -conn:%3
 )
 
 IF ERRORLEVEL 1 (
@@ -260,12 +258,12 @@ REM Test : verify one extremely long transfer verifying data without msgwaitall
 REM **********************************************************************************************
 Set ERRORLEVEL=
 if '%Role%' == 'server' (
-  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %Listen% -ServerExitLimit:1 -pattern:%1 -io:%2 -verify:connection -msgwaitall:off -PrePostRecvs:3 -transfer:%VERY_LARGE_TRANSFER%
+  cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Listen% -ServerExitLimit:1 -pattern:%1 -io:%2 -verify:connection -msgwaitall:off -PrePostRecvs:3 -transfer:%VERY_LARGE_TRANSFER%
 )
 if '%Role%' == 'client' (
    REM delay the client
    ping localhost -n 5 > nul
-   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% -target:localhost -connections:1 -iterations:1 -pattern:%1 -io:%2 -verify:connection -msgwaitall:off -PrePostRecvs:3 -transfer:%VERY_LARGE_TRANSFER% -conn:%3
+   cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" -target:localhost -connections:1 -iterations:1 -pattern:%1 -io:%2 -verify:connection -msgwaitall:off -PrePostRecvs:3 -transfer:%VERY_LARGE_TRANSFER% -conn:%3
 )
 
 IF ERRORLEVEL 1 (
@@ -286,19 +284,19 @@ if '%Role%' == 'server' (
 
   if /i '%1' == 'push' (
     Set EXPECTED_ERROR=1
-    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ServerOptions% -pattern:%1 -io:%2 -verify:data -transfer:%VERY_SMALL_TRANSFER%
+    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ServerOptions% -pattern:%1 -io:%2 -verify:data -transfer:%VERY_SMALL_TRANSFER%
 
   ) else if /i '%1' == 'pull' (
     Set EXPECTED_ERROR=2
-    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ServerOptions% -pattern:%1 -io:%2 -verify:data -transfer:%NORMAL_TRANSFER%
+    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ServerOptions% -pattern:%1 -io:%2 -verify:data -transfer:%NORMAL_TRANSFER%
 
   ) else if /i '%1' == 'pushpull' (
     Set EXPECTED_ERROR=2
-    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ServerOptions% -pattern:%1 -io:%2 -verify:data -transfer:%VERY_SMALL_TRANSFER%
+    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ServerOptions% -pattern:%1 -io:%2 -verify:data -transfer:%VERY_SMALL_TRANSFER%
 
   ) else if /i '%1' == 'duplex' (
     Set EXPECTED_ERROR=2
-    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ServerOptions% -pattern:%1 -io:%2 -verify:data -transfer:%VERY_SMALL_TRANSFER%
+    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ServerOptions% -pattern:%1 -io:%2 -verify:data -transfer:%VERY_SMALL_TRANSFER%
   )
 )
 
@@ -308,19 +306,19 @@ if '%Role%' == 'client' (
 
   if /i '%1' == 'push' (
     Set EXPECTED_ERROR=1
-    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ClientOptions% -pattern:%1 -io:%2 -verify:data -transfer:%NORMAL_TRANSFER% -conn:%3
+    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ClientOptions% -pattern:%1 -io:%2 -verify:data -transfer:%NORMAL_TRANSFER% -conn:%3
 
   ) else if /i '%1' == 'pull' (
     Set EXPECTED_ERROR=1
-    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ClientOptions% -pattern:%1 -io:%2 -verify:data -transfer:%VERY_SMALL_TRANSFER% -conn:%3
+    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ClientOptions% -pattern:%1 -io:%2 -verify:data -transfer:%VERY_SMALL_TRANSFER% -conn:%3
 
   ) else if /i '%1' == 'pushpull' (
     Set EXPECTED_ERROR=1
-    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ClientOptions% -pattern:%1 -io:%2 -verify:data -transfer:%NORMAL_TRANSFER% -conn:%3
+    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ClientOptions% -pattern:%1 -io:%2 -verify:data -transfer:%NORMAL_TRANSFER% -conn:%3
 
   ) else if /i '%1' == 'duplex' (
     Set EXPECTED_ERROR=1
-    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %Engine% %ClientOptions% -pattern:%1 -io:%2 -verify:data -transfer:%NORMAL_TRANSFER% -conn:%3
+    cdb.exe -gG -snul -sins -y c:\ -srcpath c:\  -failinc  "%TrafficExe%" %ClientOptions% -pattern:%1 -io:%2 -verify:data -transfer:%NORMAL_TRANSFER% -conn:%3
   )
 )
 

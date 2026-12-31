@@ -228,7 +228,6 @@ private:
     void ShutdownAsync(ShutdownCallbackFn drainCallback) noexcept;
 
     // ctsIoPattern and ctsIoPatternUdpProductionServices are given friend-access to acquire the socket lock
-    friend class ctsIoPattern;
     friend class details::pattern::ctsIoPatternUdpProductionServices;
 
     auto AcquireLock() const noexcept

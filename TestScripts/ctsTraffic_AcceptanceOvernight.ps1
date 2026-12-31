@@ -10,20 +10,20 @@
       x86-release, x86-debug, x64-verifier, x86-verifier) and three selectable suites
       (-Suite all|supplemental|ack|compat, default all):
       - supplemental (21 cases/flavor, 126 total): ACK-mode (-Listen:127.0.0.1,
-        -PatternEngine:template on both peers) Push/Pull/Duplex (rioiocp, readwritefile,
+        template engine on both peers) Push/Pull/Duplex (rioiocp, readwritefile,
         4 connections), RateLimit/Burst pacing (iocp, rioiocp, readwritefile, plus
         rioiocp default posts), 4-prepost-receive partial-buffer Duplex (1048578 bytes)
         with -MsgWaitAll on/off/auto, and client-only expected exit-13 rejection of
         ReadWriteFile with -MsgWaitAll:on.
       - ack (60 cases/flavor, 360 total): ACK-mode (-Listen:127.0.0.1,
-        -PatternEngine:template on both peers) baseline TCP acceptance suite mirroring
+        template engine on both peers) baseline TCP acceptance suite mirroring
         TestScripts\ctsTraffic_acceptance_test.cmd (6 Push/Pull/PushPull/Duplex x iocp x
         ConnectEx/Connect/ConnectByName combos x 10 variants: presends1, isb,
         verifyconn-prerecvs3, randbuf, ratelimit-v6, rude, burst, 10gb-waitall-on,
         10gb-verifyconn-waitall-off, mismatch).
       - compat (60 cases/flavor, 360 total): Compat-mode (-ListenCompat:127.0.0.1 +
-        -PatternEngine:template on the current-flavor server; checked-in x64 2.0.4.0
-        client at -CompatClient without -PatternEngine, WOW64, or AppVerifier) running
+        template engine on the current-flavor server; checked-in x64 2.0.4.0
+        client at -CompatClient without WOW64 or AppVerifier) running
         the same 60 baseline TCP acceptance cases.
       Full default matrix: 846 planned cases.
       Supports -List (dry plan), -Smoke (7 planned cases on x64-release by default when
@@ -375,7 +375,7 @@ function Test-Peer {
     if ($null -eq $errors) { $errors = '' }
 
     if ($exitMode -eq 'Exact' -and $expectedExit -eq 13) {
-        $expected = 'Invalid argument specified: -MsgWaitAll:on cannot be used with -io:ReadWriteFile and -PatternEngine:template: ReadFile cannot pass MSG_WAITALL; use -io:iocp or -io:rioiocp, remove -MsgWaitAll, or use -PatternEngine:legacy'
+        $expected = 'Invalid argument specified: -MsgWaitAll:on cannot be used with -io:ReadWriteFile: ReadFile cannot pass MSG_WAITALL; use -io:iocp or -io:rioiocp, or remove -MsgWaitAll'
         if ($errors.Trim() -notmatch "^\[\d+[.,]\d{3}\][ \t]+$([regex]::Escape($expected))$") {
             return 'Product: missing exact configuration rejection or additional product errors'
         }
@@ -393,12 +393,10 @@ function Test-Peer {
     $connectionLog = [string](Get-Content -Raw -LiteralPath "$prefix-connections.log")
     $verify = if ($Case.ContainsKey('Verify') -and $Case.Verify) { [string]$Case.Verify } else { 'data' }
     $expectedVerifyText = if ($verify -eq 'connection') { 'Connections' } else { 'Connections & Data' }
-    $enginePatternOk = $IsCompatClient -or ($connectionLog -match "(?m)^\s*PatternEngine: $Engine\s*$")
-    if (-not $enginePatternOk -or
-        $connectionLog -notmatch "(?m)^\s*IO function: $($Case.Io) \(" -or
+    if ($connectionLog -notmatch "(?m)^\s*IO function: $($Case.Io) \(" -or
         $connectionLog -notmatch "(?m)^\s*IoPattern: $($Case.Pattern) " -or
         $connectionLog -notmatch "(?m)^[ \t]*Level of verification: $([regex]::Escape($expectedVerifyText))[ \t]*\r?$") {
-        return 'Product: wrong engine, IO executor, pattern or verification level in settings'
+        return 'Product: wrong IO executor, pattern or verification level in settings'
     }
     $rows = [regex]::Matches($connectionLog, '(?im)^\[\d+[.,]\d{3}\][ \t]+TCP connection (?:succeeded|failed)\b[^\r\n]*')
     if ($isExpectedFailure) {
@@ -505,7 +503,7 @@ function Test-Peer {
     if ($policy -and ($connectionLog -notmatch '(?m)^[ \t]*PrePostRecvs: 4[ \t]*\r?$' -or
             $connectionLog -notmatch "(?m)^[ \t]*Buffer used for each IO request: $($Case.Buffer) \[0x[0-9a-f]+\] bytes\r?$" -or
             $connectionLog -notmatch "(?m)^[ \t]*Total transfer per connection: $($Case.Transfer) bytes\r?$" -or
-            $connectionLog -notmatch "(?m)^[ \t]*verification policy: template engine, $([regex]::Escape($policy))[ \t]*\r?$")) {
+            $connectionLog -notmatch "(?m)^[ \t]*verification policy: $([regex]::Escape($policy))[ \t]*\r?$")) {
         return "Product: expected four preposted receives, configured sizes and $policy"
     }
 }
@@ -546,9 +544,6 @@ function Invoke-Case {
             }
             $roleArgs = if ($role -eq 'server') { $case.ServerArgs } else { $case.ClientArgs }
             $commonArgs = @("-Port:$port")
-            if (-not $isCompatClient) {
-                $commonArgs += "-PatternEngine:$($Entry.Engine)"
-            }
             $commonArgs += @(
                 "-ErrorFilename:$role-errors.log",
                 "-ConnectionFilename:$role-connections.log",

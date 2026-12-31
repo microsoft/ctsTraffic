@@ -22,7 +22,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <ctString.hpp>
 
 #include <ctsConfig.h>
-#include "ctsIOPattern.h"
+#include "ctsIOPatternBufferPolicy.hpp"
 #include "ctsSocket.h"
 #include "ctsSocketState.h"
 
@@ -140,15 +140,24 @@ uint32_t g_IOTimeOffset = 0;
 ctsTaskAction g_TaskAction = ctsTaskAction::None;
 ctsIoStatus g_IOStatus = ctsIoStatus::ContinueIo;
 
-ctsIoPattern::ctsIoPattern(uint32_t) :
-    // (bytes/sec) * (1 sec/1000 ms) * (x ms/Quantum) == (bytes/quantum)
-    m_bytesSendingPerQuantum(ctsConfig::GetTcpBytesPerSecond() * ctsConfig::g_configSettings->TcpBytesPerSecondPeriod / 1000LL),
-    m_quantumStartTimeMs(ctl::ctTimer::snap_qpc_as_msec())
+class ctsMediaStreamServerUnitTestIOPattern : public ctsIoPatternInterface
 {
-    Logger::WriteMessage(L"ctsIOPattern::ctsIOPattern\n");
-}
+public:
+    ctsTask InitiateIo() noexcept override;
+    ctsIoStatus CompleteIo(const ctsTask&, uint32_t, uint32_t) noexcept override;
+    DWORD RegisterCallback(ctsIoPatternCallback_t) noexcept override { return ERROR_SUCCESS; }
+    void ClearCallback() noexcept override {}
+    uint32_t GetLastPatternError() const noexcept override { return 0; }
+    void SetParent(const std::shared_ptr<ctsSocket>&) noexcept override {}
+    void StopUnderLock() noexcept override {}
+    void DrainShutdown() noexcept override {}
+    void SetIdealSendBacklog(uint32_t) noexcept override {}
+    size_t GetRioBufferIdCount() const noexcept override { return 0; }
+    void PrintStatistics(const wil::network::socket_address&, const wil::network::socket_address&) noexcept override {}
+    void PrintTcpInfo(const wil::network::socket_address&, const wil::network::socket_address&, SOCKET) noexcept override {}
+};
 
-ctsTask ctsIoPattern::InitiateIo() noexcept
+ctsTask ctsMediaStreamServerUnitTestIOPattern::InitiateIo() noexcept
 {
     Logger::WriteMessage(L"ctsIOPattern::initiate_io\n");
 
@@ -170,7 +179,7 @@ ctsTask ctsIoPattern::InitiateIo() noexcept
     return return_task;
 }
 
-ctsIoStatus ctsIoPattern::CompleteIo(const ctsTask&, uint32_t, uint32_t _status_code) noexcept
+ctsIoStatus ctsMediaStreamServerUnitTestIOPattern::CompleteIo(const ctsTask&, uint32_t, uint32_t _status_code) noexcept
 {
     Assert::AreEqual(g_IOStatusCode, _status_code);
     Logger::WriteMessage(L"ctsIOPattern::complete_io\n");
@@ -179,69 +188,6 @@ ctsIoStatus ctsIoPattern::CompleteIo(const ctsTask&, uint32_t, uint32_t _status_
 
     return g_IOStatus;
 }
-
-[[nodiscard]] wil::cs_leave_scope_exit ctsIoPattern::AcquireIoPatternLock() const noexcept
-{
-    return {};
-}
-
-// test IO pattern for fakes for this test
-class ctsMediaStreamServerUnitTestIOPattern : public ctsIoPattern
-{
-public:
-    // default the base class 1 recv buffer
-    ctsMediaStreamServerUnitTestIOPattern() :
-        ctsIoPattern(1)
-    {
-        Logger::WriteMessage(L"ctsMediaStreamServerUnitTestIOPattern::ctsMediaStreamServerUnitTestIOPattern\n");
-    }
-
-    // none of these are called - required to be defined
-    void PrintStatistics(const wil::network::socket_address&, const wil::network::socket_address&) noexcept override
-    {
-        Logger::WriteMessage(L"ctsMediaStreamServerUnitTestIOPattern::print_stats\n");
-        Assert::IsFalse(true);
-    }
-
-    ctsTask GetNextTaskFromPattern() override
-    {
-        Logger::WriteMessage(L"ctsMediaStreamServerUnitTestIOPattern::next_task\n");
-        Assert::IsFalse(true);
-        return ctsTask();
-    }
-
-    ctsIoPatternError CompleteTaskBackToPattern(const ctsTask&, uint32_t) noexcept override
-    {
-        Logger::WriteMessage(L"ctsMediaStreamServerUnitTestIOPattern::completed_task\n");
-        Assert::IsFalse(true);
-        return ctsIoPatternError::NoError;
-    }
-
-    void StartStatistics() noexcept override
-    {
-        Logger::WriteMessage(L"ctsMediaStreamServerUnitTestIOPattern::start_stats\n");
-        Assert::IsFalse(true);
-    }
-
-    void EndStatistics() noexcept override
-    {
-        Logger::WriteMessage(L"ctsMediaStreamServerUnitTestIOPattern::end_stats\n");
-        Assert::IsFalse(true);
-    }
-
-    char* GetConnectionIdentifier() noexcept override
-    {
-        Logger::WriteMessage(L"ctsMediaStreamServerUnitTestIOPattern::connection_id\n");
-        Assert::IsFalse(true);
-        return nullptr;
-    }
-
-    void PrintTcpInfo(const wil::network::socket_address&, const wil::network::socket_address&, SOCKET) noexcept override
-    {
-        Logger::WriteMessage(L"ctsMediaStreamServerUnitTestIOPattern::PrintTcpInfo\n");
-    }
-
-};
 
 // ctsSocketState fakes
 ctsSocketState::ctsSocketState(std::weak_ptr<ctsSocketBroker>)

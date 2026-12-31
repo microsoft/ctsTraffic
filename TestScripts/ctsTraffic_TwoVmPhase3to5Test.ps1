@@ -9,8 +9,8 @@
         Standalone offline regression test suite for TestScripts\ctsTraffic_TwoVmPhase3to5.ps1.
         Dot-sources the target script with -Library and invokes -List CLI dry-runs plus
         scoped in-memory Hyper-V/PS-Direct stubs to verify:
-        - -List dry-run matrix counts (65 deterministic cases for -Phase all without ASan;
-          48 cases for -Phase 5 -IncludeAsan) and -AcceptExConnections range validation
+        - -List dry-run matrix counts (44 deterministic cases for -Phase all without ASan;
+          24 cases for -Phase 5 -IncludeAsan) and -AcceptExConnections range validation
           (default 1024; rejects < 1000 or > 4096).
         - Provenance validation (Test-TwoVmBuildProvenance, Get-Phase3to5FlavorExeInfo): valid
           staged manifests with and without -IncludeAsan (AsanTierStatus/TierCoverage,
@@ -44,9 +44,8 @@
           Test-Phase4aUdpCleanResult, Test-Phase4bUdpStartupOutageResult,
           Test-Phase4cUdpMidStreamOutageResult, Resolve-TwoVmPrivateTestNic,
           Set-TwoVmTestNicState, Get-Phase3to5GuestIncidents): 4a/4d UDP Connections=1
-          with -JitterFilename vs 4c Connections=4 without -JitterFilename, 4a legacy
-          ServerEngine='legacy' Q22 fixed-point QPF (ServerMeasuredQpf * 65536L) vs
-          'template' exact ServerMeasuredQpf, 4b ServerVMId disconnect + client-only launch
+          with -JitterFilename vs 4c Connections=4 without -JitterFilename, 4a exact
+          ServerMeasuredQpf match, 4b ServerVMId disconnect + client-only launch
           + finally restore, [guid]$VmId + aliases,
           Set-TwoVmTestNicState re-querying and passing the live adapter to both
           Disconnect-VMNetworkAdapter and Connect-VMNetworkAdapter (including two-cycle
@@ -437,9 +436,9 @@ try {
         $cli = Invoke-ListCli -CliArgs @('-Phase', 'all')
         Assert-Equal 0 $cli.ExitCode "-List -Phase all failed: $($cli.Stderr)"
         Assert-True ($cli.Stdout -match 'Phase 3: 18 total \(3a=12, 3b=2, 3c=4\)') 'Expected 18 Phase 3 cases'
-        Assert-True ($cli.Stdout -match 'Phase 4: 11 total \(4a=6, 4b=1, 4c=2, 4d=2\)') 'Expected 11 Phase 4 cases'
-        Assert-True ($cli.Stdout -match 'Phase 5: 36 deterministic minimum coverage cases across \[ReleaseVerifier, Debug, Release\]') 'Expected 36 Phase 5 cases without ASan'
-        Assert-True ($cli.Stdout -match 'Total Deterministic Cases Planned: 65') 'Expected 65 total planned cases'
+        Assert-True ($cli.Stdout -match 'Phase 4: 8 total \(4a=3, 4b=1, 4c=2, 4d=2\)') 'Expected 8 Phase 4 cases'
+        Assert-True ($cli.Stdout -match 'Phase 5: 18 deterministic minimum coverage cases across \[ReleaseVerifier, Debug, Release\]') 'Expected 18 Phase 5 cases without ASan'
+        Assert-True ($cli.Stdout -match 'Total Deterministic Cases Planned: 44') 'Expected 44 total planned cases'
         Assert-True ($cli.Stdout -match 'AsanTierStatus=NOT_RUN \| TierCoverage=PARTIAL') 'Expected NOT_RUN / PARTIAL'
         $meta = (Get-Command $ScriptPath).Parameters['AcceptExConnections']
         Assert-Equal 1024 $script:TwoVmPhase3to5Invocation.AcceptExConnections 'Default AcceptExConnections must be 1024'
@@ -451,8 +450,8 @@ try {
         Assert-Equal 0 $cli.ExitCode "-List -Phase 5 -IncludeAsan failed: $($cli.Stderr)"
         Assert-True ($cli.Stdout -match 'Phase 3: 0 total') 'Expected 0 Phase 3 cases'
         Assert-True ($cli.Stdout -match 'Phase 4: 0 total') 'Expected 0 Phase 4 cases'
-        Assert-True ($cli.Stdout -match 'Phase 5: 48 deterministic minimum coverage cases across \[ReleaseVerifier, Debug, Release, Asan\]') 'Expected 48 Phase 5 cases with ASan'
-        Assert-True ($cli.Stdout -match 'Total Deterministic Cases Planned: 48') 'Expected 48 total planned cases'
+        Assert-True ($cli.Stdout -match 'Phase 5: 24 deterministic minimum coverage cases across \[ReleaseVerifier, Debug, Release, Asan\]') 'Expected 24 Phase 5 cases with ASan'
+        Assert-True ($cli.Stdout -match 'Total Deterministic Cases Planned: 24') 'Expected 24 total planned cases'
         Assert-True ($cli.Stdout -match 'AsanTierStatus=PLANNED \| TierCoverage=COMPLETE') 'Expected PLANNED / COMPLETE'
     }
 
@@ -922,45 +921,30 @@ try {
         Assert-True (-not $ev2.Passed) 'DroppedFrames > 0 must fail'
     }
 
-    Invoke-TestCase 'Phase4a_UdpCleanLegacyServerEngineUsesQ22QpfAndTemplateUsesExact' {
+    Invoke-TestCase 'Phase4a_UdpCleanRequiresExactServerQpf' {
         $srvQpf = 24000000L
         $cliQpf = 3579545L
-        $legacyQ22Qpf = $srvQpf * 65536L
         $conn = '    SuccessfulConnections [1] NetworkErrors [0] ProtocolErrors [0]'
         $udpOk = "Total Successful Frames : 900 (100%)`r`nTotal Dropped Frames : 0 (0%)`r`nTotal Error Frames : 0 (0%)"
         $srvEv = New-PeerEvidence -ConnectionsText $conn
+        $case = [pscustomobject]@{ Connections = 1 }
 
-        $q22Jitter = @([pscustomobject]@{ SenderQpf = [string]$legacyQ22Qpf; ReceiverQpf = [string]$cliQpf; RelativeInFlightTimeMs = '0.25'; PrevToCurrentInFlightTimeJitter = '0.05' })
         $exactJitter = @([pscustomobject]@{ SenderQpf = [string]$srvQpf; ReceiverQpf = [string]$cliQpf; RelativeInFlightTimeMs = '0.25'; PrevToCurrentInFlightTimeJitter = '0.05' })
-
-        $legacyCase = [pscustomobject]@{ Connections = 1; ServerEngine = 'legacy' }
-        $legacyPass = Test-Phase4aUdpCleanResult -Case $legacyCase -ServerEvidence $srvEv `
-            -ClientEvidence (New-PeerEvidence -ConnectionsText $conn -ExtraStdout $udpOk -JitterCsvRows $q22Jitter) `
-            -ServerMeasuredQpf $srvQpf -ClientMeasuredQpf $cliQpf
-        Assert-True $legacyPass.Passed "Phase 4a ServerEngine='legacy' must accept ServerMeasuredQpf * 65536L ($legacyQ22Qpf): $($legacyPass.Reason)"
-
-        $legacyUnscaledFail = Test-Phase4aUdpCleanResult -Case $legacyCase -ServerEvidence $srvEv `
+        $exactPass = Test-Phase4aUdpCleanResult -Case $case -ServerEvidence $srvEv `
             -ClientEvidence (New-PeerEvidence -ConnectionsText $conn -ExtraStdout $udpOk -JitterCsvRows $exactJitter) `
             -ServerMeasuredQpf $srvQpf -ClientMeasuredQpf $cliQpf
-        Assert-True (-not $legacyUnscaledFail.Passed) "Phase 4a ServerEngine='legacy' must reject unscaled ServerMeasuredQpf ($srvQpf)"
-        Assert-True ($legacyUnscaledFail.Reason -match [string]$legacyQ22Qpf) "Expected legacy failure reason to cite Q22 QPF $legacyQ22Qpf, got '$($legacyUnscaledFail.Reason)'"
+        Assert-True $exactPass.Passed "Phase 4a must accept exact ServerMeasuredQpf ($srvQpf): $($exactPass.Reason)"
 
-        $templateCase = [pscustomobject]@{ Connections = 1; ServerEngine = 'template' }
-        $templatePass = Test-Phase4aUdpCleanResult -Case $templateCase -ServerEvidence $srvEv `
-            -ClientEvidence (New-PeerEvidence -ConnectionsText $conn -ExtraStdout $udpOk -JitterCsvRows $exactJitter) `
+        $wrongJitter = @([pscustomobject]@{ SenderQpf = [string]($srvQpf * 65536L); ReceiverQpf = [string]$cliQpf; RelativeInFlightTimeMs = '0.25'; PrevToCurrentInFlightTimeJitter = '0.05' })
+        $wrongFail = Test-Phase4aUdpCleanResult -Case $case -ServerEvidence $srvEv `
+            -ClientEvidence (New-PeerEvidence -ConnectionsText $conn -ExtraStdout $udpOk -JitterCsvRows $wrongJitter) `
             -ServerMeasuredQpf $srvQpf -ClientMeasuredQpf $cliQpf
-        Assert-True $templatePass.Passed "Phase 4a ServerEngine='template' must accept exact ServerMeasuredQpf ($srvQpf): $($templatePass.Reason)"
-
-        $templateScaledFail = Test-Phase4aUdpCleanResult -Case $templateCase -ServerEvidence $srvEv `
-            -ClientEvidence (New-PeerEvidence -ConnectionsText $conn -ExtraStdout $udpOk -JitterCsvRows $q22Jitter) `
-            -ServerMeasuredQpf $srvQpf -ClientMeasuredQpf $cliQpf
-        Assert-True (-not $templateScaledFail.Passed) "Phase 4a ServerEngine='template' must reject Q22-scaled QPF ($legacyQ22Qpf)"
-        Assert-True ($templateScaledFail.Reason -match [string]$srvQpf) "Expected template failure reason to cite exact QPF $srvQpf, got '$($templateScaledFail.Reason)'"
+        Assert-True (-not $wrongFail.Passed) 'Phase 4a must reject a SenderQpf that differs from the server QPF'
     }
 
     Invoke-TestCase 'Phase4b_UdpStartupOutageFatalAbortPasses' {
         $c = [pscustomobject]@{ Connections = 2 }
-        $fatal = 'ctsIOPatternMediaStreamClient - issuing a FATALABORT to close the connection - have received nothing from the server'
+        $fatal = 'ctsIoPatternUdpClient - issuing a FATALABORT to close the connection - have received nothing from the server'
         $udpOut = "Total Successful Frames : 0 (0%)`r`nTotal Dropped Frames : 2400 (100%)`r`nTotal Error Frames : 0 (0%)"
         $conn = '    SuccessfulConnections [0] NetworkErrors [0] ProtocolErrors [2]'
         $cli = New-PeerEvidence -TargetExit 2 -CdbExit 2 -ErrorsText $fatal -ExtraStdout $udpOut -ConnectionsText $conn
@@ -1298,7 +1282,7 @@ try {
 
     Invoke-TestCase 'Matrix_Phase4ConnectionsAndJitterContract' {
         $m = Get-Phase3to5Matrix -Phase '4'
-        Assert-Equal 6 $m.Phase4a.Count 'Phase 4a must have 6 cases'
+        Assert-Equal 3 $m.Phase4a.Count 'Phase 4a must have 3 cases'
         foreach ($c in $m.Phase4a) {
             Assert-Equal 1 $c.Connections "Phase 4a case $($c.Id) must have Connections == 1 for -JitterFilename compatibility"
         }
@@ -1461,7 +1445,7 @@ try {
                 function Stop-Phase3to5ActiveWorkers { param([switch]$TimedOut, [switch]$CaptureHangDump) $true }
                 function Receive-Phase3to5WorkerEvidence {
                     param($Worker, [switch]$ChaosMode, [switch]$IsCompatClient)
-                    $fatal = 'ctsIOPatternMediaStreamClient - issuing a FATALABORT to close the connection - have received nothing from the server'
+                    $fatal = 'ctsIoPatternUdpClient - issuing a FATALABORT to close the connection - have received nothing from the server'
                     $udpOut = "Total Successful Frames : 0 (0%)`r`nTotal Dropped Frames : 2400 (100%)`r`nTotal Error Frames : 0 (0%)"
                     $conn = '    SuccessfulConnections [0] NetworkErrors [0] ProtocolErrors [2]'
                     New-PeerEvidence -TargetExit 2 -CdbExit 2 -ErrorsText $fatal -ExtraStdout $udpOut -ConnectionsText $conn
@@ -1974,7 +1958,7 @@ try {
             Debugger        = $dbgPass2
             StdoutText      = ''
             StderrText      = ''
-            ErrorsText      = 'ctsIOPatternMediaStreamClient - issuing a FATALABORT to close the connection - have received nothing from the server'
+            ErrorsText      = 'ctsIoPatternUdpClient - issuing a FATALABORT to close the connection - have received nothing from the server'
             ConnectionsText = ''
         }
 
@@ -2124,11 +2108,11 @@ try {
     # --- 6. Phase 5 generator, chaos outcome, & failure bundle ---
     Invoke-TestCase 'Phase5_DeterministicScheduleCoversTiersScenariosAndEngines' {
         $sched3 = New-Phase5DeterministicSchedule -Tiers @('ReleaseVerifier', 'Debug', 'Release')
-        Assert-Equal 36 $sched3.Count 'Expected 36 cases for 3 tiers'
+        Assert-Equal 18 $sched3.Count 'Expected 18 cases for 3 tiers'
         $sched4 = New-Phase5DeterministicSchedule -Tiers @('ReleaseVerifier', 'Debug', 'Release', 'Asan')
-        Assert-Equal 48 $sched4.Count 'Expected 48 cases for 4 tiers'
+        Assert-Equal 24 $sched4.Count 'Expected 24 cases for 4 tiers'
         foreach ($sc in 'T1', 'T2', 'T3', 'T4', 'T5', 'T6') {
-            foreach ($eng in 'template', 'legacy') {
+            foreach ($eng in @('template')) {
                 $hit = @($sched3 | Where-Object { $_.Scenario -eq $sc -and $_.Engine -eq $eng })
                 Assert-Equal 3 $hit.Count "Expected 3 tier entries for $sc/$eng"
             }
@@ -2137,7 +2121,7 @@ try {
 
     Invoke-TestCase 'Phase5_ScenarioSpecCoversAllEnginesAndConstraints' {
         $rng = [System.Random]::new(19643)
-        foreach ($eng in 'template', 'legacy') {
+        foreach ($eng in @('template')) {
             $t1 = New-Phase5ScenarioSpec -Scenario 'T1' -Tier 'Release' -Engine $eng -Rng $rng
             Assert-Equal 'iocp' $t1.IoFunction "T1/$eng must use iocp"
             $t2 = New-Phase5ScenarioSpec -Scenario 'T2' -Tier 'Release' -Engine $eng -Rng $rng

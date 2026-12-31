@@ -44,7 +44,7 @@ enum class ctsIoStatus : std::uint8_t
     FailedIo
 };
 
-// receive slots the template engine allocates (and under RIO registers) per connection for 'postingSlots' concurrent
+// receive slots the TCP engine allocates (and under RIO registers) per connection for 'postingSlots' concurrent
 // receives; 'holdsReceiveSlots' is the verifier's c_holdsReceiveSlots (queued -Verify:data), which doubles the pool
 // because a receive that completes ahead of an earlier one keeps its slot until it is verified.
 // The engine allocates with it and the configuration banner reports with it.
@@ -53,90 +53,63 @@ constexpr uint64_t ctsIoPatternReceivePoolSlots(uint32_t postingSlots, bool hold
     return static_cast<uint64_t>(postingSlots) * (holdsReceiveSlots ? 2 : 1);
 }
 
-constexpr int c_statusIoRunning = MAXINT;
-constexpr int c_statusErrorNotAllDataTransferred = MAXINT - 1;
-constexpr int c_statusErrorTooMuchDataTransferred = MAXINT - 2;
-constexpr int c_statusErrorDataDidNotMatchBitPattern = MAXINT - 3;
-constexpr int c_statusMinimumValue = MAXINT - 3;
+// status of a connection which is still doing IO, followed by the protocol error codes
+constexpr uint32_t c_statusMaximumValue = MAXINT;
+constexpr uint32_t c_statusIoRunning = MAXINT;
+constexpr uint32_t c_statusErrorNoConnectionGuid = MAXINT - 1;
+constexpr uint32_t c_statusErrorNoDataTransferred = MAXINT - 2;
+constexpr uint32_t c_statusErrorNotAllDataTransferred = MAXINT - 3;
+constexpr uint32_t c_statusErrorTooMuchDataTransferred = MAXINT - 4;
+constexpr uint32_t c_statusErrorDataDidNotMatchBitPattern = MAXINT - 5;
+constexpr uint32_t c_statusMinimumValue = MAXINT - 5;
 
-// The template engine's (ctsIoPatternTcp) own protocol error vocabulary, distinct from the legacy MAXINT-based
-// codes above. Lives in details::pattern because the legacy headers define ctsIoPatternError in ctsTraffic.
-// Defined here, not in the Protocol policy, so the shared IsProtocolError/BuildProtocolErrorString can recognize both ranges.
-namespace details::pattern
+// TCP completion messages: the server's status and the client's acknowledgment
+constexpr auto* const c_completionMessage = "DONE";
+constexpr uint32_t c_completionMessageSize = 4;
+inline constexpr char c_completionAck[] = {'A', 'C', 'K', '!'};
+
+enum class ctsIoPatternError : std::int8_t
 {
-enum class ctsIoPatternError : std::uint8_t
-{
-    NotProtocolError,
-    NoConnectionGuid,
-    ZeroByteXfer,
+    NoError,
     TooManyBytes,
     TooFewBytes,
-    CorruptedXfer
+    CorruptedBytes,
+    ErrorIoFailed,
+    SuccessfullyCompleted,
+    // The protocol policy reports these more specific status codes to callers as TooFewBytes.
+    TooFewBytesNoData,
+    NoConnectionGuid
 };
 
-constexpr uint32_t c_statusErrorNoConnectionGuid = MAXUINT - 1;
-constexpr uint32_t c_statusErrorNoDataTransferred = MAXUINT - 2;
-constexpr uint32_t c_statusErrorNotAllDataTransferred = MAXUINT - 3;
-constexpr uint32_t c_statusErrorTooMuchDataTransferred = MAXUINT - 4;
-constexpr uint32_t c_statusErrorDataDidNotMatchBitPattern = MAXUINT - 5;
-constexpr uint32_t c_statusMinimumValue = MAXUINT - 5;
-
-constexpr bool IsTemplateProtocolError(uint32_t status) noexcept
+// the status code recorded for a pattern error; NO_ERROR for the values which are not errors
+constexpr uint32_t ctsIoPatternErrorStatus(ctsIoPatternError error) noexcept
 {
-    return status >= c_statusMinimumValue && status < MAXUINT;
-}
-
-constexpr ctsIoPatternError ctsIoPatternStateCheckProtocolError(uint32_t status) noexcept
-{
-    switch (status)
+    switch (error)
     {
-        case c_statusErrorNoConnectionGuid:
-            return ctsIoPatternError::NoConnectionGuid;
+        case ctsIoPatternError::NoConnectionGuid:
+            return c_statusErrorNoConnectionGuid;
 
-        case c_statusErrorNoDataTransferred:
-            return ctsIoPatternError::ZeroByteXfer;
+        case ctsIoPatternError::TooFewBytesNoData:
+            return c_statusErrorNoDataTransferred;
 
-        case c_statusErrorNotAllDataTransferred:
-            return ctsIoPatternError::TooFewBytes;
+        case ctsIoPatternError::TooFewBytes:
+            return c_statusErrorNotAllDataTransferred;
 
-        case c_statusErrorTooMuchDataTransferred:
-            return ctsIoPatternError::TooManyBytes;
+        case ctsIoPatternError::TooManyBytes:
+            return c_statusErrorTooMuchDataTransferred;
 
-        case c_statusErrorDataDidNotMatchBitPattern:
-            return ctsIoPatternError::CorruptedXfer;
+        case ctsIoPatternError::CorruptedBytes:
+            return c_statusErrorDataDidNotMatchBitPattern;
 
-        default:
-            return ctsIoPatternError::NotProtocolError;
+        case ctsIoPatternError::NoError:
+        case ctsIoPatternError::ErrorIoFailed:
+        case ctsIoPatternError::SuccessfullyCompleted:
+            break;
     }
+    return NO_ERROR;
 }
 
-// returns nullptr if the status is not one of the template's protocol errors
-constexpr const wchar_t* ctsIoPatternTryBuildProtocolErrorString(uint32_t status) noexcept
-{
-    switch (status)
-    {
-        case c_statusErrorNoConnectionGuid:
-            return L"Protocol Error: No Connection GUID Transferred";
-
-        case c_statusErrorNoDataTransferred:
-            return L"Protocol Error: No Data Transferred";
-
-        case c_statusErrorNotAllDataTransferred:
-            return L"Protocol Error: Not All Data Transferred";
-
-        case c_statusErrorTooMuchDataTransferred:
-            return L"Protocol Error: Too Much Data Transferred";
-
-        case c_statusErrorDataDidNotMatchBitPattern:
-            return L"Protocol Error: Data Did Not Match Bit Pattern";
-
-        default:
-            return nullptr;
-    }
-}
-} // namespace details::pattern
-
-// The common runtime interface of every IO pattern engine (legacy ctsIoPattern, ctsIoPatternTcp, and template UDP engines)
+// The common runtime interface of the TCP and UDP engines.
 // - held by ctsSocket and the IO executors
 // - every method requires the caller to hold the parent socket's lock, except DrainShutdown (called strictly outside the lock)
 class ctsIoPatternInterface // NOLINT(clang-diagnostic-padded): interface type; the vptr is reported as padding
@@ -144,35 +117,35 @@ class ctsIoPatternInterface // NOLINT(clang-diagnostic-padded): interface type; 
 public:
     constexpr static bool IsProtocolError(uint32_t status) noexcept
     {
-        // both the legacy (MAXINT-based) and the template engine's (MAXUINT-based) ranges
-        return (status >= c_statusMinimumValue && status < c_statusIoRunning) || details::pattern::IsTemplateProtocolError(status);
+        return status >= c_statusMinimumValue && status < c_statusMaximumValue;
     }
 
     constexpr static const wchar_t* BuildProtocolErrorString(uint32_t status) noexcept
     {
-        if (const auto* const templateText = details::pattern::ctsIoPatternTryBuildProtocolErrorString(status))
-        {
-            return templateText;
-        }
-
         switch (status)
         {
+            case c_statusErrorNoConnectionGuid:
+                return L"Protocol Error: No Connection GUID Transferred";
+
+            case c_statusErrorNoDataTransferred:
+                return L"Protocol Error: No Data Transferred";
+
             case c_statusErrorNotAllDataTransferred:
-                return L"ErrorNotAllDataTransferred";
+                return L"Protocol Error: Not All Data Transferred";
 
             case c_statusErrorTooMuchDataTransferred:
-                return L"ErrorTooMuchDataTransferred";
+                return L"Protocol Error: Too Much Data Transferred";
 
             case c_statusErrorDataDidNotMatchBitPattern:
-                return L"ErrorDataDidNotMatchBitPattern";
+                return L"Protocol Error: Data Did Not Match Bit Pattern";
 
             default:
                 CTS_FAIL_FAST_MSG(
-                    "ctsIOPattern: internal inconsistency - expecting a protocol error ctsIOProtocolState (%u)", status);
+                    "ctsIoPatternInterface: internal inconsistency - expecting a protocol error status (%u)", status);
         }
     }
 
-    // Builds the engine selected by -PatternEngine for the current configuration
+    // Builds the engine for the current configuration.
     // - can throw wil::ResultException on a Win32 error, and on allocation failure
     static std::shared_ptr<ctsIoPatternInterface> MakeIoPattern(bool requireAck = true);
 
@@ -188,7 +161,7 @@ public:
     // Preconditions: caller holds parent socket lock.
     // Postconditions: clears any registered OOB callback so no *new* callbacks are dispatched.
     // - NOT a drain barrier: an implementation may have already snapshotted the callback and be
-    //   invoking it outside the lock (template UDP) when ClearCallback() returns. Callers that need
+    //   invoking it outside the lock (UDP engines) when ClearCallback() returns. Callers that need
     //   "no callback running" must rely on DrainShutdown() / ctsSocket::Shutdown(), not this method.
     // - TCP patterns ignore RegisterCallback()/ClearCallback() (they never dispatch OOB callbacks).
     virtual void ClearCallback() noexcept = 0;

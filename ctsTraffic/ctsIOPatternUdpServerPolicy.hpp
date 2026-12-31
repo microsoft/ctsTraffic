@@ -10,8 +10,8 @@
 namespace ctsTraffic::details::pattern
 {
 //
-// The UDP server media policy (behavior contract section 8): the connection-ID-then-frames state machine of the legacy
-// ctsIoPatternMediaStreamServer. It holds no lock (the caller holds the socket lock) and reaches the clock and the
+// The UDP server media policy (behavior contract section 8): the connection-ID-then-frames state machine of the
+// server. It holds no lock (the caller holds the socket lock) and reaches the clock and the
 // byte counter only through the Clock template parameter and the frame observer, so a fake clock drives it.
 //
 enum class ctsIoPatternUdpServerStep : uint8_t
@@ -48,17 +48,12 @@ public:
     ctsIoPatternUdpServerMedia(ctsIoPatternUdpServerMedia&&) = delete;
     ctsIoPatternUdpServerMedia& operator=(ctsIoPatternUdpServerMedia&&) = delete;
 
-    [[nodiscard]] uint32_t CurrentFrame() const noexcept
-    {
-        return m_currentFrame;
-    }
-
     [[nodiscard]] int64_t BaseTimeMs() const noexcept
     {
         return m_schedule.BaseTimeMs();
     }
 
-    // legacy GetNextTaskFromPattern
+    // the next step of the connection
     [[nodiscard]] ctsIoPatternUdpServerNext Next() noexcept
     {
         ctsIoPatternUdpServerNext next;
@@ -86,7 +81,7 @@ public:
         return next;
     }
 
-    // legacy CompleteTaskBackToPattern: the connection-ID send is not frame data
+    // the connection-ID send is not frame data
     void Completed(bool connectionIdTask, uint32_t transferredBytes) noexcept
     {
         if (connectionIdTask)

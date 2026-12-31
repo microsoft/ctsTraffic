@@ -42,11 +42,6 @@ namespace ctsTraffic
     template <>
     struct ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitDontThrottle>
     {
-    private:
-        // legacy samples the rate budget for every pattern (ctsIOPattern.cpp ctor), which can consume a
-        // random value for a rate range, so the sample is drawn here too and discarded (BH1/U4)
-        [[maybe_unused]] const int64_t m_unusedBytesPerSecond{ ctsConfig::GetTcpBytesPerSecond() };
-
     public:
         // ReSharper disable once CppMemberFunctionMayBeStatic
         void update_time_offset(ctsTask&, uint32_t) const noexcept
@@ -58,15 +53,11 @@ namespace ctsTraffic
     ///
     /// ctsIOPatternRateLimitThrottle
     ///
-    /// Reproduces the legacy ctsIoPattern rate limiting (ctsIOPattern.cpp ctor and the
-    /// RateLimit branch of CreateNewTask) exactly, including its quirks.
-    /// PP14 decision: kept; the exact legacy algorithm stays so that -RateLimit paces identically on both engines (Q1)
+    /// The algorithm is kept as is for comparison with the shipped baseline.
     ///
-    /// Overflow: the arithmetic below is plain int64_t, with no run-time checks. Legacy's identical
-    /// arithmetic has signed overflow (undefined behavior, colloquially "wraps") for extreme rates; the
-    /// template excludes it by construction: ctsConfig rejects, with -PatternEngine:template, any
-    /// -RateLimit above c_templateMaxBytesPerSecond (2^40) and any send delay above 1 hour
-    /// (c_templateMaxSendDelayMs), so the period is at most 3,600,000 ms and:
+    /// Overflow: the arithmetic below is plain int64_t, with no run-time checks; ctsConfig rejects any
+    /// -RateLimit above c_maxBytesPerSecond (2^40) and any send delay above 1 hour
+    /// (c_maxSendDelayMs), so the period is at most 3,600,000 ms and:
     ///   rate * period                        <= 2^40 * 3.6e6  < 2^62
     ///   budget (bytes per quantum)           <= 2^40 * 3.6e6 / 1000
     ///   bytes this quantum                   <  budget + 2^32 (the remainder is below the budget, plus one buffer)
@@ -78,7 +69,7 @@ namespace ctsTraffic
     struct ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitThrottle>
     {
     private:
-        // Declaration order is load-bearing (matches legacy ctsIOPattern.h): the budget is
+        // Declaration order is load-bearing: the budget is
         // computed (GetTcpBytesPerSecond() may sample a random value) before the clock is sampled.
         // (bytes/sec) * (1 sec/1000 ms) * (x ms/Quantum) == (bytes/quantum)
         const int64_t m_bytesSendingPerQuantum{
@@ -99,7 +90,7 @@ namespace ctsTraffic
             if (m_bytesSendingPerQuantum > 0)
             {
                 const auto currentTimeMs(ctl::ctTimer::snap_qpc_as_msec());
-                // the period is read on every call, as legacy does
+                // the period is read on every call
                 const int64_t quantumPeriodMs{ ctsConfig::g_configSettings->TcpBytesPerSecondPeriod };
                 if (m_bytesSendingThisQuantum < m_bytesSendingPerQuantum)
                 {
@@ -154,20 +145,14 @@ namespace ctsTraffic
     ///
     /// ctsIOPatternRateLimitBurst
     ///
-    /// Pacing is the intentional U5-fix difference from legacy (contract §11): the counter starts at
-    /// BurstCount and each send decrements it; a send that finds it at 0 is delayed by BurstDelay and
-    /// re-arms it from the live BurstCount, so the delayed sends are N+1, 2N+1, ... (legacy delays
-    /// N, 2N, ...). Legacy takes its branch only when the rate budget is not positive; choosing this
-    /// policy over Throttle is the caller's job. Callers must also not pass a send that legacy does not
-    /// pace (control sends, or a send while the RIO send-ID pool is exhausted).
+    /// A counter starts at BurstCount and each send decrements it; a send that finds it at 0 is delayed
+    /// by BurstDelay and re-arms it, so the delayed sends are N+1, 2N+1, ... Callers must not pass control
+    /// sends, or a send while the RIO send-ID pool is exhausted.
     ///
     template <>
     struct ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitBurst>
     {
     private:
-        // legacy samples the rate budget for every pattern, which can consume a random value for a
-        // rate range, so the sample is drawn here too and discarded
-        [[maybe_unused]] const int64_t m_unusedBytesPerSecond{ ctsConfig::GetTcpBytesPerSecond() };
         // The burst settings are fixed for the lifetime of the policy.
         const std::optional<uint32_t> m_originalBurstCount{ ctsConfig::g_configSettings->BurstCount };
         std::optional<uint32_t> m_burstCount{ m_originalBurstCount };
@@ -182,7 +167,7 @@ namespace ctsTraffic
             }
 
             task.m_timeOffsetMilliseconds = 0LL;
-            if (m_burstDelay.has_value() && m_originalBurstCount.has_value() && m_burstCount.has_value())
+            if (m_burstDelay.has_value() && m_burstCount.has_value())
             {
                 if (m_burstCount.value() == 0)
                 {

@@ -12,8 +12,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 */
 
 // ReSharper disable CppInconsistentNaming
-// Batch 5+6 independent tests: the common interface (ctsIoPatternInterface), the engine factory
-// (ctsIoPatternInterface::MakeIoPattern) and the ctsTask typed buffer accessors.
+// Batch 5+6 independent tests: the common interface (ctsIoPatternInterface) and the engine factory
+// (ctsIoPatternInterface::MakeIoPattern).
 // Written from the refactor plan and the behavior contract (sections 9-12), not from the implementation.
 // The factory is observed only through the dynamic type of what it returns.
 #include <sdkddkver.h>
@@ -35,7 +35,6 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsIOPatternUdpClient.h"
 #include "ctsIOPatternUdpServer.h"
 #include "ctsIOPatternUdpServices.h"
-#include "ctsIOPattern.h"
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/network.h>
@@ -57,12 +56,6 @@ inline std::wstring ToString<ctsTraffic::ctsIoStatus>(const ctsTraffic::ctsIoSta
             return L"FailedIo";
     }
     return L"(unknown ctsIoStatus)";
-}
-
-template <>
-inline std::wstring ToString<ctsTraffic::ctsTaskAction>(const ctsTraffic::ctsTaskAction& action)
-{
-    return ctsTraffic::ctsTask::PrintTaskAction(action);
 }
 }
 
@@ -117,7 +110,7 @@ void PrintException(const std::exception&) noexcept
 {
 }
 
-void PrintJitterUpdate(const JitterFrameEntry&, const JitterFrameEntry&) noexcept
+void PrintJitterUpdate(const details::pattern::ctsIoPatternUdpFrameEntry&, const details::pattern::ctsIoPatternUdpFrameEntry&) noexcept
 {
 }
 
@@ -250,7 +243,7 @@ template <
     typename Registration = Heap>
 using Engine = ctsIoPatternTcp<ctsTcpStatistics, Role, PatternTag, ctsIoPatternBufferPolicy<Receive, Registration>, Verification, Rate>;
 
-static const wil::network::socket_address c_address{};
+static constexpr wil::network::socket_address c_address{};
 
 static void ResetTestState()
 {
@@ -301,7 +294,6 @@ static bool Is(const std::shared_ptr<ctsIoPatternInterface>& p) noexcept
 
 static void UseTemplate(bool listening, ctsConfig::IoPatternType pattern)
 {
-    ctsConfig::g_configSettings->PatternEngine = ctsConfig::PatternEngineType::Template;
     ctsConfig::g_configSettings->IoPattern = pattern;
     g_isListening = listening;
 }
@@ -315,12 +307,14 @@ public:
     }
 
     ///
-    /// shared status values (contract: IsProtocolError is true for MAXINT-3 <= status < MAXINT)
+    /// shared status values (contract: IsProtocolError is true for MAXINT-5 <= status < MAXINT)
     ///
     TEST_METHOD(IsProtocolError_Boundaries)
     {
         Assert::IsFalse(ctsIoPatternInterface::IsProtocolError(0));
-        Assert::IsFalse(ctsIoPatternInterface::IsProtocolError(static_cast<uint32_t>(MAXINT - 4)));
+        Assert::IsFalse(ctsIoPatternInterface::IsProtocolError(static_cast<uint32_t>(MAXINT - 6)));
+        Assert::IsTrue(ctsIoPatternInterface::IsProtocolError(static_cast<uint32_t>(MAXINT - 5)));
+        Assert::IsTrue(ctsIoPatternInterface::IsProtocolError(static_cast<uint32_t>(MAXINT - 4)));
         Assert::IsTrue(ctsIoPatternInterface::IsProtocolError(static_cast<uint32_t>(MAXINT - 3)));
         Assert::IsTrue(ctsIoPatternInterface::IsProtocolError(static_cast<uint32_t>(MAXINT - 2)));
         Assert::IsTrue(ctsIoPatternInterface::IsProtocolError(static_cast<uint32_t>(MAXINT - 1)));
@@ -333,10 +327,12 @@ public:
     TEST_METHOD(ProtocolStatusValues_AreUnchanged)
     {
         static_assert(c_statusIoRunning == MAXINT);
-        static_assert(c_statusErrorNotAllDataTransferred == MAXINT - 1);
-        static_assert(c_statusErrorTooMuchDataTransferred == MAXINT - 2);
-        static_assert(c_statusErrorDataDidNotMatchBitPattern == MAXINT - 3);
-        static_assert(c_statusMinimumValue == MAXINT - 3);
+        static_assert(c_statusErrorNoConnectionGuid == MAXINT - 1);
+        static_assert(c_statusErrorNoDataTransferred == MAXINT - 2);
+        static_assert(c_statusErrorNotAllDataTransferred == MAXINT - 3);
+        static_assert(c_statusErrorTooMuchDataTransferred == MAXINT - 4);
+        static_assert(c_statusErrorDataDidNotMatchBitPattern == MAXINT - 5);
+        static_assert(c_statusMinimumValue == MAXINT - 5);
         Assert::AreEqual(0, static_cast<int>(ctsIoStatus::ContinueIo));
         Assert::AreEqual(1, static_cast<int>(ctsIoStatus::CompletedIo));
         Assert::AreEqual(2, static_cast<int>(ctsIoStatus::FailedIo));
@@ -344,26 +340,26 @@ public:
 
     TEST_METHOD(BuildProtocolErrorString_NamesEachError)
     {
-        Assert::AreEqual(L"ErrorNotAllDataTransferred", ctsIoPatternInterface::BuildProtocolErrorString(c_statusErrorNotAllDataTransferred));
-        Assert::AreEqual(L"ErrorTooMuchDataTransferred", ctsIoPatternInterface::BuildProtocolErrorString(c_statusErrorTooMuchDataTransferred));
-        Assert::AreEqual(L"ErrorDataDidNotMatchBitPattern", ctsIoPatternInterface::BuildProtocolErrorString(c_statusErrorDataDidNotMatchBitPattern));
+        Assert::AreEqual(L"Protocol Error: No Connection GUID Transferred", ctsIoPatternInterface::BuildProtocolErrorString(c_statusErrorNoConnectionGuid));
+        Assert::AreEqual(L"Protocol Error: No Data Transferred", ctsIoPatternInterface::BuildProtocolErrorString(c_statusErrorNoDataTransferred));
+        Assert::AreEqual(L"Protocol Error: Not All Data Transferred", ctsIoPatternInterface::BuildProtocolErrorString(c_statusErrorNotAllDataTransferred));
+        Assert::AreEqual(L"Protocol Error: Too Much Data Transferred", ctsIoPatternInterface::BuildProtocolErrorString(c_statusErrorTooMuchDataTransferred));
+        Assert::AreEqual(L"Protocol Error: Data Did Not Match Bit Pattern", ctsIoPatternInterface::BuildProtocolErrorString(c_statusErrorDataDidNotMatchBitPattern));
     }
 
-    TEST_METHOD(BothEngines_ShareOneStatusType)
+    TEST_METHOD(Engines_ShareOneStatusType)
     {
-        // legacy and the template engine report through the single ctsIoStatus of the interface
-        static_assert(std::is_base_of_v<ctsIoPatternInterface, ctsIoPattern>);
+        // the TCP and UDP engines report through the single ctsIoStatus of the interface
         static_assert(std::is_base_of_v<ctsIoPatternInterface, Engine<Client, Push>>);
         static_assert(std::is_same_v<ctsIoStatus, decltype(std::declval<ctsIoPatternInterface&>().CompleteIo(ctsTask{}, 0, 0))>);
         static_assert(noexcept(std::declval<ctsIoPatternInterface&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
         static_assert(std::is_same_v<DWORD, decltype(std::declval<ctsIoPatternInterface&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>()))>);
-        static_assert(noexcept(std::declval<ctsIoPattern&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
         static_assert(noexcept(std::declval<Engine<Client, Push>&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
         static_assert(noexcept(std::declval<UdpClient&>().RegisterCallback(std::declval<ctsIoPatternCallback_t>())));
     }
 
     ///
-    /// interface contract, exercised through the interface pointer on both engines
+    /// interface contract, exercised through the interface pointer
     ///
     void ExerciseInterface(const std::shared_ptr<ctsIoPatternInterface>& pattern, const wchar_t* label) const
     {
@@ -386,16 +382,35 @@ public:
         Assert::AreEqual(1u, g_connectionResultsCount, label);
     }
 
-    TEST_METHOD(Interface_LegacyEngine)
-    {
-        ctsConfig::g_configSettings->PatternEngine = ctsConfig::PatternEngineType::Legacy;
-        ExerciseInterface(ctsIoPatternInterface::MakeIoPattern(), L"legacy");
-    }
-
-    TEST_METHOD(Interface_TemplateEngine)
+    TEST_METHOD(Interface_TcpEngine)
     {
         UseTemplate(false, ctsConfig::IoPatternType::Push);
-        ExerciseInterface(ctsIoPatternInterface::MakeIoPattern(), L"template");
+        ExerciseInterface(ctsIoPatternInterface::MakeIoPattern(), L"tcp");
+    }
+
+    TEST_METHOD(Factory_ClientAlwaysRequiresTheAckExchange)
+    {
+        // requireAck=false only relaxes the server (-ListenCompat); a client still acknowledges the status
+        UseTemplate(false, ctsConfig::IoPatternType::Push);
+        const auto client = ctsIoPatternInterface::MakeIoPattern(false);
+        const auto id = client->InitiateIo();
+        Assert::IsTrue(id.m_bufferType == ctsTask::BufferType::TcpConnectionId);
+        Assert::IsTrue(client->CompleteIo(id, id.m_bufferLength, NO_ERROR) == ctsIoStatus::ContinueIo);
+        uint64_t remaining = ctsConfig::GetTransferSize();
+        while (remaining > 0)
+        {
+            const auto payload = client->InitiateIo();
+            Assert::IsTrue(payload.m_ioAction == ctsTaskAction::Send && payload.m_bufferLength > 0 && payload.m_bufferLength <= remaining);
+            Assert::IsTrue(client->CompleteIo(payload, payload.m_bufferLength, NO_ERROR) == ctsIoStatus::ContinueIo);
+            remaining -= payload.m_bufferLength;
+        }
+        const auto done = client->InitiateIo();
+        Assert::IsTrue(done.m_ioAction == ctsTaskAction::Recv && done.m_bufferType == ctsTask::BufferType::CompletionMessage);
+        memcpy_s(done.m_buffer + done.m_bufferOffset, done.m_bufferLength, c_completionMessage, c_completionMessageSize);
+        Assert::IsTrue(client->CompleteIo(done, c_completionMessageSize, NO_ERROR) == ctsIoStatus::ContinueIo);
+        const auto ack = client->InitiateIo();
+        Assert::IsTrue(ack.m_ioAction == ctsTaskAction::Send && ack.m_bufferType == ctsTask::BufferType::CompletionMessage);
+        Assert::AreEqual(0, memcmp(ack.m_buffer + ack.m_bufferOffset, c_completionAck, sizeof(c_completionAck)));
     }
 
     TEST_METHOD(Factory_ServerCompletionModeIsPerConnection)
@@ -427,116 +442,68 @@ public:
             acknowledgment.m_bufferType == ctsTask::BufferType::CompletionMessage);
     }
 
-    TEST_METHOD(GetRioBufferIdCount_HeapIsZeroOnBothEngines)
+    TEST_METHOD(GetRioBufferIdCount_HeapIsZero)
     {
-        ctsConfig::g_configSettings->PatternEngine = ctsConfig::PatternEngineType::Legacy;
-        const auto legacy = ctsIoPatternInterface::MakeIoPattern();
         UseTemplate(false, ctsConfig::IoPatternType::Push);
         const auto engine = ctsIoPatternInterface::MakeIoPattern();
-        Assert::AreEqual(size_t{0}, legacy->GetRioBufferIdCount());
         Assert::AreEqual(size_t{0}, engine->GetRioBufferIdCount());
     }
 
-    TEST_METHOD(GetRioBufferIdCount_RioMatchesLegacy)
+    TEST_METHOD(GetRioBufferIdCount_RioRegistersConfiguredSendDepth)
     {
         ctsConfig::g_configSettings->SocketFlags |= WSA_FLAG_REGISTERED_IO;
         rio::Install();
-        ctsConfig::g_configSettings->PatternEngine = ctsConfig::PatternEngineType::Legacy;
-        const auto legacy = ctsIoPatternInterface::MakeIoPattern();
         UseTemplate(false, ctsConfig::IoPatternType::Push);
         const auto engine = ctsIoPatternInterface::MakeIoPattern();
-        Assert::AreNotEqual(size_t{0}, legacy->GetRioBufferIdCount());
-        Assert::AreEqual(legacy->GetRioBufferIdCount(), engine->GetRioBufferIdCount());
+        Assert::AreNotEqual(size_t{0}, engine->GetRioBufferIdCount());
     }
 
     ///
-    /// the factory: legacy is the default engine
+    /// U4 sample order: only the throttling policy samples the rate, after GetTransferSize()
     ///
-    TEST_METHOD(Factory_DefaultEngineIsLegacy)
-    {
-        Assert::AreEqual(
-            static_cast<int>(ctsConfig::PatternEngineType::Legacy),
-            static_cast<int>(ctsConfig::g_configSettings->PatternEngine));
-        const auto pattern = ctsIoPatternInterface::MakeIoPattern();
-        Assert::IsTrue(Is<ctsIoPatternPush>(pattern));
-        Assert::IsTrue(Is<ctsIoPattern>(pattern));
-    }
-
-    TEST_METHOD(Factory_LegacyBuildsEachTcpPatternRegardlessOfRole)
-    {
-        for (const bool listening : {false, true})
-        {
-            g_isListening = listening;
-            ctsConfig::g_configSettings->PatternEngine = ctsConfig::PatternEngineType::Legacy;
-
-            ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Push;
-            Assert::IsTrue(Is<ctsIoPatternPush>(ctsIoPatternInterface::MakeIoPattern()));
-            ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Pull;
-            Assert::IsTrue(Is<ctsIoPatternPull>(ctsIoPatternInterface::MakeIoPattern()));
-            ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::PushPull;
-            Assert::IsTrue(Is<ctsIoPatternPushPull>(ctsIoPatternInterface::MakeIoPattern()));
-            ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Duplex;
-            Assert::IsTrue(Is<ctsIoPatternDuplex>(ctsIoPatternInterface::MakeIoPattern()));
-        }
-    }
-
-    TEST_METHOD(Factory_LegacyIgnoresRateAndBurstSettings)
-    {
-        // pacing is the legacy engine's own business; the factory must still hand back the legacy type
-        ctsConfig::g_configSettings->PatternEngine = ctsConfig::PatternEngineType::Legacy;
-        g_rateLow = 1000;
-        ctsConfig::g_configSettings->BurstCount = 2;
-        ctsConfig::g_configSettings->BurstDelay = 5;
-        Assert::IsTrue(Is<ctsIoPattern>(ctsIoPatternInterface::MakeIoPattern()));
-    }
-
-    ///
-    /// U4 sample order: with no pacing the pattern still draws one GetTcpBytesPerSecond() sample after GetTransferSize()
-    ///
-    static std::string BuildAndLogSamples(ctsConfig::PatternEngineType engine, bool listening)
+    static std::string BuildAndLogSamples(bool listening, int64_t rate)
     {
         ResetTestState();
-        ctsConfig::g_configSettings->PatternEngine = engine;
         ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Push;
         g_isListening = listening;
+        g_rateLow = rate;
         g_callLogSize = 0;
         const auto pattern = ctsIoPatternInterface::MakeIoPattern();
         Assert::IsNotNull(pattern.get());
         return std::string(g_callLog, g_callLogSize);
     }
 
-    TEST_METHOD(SampleOrder_TemplateNoPacingDrawsOneRateSampleAfterTransferSize)
+    TEST_METHOD(SampleOrder_NoPacingDrawsNoRateSample)
     {
         for (const bool listening : {false, true})
         {
-            const auto log = BuildAndLogSamples(ctsConfig::PatternEngineType::Template, listening);
+            const auto log = BuildAndLogSamples(listening, 0);
+            Assert::AreNotEqual(std::string::npos, log.find('T'), L"GetTransferSize must be sampled");
+            Assert::AreEqual(std::string::npos, log.find('R'), L"an unpaced connection draws no rate sample");
+        }
+    }
+
+    TEST_METHOD(SampleOrder_ThrottleDrawsOneRateSampleAfterTransferSize)
+    {
+        for (const bool listening : {false, true})
+        {
+            const auto log = BuildAndLogSamples(listening, 1000);
             const auto transfer = log.find('T');
             Assert::AreNotEqual(std::string::npos, transfer, L"GetTransferSize must be sampled");
-            Assert::AreEqual<size_t>(1, std::count(log.begin(), log.end(), 'R'), L"exactly one discarded rate sample");
+            Assert::AreEqual<size_t>(1, std::count(log.begin(), log.end(), 'R'), L"exactly one rate sample");
             Assert::IsTrue(transfer < log.find('R'), L"the rate sample comes after GetTransferSize");
         }
     }
 
-    TEST_METHOD(SampleOrder_TemplateMatchesLegacy)
-    {
-        for (const bool listening : {false, true})
-        {
-            const auto legacyLog = BuildAndLogSamples(ctsConfig::PatternEngineType::Legacy, listening);
-            const auto templateLog = BuildAndLogSamples(ctsConfig::PatternEngineType::Template, listening);
-            Assert::AreEqual(legacyLog, templateLog);
-        }
-    }
-
     ///
-    /// the factory: template engine, role from IsListening()
+    /// the factory: role from IsListening()
     ///
-    TEST_METHOD(Factory_TemplateRoleComesFromIsListening)
+    TEST_METHOD(Factory_RoleComesFromIsListening)
     {
         UseTemplate(false, ctsConfig::IoPatternType::Push);
         auto pattern = ctsIoPatternInterface::MakeIoPattern();
         Assert::IsTrue(Is<Engine<Client, Push>>(pattern));
         Assert::IsFalse(Is<Engine<Server, Push>>(pattern));
-        Assert::IsFalse(Is<ctsIoPattern>(pattern));
 
         UseTemplate(true, ctsConfig::IoPatternType::Push);
         pattern = ctsIoPatternInterface::MakeIoPattern();
@@ -544,7 +511,7 @@ public:
         Assert::IsFalse(Is<Engine<Client, Push>>(pattern));
     }
 
-    TEST_METHOD(Factory_TemplatePatternSelection)
+    TEST_METHOD(Factory_PatternSelection)
     {
         for (const bool listening : {false, true})
         {
@@ -697,15 +664,14 @@ public:
         Assert::AreEqual(50u, g_mediaStreamSettings.StreamLengthFrames);
     }
 
-    TEST_METHOD(Factory_TemplateMediaStreamServerReturnsUdpServerEngine)
+    TEST_METHOD(Factory_MediaStreamServerReturnsUdpServerEngine)
     {
         ConfigureMediaStream(120, 10, 2, 5, 1400);
         UseTemplate(true, ctsConfig::IoPatternType::MediaStream);
         ctsConfig::g_configSettings->Protocol = ctsConfig::ProtocolType::UDP;
 
         const auto pattern = ctsIoPatternInterface::MakeIoPattern();
-        Assert::IsTrue(Is<UdpServer>(pattern), L"Template + MediaStream + listening must return UdpServer");
-        Assert::IsFalse(Is<ctsIoPattern>(pattern), L"Template + MediaStream server must not be legacy ctsIoPattern");
+        Assert::IsTrue(Is<UdpServer>(pattern), L"MediaStream + listening must return UdpServer");
 
         // Confirm MediaStreamSettings FrameSizeBytes is wired into server framing.
         const auto idTask = pattern->InitiateIo();
@@ -716,7 +682,7 @@ public:
         Assert::AreEqual(120u, frameTask.m_bufferLength);
     }
 
-    TEST_METHOD(Factory_TemplateMediaStreamClientReturnsUdpClientEngineWithSettingsWired)
+    TEST_METHOD(Factory_MediaStreamClientReturnsUdpClientEngineWithSettingsWired)
     {
         // Verify PrePostRecvs, MediaStreamSettings (FrameSizeBytes/DatagramMaxSize), and ShouldVerifyBuffers = true.
         ConfigureMediaStream(200, 10, 2, 5, 1400);
@@ -726,8 +692,7 @@ public:
         ctsConfig::g_configSettings->ShouldVerifyBuffers = true;
 
         const auto verifyingClient = ctsIoPatternInterface::MakeIoPattern();
-        Assert::IsTrue(Is<UdpClient>(verifyingClient), L"Template + MediaStream + client must return UdpClient");
-        Assert::IsFalse(Is<ctsIoPattern>(verifyingClient), L"Template + MediaStream client must not be legacy ctsIoPattern");
+        Assert::IsTrue(Is<UdpClient>(verifyingClient), L"MediaStream + client must return UdpClient");
 
         auto firstRecv = verifyingClient->InitiateIo();
         Assert::IsTrue(firstRecv.m_ioAction == ctsTaskAction::Recv);
@@ -743,9 +708,15 @@ public:
 
         // Feed a valid UDP data header with intentionally corrupted payload bytes.
         const auto fillCorruptFrame = [](ctsTask& recvTask) noexcept {
-            const std::span<char> buffer(recvTask.RecvBuffer(), recvTask.m_bufferLength);
-            details::pattern::ctsIoPatternUdpFraming::EncodeDataHeader(
-                buffer, details::pattern::ctsIoPatternUdpDataHeader{.m_sequenceNumber = 1, .m_qpc = 100, .m_qpf = 1000});
+            const std::span<char> buffer(recvTask.m_buffer, recvTask.m_bufferLength);
+            constexpr uint16_t flag = details::pattern::c_udpFramingFlagData;
+            constexpr int64_t sequence = 1;
+            constexpr int64_t qpc = 100;
+            constexpr int64_t qpf = 1000;
+            memcpy(buffer.data(), &flag, sizeof flag);
+            memcpy(buffer.data() + details::pattern::c_udpFramingSequenceOffset, &sequence, sizeof sequence);
+            memcpy(buffer.data() + details::pattern::c_udpFramingQpcOffset, &qpc, sizeof qpc);
+            memcpy(buffer.data() + details::pattern::c_udpFramingQpfOffset, &qpf, sizeof qpf);
             memset(
                 buffer.data() + details::pattern::c_udpFramingDataHeaderBytes,
                 0xFF,
@@ -767,87 +738,6 @@ public:
         fillCorruptFrame(unverifiedRecv);
         Assert::IsTrue(nonVerifyingClient->CompleteIo(unverifiedRecv, unverifiedRecv.m_bufferLength, NO_ERROR) == ctsIoStatus::ContinueIo,
             L"ShouldVerifyBuffers=false must accept payload without bit-pattern verification");
-    }
-
-    TEST_METHOD(Factory_LegacyMediaStreamStillReturnsLegacyServerAndClient)
-    {
-        ConfigureMediaStream(120, 10, 2, 5, 1400);
-        ctsConfig::g_configSettings->PatternEngine = ctsConfig::PatternEngineType::Legacy;
-
-        g_isListening = true;
-        const auto legacyServer = ctsIoPatternInterface::MakeIoPattern();
-        Assert::IsTrue(Is<ctsIoPatternMediaStreamServer>(legacyServer), L"Legacy + MediaStream + listening must return legacy server");
-        Assert::IsTrue(Is<ctsIoPattern>(legacyServer));
-        Assert::IsFalse(Is<UdpServer>(legacyServer));
-
-        g_isListening = false;
-        ctsConfig::g_configSettings->PrePostRecvs = 2;
-        const auto legacyClient = ctsIoPatternInterface::MakeIoPattern();
-        Assert::IsTrue(Is<ctsIoPatternMediaStreamClient>(legacyClient), L"Legacy + MediaStream + client must return legacy client");
-        Assert::IsTrue(Is<ctsIoPattern>(legacyClient));
-        Assert::IsFalse(Is<UdpClient>(legacyClient));
-    }
-};
-
-///
-/// ctsTask typed accessors (plan batch 5: SendBuffer() const char* and RecvBuffer() char*, each FAIL_FAST on a
-/// mismatched m_ioAction; the mismatch itself kills the process and cannot be exercised in-process)
-///
-TEST_CLASS(ctsTaskBufferAccessorUnitTest)
-{
-public:
-    TEST_METHOD(SendBuffer_ReturnsTheTaskBufferForASend)
-    {
-        char data[16]{};
-        ctsTask task;
-        task.m_ioAction = ctsTaskAction::Send;
-        task.m_buffer = data;
-        task.m_bufferLength = sizeof(data);
-        Assert::IsTrue(static_cast<const char*>(data) == task.SendBuffer());
-        static_assert(std::is_same_v<const char*, decltype(task.SendBuffer())>);
-    }
-
-    TEST_METHOD(SendBuffer_IsCallableOnAConstTask)
-    {
-        static const char c_data[4]{};
-        ctsTask task;
-        task.m_ioAction = ctsTaskAction::Send;
-        task.SetSendBuffer(c_data);
-        const ctsTask& constTask = task;
-        Assert::IsTrue(static_cast<const char*>(c_data) == constTask.SendBuffer());
-        Assert::IsTrue(static_cast<const char*>(c_data) == task.m_buffer);
-    }
-
-    TEST_METHOD(RecvBuffer_ReturnsTheWritableTaskBufferForARecv)
-    {
-        char data[16]{};
-        ctsTask task;
-        task.m_ioAction = ctsTaskAction::Recv;
-        task.m_buffer = data;
-        task.m_bufferLength = sizeof(data);
-        static_assert(std::is_same_v<char*, decltype(task.RecvBuffer())>);
-        char* const buffer = task.RecvBuffer();
-        Assert::IsTrue(data == buffer);
-        buffer[3] = 'x';
-        Assert::AreEqual('x', data[3]);
-    }
-
-    TEST_METHOD(Accessors_IgnoreOffsetAndLength)
-    {
-        char data[16]{};
-        ctsTask task;
-        task.m_ioAction = ctsTaskAction::Recv;
-        task.m_buffer = data;
-        task.m_bufferOffset = 4;
-        task.m_bufferLength = 8;
-        // the accessors expose the base pointer; the offset stays a separate field
-        Assert::IsTrue(data == task.RecvBuffer());
-    }
-
-    TEST_METHOD(Accessors_AreNoexcept)
-    {
-        static_assert(noexcept(std::declval<const ctsTask&>().SendBuffer()));
-        static_assert(noexcept(std::declval<ctsTask&>().RecvBuffer()));
     }
 };
 }

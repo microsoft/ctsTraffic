@@ -16,6 +16,10 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 // cpp headers
 #include <array>
+#include <cstdint>
+#include <cstring>
+#include <iterator>
+#include <span>
 #include <string>
 // os headers
 #include <Windows.h>
@@ -31,35 +35,139 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wil/network.h>
 #include <wil/resource.h>
 
-namespace ctsTraffic
+namespace ctsTraffic::details::pattern
 {
 //
-// ctsMediaStreamMessage encapsulates requests sent from clients
+// UDP datagram framing of the MediaStream protocol (behavior contract section 8), host byte order:
+//   Data datagram:          flag(2) sequence number(8) sender QPC(8) sender QPF(8) payload
+//   Connection-ID datagram: flag(2) connection ID(37, NUL included)
+//   START message:          the 5 ASCII bytes "START"
+// Q22: the sender QPC and QPF are read at the offsets the sender writes (10 and 18).
 //
-// Grammar:
-//
-//   REQUEST_ID
-//   START
-//
-constexpr uint16_t c_udpDatagramProtocolHeaderFlagData = 0x0000;
-constexpr uint16_t c_udpDatagramProtocolHeaderFlagId = 0x1000;
+inline constexpr uint16_t c_udpFramingFlagData = 0x0000;
+inline constexpr uint16_t c_udpFramingFlagId = 0x1000;
+inline constexpr uint32_t c_udpFramingFlagBytes = 2;
+inline constexpr uint32_t c_udpFramingConnectionIdBytes = ctsStatistics::ConnectionIdLength;
+inline constexpr uint32_t c_udpFramingConnectionIdDatagramBytes = c_udpFramingFlagBytes + c_udpFramingConnectionIdBytes;
+inline constexpr uint32_t c_udpFramingSequenceOffset = c_udpFramingFlagBytes;
+inline constexpr uint32_t c_udpFramingQpcOffset = c_udpFramingSequenceOffset + 8;
+inline constexpr uint32_t c_udpFramingQpfOffset = c_udpFramingQpcOffset + 8;
+inline constexpr uint32_t c_udpFramingDataHeaderBytes = c_udpFramingQpfOffset + 8;
+inline constexpr char c_udpFramingStartString[] = "START";
+inline constexpr uint32_t c_udpFramingStartBytes = 5;
 
-constexpr uint32_t c_udpDatagramProtocolHeaderFlagLength = 2;
-constexpr uint32_t c_udpDatagramConnectionIdHeaderLength = c_udpDatagramProtocolHeaderFlagLength + ctsStatistics::ConnectionIdLength;
-
-constexpr uint32_t c_udpDatagramSequenceNumberLength = 8; // 64-bit value
-constexpr uint32_t c_udpDatagramQpcLength = 8; // 64-bit value
-constexpr uint32_t c_udpDatagramQpfLength = 8; // 64-bit value
-constexpr uint32_t c_udpDatagramDataHeaderLength = c_udpDatagramProtocolHeaderFlagLength + c_udpDatagramSequenceNumberLength + c_udpDatagramQpcLength + c_udpDatagramQpfLength;
-
-inline constexpr char g_udpDatagramStartString[] = "START";
-constexpr uint32_t c_udpDatagramStartStringLength = 5;
-
-enum class MediaStreamAction : char
+enum class ctsIoPatternUdpDatagramKind : uint8_t
 {
-    START
+    Invalid,
+    Data,
+    ConnectionId
 };
 
+struct ctsIoPatternUdpDataHeader
+{
+    int64_t m_sequenceNumber{0};
+    int64_t m_qpc{0};
+    int64_t m_qpf{0};
+
+    bool operator==(const ctsIoPatternUdpDataHeader&) const noexcept = default;
+};
+
+class ctsIoPatternUdpFraming
+{
+public:
+    // A length below 2, an unknown flag, a Data datagram below 26 bytes or an ID datagram
+    // below 39 bytes is Invalid. Longer datagrams are valid (the payload follows the header).
+    [[nodiscard]] static ctsIoPatternUdpDatagramKind Classify(std::span<const char> datagram) noexcept
+    {
+        if (datagram.size() < c_udpFramingFlagBytes)
+        {
+            return ctsIoPatternUdpDatagramKind::Invalid;
+        }
+
+        uint16_t flag{};
+        memcpy(&flag, datagram.data(), c_udpFramingFlagBytes);
+        if (flag == c_udpFramingFlagData)
+        {
+            return datagram.size() >= c_udpFramingDataHeaderBytes
+                       ? ctsIoPatternUdpDatagramKind::Data
+                       : ctsIoPatternUdpDatagramKind::Invalid;
+        }
+        if (flag == c_udpFramingFlagId)
+        {
+            return datagram.size() >= c_udpFramingConnectionIdDatagramBytes
+                       ? ctsIoPatternUdpDatagramKind::ConnectionId
+                       : ctsIoPatternUdpDatagramKind::Invalid;
+        }
+        return ctsIoPatternUdpDatagramKind::Invalid;
+    }
+
+    [[nodiscard]] static bool TryDecodeDataHeader(std::span<const char> datagram, ctsIoPatternUdpDataHeader& header) noexcept
+    {
+        if (Classify(datagram) != ctsIoPatternUdpDatagramKind::Data)
+        {
+            return false;
+        }
+
+        memcpy(&header.m_sequenceNumber, datagram.data() + c_udpFramingSequenceOffset, sizeof(int64_t));
+        memcpy(&header.m_qpc, datagram.data() + c_udpFramingQpcOffset, sizeof(int64_t));
+        memcpy(&header.m_qpf, datagram.data() + c_udpFramingQpfOffset, sizeof(int64_t));
+        return true;
+    }
+
+    // buffer must be exactly the 39-byte ID datagram
+    static void EncodeConnectionId(std::span<char> buffer, std::span<const char, c_udpFramingConnectionIdBytes> connectionId) noexcept
+    {
+        CTS_FAIL_FAST_IF_MSG(
+            buffer.size() != c_udpFramingConnectionIdDatagramBytes,
+            "ctsIoPatternUdpFraming::EncodeConnectionId needs a %u-byte buffer, the buffer has %zu",
+            c_udpFramingConnectionIdDatagramBytes, buffer.size());
+
+        memcpy(buffer.data(), &c_udpFramingFlagId, c_udpFramingFlagBytes);
+        memcpy(buffer.data() + c_udpFramingFlagBytes, connectionId.data(), c_udpFramingConnectionIdBytes);
+    }
+
+    [[nodiscard]] static bool TryDecodeConnectionId(std::span<const char> datagram, std::span<char, c_udpFramingConnectionIdBytes> connectionId) noexcept
+    {
+        if (Classify(datagram) != ctsIoPatternUdpDatagramKind::ConnectionId)
+        {
+            return false;
+        }
+
+        memcpy(connectionId.data(), datagram.data() + c_udpFramingFlagBytes, c_udpFramingConnectionIdBytes);
+        connectionId[c_udpFramingConnectionIdBytes - 1] = '\0';
+        return true;
+    }
+
+    // the Send task carrying the client's START message
+    [[nodiscard]] static ctsTask MakeStartTask() noexcept
+    {
+        ctsTask task;
+        task.m_ioAction = ctsTaskAction::Send;
+        task.m_bufferType = ctsTask::BufferType::Static;
+        task.SetSendBuffer(c_udpFramingStartString);
+        task.m_bufferLength = c_udpFramingStartBytes;
+        task.m_trackIo = false;
+        return task;
+    }
+
+    // throws unless the message is exactly the 5 bytes "START"
+    static void ParseStartMessage(_In_reads_bytes_(inputLength) const char* inputBuffer, uint32_t inputLength)
+    {
+        if (inputLength == c_udpFramingStartBytes &&
+            0 == memcmp(inputBuffer, c_udpFramingStartString, c_udpFramingStartBytes))
+        {
+            return;
+        }
+
+        THROW_HR_MSG(HRESULT_FROM_WIN32(ERROR_INVALID_DATA),
+            "Invalid MediaStream message: %hs",
+            std::string(inputBuffer, inputLength).c_str());
+    }
+};
+} // namespace ctsTraffic::details::pattern
+
+namespace ctsTraffic
+{
 class ctsMediaStreamSendRequests
 {
 public:
@@ -176,11 +284,11 @@ public:
             {
                 if (m_bytesToSend > m_maxDatagramSize)
                 {
-                    m_wsaBufArray[4].len = m_maxDatagramSize - c_udpDatagramDataHeaderLength;
+                    m_wsaBufArray[4].len = m_maxDatagramSize - details::pattern::c_udpFramingDataHeaderBytes;
                 }
                 else
                 {
-                    m_wsaBufArray[4].len = static_cast<uint32_t>(m_bytesToSend - c_udpDatagramDataHeaderLength);
+                    m_wsaBufArray[4].len = static_cast<uint32_t>(m_bytesToSend - details::pattern::c_udpFramingDataHeaderBytes);
                 }
 
                 auto totalBytesToSend =
@@ -188,11 +296,11 @@ public:
 
                 // must guarantee that after we send this datagram we have enough bytes for the next send if there are bytes left over
                 const auto bytesRemaining = m_bytesToSend - static_cast<int64_t>(totalBytesToSend);
-                if (bytesRemaining > 0 && bytesRemaining <= c_udpDatagramDataHeaderLength)
+                if (bytesRemaining > 0 && bytesRemaining <= details::pattern::c_udpFramingDataHeaderBytes)
                 {
                     // subtract out enough bytes so the next datagram will be large enough for the header and at least one byte of data
                     auto newLength = m_wsaBufArray[4].len;
-                    const auto deltaToRemove = c_udpDatagramDataHeaderLength + 1 - static_cast<uint32_t>(bytesRemaining);
+                    const auto deltaToRemove = details::pattern::c_udpFramingDataHeaderBytes + 1 - static_cast<uint32_t>(bytesRemaining);
                     newLength -= deltaToRemove;
 
                     m_wsaBufArray[4].len = newLength;
@@ -224,21 +332,21 @@ public:
         m_maxDatagramSize(ctsConfig::GetMediaStream().DatagramMaxSize)
     {
         CTS_FAIL_FAST_IF_MSG(
-            bytesToSend <= c_udpDatagramDataHeaderLength,
+            bytesToSend <= details::pattern::c_udpFramingDataHeaderBytes,
             "ctsMediaStreamSendRequests requires a buffer size to send larger than the ctsTraffic UDP header");
 
         // buffer layout: header#, seq. number, qpc, qpf, then the buffered data
-        m_wsaBuffer[0].buf = reinterpret_cast<char*>(const_cast<unsigned short*>(&c_udpDatagramProtocolHeaderFlagData));
-        m_wsaBuffer[0].len = c_udpDatagramProtocolHeaderFlagLength;
+        m_wsaBuffer[0].buf = reinterpret_cast<char*>(const_cast<uint16_t*>(&details::pattern::c_udpFramingFlagData));
+        m_wsaBuffer[0].len = details::pattern::c_udpFramingFlagBytes;
 
         m_wsaBuffer[1].buf = reinterpret_cast<char*>(&m_sequenceNumber);
-        m_wsaBuffer[1].len = c_udpDatagramSequenceNumberLength;
+        m_wsaBuffer[1].len = sizeof(m_sequenceNumber);
 
         m_wsaBuffer[2].buf = reinterpret_cast<char*>(&m_qpcValue.QuadPart);
-        m_wsaBuffer[2].len = c_udpDatagramQpcLength;
+        m_wsaBuffer[2].len = sizeof(m_qpcValue.QuadPart);
 
         m_wsaBuffer[3].buf = reinterpret_cast<char*>(&m_qpf);
-        m_wsaBuffer[3].len = c_udpDatagramQpfLength;
+        m_wsaBuffer[3].len = sizeof(m_qpf);
 
         m_wsaBuffer[4].buf = const_cast<char*>(sendBuffer);
         // the "this->wsabuf[4].len" field is dependent on bytes_to_send and can change by iterator()
@@ -263,182 +371,5 @@ private:
     int64_t m_bytesToSend;
     int64_t m_sequenceNumber;
     uint32_t m_maxDatagramSize{};
-};
-
-
-struct ctsMediaStreamMessage
-{
-    int64_t m_sequenceNumber = 0ll;
-    MediaStreamAction m_action{};
-
-    explicit ctsMediaStreamMessage(MediaStreamAction action) noexcept :
-        m_action(action)
-    {
-    }
-
-    ~ctsMediaStreamMessage() noexcept = default;
-    ctsMediaStreamMessage(const ctsMediaStreamMessage&) = default;
-    ctsMediaStreamMessage& operator=(const ctsMediaStreamMessage&) = default;
-    ctsMediaStreamMessage(ctsMediaStreamMessage&&) = default;
-    ctsMediaStreamMessage& operator=(ctsMediaStreamMessage&&) = default;
-
-    static bool ValidateBufferLengthFromTask(const ctsTask& task, uint32_t completedBytes) noexcept
-    {
-        if (completedBytes < c_udpDatagramProtocolHeaderFlagLength)
-        {
-            ctsConfig::PrintErrorInfo(
-                L"ctsMediaStreamMessage::ValidateBufferLengthFromTask rejecting the datagram: the datagram size (%u) is less than UdpDatagramProtocolHeaderFlagLength (%u)",
-                completedBytes,
-                c_udpDatagramProtocolHeaderFlagLength);
-            return false;
-        }
-
-        switch (GetProtocolHeaderFromTask(task))
-        {
-            case c_udpDatagramProtocolHeaderFlagData:
-                if (completedBytes < c_udpDatagramDataHeaderLength)
-                {
-                    ctsConfig::PrintErrorInfo(
-                        L"ctsMediaStreamMessage::ValidateBufferLengthFromTask rejecting the datagram type UdpDatagramProtocolHeaderFlagData: the datagram size (%u) is less than UdpDatagramDataHeaderLength (%u)",
-                        completedBytes,
-                        c_udpDatagramDataHeaderLength);
-                    return false;
-                }
-                break;
-
-            case c_udpDatagramProtocolHeaderFlagId:
-                if (completedBytes < c_udpDatagramConnectionIdHeaderLength)
-                {
-                    ctsConfig::PrintErrorInfo(
-                        L"ctsMediaStreamMessage::ValidateBufferLengthFromTask rejecting the datagram type UdpDatagramProtocolHeaderFlagId: the datagram size (%u) is less than UdpDatagramConnectionIdHeaderLength (%u)",
-                        completedBytes,
-                        c_udpDatagramConnectionIdHeaderLength);
-                    return false;
-                }
-                break;
-
-            default:
-                ctsConfig::PrintErrorInfo(
-                    L"ctsMediaStreamMessage::ValidateBufferLengthFromTask rejecting the datagram of unknown frame type (%u) - expecting UdpDatagramProtocolHeaderFlagData (%u) or UdpDatagramProtocolHeaderFlagId (%u)",
-                    GetProtocolHeaderFromTask(task),
-                    c_udpDatagramProtocolHeaderFlagData,
-                    c_udpDatagramProtocolHeaderFlagId);
-                return false;
-        }
-
-        return true;
-    }
-
-    static unsigned short GetProtocolHeaderFromTask(const ctsTask& task) noexcept
-    {
-        return *reinterpret_cast<unsigned short*>(task.m_buffer);
-    }
-
-    static void SetConnectionIdFromTask(_Inout_updates_(ctsStatistics::ConnectionIdLength) char* const connectionId, const ctsTask& task) noexcept
-    {
-        const auto copyError = memcpy_s(
-            connectionId,
-            ctsStatistics::ConnectionIdLength,
-            task.m_buffer + task.m_bufferOffset + c_udpDatagramProtocolHeaderFlagLength,
-            ctsStatistics::ConnectionIdLength);
-        CTS_FAIL_FAST_IF_MSG(
-            copyError != 0,
-            "ctsMediaStreamMessage::GetConnectionIdFromTask : memcpy_s failed trying to copy the connection ID - target buffer (%p) ctsIOTask (%p) (error : %d)",
-            connectionId, &task, copyError);
-    }
-
-    static int64_t GetSequenceNumberFromTask(const ctsTask& task) noexcept
-    {
-        int64_t returnValue;
-        const auto copyError = memcpy_s(
-                                        &returnValue,
-                                        c_udpDatagramSequenceNumberLength,
-                                        task.m_buffer + task.m_bufferOffset + c_udpDatagramProtocolHeaderFlagLength,
-                                        c_udpDatagramSequenceNumberLength);
-        CTS_FAIL_FAST_IF_MSG(
-            copyError != 0,
-            "ctsMediaStreamMessage::GetSequenceNumberFromTask : memcpy_s failed trying to copy the sequence number - ctsIOTask (%p) (error : %d)",
-            &task, copyError);
-
-        return returnValue;
-    }
-
-    static int64_t GetQueryPerfCounterFromTask(const ctsTask& task) noexcept
-    {
-        int64_t returnValue;
-        const auto copyError = memcpy_s(&returnValue, c_udpDatagramSequenceNumberLength, task.m_buffer + task.m_bufferOffset + c_udpDatagramProtocolHeaderFlagLength, c_udpDatagramSequenceNumberLength);
-        CTS_FAIL_FAST_IF_MSG(
-            copyError != 0,
-            "ctsMediaStreamMessage::GetSequenceNumberFromTask : memcpy_s failed trying to copy the sequence number - ctsIOTask (%p) (error : %d)",
-            &task, copyError);
-
-        return returnValue;
-    }
-
-    static int64_t GetQueryPerfFrequencyFromTask(const ctsTask& task) noexcept
-    {
-        int64_t returnValue;
-        const auto copyError = memcpy_s(&returnValue, c_udpDatagramSequenceNumberLength, task.m_buffer + task.m_bufferOffset + c_udpDatagramProtocolHeaderFlagLength, c_udpDatagramSequenceNumberLength);
-        CTS_FAIL_FAST_IF_MSG(
-            copyError != 0,
-            "ctsMediaStreamMessage::GetSequenceNumberFromTask : memcpy_s failed trying to copy the sequence number - target buffer (%p) ctsIOTask (%p) (error : %d)",
-            &returnValue, &task, copyError);
-
-        return returnValue;
-    }
-
-    static ctsTask MakeConnectionIdTask(const ctsTask& rawTask, _In_reads_(ctsStatistics::ConnectionIdLength) const char* const connectionId) noexcept
-    {
-        CTS_FAIL_FAST_IF_MSG(
-            rawTask.m_bufferLength != ctsStatistics::ConnectionIdLength + c_udpDatagramProtocolHeaderFlagLength,
-            "ctsMediaStreamMessage::GetConnectionIdFromTask : the buffer_length in the provided task (%u) is not the expected buffer length (%u)",
-            rawTask.m_bufferLength, ctsStatistics::ConnectionIdLength + c_udpDatagramProtocolHeaderFlagLength);
-
-        ctsTask returnTask{rawTask};
-        // populate the buffer with the ConnectionId and protocol field
-        memcpy_s(returnTask.m_buffer, c_udpDatagramProtocolHeaderFlagLength, &c_udpDatagramProtocolHeaderFlagId, c_udpDatagramProtocolHeaderFlagLength);
-        memcpy_s(returnTask.m_buffer + c_udpDatagramProtocolHeaderFlagLength, ctsStatistics::ConnectionIdLength, connectionId, ctsStatistics::ConnectionIdLength);
-
-        returnTask.m_ioAction = ctsTaskAction::Send;
-        returnTask.m_bufferType = ctsTask::BufferType::UdpConnectionId;
-        returnTask.m_trackIo = false;
-        return returnTask;
-    }
-
-    static ctsTask Construct(MediaStreamAction action) noexcept
-    {
-        ctsTask returnTask;
-        returnTask.m_ioAction = ctsTaskAction::Send;
-        returnTask.m_bufferType = ctsTask::BufferType::Static;
-        returnTask.m_trackIo = false;
-
-        // safe to const-cast as we are sending these buffers
-        switch (action)
-        {
-            case MediaStreamAction::START:
-                returnTask.m_buffer = const_cast<char*>(g_udpDatagramStartString);
-                returnTask.m_bufferLength = c_udpDatagramStartStringLength;
-                break;
-
-            default: FAIL_FAST();
-        }
-
-        return returnTask;
-    }
-
-    static ctsMediaStreamMessage Extract(_In_reads_bytes_(inputLength) const char* inputBuffer, uint32_t inputLength)
-    {
-        if (inputLength == c_udpDatagramStartStringLength)
-        {
-            if (0 == memcmp(inputBuffer, g_udpDatagramStartString, c_udpDatagramStartStringLength))
-            {
-                return ctsMediaStreamMessage(MediaStreamAction::START);
-            }
-        }
-
-        THROW_HR_MSG(HRESULT_FROM_WIN32(ERROR_INVALID_DATA),
-            "Invalid MediaStream message: %hs",
-            std::string(inputBuffer, inputLength).c_str());
-    }
 };
 }

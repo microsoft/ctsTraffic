@@ -19,10 +19,14 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <bit>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <new>
 #include <optional>
+#include <span>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 // ctl headers
@@ -30,10 +34,10 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // project headers
 #include "ctsConfig.h"
 #include "ctsIOPatternInterface.h"
-#include "ctsIOPatternState.hpp"
 #include "ctsIOTask.hpp"
 // wil headers always included last
 #include <wil/result.h>
+#include <wil/resource.h>
 
 //
 // Buffer policy for ctsIoPatternTcp (see ctsIoPattern_BehaviorContract.md section 9.3)
@@ -48,11 +52,11 @@ namespace ctsTraffic
 // The policies never allocate, free or write the buffers it points to.
 struct ctsIoPatternSharedBuffers // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
-    static constexpr uint32_t c_patternOffsetLimit = 0x10000; // c_bufferPatternSize, ctsIOPattern.cpp:35
+    static constexpr uint32_t c_patternOffsetLimit = 0x10000; // one full wire pattern (64 KiB)
 
-    const char* m_sendBuffer = nullptr; // pattern-filled; PAGE_READONLY under heap (ctsIOPattern.cpp:82-87)
-    char* m_receiveBuffer = nullptr;    // shared receive sink (ctsIOPattern.cpp:143)
-    uint32_t m_sharedBufferSize = 0;    // 0x10000 + GetMaxBufferSize() (ctsIOPattern.cpp:60)
+    const char* m_sendBuffer = nullptr; // pattern-filled; PAGE_READONLY under heap
+    char* m_receiveBuffer = nullptr;    // shared receive sink
+    uint32_t m_sharedBufferSize = 0;    // 0x10000 + GetMaxBufferSize()
     uint32_t m_maxBufferSize = 0;       // GetMaxBufferSize() (ctsConfig.h:264)
     uint32_t m_rioSendIdCount = 0;      // per-connection send pool
 };
@@ -66,16 +70,169 @@ constexpr uint32_t ctsIoPatternSharedBufferSize(uint32_t maxBufferSize) noexcept
 
 // receive-pool sizing: see ctsIOPatternInterface.h (ctsIoPatternReceivePoolSlots)
 
+namespace details
+{
+    struct ctsIoPatternVirtualBufferDeleter
+    {
+        void operator()(char* ptr) const noexcept
+        {
+            if (ptr != nullptr)
+            {
+                std::ignore = VirtualFree(ptr, 0, MEM_RELEASE);
+            }
+        }
+    };
 
-// Explicit per-epoch initialization/teardown of the process-wide shared buffers (defined in ctsIOPattern.cpp).
-// InitializeIoPatternSharedBuffers() must be called after ctsConfig::Startup() succeeds and before any pattern
-// accesses shared buffers; ShutdownIoPatternSharedBuffers() must be called after all patterns/functors drain.
-void InitializeIoPatternSharedBuffers();
-void ShutdownIoPatternSharedBuffers() noexcept;
+    using ctsIoPatternVirtualBuffer = std::unique_ptr<char, ctsIoPatternVirtualBufferDeleter>;
 
-// Returns the currently initialized process-wide shared buffers (defined in ctsIOPattern.cpp).
+    // inline: one instance per process across all translation units
+    inline wil::srwlock g_sharedBuffersLock;
+    inline ctsIoPatternVirtualBuffer g_receiverSharedBuffer;
+    inline ctsIoPatternVirtualBuffer g_senderSharedBuffer;
+    inline uint32_t g_sharedBufferSize = 0;
+
+    inline uint32_t ctsIoPatternRioSendPoolSize() noexcept
+    {
+        const auto prePostSends = ctsConfig::g_configSettings->PrePostSends;
+        if (prePostSends != 0)
+        {
+            return prePostSends;
+        }
+
+        // With automatic ISB, keep the existing allowance for backlog growth.
+        constexpr uint32_t maxSupportedBytesInFlight = 0x1000000;
+        return maxSupportedBytesInFlight / ctsConfig::GetMinBufferSize() + 1;
+    }
+} // namespace details
+
+// Explicit per-epoch lifecycle of the process-wide shared IO pattern send/receive VirtualAlloc buffers.
+//
+// InitializeIoPatternSharedBuffers():
+// - MUST be called strictly AFTER ctsConfig::Startup() succeeds and BEFORE any socket, pattern, broker, or
+//   functor work begins.
+// - Transactionally allocates receiver and sender buffers, tiles the 64 KiB wire pattern into the sender,
+//   protects the sender as PAGE_READONLY for non-RIO epochs (RIO registration requires writable pages), swaps
+//   under g_sharedBuffersLock, and frees any superseded prior-epoch buffers outside the lock.
+inline void InitializeIoPatternSharedBuffers()
+{
+    constexpr uint32_t c_patternSize = ctsIoPatternSharedBuffers::c_patternOffsetLimit;
+    const uint32_t maxBufferSize = ctsConfig::GetMaxBufferSize();
+    const uint32_t sharedBufferSize = ctsIoPatternSharedBufferSize(maxBufferSize);
+    THROW_WIN32_IF_MSG(
+        ERROR_ARITHMETIC_OVERFLOW,
+        sharedBufferSize < maxBufferSize,
+        "Shared buffer size overflow (maxBufferSize=%u)", maxBufferSize);
+
+    // Transactional allocation: if any step fails, earlier pages are freed before throwing.
+    details::ctsIoPatternVirtualBuffer receiverBuffer(static_cast<char*>(
+        VirtualAlloc(nullptr, sharedBufferSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
+    THROW_LAST_ERROR_IF_NULL_MSG(receiverBuffer.get(), "VirtualAlloc(receiverSharedBuffer, %u) failed", sharedBufferSize);
+
+    details::ctsIoPatternVirtualBuffer senderBuffer(static_cast<char*>(
+        VirtualAlloc(nullptr, sharedBufferSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
+    THROW_LAST_ERROR_IF_NULL_MSG(senderBuffer.get(), "VirtualAlloc(senderSharedBuffer, %u) failed", sharedBufferSize);
+
+    // Fill the first 64 KiB with little-endian uint16_t values 0x0000..0x7fff (exact wire-compatible pattern),
+    // then tile that block across the remainder of the sender buffer.
+    const std::span<char> senderSpan(senderBuffer.get(), sharedBufferSize);
+    constexpr uint16_t c_patternSlots = c_patternSize / sizeof(uint16_t);
+    for (uint16_t slot = 0; slot < c_patternSlots; ++slot)
+    {
+        const size_t slotIndex = slot;
+        const size_t offset = slotIndex * sizeof(uint16_t);
+        std::memcpy(senderSpan.subspan(offset, sizeof(uint16_t)).data(), &slot, sizeof(uint16_t));
+    }
+
+    size_t destinationOffset = c_patternSize;
+    uint32_t remaining = sharedBufferSize - c_patternSize;
+    while (remaining > 0)
+    {
+        const uint32_t bytesToWrite = (std::min)(remaining, c_patternSize);
+        std::memcpy(senderSpan.subspan(destinationOffset, bytesToWrite).data(), senderSpan.data(), bytesToWrite);
+        destinationOffset += bytesToWrite;
+        remaining -= bytesToWrite;
+    }
+
+    // Protect the sender buffer as read-only for the current epoch unless using RIO.
+    if (WI_IsFlagClear(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO))
+    {
+        DWORD oldSetting = 0;
+        THROW_LAST_ERROR_IF_MSG(
+            !VirtualProtect(senderBuffer.get(), sharedBufferSize, PAGE_READONLY, &oldSetting),
+            "VirtualProtect(senderSharedBuffer, PAGE_READONLY) failed");
+    }
+
+    {
+        const auto lock = details::g_sharedBuffersLock.lock_exclusive();
+        details::g_receiverSharedBuffer.swap(receiverBuffer);
+        details::g_senderSharedBuffer.swap(senderBuffer);
+        details::g_sharedBufferSize = sharedBufferSize;
+    }
+    // receiverBuffer/senderBuffer now own any buffers superseded from an earlier epoch;
+    // they are freed on scope exit, outside g_sharedBuffersLock.
+}
+
+// MUST be called strictly AFTER ctsSocketBroker, all sockets/patterns, and all functors have completely drained
+// so no live I/O or RIO registration references these pages. Idempotent.
+inline void ShutdownIoPatternSharedBuffers() noexcept
+{
+    // ReSharper disable once CppTooWideScope
+    details::ctsIoPatternVirtualBuffer oldReceiver;
+    // ReSharper disable once CppTooWideScope
+    details::ctsIoPatternVirtualBuffer oldSender;
+    {
+        const auto lock = details::g_sharedBuffersLock.lock_exclusive();
+        oldReceiver.swap(details::g_receiverSharedBuffer);
+        oldSender.swap(details::g_senderSharedBuffer);
+        details::g_sharedBufferSize = 0;
+    }
+    // freed outside g_sharedBuffersLock
+}
+
+// Returns the currently initialized process-wide shared buffers.
 // Fails fast if InitializeIoPatternSharedBuffers() has not been called for the current epoch.
-ctsIoPatternSharedBuffers ctsIoPatternAccessSharedBuffers() noexcept;
+inline ctsIoPatternSharedBuffers ctsIoPatternAccessSharedBuffers() noexcept
+{
+    constexpr uint32_t c_patternSize = ctsIoPatternSharedBuffers::c_patternOffsetLimit;
+    const auto lock = details::g_sharedBuffersLock.lock_shared();
+    CTS_FAIL_FAST_IF_MSG(
+        !details::g_senderSharedBuffer || !details::g_receiverSharedBuffer || details::g_sharedBufferSize < c_patternSize,
+        "ctsIoPatternAccessSharedBuffers called before InitializeIoPatternSharedBuffers()");
+    ctsIoPatternSharedBuffers shared;
+    shared.m_sendBuffer = details::g_senderSharedBuffer.get();
+    shared.m_receiveBuffer = details::g_receiverSharedBuffer.get();
+    shared.m_sharedBufferSize = details::g_sharedBufferSize;
+    shared.m_maxBufferSize = details::g_sharedBufferSize - c_patternSize; // GetMaxBufferSize() sampled at initialization
+    shared.m_rioSendIdCount = details::ctsIoPatternRioSendPoolSize();
+    return shared;
+}
+
+// Non-copyable/non-movable RAII epoch guard; must outlive ctsSocketBroker and all active
+// sockets/patterns/functors for the epoch.
+class ctsIoPatternSharedBuffersGuard final
+{
+public:
+    [[nodiscard]] static ctsIoPatternSharedBuffersGuard Initialize()
+    {
+        InitializeIoPatternSharedBuffers();
+        return ctsIoPatternSharedBuffersGuard{0};
+    }
+
+    ~ctsIoPatternSharedBuffersGuard() noexcept
+    {
+        ShutdownIoPatternSharedBuffers();
+    }
+
+    ctsIoPatternSharedBuffersGuard(const ctsIoPatternSharedBuffersGuard&) = delete;
+    ctsIoPatternSharedBuffersGuard& operator=(const ctsIoPatternSharedBuffersGuard&) = delete;
+    ctsIoPatternSharedBuffersGuard(ctsIoPatternSharedBuffersGuard&&) = delete;
+    ctsIoPatternSharedBuffersGuard& operator=(ctsIoPatternSharedBuffersGuard&&) = delete;
+
+private:
+    explicit ctsIoPatternSharedBuffersGuard(int) noexcept
+    {
+    }
+};
 
 struct ctsIoPatternReceiveShared
 {
@@ -113,11 +270,11 @@ public:
 
     // receiveCount: the receive-slot count the caller wants allocated, may be 0. The engine passes the Pattern
     //   policy's slot count (Pull: server 0/client PrePostRecvs; Push: server PrePostRecvs/client 0; PushPull 1;
-    //    Duplex PrePostRecvs -- ctsIOPattern.cpp:797, :850, :907, :1001), doubled with -Verify:data so a receive
+    //    Duplex PrePostRecvs), doubled with -Verify:data so a receive
     //   held for verification keeps its slot (the pool is allocated and RIO-registered here, never grown)
     // connectionId: borrowed; must outlive *this
     // Throws std::bad_alloc; under RIO also wil::ResultException from THROW_WIN32_MSG(WSAGetLastError(), "RIORegisterBuffer")
-    // as legacy (ctsIOPattern.cpp:146-150). On throw, every registration made so far is deregistered exactly once,
+    // On throw, every registration made so far is deregistered exactly once,
     // before any policy-owned storage is freed.
     ctsIoPatternBufferPolicy(
         const ctsIoPatternSharedBuffers& shared,
@@ -131,7 +288,7 @@ public:
     {
         if constexpr (c_rio)
         {
-            // registration order as legacy: receive slots, connection ID, completion, send pool (ctsIOPattern.cpp:139-211)
+            // registration order: receive slots, connection ID, completion, send pool
             for (const ReceiveSlot& slot : m_receiveSlots)
             {
                 m_rio.m_ids.Register(slot.m_buffer, ReceiveSlotLength());
@@ -156,9 +313,9 @@ public:
     ctsIoPatternBufferPolicy(ctsIoPatternBufferPolicy&&) = delete;
     ctsIoPatternBufferPolicy& operator=(ctsIoPatternBufferPolicy&&) = delete;
 
-    // returns nullopt when no resource is free: a RIO send when every send-pool ID is leased (ctsIOPattern.cpp:580-587),
+    // returns nullopt when no resource is free: a RIO send when every send-pool ID is leased,
     // or a Recv when every receive slot is leased
-    // the send pattern offset advances only on a successful send acquisition (ctsIOPattern.cpp:695-697)
+    // the send pattern offset advances only on a successful send acquisition
     [[nodiscard]] std::optional<ctsTask> AcquireDataBuffer(ctsTaskAction action, uint32_t length) noexcept
     {
         ctsTask task;
@@ -259,7 +416,7 @@ public:
                 m_finCompletionLeased = true;
                 task.m_buffer = m_completionMessage.data();
                 task.m_bufferLength = c_completionMessageSize;
-                // legacy gives the FIN receive the Static type (ctsIOPattern.cpp:341)
+                // the FIN receive has the Static type
                 task.m_bufferType = ctsIoPatternBufferRole::FinReceive == role ? ctsTask::BufferType::Static : ctsTask::BufferType::CompletionMessage;
                 if constexpr (c_rio)
                 {
@@ -351,7 +508,7 @@ public:
     }
 
     // 0 under heap; under RIO receive slots + send-pool size + 2, constant for the object's life
-    // and equal to legacy GetRioBufferIdCount() before the first lease (ctsIOPattern.h:114-123)
+    // (the RIO buffer-ID count before the first lease)
     [[nodiscard]] size_t Capacity() const noexcept
     {
         if constexpr (c_rio)
@@ -365,11 +522,6 @@ public:
     }
 
     // the completion storage: holds "DONE" until a client "DONE" receive or a FIN receive writes into it
-    [[nodiscard]] const char* CompletionMessage() const noexcept
-    {
-        return m_completionMessage.data();
-    }
-
 private:
     static constexpr size_t c_npos = (std::numeric_limits<size_t>::max)();
     static constexpr uint32_t c_bitsPerWord = 64;
@@ -658,7 +810,7 @@ private:
     std::vector<char> m_rawRecvBuffer;
     // sized once at construction, never resized: acquire and return only flip m_leased
     const std::vector<ReceiveSlot> m_receiveSlots;
-    // "DONE" (ctsIOPattern.cpp:197); writable: the client "DONE" receive and the FIN receive write into it
+    // "DONE"; writable: the client "DONE" receive and the FIN receive write into it
     std::array<char, c_completionMessageSize> m_completionMessage{'D', 'O', 'N', 'E'};
     uint32_t m_sendOffset = 0;
     bool m_connectionIdLeased = false;

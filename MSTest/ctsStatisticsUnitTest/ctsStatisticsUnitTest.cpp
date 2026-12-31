@@ -18,7 +18,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 #include <ctString.hpp>
 
-#include "ctsIOPatternState.hpp"
+#include "ctsConfig.h"
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/network.h>
@@ -93,11 +93,6 @@ namespace ctsUnitTest
 TEST_CLASS(ctsStatisticsUnitTest)
 {
 private:
-    //
-    // The pattern state to use with each test
-    //
-    std::unique_ptr<ctsIoPatternState> pattern_state;
-
     enum Role
     {
         Client,

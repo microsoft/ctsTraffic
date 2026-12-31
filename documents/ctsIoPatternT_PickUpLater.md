@@ -14,7 +14,7 @@ branch state so a person or an LLM can continue without the original conversatio
 | OW-25 | Trim dead API from `ctThreadpoolQueue.hpp` (done). The later `ctCoalescingWork` helper is **dropped**: the queue is already minimal (single slot, latest wins, 219 lines), has one caller, and the helper would swap it for a harder-to-reason-about CAS state machine for the saving of one thread. Reopen only if broker refresh scheduling changes. | **Done** (trim in `b8efbbb`); helper dropped |
 | OW-27 | Active-callback list in `ctThreadIocp` is **`_DEBUG` only**, with a Debug-only fail-fast test. | **Done** (`b8efbbb`); x64 and Win32 verified |
 | OW-29 | **Measure first** (see section 1 notes), then choose A (24 instantiations), B (about 48) or C (leave). | **Map attribution done** (section 8); throughput spike not done; choice open |
-| OW-30a / OW-46 | **Flip the default to `template` and delete legacy together.** No fallback release. Do **not** unify the duplicate control-record reader or UDP splitter first; the template copy becomes the only copy. | Gated (see section 4) |
+| OW-30a / OW-46 | Legacy is removed; template is the only runtime path. No fallback release; rollback/comparison is shipped `Releases\2.0.4.0`. Do **not** unify the duplicate control-record reader or UDP splitter first. | Release gates remain (see section 4) |
 
 ### Implementation notes per item (as implemented)
 
@@ -54,9 +54,9 @@ optionally after a loopback throughput spike.
 - OW-16: connect outside the lock?
 - OW-47 (Q6): should `ShutdownRioIocp` cancel its own IO instead of requiring the broker to drain first?
 - OW-48 (Q9): is AcceptEx partial-listener success intentional?
-- OW-44: `-PatternEngine` disposition.
+- OW-44: `-PatternEngine` removed; historical comparison uses `Releases\2.0.4.0`.
 
-**Gated legacy retirement** (release gate in section 4): OW-30a / OW-46 / Workstream 4.
+**Legacy retirement implemented; release gates remain** (section 4): OW-30a / OW-46 / Workstream 4.
 
 **Open bugs and unverified items:** OW-17, 18, 19, 20, 30b, 30c; unverified OW-9..OW-14; OW-15; OW-28; OW-33.
 
@@ -84,13 +84,12 @@ shard retry, the `Flat` policy and a pure-virtual UDP timer).
   exit codes 0, 19,200 frames, 0 dropped). The full sweeps were **not** repeated (OW-50).
 - The two-VM lab and the confirm-ReSharper-honours-`NOLINT(clang-diagnostic-padded)` check (OW-35) are still open.
 
-## 4. Release gate before flipping the default and deleting legacy (OW-30a)
+## 4. Release gates after legacy removal (OW-30a)
 
 All of: two-VM lab and chaos (workstream 2b), performance benchmark with agreed tolerances (3b),
 `-ListenCompat` regression, Win32 and Debug sweeps, no open template-only bugs. Rollback after the flip is
 the previously shipped binary (2.0.4.0), because there is no fallback release.
-No new tests or fixes for legacy code in the meantime (`ctsIoPattern`, `ctsIoPatternState`,
-`ctsIOPatternMediaStream` are slated for deletion).
+The legacy engine has since been removed.
 
 ## 5. How to build and test
 
@@ -102,7 +101,7 @@ first. Another agent's session worktree may exist; leave it alone.
   for Release and Debug, x64 and Win32 (`/W4 /WX`). Roughly 5 to 15 minutes. Errors go to
   `%TEMP%\padrpt\build_<cfg>_<plat>.log`; status to `%TEMP%\padrpt\build_status.txt` (ends with `DONE`).
 - Tests with `runtests.ps1 -Dirs x64\Release,x64\Debug -TimeoutSec 1500` (about 45 to 60 minutes);
-  summary in `%TEMP%\padrpt\tests\summary.txt`. `ctsConfigPatternEngineUnitTest` needs `/InIsolation`
+  summary in `%TEMP%\padrpt\tests\summary.txt`. `ctsConfigUnitTest` needs `/InIsolation`
   (the script does this). Do not build while a sweep is running, because the build overwrites the DLLs.
 - The scripts live in the Copilot session folder
   `C:\Users\khorton\.copilot\session-state\6ae63056-84f3-4f7c-84ca-e581439d3148\files\`

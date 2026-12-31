@@ -15,11 +15,10 @@
 namespace ctsTraffic
 {
 //
-// The UDP server engine (refactor plan, "UDP engine plan"): the policy-composed replacement for the legacy
-// ctsIoPatternMediaStreamServer. Selected via -Protocol:udp -PatternEngine:template in the pattern factory.
+// The UDP server engine (refactor plan, "UDP engine plan"), selected via -Protocol:udp in the pattern factory.
 //
 // It sends the connection ID, then one tracked frame task at a time, each delayed to its place on the frame schedule.
-// The server posts no receives; its one receive slot carries the connection-ID datagram and is never returned (legacy).
+// The server posts no receives; its one receive slot carries the connection-ID datagram and is never returned.
 // It applies no rate limit or burst: the configuration rejects both for UDP (behavior contract Q13).
 //
 template <
@@ -108,7 +107,7 @@ public:
     }
 
 private:
-    // the datagram is built in the receive slot, which stays leased for the connection's life (legacy)
+    // the datagram is built in the receive slot, which stays leased for the connection's life
     ctsTask MakeConnectionIdTask() noexcept
     {
         auto task = m_buffer.AcquireDataBuffer(ctsTaskAction::Recv, details::pattern::c_udpFramingConnectionIdDatagramBytes);

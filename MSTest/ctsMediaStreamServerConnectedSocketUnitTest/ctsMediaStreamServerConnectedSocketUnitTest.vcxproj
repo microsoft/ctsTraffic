@@ -37,7 +37,7 @@
   <PropertyGroup Label="Globals">
     <ProjectGuid>{47AB4470-4617-47FA-9529-3A1D1DA7FAA0}</ProjectGuid>
     <Keyword>Win32Proj</Keyword>
-    <RootNamespace>ctsIOPatternStateUnitTest</RootNamespace>
+    <RootNamespace>ctsMediaStreamServerConnectedSocketUnitTest</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />

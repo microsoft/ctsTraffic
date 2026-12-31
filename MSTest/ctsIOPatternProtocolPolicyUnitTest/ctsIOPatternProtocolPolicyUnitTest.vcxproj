@@ -36,8 +36,6 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\..\ctl\ctTimer.cpp" />
-    <ClCompile Include="..\..\ctsTraffic\ctsIOPattern.cpp" />
-    <ClCompile Include="..\..\ctsTraffic\ctsIOPatternMediaStream.cpp" />
     <ClCompile Include="ctsIOPatternProtocolPolicyUnitTest.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -46,7 +44,7 @@
   <PropertyGroup Label="Globals">
     <ProjectGuid>{8C53AD53-E84C-4A13-ABE7-1BF779B06D9A}</ProjectGuid>
     <Keyword>Win32Proj</Keyword>
-    <RootNamespace>ctsIOPatternStateUnitTest</RootNamespace>
+    <RootNamespace>ctsIOPatternProtocolPolicyUnitTest</RootNamespace>
     <ProjectName>ctsIOPatternProtocolPolicyUnitTest</ProjectName>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>

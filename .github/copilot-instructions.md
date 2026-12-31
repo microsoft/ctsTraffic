@@ -16,7 +16,7 @@ quirks for `ctsTraffic`, `ctsPerf`, `ctl`, and `MSTest`.
   configs so `/p:RunCodeAnalysis=false` is honored uniformly. `ctsIOPatternFactory.cpp`
   requires `<AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>` in
   every `.vcxproj` that compiles it directly (`ctsTraffic`, `ctsIOPatternFactoryUnitTest`,
-  `ctsConfigPatternEngineUnitTest`) to stay below the COFF 65,535-section limit in `Debug`.
+  `ctsConfigUnitTest`) to stay below the COFF 65,535-section limit in `Debug`.
 
 ## 2. Explicit Per-Epoch Lifecycle (No Header-Only Lazy Singletons)
 
@@ -114,10 +114,10 @@ quirks for `ctsTraffic`, `ctsPerf`, `ctl`, and `MSTest`.
   referenced locals.
 - Never use `[&]` captures in async or worker-thread test lambdas; use explicit
   captures with verified lifetimes.
-- Bind a live parent `ctsSocket` via `SetParent()` in legacy UDP client
+- Bind a live parent `ctsSocket` via `SetParent()` in UDP client
   fixtures, and pair multi-epoch `ctsConfig::Startup()` calls with
   `ctsConfig::Cleanup()` and `ctsIoPatternSharedBuffersGuard`.
-- Run `ctsConfigPatternEngineUnitTest.dll` with `/InIsolation` (avoids stdout
+- Run `ctsConfigUnitTest.dll` with `/InIsolation` (avoids stdout
   handle conflicts with `CaptureStdout` and isolates long WMI `CheckOffloadRss`
   queries).
 

@@ -67,45 +67,5 @@ struct ctsTask
     {
         m_buffer = const_cast<char*>(buffer); // NOLINT(cppcoreguidelines-pro-type-const-cast)
     }
-
-    // typed views over the single buffer pointer; the bytes of a send are read-only by contract
-    [[nodiscard]] const char* SendBuffer() const noexcept
-    {
-        CTS_FAIL_FAST_IF_MSG(
-            ctsTaskAction::Send != m_ioAction,
-            "ctsTask::SendBuffer called on a task that is not a Send (action %d)", static_cast<int>(m_ioAction));
-        return m_buffer;
-    }
-
-    [[nodiscard]] char* RecvBuffer() noexcept
-    {
-        CTS_FAIL_FAST_IF_MSG(
-            ctsTaskAction::Recv != m_ioAction,
-            "ctsTask::RecvBuffer called on a task that is not a Recv (action %d)", static_cast<int>(m_ioAction));
-        return m_buffer;
-    }
-
-    static PCWSTR PrintTaskAction(const ctsTaskAction& action) noexcept
-    {
-        switch (action)
-        {
-            case ctsTaskAction::None:
-                return L"None";
-            case ctsTaskAction::Send:
-                return L"Send";
-            case ctsTaskAction::Recv:
-                return L"Recv";
-            case ctsTaskAction::GracefulShutdown:
-                return L"GracefulShutdown";
-            case ctsTaskAction::HardShutdown:
-                return L"HardShutdown";
-            case ctsTaskAction::Abort:
-                return L"Abort";
-            case ctsTaskAction::FatalAbort:
-                return L"FatalAbort";
-        }
-
-        return L"Unknown IOAction";
-    }
 };
 } // namespace

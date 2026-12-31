@@ -44,9 +44,8 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // The policy-composed TCP IO pattern (see ctsIoPattern_BehaviorContract.md section 9)
 // - composes the Protocol, Pattern, Buffer, Verification and rate-limit (pacing) policies
 // - every public method requires the caller to hold the parent socket's lock (section 9.11)
-// - the product path for -PatternEngine:template (TCP); -PatternEngine:legacy keeps the legacy ctsIoPattern
-// - "PPn decision" comments mark code that began as parity with legacy and was kept deliberately
-//   (ctsIoPatternT_RefactorPlan.md, post-parity cleanup)
+// - the TCP product path
+// - "PPn decision" comments are explained in ctsIoPatternT_RefactorPlan.md
 //
 namespace ctsTraffic
 {
@@ -64,7 +63,7 @@ class ctsIoPatternTcp final : public ctsIoPatternInterface // NOLINT(clang-diagn
 {
     static_assert(
         ctsIoPatternIsValidBufferVerification<BufferPolicy, Verification>,
-        "a shared receive buffer cannot be verified (ctsIOPattern.cpp:226-228)");
+        "a shared receive buffer cannot be verified");
 
     static constexpr bool c_listening = std::is_same_v<ProtocolTag, ctsIoPatternProtocolTcpServer>;
 
@@ -132,7 +131,7 @@ private:
     // the verification policy is an empty type when no verification is requested: it takes no space then
     [[msvc::no_unique_address]] Verification m_verification;
     ctsIOPatternRateLimitPolicy<RateLimitTag> m_pacing;
-    // D1: true from returning a delayed Send until CompleteIo for it (legacy ctsIoPattern::m_delayedSendPending)
+    // D1: true from returning a delayed Send until CompleteIo for it
     // declared last (not in the load-bearing order above) so the 1-byte member does not pad ahead of an 8-byte-aligned member
     bool m_delayedSendPending = false;
 
@@ -160,10 +159,10 @@ private:
     void StartStatistics() noexcept;
     void EndStatistics() noexcept;
 
-    // legacy CreateNewTask (ctsIOPattern.cpp:550-723) with the Pattern policy's request
+    // creates the task for the Pattern policy's next request
     ctsTask NextPayloadTask() noexcept;
 
-    // legacy CompleteIo for Send, Recv and the shutdown actions (ctsIOPattern.cpp:409-500)
+    // completion handling for Send, Recv and the shutdown actions
     void CompleteTransfer(const ctsTask& task, uint32_t completedBytes, uint32_t statusCode) noexcept;
 
     // resolves a verified receive that failed before the pattern completed, so later receives are not left waiting for it
@@ -180,10 +179,10 @@ ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, Rate
     m_buffer{shared, ReceivePoolSize(m_pattern.ReceiveSlotCount()), m_stats.m_connectionIdentifier},
     m_verification{MakeVerification(shared, ReceivePoolSize(m_pattern.ReceiveSlotCount()))}
 {
-    // Duplex may round an odd total up (ctsIOPattern.cpp:1004-1009)
+    // Duplex may round an odd total up
     m_protocol.SetMaxTransfer(m_pattern.TotalTransfer());
-    // servers generate the unique connection ID after the policies sampled their settings,
-    // as legacy (ctsIOPattern.h:423-427); the Buffer policy only borrows its address
+    // servers generate the unique connection ID after the policies sampled their settings;
+    // the Buffer policy only borrows its address
     // PP6 decision: kept; the Buffer policy only borrows the ID's address, so the position is unobservable in the product
     if constexpr (c_listening)
     {
@@ -225,7 +224,7 @@ ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verificati
         case details::pattern::ctsIoPatternType::SendCompletionAck:
         case details::pattern::ctsIoPatternType::SendAckConfirmation:
             task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::CompletionMessage, ctsTaskAction::Send);
-            memcpy_s(task.m_buffer, task.m_bufferLength, details::pattern::c_completionAck, sizeof(details::pattern::c_completionAck));
+            memcpy_s(task.m_buffer, task.m_bufferLength, c_completionAck, sizeof(c_completionAck));
             break;
 
         case details::pattern::ctsIoPatternType::RecvCompletion:
@@ -292,7 +291,7 @@ ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verifi
 
         case ctsTaskAction::FatalAbort:
             PRINT_DEBUG_INFO(L"\t\tctsIoPatternTcp : completing a FatalAbort (statusCode %u)\n", statusCode);
-            m_protocol.UpdateLastError(details::pattern::c_statusErrorNotAllDataTransferred);
+            m_protocol.UpdateLastError(c_statusErrorNotAllDataTransferred);
             break;
 
         case ctsTaskAction::Abort:
@@ -312,7 +311,7 @@ ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verifi
 
     if (task.m_ioAction != ctsTaskAction::None && NO_ERROR == statusCode)
     {
-        // the process-wide counters include control bytes, as legacy (P8)
+        // the process-wide counters include control bytes (P8)
         // PP9 decision: kept; user-visible (status output), see contract section 11 "PP9"
         if (ctsTaskAction::Send == task.m_ioAction)
         {
@@ -323,7 +322,7 @@ ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verifi
             ctsConfig::g_configSettings->TcpStatusDetails.m_bytesRecv.Add(completedBytes);
         }
 
-        // only tasks issued from the Pattern policy go back to it (ctsIOPattern.cpp:516-519)
+        // only tasks issued from the Pattern policy go back to it
         if (wasMoreIo)
         {
             if (ctsTaskAction::Send == task.m_ioAction)
@@ -339,7 +338,7 @@ ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verifi
     }
 
     // record success only after every other failure point was checked; a connection that transferred nothing never
-    // succeeds (Q24, an intended difference from legacy): it records NoDataTransferred, reported as TooFewBytes
+    // succeeds (Q24): it records NoDataTransferred, reported as TooFewBytes
     if (m_protocol.IsCompleted())
     {
         if (0 == m_stats.GetBytesTransferred())
@@ -463,7 +462,7 @@ ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verificati
         return {};
     }
 
-    // the buffer size is sampled before any resource check, as legacy
+    // the buffer size is sampled before any resource check
     // PP5 decision: kept; the sample must precede the Buffer acquire, and moving the delayed-Send hold ahead of it would change the number of
     // random draws under -Buffer ranges
     const uint64_t remainingTransfer = m_protocol.GetRemainingTransfer();
@@ -483,7 +482,7 @@ ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verificati
     // a Send is also held back while a delayed Send has not completed, so bytes reach the peer in pattern order
     if (ctsTaskAction::Send == request->m_action && m_delayedSendPending)
     {
-        // tracked like legacy (CreateTrackedTask marks this None task tracked); it carries no bytes
+        // tracked so its completion is accounted for; it carries no bytes
         ctsTask held;
         held.m_trackIo = true;
         return held;

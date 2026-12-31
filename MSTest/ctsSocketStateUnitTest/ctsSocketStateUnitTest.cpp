@@ -23,7 +23,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <ctString.hpp>
 
 #include "ctsConfig.h"
-#include "ctsIOPattern.h"
+#include "ctsIOPatternBufferPolicy.hpp"
 #include "ctsSocket.h"
 #include "ctsSocketState.h"
 #include "ctsSocketBroker.h"
@@ -175,10 +175,6 @@ void ctsSocketBroker::Closing(bool wasActive, _In_opt_ ctsSocketState*) noexcept
     }
 }
 
-[[nodiscard]] wil::cs_leave_scope_exit ctsIoPattern::AcquireIoPatternLock() const noexcept
-{
-    return {};
-}
 }
 
 ///

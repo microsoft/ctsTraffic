@@ -59,19 +59,6 @@ namespace
         CallbackDepthGuard& operator=(CallbackDepthGuard&&) = delete;
     };
 #endif
-
-    [[nodiscard]] ctsConfig::JitterFrameEntry ToConfigJitterEntry(const ctsIoPatternUdpFrameEntry& entry) noexcept
-    {
-        ctsConfig::JitterFrameEntry result{};
-        result.m_bytesReceived = entry.m_bytesReceived;
-        result.m_sequenceNumber = entry.m_sequenceNumber;
-        result.m_senderQpc = entry.m_senderQpc;
-        result.m_senderQpf = entry.m_senderQpf;
-        result.m_receiverQpc = entry.m_receiverQpc;
-        result.m_receiverQpf = entry.m_receiverQpf;
-        result.m_estimatedTimeInFlightMs = entry.m_estimatedTimeInFlightMs;
-        return result;
-    }
 } // namespace
 
 ctsIoPatternUdpThreadpoolTimer::ctsIoPatternUdpThreadpoolTimer(ctsIoPatternUdpTimerCallback_t timerCallback) :
@@ -214,9 +201,7 @@ void ctsIoPatternUdpProductionServices::PrintJitter(
     const ctsIoPatternUdpFrameEntry& current,
     const ctsIoPatternUdpFrameEntry& previous) noexcept
 {
-    const auto currentEntry = ToConfigJitterEntry(current);
-    const auto previousEntry = ToConfigJitterEntry(previous);
-    ctsConfig::PrintJitterUpdate(currentEntry, previousEntry);
+    ctsConfig::PrintJitterUpdate(current, previous);
 }
 
 void ctsIoPatternUdpProductionServices::PrintError(_In_opt_z_ const wchar_t* text) noexcept

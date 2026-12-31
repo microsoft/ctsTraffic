@@ -42,9 +42,6 @@
     <ClCompile Include="ctsConfig.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="ctsIOPattern.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
     <ClCompile Include="ctsIOPatternFactory.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -74,9 +71,6 @@
     </ClCompile>
     <ClCompile Include="ctsWinsockLayer.cpp">
       <Filter>WinsockCallouts</Filter>
-    </ClCompile>
-    <ClCompile Include="ctsIOPatternMediaStream.cpp">
-      <Filter>MediaStreaming</Filter>
     </ClCompile>
     <ClCompile Include="ctsMediaStreamServer.cpp">
       <Filter>MediaStreaming</Filter>
@@ -118,9 +112,6 @@
     <ClInclude Include="ctsConfig.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="ctsIOPattern.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
     <ClInclude Include="ctsIOTask.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -157,9 +148,6 @@
     <ClInclude Include="..\ctl\ctTimer.hpp">
       <Filter>ctl</Filter>
     </ClInclude>
-    <ClInclude Include="ctsIOPatternState.hpp">
-      <Filter>Header Files</Filter>
-    </ClInclude>
     <ClInclude Include="ctsStatistics.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -188,9 +176,6 @@
       <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternUdpFrameAccountingPolicy.hpp">
-      <Filter>IOPattern</Filter>
-    </ClInclude>
-    <ClInclude Include="ctsIOPatternUdpFramingPolicy.hpp">
       <Filter>IOPattern</Filter>
     </ClInclude>
     <ClInclude Include="ctsIOPatternUdpServer.h">

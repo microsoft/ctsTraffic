@@ -366,7 +366,7 @@ static_assert(SharedRio::c_sharedReceive && SharedRio::c_rio);
 static_assert(!PrivateHeap::c_sharedReceive && !PrivateHeap::c_rio);
 static_assert(!PrivateRio::c_sharedReceive && PrivateRio::c_rio);
 
-// the legacy send pattern (ctsIOPattern.cpp:55-58, :69-80): 16-bit little-endian counters, repeated every 0x10000 bytes
+// the send pattern: 16-bit little-endian counters, repeated every 0x10000 bytes
 void FillPattern(char* buffer, size_t size) noexcept
 {
     for (size_t i = 0; i < size; ++i)
@@ -433,9 +433,19 @@ RIO_BUFFERID RegisteredIdFor(const char* buffer, DWORD length)
     Assert::Fail(L"no registration for the buffer");
 }
 
+// the completion storage is only observable through its lease
+template <typename Policy>
+char* CompletionStorage(Policy& policy) noexcept
+{
+    const ctsTask lease = policy.AcquireControlBuffer(ctsIoPatternBufferRole::CompletionMessage, ctsTaskAction::Send);
+    policy.ReturnBuffer(lease);
+    return lease.m_buffer;
+}
+
 template <typename Policy>
 void AssertControlLeases(Policy& policy, const TestBuffers& buffers)
 {
+    const char* const completionStorage = CompletionStorage(policy);
     for (const auto action : {ctsTaskAction::Send, ctsTaskAction::Recv})
     {
         const ctsTask id = policy.AcquireControlBuffer(ctsIoPatternBufferRole::ConnectionId, action);
@@ -452,7 +462,7 @@ void AssertControlLeases(Policy& policy, const TestBuffers& buffers)
         Assert::IsTrue(completion.m_bufferType == ctsTask::BufferType::CompletionMessage, L"completion lease type");
         Assert::IsTrue(completion.m_ioAction == action, L"completion lease action");
         policy.ReturnBuffer(completion);
-        AssertSame(policy.CompletionMessage(), completion.m_buffer, L"completion lease uses the completion storage");
+        AssertSame(completionStorage, completion.m_buffer, L"completion lease uses the completion storage");
     }
 
     const ctsTask fin = policy.AcquireControlBuffer(ctsIoPatternBufferRole::FinReceive, ctsTaskAction::Recv);
@@ -460,7 +470,7 @@ void AssertControlLeases(Policy& policy, const TestBuffers& buffers)
     Assert::IsTrue(fin.m_bufferType == ctsTask::BufferType::Static, L"FIN lease type");
     Assert::IsTrue(fin.m_ioAction == ctsTaskAction::Recv, L"FIN lease action");
     policy.ReturnBuffer(fin);
-    AssertSame(policy.CompletionMessage(), fin.m_buffer, L"FIN lease uses the completion storage");
+    AssertSame(completionStorage, fin.m_buffer, L"FIN lease uses the completion storage");
 }
 
 // B1
@@ -560,10 +570,10 @@ void CompletionStorageHoldsDoneAndIsWritable()
     TestBuffers buffers;
     Policy policy{buffers.m_shared, c_receiveCount, buffers.m_connectionId};
 
-    const char* const completion = policy.CompletionMessage();
+    const char* const completion = CompletionStorage(policy);
     Assert::IsNotNull(completion);
     Assert::AreEqual(0, std::memcmp(completion, "DONE", 4), L"completion storage holds DONE");
-    AssertSame(completion, policy.CompletionMessage(), L"completion storage is stable");
+    AssertSame(completion, CompletionStorage(policy), L"completion storage is stable");
     Assert::IsFalse(completion == buffers.m_receive.data(), L"completion storage is not the shared sink");
 
     const auto assertCompletionId = [&completion](const ctsTask& task) {
@@ -591,7 +601,7 @@ void CompletionStorageHoldsDoneAndIsWritable()
     assertCompletionId(receive);
     std::memcpy(receive.m_buffer, "ABCD", 4);
     policy.ReturnBuffer(receive);
-    Assert::AreEqual(0, std::memcmp(policy.CompletionMessage(), "ABCD", 4), L"bytes received show up in CompletionMessage()");
+    Assert::AreEqual(0, std::memcmp(CompletionStorage(policy), "ABCD", 4), L"bytes received show up in the completion storage");
 
     const ctsTask fin = policy.AcquireControlBuffer(ctsIoPatternBufferRole::FinReceive, ctsTaskAction::Recv);
     AssertSame(completion, fin.m_buffer, L"FIN receive uses the completion storage");
@@ -601,7 +611,7 @@ void CompletionStorageHoldsDoneAndIsWritable()
     assertCompletionId(fin);
     std::memcpy(fin.m_buffer, "WXYZ", 4);
     policy.ReturnBuffer(fin);
-    Assert::AreEqual(0, std::memcmp(policy.CompletionMessage(), "WXYZ", 4), L"FIN bytes show up in CompletionMessage()");
+    Assert::AreEqual(0, std::memcmp(CompletionStorage(policy), "WXYZ", 4), L"FIN bytes show up in the completion storage");
 }
 
 // B4
@@ -1020,7 +1030,7 @@ void RegistrationOrderMatchesLegacy()
     }
     AssertSame(buffers.m_connectionId, r[c_receiveCount].m_buffer, L"then the ID");
     Assert::AreEqual(static_cast<DWORD>(ctsStatistics::ConnectionIdLength), r[c_receiveCount].m_length);
-    AssertSame(policy.CompletionMessage(), r[c_receiveCount + 1].m_buffer, L"then the completion");
+    AssertSame(CompletionStorage(policy), r[c_receiveCount + 1].m_buffer, L"then the completion");
     Assert::AreEqual(DWORD{4}, r[c_receiveCount + 1].m_length);
     for (uint32_t i = c_receiveCount + 2; i < c_receiveCount + 2 + c_sendIdCount; ++i)
     {
@@ -1162,7 +1172,7 @@ void ZeroReceiveSlotsHeap()
         Assert::AreEqual(i * c_maxBufferSize, send.m_bufferOffset);
         policy.ReturnBuffer(send);
     }
-    Assert::AreEqual(0, std::memcmp(policy.CompletionMessage(), "DONE", 4));
+    Assert::AreEqual(0, std::memcmp(CompletionStorage(policy), "DONE", 4));
 }
 
 // B22
@@ -1177,7 +1187,7 @@ void ZeroReceiveSlotsRio()
         const auto& r = rio::g_registrations;
         AssertSame(buffers.m_connectionId, r[0].m_buffer, L"first the ID");
         Assert::AreEqual(static_cast<DWORD>(ctsStatistics::ConnectionIdLength), r[0].m_length);
-        AssertSame(policy.CompletionMessage(), r[1].m_buffer, L"then the completion");
+        AssertSame(CompletionStorage(policy), r[1].m_buffer, L"then the completion");
         Assert::AreEqual(DWORD{4}, r[1].m_length);
         for (size_t i = 2; i < 2 + c_sendIdCount; ++i)
         {
@@ -1351,7 +1361,6 @@ void NoHeapOperationsInAcquireAndReturn(uint32_t receiveCount)
             policy.ReturnBuffer(policy.AcquireControlBuffer(ctsIoPatternBufferRole::CompletionMessage, action));
         }
         policy.ReturnBuffer(policy.AcquireControlBuffer(ctsIoPatternBufferRole::FinReceive, ctsTaskAction::Recv));
-        ok = ok && policy.CompletionMessage() != nullptr;
         ok = ok && policy.Capacity() == (Policy::c_rio ? receiveCount + c_sendIdCount + 2 : 0u);
     }
     ledger::Disarm();

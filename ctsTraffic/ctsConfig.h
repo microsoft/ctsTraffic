@@ -40,6 +40,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 //
 
 #include "ctsStatistics.hpp"
+#include "ctsIOPatternUdpFrameAccountingPolicy.hpp"
 
 namespace ctsTraffic
 {
@@ -219,13 +220,6 @@ namespace ctsTraffic
             PushPull,
             Duplex,
             MediaStream
-        };
-
-        // which IO pattern engine implements the IoPatternType (-PatternEngine)
-        enum class PatternEngineType : std::uint8_t
-        {
-            Legacy,
-            Template
         };
 
         struct ListenEndpoint // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
@@ -417,18 +411,9 @@ namespace ctsTraffic
 
         void PrintLegend() noexcept;
 
-        struct JitterFrameEntry
-        {
-            int64_t m_bytesReceived = 0LL;
-            int64_t m_sequenceNumber = 0LL;
-            int64_t m_senderQpc = 0LL;
-            int64_t m_senderQpf = 0LL;
-            int64_t m_receiverQpc = 0LL;
-            int64_t m_receiverQpf = 0LL;
-            double m_estimatedTimeInFlightMs = 0;
-        };
-
-        void PrintJitterUpdate(const JitterFrameEntry& currentFrame, const JitterFrameEntry& previousFrame) noexcept;
+        void PrintJitterUpdate(
+            const details::pattern::ctsIoPatternUdpFrameEntry& currentFrame,
+            const details::pattern::ctsIoPatternUdpFrameEntry& previousFrame) noexcept;
 
         void __cdecl PrintSummary(_In_ _Printf_format_string_ PCWSTR text, ...) noexcept;
         void PrintStatusUpdate() noexcept;
@@ -730,7 +715,6 @@ namespace ctsTraffic
             ProtocolType Protocol = ProtocolType::NoProtocolSet;
             TcpShutdownType TcpShutdown = TcpShutdownType::NoShutdownOptionSet;
             IoPatternType IoPattern = IoPatternType::NoIoSet;
-            PatternEngineType PatternEngine = PatternEngineType::Legacy;
             WorkaroundType Workarounds = NoWorkaroundSet;
             OptionType Options = NoOptionSet;
 

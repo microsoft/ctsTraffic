@@ -22,7 +22,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <Windows.h>
 // local headers
 #include "ctsConfig.h"
-#include "ctsIOPattern.h"
+#include "ctsIOPatternBufferPolicy.hpp"
 #include "ctsSocketBroker.h"
 #include "ctsMediaStreamServer.h"
 // wil headers always included last

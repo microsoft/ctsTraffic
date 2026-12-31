@@ -20,7 +20,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <memory>
 #include <utility>
 // project headers
-#include "ctsIOPatternUdpFramingPolicy.hpp"
+#include "ctsMediaStreamProtocol.hpp"
 #include "ctsIOPatternUdpFrameAccountingPolicy.hpp"
 #include "ctsIOPatternUdpStatusPolicy.hpp"
 #include "ctsIOPatternUdpTimerPolicy.hpp"
@@ -36,7 +36,7 @@ class ctsSocket;
 
 //
 // The UDP engine seams (refactor plan, "UDP engine plan"). The production implementations live in
-// ctsIOPatternUdpServices.{h,cpp} and are wired through ctsIOPatternFactory.cpp when -PatternEngine:template is selected.
+// ctsIOPatternUdpServices.{h,cpp} and are wired through ctsIOPatternFactory.cpp.
 //
 namespace ctsTraffic::details::pattern
 {
@@ -82,11 +82,11 @@ private:
 
 using ctsIoPatternUdpTimerCallback_t = std::move_only_function<void() const noexcept>;
 
-// A one-shot timer owned by a UDP engine (legacy: a threadpool timer created in the client constructor).
+// A one-shot timer owned by a UDP engine.
 // DisarmPermanently cancels any pending callback and makes every later Arm a no-op (it cannot be undone), without
 // waiting for a running callback: it is safe under ctsSocket::m_lock. It does NOT guarantee that no callback is running.
 // CancelAndWait must leave no callback running or pending: after it returns, Arm is a no-op. It is the policy that
-// closes legacy's teardown race (P6, Q20). The production implementation wraps a threadpool timer.
+// closes the teardown race. The production implementation wraps a threadpool timer.
 // A Timer is constructed in place by its engine from a ctsIoPatternUdpTimerCallback_t alone: it is never moved.
 template <typename T>
 concept ctsIoPatternUdpTimerType = requires(T& timer, int64_t delayMs) {
@@ -96,8 +96,8 @@ concept ctsIoPatternUdpTimerType = requires(T& timer, int64_t delayMs) {
     { timer.CancelAndWait() } noexcept;
 };
 
-// The out-of-band actions the client engine requests from its timers (legacy SendTaskToCallback with a static START
-// Send, an Abort task and a FatalAbort task).
+// The out-of-band actions the client engine requests from its timers (a static START Send, an Abort task and a
+// FatalAbort task).
 template <typename T>
 concept ctsIoPatternUdpCallbackSinkType = requires(T& sink) {
     // resend the START message (the stream has not started)
@@ -116,7 +116,7 @@ enum class ctsIoPatternUdpFrameCounter : uint8_t
     Error
 };
 
-// Where the media policies report counters, jitter and error text (legacy: the global ctsConfig::g_configSettings
+// Where the media policies report counters, jitter and error text (in production: the global ctsConfig::g_configSettings
 // UdpStatusDetails counters, ctsConfig::PrintJitterUpdate and ctsConfig::PrintErrorInfo). The engines' own per-connection
 // counters are updated by the engine before it forwards to the Services' observer methods.
 template <typename T>

@@ -488,14 +488,15 @@ function New-Phase5DeterministicSchedule {
     )
     Set-StrictMode -Version Latest
     $scenarios = @('T1', 'T2', 'T3', 'T4', 'T5', 'T6')
-    $engines = @('template', 'legacy')
+    $engines = @('template')
     $interruptFamilies = @('TimeLimit', 'CtrlBreak', 'PeerHardKill')
     $schedule = [Collections.Generic.List[object]]::new()
     $idx = 0
     foreach ($tier in $Tiers) {
         foreach ($scenario in $scenarios) {
             foreach ($engine in $engines) {
-                $family = $interruptFamilies[$idx % $interruptFamilies.Count]
+                # Offset by tier so each scenario meets every interrupt family across three tiers.
+                $family = $interruptFamilies[($idx + [Array]::IndexOf($Tiers, $tier)) % $interruptFamilies.Count]
                 $idx++
                 $schedule.Add([pscustomobject]@{
                     Order           = $idx
@@ -549,7 +550,6 @@ function New-Phase5ScenarioSpec {
         foreach ($a in @(
             "-Listen:${ServerAddress}:${Port}",
             '-Protocol:udp',
-            "-PatternEngine:$Engine",
             "-BitsPerSecond:$bps",
             "-FrameRate:$fps",
             '-BufferDepth:1',
@@ -564,7 +564,6 @@ function New-Phase5ScenarioSpec {
             "-Bind:$ClientAddress",
             "-Port:$Port",
             '-Protocol:udp',
-            "-PatternEngine:$Engine",
             "-Connections:$connections",
             '-Iterations:1',
             "-BitsPerSecond:$bps",
@@ -615,13 +614,12 @@ function New-Phase5ScenarioSpec {
             }
         }
 
-        $verifyMode = if ($Engine -eq 'legacy' -and $prePostRecvs -gt 1) { 'connection' } else { @('data', 'data', 'connection')[$Rng.Next(0, 3)] }
+        $verifyMode = @('data', 'data', 'connection')[$Rng.Next(0, 3)]
         $msgWaitAll = if ($ioFunction -eq 'ReadWriteFile') { 'off' } else { @('on', 'off')[$Rng.Next(0, 2)] }
 
         $commonTcp = [Collections.Generic.List[string]]::new()
         foreach ($a in @(
             "-Pattern:$pattern",
-            "-PatternEngine:$Engine",
             "-IO:$ioFunction",
             "-MsgWaitAll:$msgWaitAll",
             "-Verify:$verifyMode",
@@ -712,7 +710,6 @@ function New-Phase5ScenarioSpec {
         Tier                 = $Tier
         Protocol             = $protocol
         Port                 = $Port
-        PatternEngine        = $Engine
         IoFunction           = $ioFunction
         ConnFunction         = $connFunction
         Connections          = $connections
@@ -787,7 +784,7 @@ function Get-Phase3to5Matrix {
 
     $p4a = @(if ($runP4) {
         foreach ($flavor in 'Release', 'Debug', 'ReleaseVerifier') {
-            foreach ($engine in 'template', 'legacy') {
+            foreach ($engine in 'template') {
                 [pscustomobject]@{
                     Phase = '4'; SubPhase = '4a'; Id = "p4a-udp-clean-$($flavor.ToLowerInvariant())-$engine"
                     ServerFlavor = $flavor; ClientFlavor = $flavor
@@ -1738,12 +1735,7 @@ function Test-Phase4aUdpCleanResult {
     if ($jitterRows.Count -le 0) {
         return [pscustomobject]@{ Passed = $false; Reason = 'Client jitter CSV has zero data rows' }
     }
-    # Legacy ctsTraffic reports SenderQpf in Q22 fixed-point (QPF * 65536).
-    $expectedSenderQpf = if ($Case.PSObject.Properties['ServerEngine'] -and $Case.ServerEngine -eq 'legacy') {
-        $ServerMeasuredQpf * 65536L
-    } else {
-        $ServerMeasuredQpf
-    }
+    $expectedSenderQpf = $ServerMeasuredQpf
     $checkedQpfRows = 0
     foreach ($jr in $jitterRows) {
         $senderQpf = 0L; $receiverQpf = 0L; $relFlight = 0.0; $jitterVal = 0.0
@@ -1790,7 +1782,7 @@ function Test-Phase4bUdpStartupOutageResult {
     if ($ClientEvidence.Debugger.TargetExit -ne $Case.Connections) {
         return [pscustomobject]@{ Passed = $false; Reason = "client TargetExit ($($ClientEvidence.Debugger.TargetExit)) != expected $($Case.Connections) FATALABORT protocol errors" }
     }
-    $fatalPattern = 'ctsIOPatternMediaStreamClient - issuing a FATALABORT to close the connection - have received nothing from the server'
+    $fatalPattern = 'ctsIoPatternUdpClient - issuing a FATALABORT to close the connection - have received nothing from the server'
     if ($ClientEvidence.ErrorsText -notmatch [regex]::Escape($fatalPattern) -and
         $ClientEvidence.StderrText -notmatch [regex]::Escape($fatalPattern)) {
         return [pscustomobject]@{ Passed = $false; Reason = 'Missing FATALABORT log line on client startup outage' }
@@ -3346,7 +3338,7 @@ function Invoke-Phase3to5Controller {
             foreach ($c in $matrix.Phase3a) {
                 Update-Phase3to5ControllerHeartbeat -PhaseLabel '3' -SubPhaseLabel '3a' -CaseId $c.Id
                 $srvArgs = @("-ListenCompat:$($script:TwoVmServerIp)", "-Port:$($script:TwoVmPort)", "-ServerExitLimit:$($c.Connections)",
-                    '-PatternEngine:template', "-Pattern:$($c.Pattern)", "-IO:$($c.Io)", "-Transfer:$($c.Transfer)", "-PrePostSends:$($c.PrePostSends)",
+                    "-Pattern:$($c.Pattern)", "-IO:$($c.Io)", "-Transfer:$($c.Transfer)", "-PrePostSends:$($c.PrePostSends)",
                     '-Verify:data', '-ErrorFilename:server-errors.log', '-ConnectionFilename:server-connections.log', '-StatusFilename:server-status.csv', '-StatusUpdate:500')
                 $cliArgs = @("-Target:$($script:TwoVmServerIp)", "-Bind:$($script:TwoVmClientIp)", "-Port:$($script:TwoVmPort)",
                     "-Connections:$($c.Connections)", '-Iterations:1', "-Pattern:$($c.Pattern)", "-IO:$($c.Io)", "-Transfer:$($c.Transfer)", "-PrePostSends:$($c.PrePostSends)",
@@ -3360,7 +3352,7 @@ function Invoke-Phase3to5Controller {
             }
             foreach ($c in $matrix.Phase3b) {
                 Update-Phase3to5ControllerHeartbeat -PhaseLabel '3' -SubPhaseLabel '3b' -CaseId $c.Id
-                $common = @('-PatternEngine:template', '-Pattern:Push', '-IO:iocp', '-PrePostSends:0', '-Buffer:65536',
+                $common = @('-Pattern:Push', '-IO:iocp', '-PrePostSends:0', '-Buffer:65536',
                     "-Transfer:$($c.Transfer)", "-InlineCompletions:$($c.InlineCompletions)", '-ConsoleVerbosity:6', '-StatusUpdate:1000')
                 $srvArgs = @("-Listen:$($script:TwoVmServerIp)", "-Port:$($script:TwoVmPort)", "-ServerExitLimit:$($c.Connections)",
                     '-ErrorFilename:server-errors.log', '-ConnectionFilename:server-connections.csv', '-StatusFilename:server-status.csv') + $common
@@ -3375,7 +3367,7 @@ function Invoke-Phase3to5Controller {
             }
             foreach ($c in $matrix.Phase3c) {
                 Update-Phase3to5ControllerHeartbeat -PhaseLabel '3' -SubPhaseLabel '3c' -CaseId $c.Id
-                $common = @('-PatternEngine:template', '-Pattern:Duplex', '-IO:iocp', "-Transfer:$($c.Transfer)", "-Buffer:$($c.Buffer)",
+                $common = @('-Pattern:Duplex', '-IO:iocp', "-Transfer:$($c.Transfer)", "-Buffer:$($c.Buffer)",
                     "-InlineCompletions:$($c.InlineCompletions)", '-ConsoleVerbosity:1', '-StatusUpdate:2000')
                 $srvArgs = @("-Listen:$($script:TwoVmServerIp)", "-Port:$($script:TwoVmPort)", '-Acc:AcceptEx', "-ServerExitLimit:$($c.ExpectedTotalConnections)",
                     '-ErrorFilename:server-errors.log', '-ConnectionFilename:server-connections.log', '-StatusFilename:server-status.csv') + $common
@@ -3398,7 +3390,7 @@ function Invoke-Phase3to5Controller {
         if ($request.Options.Phase -in 'all', '4') {
             foreach ($c in $matrix.Phase4a) {
                 Update-Phase3to5ControllerHeartbeat -PhaseLabel '4' -SubPhaseLabel '4a' -CaseId $c.Id
-                $common = @('-Protocol:udp', "-PatternEngine:$($c.ServerEngine)", "-BitsPerSecond:$($c.BitsPerSecond)",
+                $common = @('-Protocol:udp', "-BitsPerSecond:$($c.BitsPerSecond)",
                     "-FrameRate:$($c.FrameRate)", "-BufferDepth:$($c.BufferDepth)", "-StreamLength:$($c.StreamLength)", '-StatusUpdate:500')
                 $srvArgs = @("-Listen:$($script:TwoVmServerIp)", "-Port:$($script:TwoVmPort)", "-ServerExitLimit:$($c.Connections)",
                     '-ErrorFilename:server-errors.log', '-ConnectionFilename:server-connections.log', '-StatusFilename:server-status.csv') + $common
@@ -3422,7 +3414,7 @@ function Invoke-Phase3to5Controller {
                 # bind(), and WSASendTo while zero frames/ICMP reach ctsRel-B -> triggering true FATALABORT.
                 $null = Set-TwoVmTestNicState -Nic $serverTestNic -GuestSession $serverEp.Session -TargetState Disconnected -ExpectedIpAddress $script:TwoVmServerIp
                 try {
-                    $common = @('-Protocol:udp', '-PatternEngine:template', "-BitsPerSecond:$($c.BitsPerSecond)",
+                    $common = @('-Protocol:udp', "-BitsPerSecond:$($c.BitsPerSecond)",
                         "-FrameRate:$($c.FrameRate)", "-BufferDepth:$($c.BufferDepth)", "-StreamLength:$($c.StreamLength)", '-StatusUpdate:500')
                     $cliArgs = @("-Target:$($script:TwoVmServerIp)", "-Bind:$($script:TwoVmClientIp)", "-Port:$($script:TwoVmPort)",
                         "-Connections:$($c.Connections)", '-Iterations:1',
@@ -3457,7 +3449,7 @@ function Invoke-Phase3to5Controller {
 
             foreach ($c in $matrix.Phase4c) {
                 Update-Phase3to5ControllerHeartbeat -PhaseLabel '4' -SubPhaseLabel '4c' -CaseId $c.Id
-                $common = @('-Protocol:udp', '-PatternEngine:template', "-BitsPerSecond:$($c.BitsPerSecond)",
+                $common = @('-Protocol:udp', "-BitsPerSecond:$($c.BitsPerSecond)",
                     "-FrameRate:$($c.FrameRate)", "-BufferDepth:$($c.BufferDepth)", "-StreamLength:$($c.StreamLength)", '-StatusUpdate:250')
                 $srvArgs = @("-Listen:$($script:TwoVmServerIp)", "-Port:$($script:TwoVmPort)", "-ServerExitLimit:$($c.Connections)",
                     '-ErrorFilename:server-errors.log', '-ConnectionFilename:server-connections.log', '-StatusFilename:server-status.csv') + $common
@@ -3522,7 +3514,7 @@ function Invoke-Phase3to5Controller {
             foreach ($c in $matrix.Phase4d) {
                 Update-Phase3to5ControllerHeartbeat -PhaseLabel '4' -SubPhaseLabel '4d' -CaseId $c.Id
                 if ($c.Protocol -eq 'tcp') {
-                    $common = @('-PatternEngine:template', "-Pattern:$($c.Pattern)", "-IO:$($c.Io)", "-Transfer:$($c.Transfer)", "-Buffer:$($c.Buffer)", '-Verify:data', '-StatusUpdate:500')
+                    $common = @("-Pattern:$($c.Pattern)", "-IO:$($c.Io)", "-Transfer:$($c.Transfer)", "-Buffer:$($c.Buffer)", '-Verify:data', '-StatusUpdate:500')
                     $srvArgs = @("-Listen:$($script:TwoVmServerIp)", "-Port:$($script:TwoVmPort)", "-ServerExitLimit:$($c.Connections)",
                         '-ErrorFilename:server-errors.log', '-ConnectionFilename:server-connections.log', '-StatusFilename:server-status.csv') + $common
                     $cliArgs = @("-Target:$($script:TwoVmServerIp)", "-Bind:$($script:TwoVmClientIp)", "-Port:$($script:TwoVmPort)",
@@ -3531,7 +3523,7 @@ function Invoke-Phase3to5Controller {
                     $run = Invoke-Phase3to5StandardPair -ServerEndpoint $serverEp -ClientEndpoint $clientEp -ServerFlavor $c.ServerFlavor -ClientFlavor $c.ClientFlavor `
                         -PhaseLabel '4' -SubPhaseLabel '4d' -CaseId $c.Id -ServerArgs $srvArgs -ClientArgs $cliArgs -Protocol TCP -TimeoutSeconds 90
                 } else {
-                    $common = @('-Protocol:udp', '-PatternEngine:template', "-BitsPerSecond:$($c.BitsPerSecond)",
+                    $common = @('-Protocol:udp', "-BitsPerSecond:$($c.BitsPerSecond)",
                         "-FrameRate:$($c.FrameRate)", "-BufferDepth:$($c.BufferDepth)", "-StreamLength:$($c.StreamLength)", '-StatusUpdate:500')
                     $srvArgs = @("-Listen:$($script:TwoVmServerIp)", "-Port:$($script:TwoVmPort)", "-ServerExitLimit:$($c.Connections)",
                         '-ErrorFilename:server-errors.log', '-ConnectionFilename:server-connections.log', '-StatusFilename:server-status.csv') + $common
@@ -3752,7 +3744,7 @@ function Invoke-Phase3to5Controller {
                 $p5Rounds++
                 $t = $activeTiersArr[$rng.Next(0, $activeTiersArr.Count)]
                 $sc = $scenarios[$rng.Next(0, $scenarios.Count)]
-                $eng = if ($rng.Next(0, 100) -lt 80) { 'template' } else { 'legacy' }
+                $eng = 'template'
                 $null = & $invokeOneChaosRound $p5Rounds $t $sc $eng '' $false
             }
             $werP5 = Test-TwoVmPhaseWerAndBoot -Endpoints $script:endpoints -Credential $credential -PhaseTag 'phase5-final' -EvidenceRunRoot $request.RunRoot

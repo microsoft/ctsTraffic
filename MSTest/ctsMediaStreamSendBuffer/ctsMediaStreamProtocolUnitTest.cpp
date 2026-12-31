@@ -15,29 +15,21 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "CppUnitTest.h"
 
 #include <string>
+#include <vector>
 #include <ctString.hpp>
 #include "ctsMediaStreamProtocol.hpp"
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace ctsTraffic;
-#define c_udpDatagramMaximumSizeBytes 1400
+using namespace ctsTraffic::details::pattern;
+
+constexpr uint32_t c_maxDatagramBytes = 1400;
 
 const ctsConfig::MediaStreamSettings& ctsConfig::GetMediaStream() noexcept
 {
     static MediaStreamSettings returnSettings{};
-    returnSettings.DatagramMaxSize = 1400;
+    returnSettings.DatagramMaxSize = c_maxDatagramBytes;
     return returnSettings;
-}
-
-template <>
-std::wstring __cdecl Microsoft::VisualStudio::CppUnitTestFramework::ToString<MediaStreamAction>(const MediaStreamAction& _message)
-{
-    switch (_message)
-    {
-        case MediaStreamAction::START:
-            return L"START";
-    }
-    return wil::str_printf<std::wstring>(L"Unknown Message (0x%x)", _message);
 }
 
 namespace ctsUnitTest
@@ -50,7 +42,7 @@ TEST_CLASS(ctsMediaStreamProtocolUnitTest)
 public:
     TEST_METHOD(IteratorSingleBufferValidationTest)
     {
-        ctsMediaStreamSendRequests testbuffer(c_udpDatagramDataHeaderLength + 1, SequenceNumber, BufferPtr);
+        ctsMediaStreamSendRequests testbuffer(c_udpFramingDataHeaderBytes + 1, SequenceNumber, BufferPtr);
 
         Assert::IsFalse(
             testbuffer.begin() == testbuffer.end(),
@@ -71,7 +63,7 @@ public:
 
     TEST_METHOD(IteratorMultipleBufferValidationTest)
     {
-        ctsMediaStreamSendRequests testbuffer(c_udpDatagramMaximumSizeBytes + 1, SequenceNumber, BufferPtr);
+        ctsMediaStreamSendRequests testbuffer(c_maxDatagramBytes + 1, SequenceNumber, BufferPtr);
         Assert::IsFalse(
             testbuffer.begin() == testbuffer.end(),
             L"begin(iterator) cannot equal end(iterator)");
@@ -91,7 +83,7 @@ public:
 
     TEST_METHOD(TinySendRequest)
     {
-        static constexpr uint32_t buffer_size = c_udpDatagramDataHeaderLength + 1;
+        static constexpr uint32_t buffer_size = c_udpFramingDataHeaderBytes + 1;
 
         ctsMediaStreamSendRequests testbuffer(buffer_size, SequenceNumber, BufferPtr);
         this->verify_protocol_header(testbuffer);
@@ -103,7 +95,7 @@ public:
 
     TEST_METHOD(OneDatagramSendRequest)
     {
-        static constexpr uint32_t buffer_size = c_udpDatagramMaximumSizeBytes;
+        static constexpr uint32_t buffer_size = c_maxDatagramBytes;
 
         ctsMediaStreamSendRequests testbuffer(buffer_size, SequenceNumber, BufferPtr);
         this->verify_protocol_header(testbuffer);
@@ -115,7 +107,7 @@ public:
 
     TEST_METHOD(OneDatagramMinusOneSendRequest)
     {
-        static constexpr uint32_t buffer_size = c_udpDatagramMaximumSizeBytes - 1;
+        static constexpr uint32_t buffer_size = c_maxDatagramBytes - 1;
 
         ctsMediaStreamSendRequests testbuffer(buffer_size, 1, nullptr);
         this->verify_protocol_header(testbuffer);
@@ -127,7 +119,7 @@ public:
 
     TEST_METHOD(OneDatagramPlusOneSendRequest)
     {
-        static constexpr uint32_t buffer_size = c_udpDatagramMaximumSizeBytes + 1;
+        static constexpr uint32_t buffer_size = c_maxDatagramBytes + 1;
 
         ctsMediaStreamSendRequests testbuffer(buffer_size, SequenceNumber, BufferPtr);
         this->verify_protocol_header(testbuffer);
@@ -135,11 +127,24 @@ public:
 
         static constexpr uint32_t expected_datagram_count = 2;
         Assert::AreEqual(expected_datagram_count, dgrams_returned);
+
+        // the first datagram shrinks so the last one holds the header plus at least one payload byte
+        std::vector<uint32_t> sizes;
+        for (const auto& buffer_array : testbuffer)
+        {
+            uint32_t datagram_bytes = 0;
+            for (const auto& wsa_buf : buffer_array)
+            {
+                datagram_bytes += wsa_buf.len;
+            }
+            sizes.push_back(datagram_bytes);
+        }
+        Assert::IsTrue(sizes == std::vector<uint32_t>{c_maxDatagramBytes - c_udpFramingDataHeaderBytes, c_udpFramingDataHeaderBytes + 1});
     }
 
     TEST_METHOD(ExactlyTwoDatagramSendRequest)
     {
-        static constexpr uint32_t buffer_size = 2 * c_udpDatagramMaximumSizeBytes;
+        static constexpr uint32_t buffer_size = 2 * c_maxDatagramBytes;
 
         ctsMediaStreamSendRequests testbuffer(buffer_size, SequenceNumber, BufferPtr);
         this->verify_protocol_header(testbuffer);
@@ -161,15 +166,23 @@ public:
         Assert::AreEqual(expected_datagram_count, dgrams_returned);
     }
 
-    TEST_METHOD(ConstructStart)
+    TEST_METHOD(StartTaskCarriesTheStartMessage)
     {
-        Assert::AreEqual(c_udpDatagramStartStringLength, static_cast<uint32_t>(strlen(g_udpDatagramStartString)));
+        const ctsTask task = ctsIoPatternUdpFraming::MakeStartTask();
+        Assert::IsTrue(ctsTaskAction::Send == task.m_ioAction);
+        Assert::IsFalse(task.m_trackIo);
+        Assert::AreEqual(5u, task.m_bufferLength);
+        Assert::AreEqual(0, memcmp(task.m_buffer, "START", 5));
 
-        const ctsTask test_task(ctsMediaStreamMessage::Construct(MediaStreamAction::START));
-        Assert::AreEqual(c_udpDatagramStartStringLength, test_task.m_bufferLength);
+        // accepted: throwing fails the test
+        ctsIoPatternUdpFraming::ParseStartMessage(task.m_buffer, task.m_bufferLength);
+    }
 
-        const ctsMediaStreamMessage round_trip(ctsMediaStreamMessage::Extract(test_task.m_buffer, test_task.m_bufferLength));
-        Assert::AreEqual(MediaStreamAction::START, round_trip.m_action);
+    TEST_METHOD(ParseStartMessageRejectsAnythingElse)
+    {
+        Assert::ExpectException<wil::ResultException>([] { ctsIoPatternUdpFraming::ParseStartMessage("START", 4); });
+        Assert::ExpectException<wil::ResultException>([] { ctsIoPatternUdpFraming::ParseStartMessage("start", 5); });
+        Assert::ExpectException<wil::ResultException>([] { ctsIoPatternUdpFraming::ParseStartMessage("STARTS", 6); });
     }
 
 private:
@@ -177,8 +190,8 @@ private:
     {
         for (auto& buffer_array : _testbuffer)
         {
-            Assert::AreEqual(static_cast<ULONG>(c_udpDatagramProtocolHeaderFlagLength), buffer_array[0].len);
-            Assert::AreEqual(c_udpDatagramProtocolHeaderFlagData, *reinterpret_cast<unsigned short*>(buffer_array[0].buf));
+            Assert::AreEqual(static_cast<ULONG>(c_udpFramingFlagBytes), buffer_array[0].len);
+            Assert::AreEqual(c_udpFramingFlagData, *reinterpret_cast<unsigned short*>(buffer_array[0].buf));
         }
     }
 

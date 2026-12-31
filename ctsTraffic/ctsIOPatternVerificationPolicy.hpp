@@ -38,7 +38,7 @@ namespace ctsTraffic
 {
 namespace details
 {
-// RtlCompareMemory returns the first offset at which the buffers differ (ctsIOPattern.cpp:752-760)
+// RtlCompareMemory returns the first offset at which the buffers differ
 // prints the corruption message on a mismatch; returns whether every byte matched
 inline bool ComparePatternBytes(
     const char* pattern, uint32_t sharedSize, uint32_t patternOffset, const char* receivedBuffer, uint32_t bytes) noexcept
@@ -83,7 +83,8 @@ public:
         return 0;
     }
 
-    [[nodiscard]] static constexpr bool Verify(const ctsTask&, uint32_t) noexcept
+    template <typename Release>
+    [[nodiscard]] static constexpr bool Verify(const ctsTask&, uint32_t, Release&&) noexcept
     {
         return true;
     }
@@ -93,13 +94,10 @@ public:
         return 0;
     }
 
-    [[nodiscard]] static constexpr bool SkipReceive(const ctsTask&) noexcept
+    template <typename Release>
+    [[nodiscard]] static constexpr bool SkipReceive(const ctsTask&, Release&&) noexcept
     {
         return true;
-    }
-
-    static constexpr void Abandon() noexcept
-    {
     }
 };
 
@@ -152,11 +150,10 @@ public:
         return expected;
     }
 
-    // Resolves a registered receive that completed with 'bytes' (a receive that was never registered is verified
-    // immediately against the running offset, which must equal its m_expectedPatternOffset).
+    // Resolves a registered receive that completed with 'bytes'.
     // Returns false on a data mismatch (after printing the corruption message), including a mismatch in a receive
-    // posted earlier whose completion was held until now. The offset advances on a match and on a mismatch
-    // (ctsIOPattern.cpp:491-492). Only a tracked Recv is verified; anything else returns true with no advance.
+    // posted earlier whose completion was held until now. The offset advances on a match and on a mismatch.
+    // Only a tracked Recv is verified; anything else returns true with no advance.
     // A receive that completes before an earlier posted receive is held, with its slot still leased (its bytes are
     // not copied), and is verified when the earlier receives resolve.
     // release(task) is called once for every receive this call resolves, after its bytes were verified, so the
@@ -167,21 +164,11 @@ public:
         return Resolve(task, bytes, true, std::forward<Release>(release));
     }
 
-    [[nodiscard]] bool Verify(const ctsTask& task, uint32_t bytes) noexcept
-    {
-        return Resolve(task, bytes, true, [](const ctsTask&) noexcept {});
-    }
-
     // Resolves a registered receive that transferred no verifiable data (it failed or was canceled)
     template <typename Release>
     [[nodiscard]] bool SkipReceive(const ctsTask& task, Release&& release) noexcept
     {
         return Resolve(task, 0, false, std::forward<Release>(release));
-    }
-
-    [[nodiscard]] bool SkipReceive(const ctsTask& task) noexcept
-    {
-        return Resolve(task, 0, false, [](const ctsTask&) noexcept {});
     }
 
     // The engine has failed: discard every pending and held receive without verifying it (a receive that never
@@ -203,17 +190,6 @@ public:
         m_head = 0;
         m_postedAhead = 0;
         m_abandoned = true;
-    }
-
-    void Abandon() noexcept
-    {
-        Abandon([](const ctsTask&) noexcept {});
-    }
-
-    // test visibility: registered receives not yet resolved
-    [[nodiscard]] size_t UnresolvedCount() const noexcept
-    {
-        return m_count;
     }
 
 private:
@@ -260,17 +236,9 @@ private:
             }
         }
 
-        if (found == m_count)
-        {
-            // not registered: one receive in flight, as legacy
-            CTS_FAIL_FAST_IF_MSG(
-                task.m_expectedPatternOffset != m_receiveOffset,
-                "ctsIoPatternVerifyData::Verify: ctsTask (%p) expected_pattern_offset (%u) does not match the current pattern_offset (%u)",
-                &task, task.m_expectedPatternOffset, m_receiveOffset);
-            const bool matched = dataValid ? VerifyBytes(receivedBuffer, bytes) : true;
-            release(task);
-            return matched;
-        }
+        CTS_FAIL_FAST_IF_MSG(
+            found == m_count,
+            "ctsIoPatternVerifyData::Verify: ctsTask (%p) was never registered", &task);
 
         PendingReceive& pending = m_ring[Slot(found)];
         pending.m_completed = true;
@@ -295,7 +263,7 @@ private:
         return matched;
     }
 
-    // RtlCompareMemory returns the first offset at which the buffers differ (ctsIOPattern.cpp:752-760)
+    // RtlCompareMemory returns the first offset at which the buffers differ
     [[nodiscard]] bool VerifyBytes(const char* receivedBuffer, uint32_t bytes) noexcept
     {
         if (bytes == 0)
@@ -356,7 +324,8 @@ public:
     }
 
     // verifies 'bytes' at the offset stamped on the task; returns false on a mismatch (after printing the corruption message)
-    [[nodiscard]] bool Verify(const ctsTask& task, uint32_t bytes) const noexcept
+    template <typename Release>
+    [[nodiscard]] bool Verify(const ctsTask& task, uint32_t bytes, Release&&) const noexcept
     {
         if (ctsTaskAction::Recv != task.m_ioAction || !task.m_trackIo || m_abandoned || 0 == bytes)
         {
@@ -367,28 +336,12 @@ public:
     }
 
     template <typename Release>
-    [[nodiscard]] bool Verify(const ctsTask& task, uint32_t bytes, Release&&) noexcept
-    {
-        return Verify(task, bytes);
-    }
-
-    [[nodiscard]] static constexpr bool SkipReceive(const ctsTask&) noexcept
-    {
-        return true;
-    }
-
-    template <typename Release>
     [[nodiscard]] static constexpr bool SkipReceive(const ctsTask&, Release&&) noexcept
     {
         return true;
     }
 
     // the engine has failed: later completions are accepted without verifying (a failure must not look like corruption)
-    void Abandon() noexcept
-    {
-        m_abandoned = true;
-    }
-
     template <typename Release>
     void Abandon(Release&&) noexcept
     {
@@ -401,7 +354,7 @@ private:
     uint32_t m_postedOffset = 0;
     bool m_abandoned = false;
 };
-// a shared receive cannot be verified (ctsIOPattern.cpp:226-228); the engine must static_assert this
+// a shared receive cannot be verified; the engine must static_assert this
 template <typename Buffers, typename Verification>
 inline constexpr bool ctsIoPatternIsValidBufferVerification =
     !(Buffers::c_sharedReceive && Verification::c_verifiesData);

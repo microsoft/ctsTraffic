@@ -6,7 +6,7 @@
     Purpose:
       Dual-purpose standalone stress orchestrator and dot-sourced worker library
       (-WorkerLibrary; normally launched via TestScripts\ctsTraffic_duplex_stress.cmd).
-      Drives a 6-row Template-engine Duplex RIO stress matrix (-PatternEngine:template
+      Drives a 6-row Template-engine Duplex RIO stress matrix (template-only
       -IO:rioiocp -Verify:data -PrePostSends:8) across mismatch, broker (rolling client
       TimeLimit cohorts), and combined faults, receive depths 1/5, graceful/rude shutdown,
       and off/ranged pacing under AMD64 CDB.
@@ -358,7 +358,6 @@ function Get-TrafficArguments {
     "-Port:$Port"
     '-Protocol:TCP'
     '-Pattern:Duplex'
-    '-PatternEngine:template'
     '-IO:rioiocp'
     '-Verify:data'
     '-PrePostSends:8'
@@ -1046,7 +1045,7 @@ function Read-ProductEvidence {
     }
     finally { $reader.Dispose() }
 
-    $settings = @('PatternEngine: template', 'IO function: rioiocp \(', 'IoPattern: Duplex ',
+    $settings = @('IO function: rioiocp \(', 'IoPattern: Duplex ',
         'Level of verification: Connections & Data\s*$', "PrePostRecvs: $($Case.Depth)\s*$", 'PrePostSends: 8\s*$')
     $transfer = Get-Transfer $Case $Peer.Role $Baseline
     $settings += 'Total transfer per connection: ' + [regex]::Escape($transfer.Replace(',', ', ')) + ' bytes\s*$'

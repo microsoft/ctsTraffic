@@ -1801,9 +1801,6 @@ function New-ScenarioSpec {
     $isHeavyTier = ($Tier.Name -eq 'Verifier' -or $Tier.Name -eq 'Asan')
     $isWin32Tier = ($Tier.Arch -eq 'x86')
 
-    # ~80% template engine, ~20% legacy baseline.
-    $patternEngine = if ($Rng.Next(0, 100) -lt 80) { 'template' } else { 'legacy' }
-
     $protocol = 'TCP'
     $ioFunction = 'iocp'
     $accFunction = 'AcceptEx'
@@ -1825,8 +1822,7 @@ function New-ScenarioSpec {
         foreach ($a in @(
             "-Listen:127.0.0.1:$Port",
             '-Protocol:udp',
-            "-PatternEngine:$patternEngine",
-            "-BitsPerSecond:$bps",
+                        "-BitsPerSecond:$bps",
             "-FrameRate:$fps",
             '-BufferDepth:1',
             '-StreamLength:30',
@@ -1841,8 +1837,7 @@ function New-ScenarioSpec {
             '-Target:127.0.0.1',
             "-Port:$Port",
             '-Protocol:udp',
-            "-PatternEngine:$patternEngine",
-            "-Connections:$connections",
+                        "-Connections:$connections",
             '-Iterations:1',
             "-BitsPerSecond:$bps",
             "-FrameRate:$fps",
@@ -1922,14 +1917,8 @@ function New-ScenarioSpec {
         }
 
         # Enforce ctsConfig rules:
-        # 1) Legacy engine rejects -Verify:data when -PrePostRecvs > 1.
-        # 2) Template engine with -IO:ReadWriteFile ALWAYS requires -MsgWaitAll:off.
-        $verifyMode = if ($patternEngine -eq 'legacy' -and $prePostRecvs -gt 1) {
-            'connection'
-        }
-        else {
-            Select-RandomItem -Rng $Rng -Items @('data', 'data', 'connection')
-        }
+        # ReadWriteFile always requires -MsgWaitAll:off.
+        $verifyMode = Select-RandomItem -Rng $Rng -Items @('data', 'data', 'connection')
 
         $msgWaitAll = if ($ioFunction -eq 'ReadWriteFile') {
             'off'
@@ -1942,8 +1931,7 @@ function New-ScenarioSpec {
         $commonTcp = [System.Collections.Generic.List[string]]::new()
         foreach ($a in @(
             "-Pattern:$pattern",
-            "-PatternEngine:$patternEngine",
-            "-IO:$ioFunction",
+                        "-IO:$ioFunction",
             "-MsgWaitAll:$msgWaitAll",
             "-Verify:$verifyMode",
             "-Buffer:$bufferSize",
@@ -2035,7 +2023,6 @@ function New-ScenarioSpec {
         Scenario             = $Scenario
         Protocol             = $protocol
         Port                 = $Port
-        PatternEngine        = $patternEngine
         IoFunction           = $ioFunction
         ConnFunction         = $connFunction
         Connections          = $connections
@@ -2141,7 +2128,6 @@ function Save-FailureBundle {
         ExePath          = $Tier.ExePath
         Scenario         = $Spec.Scenario
         Protocol         = $Spec.Protocol
-        PatternEngine    = $Spec.PatternEngine
         IoFunction       = $Spec.IoFunction
         Connections      = $Spec.Connections
         InterruptMode    = $Spec.InterruptMode
@@ -2174,7 +2160,7 @@ function Write-FinalReports {
         $script:RunRecords | Export-Csv -LiteralPath $runsCsvPath -NoTypeInformation -Encoding UTF8
     }
     else {
-        Write-Utf8NoBom -Path $runsCsvPath -Content "RoundId,TimestampUtc,Tier,Scenario,PatternEngine,IoFunction,Connections,InterruptMode,InterruptDelayMs,Result,FailureKind,KnownWs5,ServerExitCode,ClientExitCode,ServerTeardownMs,ClientTeardownMs,PortRebindMs,DurationMs,FailureDir`r`n"
+        Write-Utf8NoBom -Path $runsCsvPath -Content "RoundId,TimestampUtc,Tier,Scenario,IoFunction,Connections,InterruptMode,InterruptDelayMs,Result,FailureKind,KnownWs5,ServerExitCode,ClientExitCode,ServerTeardownMs,ClientTeardownMs,PortRebindMs,DurationMs,FailureDir`r`n"
     }
 
     $tierSummary = [ordered]@{}
@@ -2499,7 +2485,6 @@ function Invoke-ChaosRound {
         TimestampUtc     = [DateTime]::UtcNow.ToString('o')
         Tier             = $Tier.Name
         Scenario         = $Scenario
-        PatternEngine    = $spec.PatternEngine
         IoFunction       = $spec.IoFunction
         Connections      = $spec.Connections
         InterruptMode    = $spec.InterruptMode
@@ -2601,8 +2586,8 @@ function Invoke-SelfTest {
     $c2Srv = $null
     $c2Cli = $null
     try {
-        $srvArgs = @("-Listen:127.0.0.1:$port2", '-Acc:AcceptEx', '-IO:iocp', '-Pattern:Duplex', '-PatternEngine:template', '-MsgWaitAll:off', '-Verify:data', '-Buffer:65536', '-Transfer:1073741824', '-StatusUpdate:50')
-        $cliArgs = @('-Target:127.0.0.1', "-Port:$port2", '-Conn:ConnectEx', '-IO:iocp', '-Pattern:Duplex', '-PatternEngine:template', '-MsgWaitAll:off', '-Verify:data', '-Buffer:65536', '-Transfer:1073741824', '-Connections:16', '-Iterations:10', '-StatusUpdate:50')
+        $srvArgs = @("-Listen:127.0.0.1:$port2", '-Acc:AcceptEx', '-IO:iocp', '-Pattern:Duplex', '-MsgWaitAll:off', '-Verify:data', '-Buffer:65536', '-Transfer:1073741824', '-StatusUpdate:50')
+        $cliArgs = @('-Target:127.0.0.1', "-Port:$port2", '-Conn:ConnectEx', '-IO:iocp', '-Pattern:Duplex', '-MsgWaitAll:off', '-Verify:data', '-Buffer:65536', '-Transfer:1073741824', '-Connections:16', '-Iterations:10', '-StatusUpdate:50')
         $c2Srv = Start-ManagedPeer -Role 'server' -TierName $primaryTier.Name -ExePath $primaryTier.ExePath -SymbolDir $primaryTier.SymbolDir -TargetArgs $srvArgs -WorkDir $c2Dir -UseDebugger
         [void](Wait-ServerListening -ServerPeer $c2Srv -Port $port2 -Protocol 'TCP' -TimeoutMs 6000)
         $c2Cli = Start-ManagedPeer -Role 'client' -TierName $primaryTier.Name -ExePath $primaryTier.ExePath -SymbolDir $primaryTier.SymbolDir -TargetArgs $cliArgs -WorkDir $c2Dir -UseDebugger
@@ -2643,8 +2628,8 @@ function Invoke-SelfTest {
     $c3Srv = $null
     $c3Cli = $null
     try {
-        $srvArgs = @("-Listen:127.0.0.1:$port3", '-Acc:AcceptEx', '-IO:iocp', '-Pattern:Push', '-PatternEngine:template', '-MsgWaitAll:off', '-Verify:data', '-Buffer:65536', '-Transfer:1073741824', '-StatusUpdate:50', '-TimeLimit:800')
-        $cliArgs = @('-Target:127.0.0.1', "-Port:$port3", '-Conn:ConnectEx', '-IO:iocp', '-Pattern:Push', '-PatternEngine:template', '-MsgWaitAll:off', '-Verify:data', '-Buffer:65536', '-Transfer:1073741824', '-Connections:16', '-Iterations:10', '-StatusUpdate:50', '-TimeLimit:800')
+        $srvArgs = @("-Listen:127.0.0.1:$port3", '-Acc:AcceptEx', '-IO:iocp', '-Pattern:Push', '-MsgWaitAll:off', '-Verify:data', '-Buffer:65536', '-Transfer:1073741824', '-StatusUpdate:50', '-TimeLimit:800')
+        $cliArgs = @('-Target:127.0.0.1', "-Port:$port3", '-Conn:ConnectEx', '-IO:iocp', '-Pattern:Push', '-MsgWaitAll:off', '-Verify:data', '-Buffer:65536', '-Transfer:1073741824', '-Connections:16', '-Iterations:10', '-StatusUpdate:50', '-TimeLimit:800')
         $c3Srv = Start-ManagedPeer -Role 'server' -TierName $primaryTier.Name -ExePath $primaryTier.ExePath -SymbolDir $primaryTier.SymbolDir -TargetArgs $srvArgs -WorkDir $c3Dir -UseDebugger
         [void](Wait-ServerListening -ServerPeer $c3Srv -Port $port3 -Protocol 'TCP' -TimeoutMs 6000)
         $c3Cli = Start-ManagedPeer -Role 'client' -TierName $primaryTier.Name -ExePath $primaryTier.ExePath -SymbolDir $primaryTier.SymbolDir -TargetArgs $cliArgs -WorkDir $c3Dir -UseDebugger
@@ -2676,7 +2661,7 @@ function Invoke-SelfTest {
     $port4 = Get-NextFreePort -Rng $Rng -Protocol 'TCP'
     $c4Srv = $null
     try {
-        $srvArgs = @("-Listen:127.0.0.1:$port4", '-Acc:accept', '-IO:iocp', '-Pattern:Duplex', '-PatternEngine:template', '-MsgWaitAll:off', '-StatusUpdate:200')
+        $srvArgs = @("-Listen:127.0.0.1:$port4", '-Acc:accept', '-IO:iocp', '-Pattern:Duplex', '-MsgWaitAll:off', '-StatusUpdate:200')
         $c4Srv = Start-ManagedPeer -Role 'server' -TierName $primaryTier.Name -ExePath $primaryTier.ExePath -SymbolDir $primaryTier.SymbolDir -TargetArgs $srvArgs -WorkDir $c4Dir -UseDebugger
         [void](Wait-ServerListening -ServerPeer $c4Srv -Port $port4 -Protocol 'TCP' -TimeoutMs 6000)
         Start-Sleep -Milliseconds 1000
@@ -2858,9 +2843,9 @@ try {
                     $res = Invoke-ChaosRound -RoundId $roundId -Tier $tier -Scenario $sc -Rng $rng
                     if ($res.Result -eq 'PASS') {
                         $ws5Tag = if ($res.KnownWs5) { ' [KnownWS5]' } else { '' }
-                        Write-Log -Level PASS -Message ("Round #{0:D4} [{1}/{2}] {3} ({4}ms) conns={5} eng={6} io={7} teardown=({8}ms/{9}ms) {10}ms{11}" -f `
+                        Write-Log -Level PASS -Message ("Round #{0:D4} [{1}/{2}] {3} ({4}ms) conns={5} io={6} teardown=({7}ms/{8}ms) {9}ms{10}" -f `
                             $res.RoundId, $res.Tier, $res.Scenario, $res.InterruptMode, $res.InterruptDelayMs, `
-                            $res.Connections, $res.PatternEngine, $res.IoFunction, $res.ServerTeardownMs, $res.ClientTeardownMs, $res.DurationMs, $ws5Tag)
+                            $res.Connections, $res.IoFunction, $res.ServerTeardownMs, $res.ClientTeardownMs, $res.DurationMs, $ws5Tag)
                     }
                     if ($script:Failures.Count -ge $MaxFailures) {
                         $script:StoppedEarlyByMaxFailures = $true

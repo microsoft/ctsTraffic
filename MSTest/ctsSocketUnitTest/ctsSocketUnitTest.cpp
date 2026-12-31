@@ -29,7 +29,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 #include "ctsSocket.h"
 #include "ctsSocketState.h"
-#include "ctsIOPattern.h"
+#include "ctsIOPatternBufferPolicy.hpp"
 #include "ctsIOPatternUdpClient.h"
 #include "ctsIOPatternUdpServices.h"
 #include "ctsMediaStreamClient.h"
@@ -166,11 +166,6 @@ shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern(bool)
     return std::move(g_socketPattern);
 }
 
-[[nodiscard]] wil::cs_leave_scope_exit ctsIoPattern::AcquireIoPatternLock() const noexcept
-{
-    return {};
-}
-
 void ctsSocketState::CompleteState(DWORD error) noexcept
 {
     g_socketStateError = error;
@@ -275,7 +270,9 @@ namespace ctsConfig
         return defaults;
     }
 
-    void PrintJitterUpdate(const JitterFrameEntry&, const JitterFrameEntry&) noexcept
+    void PrintJitterUpdate(
+        const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&,
+        const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&) noexcept
     {
     }
 
@@ -1378,9 +1375,15 @@ public:
                 Assert::IsTrue(secondRecv.m_ioAction == ctsTaskAction::Recv);
 
                 // Feed frame 1 so the real renderer timer ticks every ~5 ms while acquiring ctsSocket::m_lock.
-                const std::span<char> frameSpan(firstRecv.RecvBuffer(), firstRecv.m_bufferLength);
-                details::pattern::ctsIoPatternUdpFraming::EncodeDataHeader(
-                    frameSpan, details::pattern::ctsIoPatternUdpDataHeader{.m_sequenceNumber = 1, .m_qpc = 100, .m_qpf = 1000});
+                {
+                    using namespace details::pattern;
+                    const int64_t header[]{1, 100, 1000}; // sequence, QPC, QPF
+                    static_assert(c_udpFramingQpcOffset == c_udpFramingSequenceOffset + sizeof(int64_t));
+                    static_assert(c_udpFramingQpfOffset == c_udpFramingQpcOffset + sizeof(int64_t));
+                    Assert::IsTrue(firstRecv.m_bufferLength >= c_udpFramingDataHeaderBytes);
+                    memcpy(firstRecv.m_buffer, &c_udpFramingFlagData, sizeof(c_udpFramingFlagData));
+                    memcpy(firstRecv.m_buffer + c_udpFramingSequenceOffset, header, sizeof(header));
+                }
                 Assert::IsTrue(client->CompleteIo(firstRecv, firstRecv.m_bufferLength, NO_ERROR) == ctsIoStatus::ContinueIo);
             }
 

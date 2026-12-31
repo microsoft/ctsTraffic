@@ -41,7 +41,7 @@ concept ctsIoPatternUdpTimestampClock = ctsIoPatternUdpClock<Clock> && requires(
     { clock.Qpf() } -> std::convertible_to<int64_t>;
 };
 
-// the production clock: milliseconds from the performance counter, as legacy's ctTimer::snap_qpc_as_msec.
+// the production clock: milliseconds from the performance counter (ctTimer::snap_qpc_as_msec).
 // The members are intentionally non-static, even though this clock is stateless: the policies hold the clock by value
 // and call it through an instance (m_clock.NowMs()), so this production clock mirrors the stateful test clocks that
 // satisfy the same concepts. Making them static gains nothing (the empty object and calls inline away).
@@ -67,20 +67,20 @@ struct ctsIoPatternUdpQpcClock
 };
 // ReSharper restore CppMemberFunctionMayBeStatic
 
-// Legacy only re-arms the renderer timer when the next frame is due more than this many milliseconds away; otherwise
+// The renderer timer is re-armed only when the next frame is due more than this many milliseconds away; otherwise
 // the timer callback loops and renders the next frame at once.
 inline constexpr int64_t c_udpMinimumTimerDelayMs = 2;
 // the START resend period is one frame period plus this many milliseconds
 inline constexpr int64_t c_udpStartResendExtraMs = 500;
 
-// What the renderer timer callback does for one tick (legacy TimerCallback, before it touches the frame queue)
+// What the renderer timer callback does for one tick, before it touches the frame queue
 struct ctsIoPatternUdpRendererTick
 {
     // true when the head frame must be rendered now (the buffer has filled and frames remain)
     bool m_renderHead{false};
 };
 
-// The client's renderer and START-resend timing (legacy ctsIoPatternMediaStreamClient).
+// The client's renderer and START-resend timing.
 template <ctsIoPatternUdpClock Clock>
 class ctsIoPatternUdpClientSchedule // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
@@ -94,7 +94,7 @@ public:
         CTS_FAIL_FAST_IF_MSG(0 == framesPerSecond, "ctsIoPatternUdpClientSchedule requires a nonzero frame rate");
     }
 
-    // the first InitiateIo of the pattern records the base time (legacy GetNextTaskFromPattern)
+    // the first InitiateIo of the pattern records the base time
     void Start() noexcept
     {
         m_baseTimeMs = m_clock.NowMs();
@@ -109,11 +109,6 @@ public:
     [[nodiscard]] int64_t BaseTimeMs() const noexcept
     {
         return m_baseTimeMs;
-    }
-
-    [[nodiscard]] int64_t WheelOffsetFrames() const noexcept
-    {
-        return m_timerWheelOffsetFrames;
     }
 
     // delay before the START resend timer fires: one frame period plus 500 ms
@@ -156,7 +151,7 @@ private:
     bool m_started{false};
 };
 
-// The server's frame pacing (legacy ctsIoPatternMediaStreamServer::GetNextTaskFromPattern).
+// The server's frame pacing.
 template <ctsIoPatternUdpClock Clock>
 class ctsIoPatternUdpServerSchedule
 {
@@ -168,7 +163,7 @@ public:
         CTS_FAIL_FAST_IF_MSG(0 == framesPerSecond, "ctsIoPatternUdpServerSchedule requires a nonzero frame rate");
     }
 
-    // records the base time (legacy IdSent state)
+    // records the base time (the connection ID has been sent)
     void Start() noexcept
     {
         m_baseTimeMs = m_clock.NowMs();
@@ -179,7 +174,7 @@ public:
         return m_baseTimeMs;
     }
 
-    // Offset to put in the Send task of the frame: base + frame * 1000 / fps - now. Legacy numbers frames from 1, so
+    // Offset to put in the Send task of the frame: base + frame * 1000 / fps - now. Frames are numbered from 1, so
     // the first frame waits one frame period (Q23).
     [[nodiscard]] int64_t FrameOffsetMs(uint32_t frameNumber) const noexcept
     {

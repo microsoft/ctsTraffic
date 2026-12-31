@@ -878,7 +878,7 @@ function Test-VmRowEvidence {
         }
         $success = $network = $protocol = $cutoffs = $records = 0
         $summary = $null; $sent = $received = -1L
-        $settings = @('PatternEngine: template', 'CompletionMode: ack\s*$', 'IO function: rioiocp \(', 'IoPattern: Duplex ',
+        $settings = @('CompletionMode: ack\s*$', 'IO function: rioiocp \(', 'IoPattern: Duplex ',
             'Level of verification: Connections & Data\s*$', "PrePostRecvs: $($Case.Depth)\s*$", 'PrePostSends: 8\s*$')
         $transfer = Get-Transfer $Case $worker.Role $Baseline
         $settings += 'Total transfer per connection: ' + [regex]::Escape($transfer.Replace(',', ', ')) + ' bytes\s*$'

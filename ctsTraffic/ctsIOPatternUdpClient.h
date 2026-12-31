@@ -21,8 +21,7 @@
 namespace ctsTraffic
 {
 //
-// The UDP client engine (refactor plan, "UDP engine plan"): the policy-composed replacement for the legacy
-// ctsIoPatternMediaStreamClient.
+// The UDP client engine (refactor plan, "UDP engine plan").
 //
 // It receives the server's frames, accounts for them in the frame queue and renders them on the renderer timer. Its timers
 // reach the socket lock through Services::AcquireSocketLock, one lock per timer iteration, and invoke the
@@ -50,13 +49,7 @@ class ctsIoPatternUdpClient final : public details::pattern::ctsIoPatternUdpBase
 
         void SendStart() const noexcept
         {
-            ctsTask task;
-            task.m_ioAction = ctsTaskAction::Send;
-            task.m_bufferType = ctsTask::BufferType::Static;
-            task.SetSendBuffer("START");
-            task.m_bufferLength = details::pattern::c_udpFramingStartBytes;
-            task.m_trackIo = false;
-            m_engine.QueueCallbackTask(task);
+            m_engine.QueueCallbackTask(details::pattern::ctsIoPatternUdpFraming::MakeStartTask());
         }
 
         void SendAbort() const noexcept
@@ -92,7 +85,7 @@ class ctsIoPatternUdpClient final : public details::pattern::ctsIoPatternUdpBase
     using Base::StartStatistics;
 
 public:
-    // verifyPayload: legacy ShouldVerifyBuffers: compare every received payload with the send pattern at offset 0
+    // verifyPayload: compare every received payload with the send pattern at offset 0
     // Throws ERROR_INVALID_DATA when the frame queue cannot hold the buffered frames.
     ctsIoPatternUdpClient(
         const ctsIoPatternSharedBuffers& shared,
@@ -124,7 +117,7 @@ public:
         m_startTimer.CancelAndWait();
     }
 
-    // legacy: the timers are cancelled and drained, so no callback can reach this engine afterwards (Q20)
+    // the timers are cancelled and drained, so no callback can reach this engine afterwards (Q20)
     ~ctsIoPatternUdpClient() noexcept override
     {
         DrainShutdown();
@@ -160,7 +153,7 @@ public:
         CTS_FAIL_FAST_IF_MSG(
             !task.has_value(), "ctsIoPatternUdpClient::InitiateIo: no receive slot is free for a needed receive (%u)", *length);
 
-        // the legacy client zeroes the head of every posted receive
+        // zero the head of every posted receive
         memset(task->m_buffer, 0, std::min<uint32_t>(task->m_bufferLength, 8));
         task->m_trackIo = false;
         return *task;
@@ -176,7 +169,7 @@ public:
     }
 
 private:
-    using Result = details::pattern::ctsIoPatternUdpResult;
+    using Result = ctsIoPatternError;
 
     void QueueCallbackTask(const ctsTask& task) noexcept
     {
@@ -186,7 +179,7 @@ private:
         m_pendingCallbackTask = task;
     }
 
-    // legacy StartCallback
+    // the START resend timer callback
     void StartTimerCallback() noexcept
     {
         if (m_media.Stopped())
@@ -216,7 +209,7 @@ private:
         }
     }
 
-    // legacy TimerCallback: the lock is taken for each iteration, not held across them
+    // the renderer timer callback: the lock is taken for each iteration, not held across them
     void RendererTimerCallback() noexcept
     {
         for (;;)
@@ -254,7 +247,7 @@ private:
         }
     }
 
-    // legacy CompleteTaskBackToPattern
+    // applies one completed task to the stream
     Result CompleteTask(const ctsTask& task, uint32_t completedBytes) noexcept
     {
         switch (task.m_ioAction)
@@ -305,7 +298,7 @@ private:
         return Result::NoError;
     }
 
-    // the payload after the header must equal the send pattern from offset 0 (Q22 aside, legacy compared the same bytes)
+    // the payload after the header must equal the send pattern from offset 0
     bool VerifyPayload(std::span<const char> datagram) const noexcept
     {
         const auto payloadBytes = datagram.size() - details::pattern::c_udpFramingDataHeaderBytes;

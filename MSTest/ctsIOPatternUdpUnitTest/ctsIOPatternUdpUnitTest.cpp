@@ -46,45 +46,38 @@ struct FakeClock
 static_assert(ctsIoPatternUdpClock<FakeClock>);
 static_assert(ctsIoPatternUdpClock<ctsIoPatternUdpQpcClock>);
 
-// the new framing constants must equal the legacy ones
-static_assert(c_udpFramingDataHeaderBytes == c_udpDatagramDataHeaderLength);
-static_assert(c_udpFramingConnectionIdDatagramBytes == c_udpDatagramConnectionIdHeaderLength);
-static_assert(c_udpFramingConnectionIdBytes == ctsStatistics::ConnectionIdLength);
-static_assert(c_udpFramingStartBytes == c_udpDatagramStartStringLength);
-static_assert(c_udpFramingFlagData == c_udpDatagramProtocolHeaderFlagData);
-static_assert(c_udpFramingFlagId == c_udpDatagramProtocolHeaderFlagId);
+// writes the wire layout: flag(2) 0x0000 | sequence number at 2 | QPC at 10 | QPF at 18
+void WriteDataHeader(std::vector<char>& datagram, const ctsIoPatternUdpDataHeader& header)
+{
+    constexpr uint16_t flag = 0;
+    memcpy(datagram.data(), &flag, sizeof flag);
+    memcpy(datagram.data() + 2, &header.m_sequenceNumber, sizeof(int64_t));
+    memcpy(datagram.data() + 10, &header.m_qpc, sizeof(int64_t));
+    memcpy(datagram.data() + 18, &header.m_qpf, sizeof(int64_t));
+}
 
 std::vector<char> MakeDataDatagram(size_t bytes, int64_t sequenceNumber = 1)
 {
     std::vector<char> datagram(bytes, static_cast<char>(0xAB));
     if (bytes >= c_udpFramingDataHeaderBytes)
     {
-        ctsIoPatternUdpFraming::EncodeDataHeader(datagram, {.m_sequenceNumber = sequenceNumber, .m_qpc = 100, .m_qpf = 200});
+        WriteDataHeader(datagram, {.m_sequenceNumber = sequenceNumber, .m_qpc = 100, .m_qpf = 200});
     }
     return datagram;
 }
 
-std::vector<uint32_t> LegacySplit(uint32_t frameBytes, std::vector<char>& payload, std::vector<char>* firstHeader = nullptr)
+// the header buffers of the first datagram the server's sender produces
+std::vector<char> SentDataHeader(uint32_t frameBytes, std::vector<char>& payload)
 {
     ctsMediaStreamSendRequests requests(frameBytes, 7, payload.data());
-    std::vector<uint32_t> sizes;
-    for (auto& buffers : requests)
+    auto first = requests.begin();
+    const auto& buffers = *first;
+    std::vector<char> header;
+    for (size_t index = 0; index < 4; ++index)
     {
-        uint32_t datagramBytes = 0;
-        for (const auto& buffer : buffers)
-        {
-            datagramBytes += buffer.len;
-        }
-        if (firstHeader != nullptr && sizes.empty())
-        {
-            for (size_t index = 0; index < 4; ++index)
-            {
-                firstHeader->insert(firstHeader->end(), buffers[index].buf, buffers[index].buf + buffers[index].len);
-            }
-        }
-        sizes.push_back(datagramBytes);
+        header.insert(header.end(), buffers[index].buf, buffers[index].buf + buffers[index].len);
     }
-    return sizes;
+    return header;
 }
 
 // two frames' worth of entries with sequence numbers 1..4: final frame 10, buffered frames 2, 100-byte frames
@@ -115,23 +108,11 @@ public:
         Assert::IsTrue(ctsIoPatternUdpDatagramKind::Invalid == ctsIoPatternUdpFraming::Classify(unknown));
     }
 
-    TEST_METHOD(DataHeaderLayoutAndRoundTrip)
+    TEST_METHOD(DataHeaderDecodesFromTheWireLayout)
     {
         std::vector<char> datagram(c_udpFramingDataHeaderBytes + 3, 0x55);
-        const ctsIoPatternUdpDataHeader header{.m_sequenceNumber = 0x0102030405060708LL, .m_qpc = 0x1112131415161718LL, .m_qpf = 0x2122232425262728LL};
-        ctsIoPatternUdpFraming::EncodeDataHeader(datagram, header);
-
-        // flag 0x0000 | sequence number at 2 | QPC at 10 | QPF at 18, payload untouched
-        Assert::AreEqual(static_cast<char>(0), datagram[0]);
-        Assert::AreEqual(static_cast<char>(0), datagram[1]);
-        int64_t value{};
-        memcpy(&value, datagram.data() + 2, sizeof value);
-        Assert::AreEqual(header.m_sequenceNumber, value);
-        memcpy(&value, datagram.data() + 10, sizeof value);
-        Assert::AreEqual(header.m_qpc, value);
-        memcpy(&value, datagram.data() + 18, sizeof value);
-        Assert::AreEqual(header.m_qpf, value);
-        Assert::AreEqual(static_cast<char>(0x55), datagram[26]);
+        constexpr ctsIoPatternUdpDataHeader header{.m_sequenceNumber = 0x0102030405060708LL, .m_qpc = 0x1112131415161718LL, .m_qpf = 0x2122232425262728LL};
+        WriteDataHeader(datagram, header);
 
         ctsIoPatternUdpDataHeader decoded;
         Assert::IsTrue(ctsIoPatternUdpFraming::TryDecodeDataHeader(datagram, decoded));
@@ -188,64 +169,10 @@ public:
             strnlen(decoded.data(), decoded.size()));
     }
 
-    TEST_METHOD(StartMessageMatchesLegacy)
-    {
-        Assert::IsTrue(ctsIoPatternUdpFraming::IsStartMessage(std::span<const char>("START", 5)));
-        Assert::IsFalse(ctsIoPatternUdpFraming::IsStartMessage(std::span<const char>("START", 4)));
-        Assert::IsFalse(ctsIoPatternUdpFraming::IsStartMessage(std::span<const char>("start", 5)));
-        Assert::IsFalse(ctsIoPatternUdpFraming::IsStartMessage(std::span<const char>("STARTS", 6)));
-
-        const ctsMediaStreamMessage legacy(ctsMediaStreamMessage::Extract("START", 5));
-        Assert::IsTrue(MediaStreamAction::START == legacy.m_action);
-    }
-
-    TEST_METHOD(SplitFrameBoundaries)
-    {
-        // a frame of header + 1 byte is one datagram
-        auto sizes = ctsIoPatternUdpFraming::SplitFrame(27, c_maxDatagram);
-        Assert::AreEqual(static_cast<size_t>(1), sizes.size());
-        Assert::AreEqual(27u, sizes[0]);
-
-        sizes = ctsIoPatternUdpFraming::SplitFrame(c_maxDatagram, c_maxDatagram);
-        Assert::AreEqual(static_cast<size_t>(1), sizes.size());
-
-        // one byte over: the first datagram shrinks so the last one holds the header plus one payload byte
-        sizes = ctsIoPatternUdpFraming::SplitFrame(c_maxDatagram + 1, c_maxDatagram);
-        Assert::AreEqual(static_cast<size_t>(2), sizes.size());
-        Assert::AreEqual(1400u - 26u, sizes[0]);
-        Assert::AreEqual(27u, sizes[1]);
-
-        // exactly two datagrams
-        sizes = ctsIoPatternUdpFraming::SplitFrame(2 * c_maxDatagram, c_maxDatagram);
-        Assert::AreEqual(static_cast<size_t>(2), sizes.size());
-        Assert::AreEqual(c_maxDatagram, sizes[0]);
-        Assert::AreEqual(c_maxDatagram, sizes[1]);
-    }
-
-    TEST_METHOD(SplitFrameMatchesLegacySendRequests)
+    TEST_METHOD(SenderHeaderDecodes)
     {
         std::vector<char> payload(c_maxDatagram, static_cast<char>(0xCD));
-        for (uint32_t frameBytes = 27; frameBytes <= 4 * c_maxDatagram + 60; ++frameBytes)
-        {
-            const auto expected = LegacySplit(frameBytes, payload);
-            const auto actual = ctsIoPatternUdpFraming::SplitFrame(frameBytes, c_maxDatagram);
-            Assert::IsTrue(expected == actual, L"datagram sizes differ from ctsMediaStreamSendRequests");
-
-            uint32_t total = 0;
-            for (const auto size : actual)
-            {
-                Assert::IsTrue(size > c_udpFramingDataHeaderBytes);
-                total += size;
-            }
-            Assert::AreEqual(frameBytes, total);
-        }
-    }
-
-    TEST_METHOD(LegacySenderHeaderDecodesWithTheNewFraming)
-    {
-        std::vector<char> payload(c_maxDatagram, static_cast<char>(0xCD));
-        std::vector<char> header;
-        LegacySplit(c_maxDatagram, payload, &header);
+        std::vector<char> header = SentDataHeader(c_maxDatagram, payload);
         Assert::AreEqual(static_cast<size_t>(c_udpFramingDataHeaderBytes), header.size());
         header.resize(c_maxDatagram, 0);
 
@@ -269,7 +196,7 @@ public:
     TEST_METHOD(ConstructionPopulatesSequenceNumbers)
     {
         const auto queue = MakeQueue();
-        Assert::AreEqual(static_cast<size_t>(4), queue.QueueSize());
+        Assert::AreEqual(static_cast<size_t>(4), queue.Entries().size());
         Assert::AreEqual(static_cast<int64_t>(2), queue.InitialBufferFrames());
         Assert::AreEqual(static_cast<int64_t>(10), queue.FinalFrame());
         for (size_t index = 0; index < queue.Entries().size(); ++index)
@@ -279,7 +206,7 @@ public:
 
         // the buffer is capped at the stream length
         const ctsIoPatternUdpFrameQueue shortStream(3, 100, 100);
-        Assert::AreEqual(static_cast<size_t>(6), shortStream.QueueSize());
+        Assert::AreEqual(static_cast<size_t>(6), shortStream.Entries().size());
     }
 
     TEST_METHOD(FindSequenceNumberInsideTheWindowAndAcrossTheWrap)
@@ -414,7 +341,7 @@ public:
         constexpr int64_t c_minInt64 = (std::numeric_limits<int64_t>::min)();
 
         // Direct ComputeTimeInFlightMs checks for zero and negative sender QPF on current and first frames
-        const ctsIoPatternUdpFrameEntry validFirst{
+        constexpr ctsIoPatternUdpFrameEntry validFirst{
             .m_bytesReceived = 100,
             .m_sequenceNumber = 1,
             .m_senderQpc = 1000,
@@ -422,7 +349,7 @@ public:
             .m_receiverQpc = 5000,
             .m_receiverQpf = 1000
         };
-        const ctsIoPatternUdpFrameEntry validSecond{
+        constexpr ctsIoPatternUdpFrameEntry validSecond{
             .m_bytesReceived = 100,
             .m_sequenceNumber = 2,
             .m_senderQpc = 1500,
@@ -509,7 +436,6 @@ public:
 
         const auto tick = schedule.Tick(1, 10);
         Assert::IsTrue(tick.m_renderHead);
-        Assert::AreEqual(static_cast<int64_t>(4), schedule.WheelOffsetFrames());
 
         // next frame due at 1400
         Assert::AreEqual(static_cast<int64_t>(400), *schedule.NextRendererDelayMs(false));

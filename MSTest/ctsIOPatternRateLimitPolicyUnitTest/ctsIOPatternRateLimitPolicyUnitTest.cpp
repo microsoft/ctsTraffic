@@ -12,7 +12,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 */
 
 // CTSTRAFFIC_UNIT_TESTS is defined project-wide (vcxproj PreprocessorDefinitions) so every TU in this
-// DLL, including the legacy ctsIOPattern.cpp compiled into it, agrees on the simulated ctTimer clock.
+// DLL agrees on the simulated ctTimer clock.
 
 #include <sdkddkver.h>
 #include "CppUnitTest.h"
@@ -27,7 +27,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsConfig.h"
 #include "ctsIOTask.hpp"
 #include "ctsStatistics.hpp"
-#include "ctsIOPattern.h"
+#include "ctsIOPatternBufferPolicy.hpp"
 #include "ctsIOPatternRateLimitPolicy.hpp"
 // wil headers always included last
 #include <wil/stl.h>
@@ -35,37 +35,13 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
-namespace Microsoft::VisualStudio::CppUnitTestFramework
-{
-template <>
-std::wstring ToString<ctsTraffic::ctsTaskAction>(const ctsTraffic::ctsTaskAction& action)
-{
-    return ctsTraffic::ctsTask::PrintTaskAction(action);
-}
-
-template <>
-std::wstring ToString<ctsTraffic::ctsIoStatus>(const ctsTraffic::ctsIoStatus& status)
-{
-    switch (status)
-    {
-        case ctsTraffic::ctsIoStatus::ContinueIo:
-            return L"ContinueIo";
-        case ctsTraffic::ctsIoStatus::CompletedIo:
-            return L"CompletedIo";
-        case ctsTraffic::ctsIoStatus::FailedIo:
-            return L"FailedIo";
-    }
-    return L"Unknown_ctsIOStatus";
-}
-}
-
 // Bind the test's simulated clock to the unit-test hook read by ctl::ctTimer::snap_qpc_as_msec().
 int64_t& g_QpcTime = ctl::ctTimer::g_unitTestQpcTimeMs;
 
-// Nonzero base clock: a 0 clock degenerates the legacy statistics' SetConditionally(now, 0).
+// Nonzero base clock: a 0 clock degenerates the statistics' SetConditionally(now, 0).
 constexpr int64_t c_testBaseTimeMs = 1000LL;
-// One buffer capacity for the whole DLL: legacy sizes its shared buffers once per process (INIT_ONCE,
-// first pattern wins), so this must never vary per test. Per-send lengths come from g_BufferSize.
+// One buffer capacity for the whole DLL: the shared buffers are sized once for the module,
+// so this must never vary per test. Per-send lengths come from g_BufferSize.
 constexpr uint32_t c_maxTestBufferSize = 64UL * 1024UL;
 constexpr uint32_t c_minTestBufferSize = 1UL;
 
@@ -115,7 +91,7 @@ void PrintException(const std::exception&) noexcept
 {
 }
 
-void PrintJitterUpdate(const JitterFrameEntry&, const JitterFrameEntry&) noexcept
+void PrintJitterUpdate(const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&, const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&) noexcept
 {
 }
 
@@ -253,8 +229,6 @@ struct RateScript
     // BurstCount/BurstDelay in the config when the pattern/policy is constructed
     std::optional<uint32_t> m_burstCount{};
     std::optional<uint32_t> m_burstDelay{};
-    // template burst policy offsets (U5-fix: delayed sends are N+1, 2N+1, ...); legacy uses the step values
-    std::vector<int64_t> m_expectedBurstPolicyOffsets{};
 };
 
 static void ApplyStepConfig(const RateStep& step, int64_t ctorTimeMs)
@@ -276,55 +250,6 @@ static void ApplyStepConfig(const RateStep& step, int64_t ctorTimeMs)
         ctsConfig::g_configSettings->BurstDelay = step.m_setBurstDelayBefore;
     }
     g_QpcTime = ctorTimeMs + step.m_relativeTimeMs;
-}
-
-// Runs the script through the unchanged legacy engine (ctsIoPattern, Push client) and returns the offsets.
-static std::vector<int64_t> RunLegacyScript(const RateScript& script)
-{
-    g_TcpBytesPerSecond = script.m_bytesPerSecond;
-    ctsConfig::g_configSettings->TcpBytesPerSecondPeriod = script.m_periodMs;
-    ctsConfig::g_configSettings->BurstCount = script.m_burstCount;
-    ctsConfig::g_configSettings->BurstDelay = script.m_burstDelay;
-    ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Push;
-    g_IsListening = false;
-    uint64_t totalBytes = 0;
-    for (const auto& step : script.m_steps)
-    {
-        totalBytes += step.m_length;
-    }
-    // more than the script needs so the last scripted send is never cut short by the remaining transfer
-    g_TransferSize = totalBytes + c_maxTestBufferSize;
-
-    g_QpcTime = c_testBaseTimeMs;
-    g_qpcAdvanceOnRateSample = script.m_qpcAdvanceOnRateSample;
-    const auto ctorTimeMs = g_QpcTime;
-    const auto samplesBefore = g_rateSampleCount;
-    const std::shared_ptr pattern(ctsIoPattern::MakeIoPattern());
-    g_qpcAdvanceOnRateSample = 0;
-    Assert::AreEqual(samplesBefore + 1, g_rateSampleCount, L"legacy samples the rate exactly once, in the ctor");
-
-    auto task = pattern->InitiateIo();
-    Assert::AreEqual(ctsTaskAction::Recv, task.m_ioAction);
-    Assert::AreEqual(ctsStatistics::ConnectionIdLength, task.m_bufferLength);
-    Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(task, ctsStatistics::ConnectionIdLength, 0));
-
-    std::vector<int64_t> offsets;
-    for (const auto& step : script.m_steps)
-    {
-        ApplyStepConfig(step, ctorTimeMs);
-        g_BufferSize = step.m_length;
-        task = pattern->InitiateIo();
-        Assert::AreEqual(ctsTaskAction::Send, task.m_ioAction, L"legacy script step must produce a payload Send");
-        Assert::AreEqual(step.m_length, task.m_bufferLength, L"legacy script step built an unexpected length");
-        offsets.push_back(task.m_timeOffsetMilliseconds);
-        // D1: no Send is returned while a delayed Send is outstanding, so complete it before the next step;
-        // a completion does not touch the pacing state, so the offsets are unchanged
-        if (task.m_timeOffsetMilliseconds > 0)
-        {
-            Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(task, task.m_bufferLength, 0), L"legacy: completing the delayed Send");
-        }
-    }
-    return offsets;
 }
 
 // Runs the script through ctsIOPatternRateLimitPolicy<Throttle> built at the same simulated time and config.
@@ -367,7 +292,7 @@ static std::vector<int64_t> RunBurstPolicyScript(const RateScript& script)
     const auto ctorTimeMs = g_QpcTime;
     const auto samplesBefore = g_rateSampleCount;
     const auto policy = std::make_unique<ctsIOPatternRateLimitPolicy<ctsIOPatternRateLimitBurst>>();
-    Assert::AreEqual(samplesBefore + 1, g_rateSampleCount, L"burst policy samples the rate exactly once, in the ctor");
+    Assert::AreEqual(samplesBefore, g_rateSampleCount, L"burst policy never samples the rate");
 
     std::vector<int64_t> offsets;
     ctsTask task;
@@ -382,12 +307,12 @@ static std::vector<int64_t> RunBurstPolicyScript(const RateScript& script)
     return offsets;
 }
 
-static void AssertOffsets(const RateScript& script, const std::vector<int64_t>& actual, PCWSTR engine, const std::vector<int64_t>* expectedOverride = nullptr)
+static void AssertOffsets(const RateScript& script, const std::vector<int64_t>& actual, PCWSTR engine)
 {
     Assert::AreEqual(script.m_steps.size(), actual.size());
     for (size_t index = 0; index < actual.size(); ++index)
     {
-        const auto expected = expectedOverride ? (*expectedOverride)[index] : script.m_steps[index].m_expectedOffsetMs;
+        const auto expected = script.m_steps[index].m_expectedOffsetMs;
         const auto message = wil::str_printf<std::wstring>(
             L"%ws: step %zu (t=+%lld ms, %u bytes): expected offset %lld, got %lld",
             engine, index, script.m_steps[index].m_relativeTimeMs, script.m_steps[index].m_length,
@@ -397,47 +322,25 @@ static void AssertOffsets(const RateScript& script, const std::vector<int64_t>& 
     }
 }
 
-static void VerifyLegacy(const RateScript& script)
-{
-    AssertOffsets(script, RunLegacyScript(script), L"legacy");
-}
-
-// Differential: legacy and the policy must both equal the hard-coded legacy values (so the test is not
-// tautological), which also makes them equal to each other.
-static void VerifyDifferential(const RateScript& script)
-{
-    const auto legacy = RunLegacyScript(script);
-    const auto policy = RunPolicyScript(script);
-    AssertOffsets(script, legacy, L"legacy");
-    AssertOffsets(script, policy, L"policy");
-}
-
 static void VerifyPolicy(const RateScript& script)
 {
     AssertOffsets(script, RunPolicyScript(script), L"policy");
 }
 
-static void VerifyBurstDifferential(const RateScript& script)
+static void VerifyBurstPolicy(const RateScript& script)
 {
-    const auto legacy = RunLegacyScript(script);
-    const auto policy = RunBurstPolicyScript(script);
-    AssertOffsets(script, legacy, L"legacy");
-    Assert::AreEqual(script.m_steps.size(), script.m_expectedBurstPolicyOffsets.size(), L"script must define the template burst offsets");
-    AssertOffsets(script, policy, L"burst policy", &script.m_expectedBurstPolicyOffsets);
+    AssertOffsets(script, RunBurstPolicyScript(script), L"burst policy");
 }
 
-// Burst scripts (rate 0 unless noted, so legacy takes the BurstCount branch; all sends at the ctor time).
-// Legacy (ctsIOPattern.cpp CreateNewTask): the counter starts at BurstCount, is re-armed from the live
-// config only when it is 0, then decremented; the send that brings it to 0 is itself delayed by BurstDelay.
-// The template policy (U5-fix) delays the send after the burst instead: sends N+1, 2N+1, ...
+// Burst scripts (rate 0 unless noted; all sends at the ctor time).
+// The policy delays the send after each burst of N: sends N+1, 2N+1, ...
 namespace BurstScripts
 {
-    static RateScript Sends(int64_t bytesPerSecond, uint32_t burstCount, uint32_t burstDelay, std::vector<int64_t> expectedOffsets, std::vector<int64_t> templateOffsets = {})
+    static RateScript Sends(int64_t bytesPerSecond, uint32_t burstCount, uint32_t burstDelay, std::vector<int64_t> expectedOffsets)
     {
         RateScript script{.m_bytesPerSecond = bytesPerSecond, .m_periodMs = 100, .m_steps = {}};
         script.m_burstCount = burstCount;
         script.m_burstDelay = burstDelay;
-        script.m_expectedBurstPolicyOffsets = std::move(templateOffsets);
         for (const auto expected : expectedOffsets)
         {
             script.m_steps.push_back({.m_relativeTimeMs = 0, .m_length = 10, .m_expectedOffsetMs = expected});
@@ -445,28 +348,28 @@ namespace BurstScripts
         return script;
     }
 
-    // B1: count 1 delays every send, including the first
+    // B1: count 1 delays every send after the first
     static RateScript CountOneDelaysEverySend()
     {
-        return Sends(0, 1, 50, {50, 50, 50, 50}, {0, 50, 50, 50});
+        return Sends(0, 1, 50, {0, 50, 50, 50});
     }
 
-    // B2 (and B8 via the reused task): count 2 -> every 2nd send delayed, and the send after a delayed one is 0
+    // B2 (and B8 via the reused task): count 2 delays sends 3, 5, and the send after a delayed one is 0
     static RateScript CountTwoDelaysEverySecondSend()
     {
-        return Sends(0, 2, 50, {0, 50, 0, 50, 0, 50}, {0, 0, 50, 0, 50, 0});
+        return Sends(0, 2, 50, {0, 0, 50, 0, 50, 0});
     }
 
     // B3: count 3, two full cycles
     static RateScript CountThreeDelaysEveryThirdSend()
     {
-        return Sends(0, 3, 7, {0, 0, 7, 0, 0, 7}, {0, 0, 0, 7, 0, 0});
+        return Sends(0, 3, 7, {0, 0, 0, 7, 0, 0});
     }
 
-    // B4: 2 -> 3 during the first burst changes the next legacy cycle, but not the template cycle.
+    // B4: changing the count 2 -> 3 during the first burst does not change the cycle
     static RateScript CountReArmedFromLiveConfig()
     {
-        auto script = Sends(0, 2, 50, {0, 50, 0, 0, 50, 0}, {0, 0, 50, 0, 50, 0});
+        auto script = Sends(0, 2, 50, {0, 0, 50, 0, 50, 0});
         script.m_steps[1].m_setBurstCountBefore = 3;
         return script;
     }
@@ -474,38 +377,38 @@ namespace BurstScripts
     // B5: the delay is copied at construction; changing it afterwards has no effect
     static RateScript DelayCopiedAtConstruction()
     {
-        auto script = Sends(0, 1, 50, {50, 50, 50}, {0, 50, 50});
+        auto script = Sends(0, 1, 50, {0, 50, 50});
         script.m_steps[1].m_setBurstDelayBefore = 75;
         return script;
     }
 
-    // B9: BurstDelay 0 delays nothing in either engine, whatever the count
+    // B9: BurstDelay 0 delays nothing, whatever the count
     static RateScript ZeroDelayNeverDelays()
     {
-        return Sends(0, 2, 0, {0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0});
+        return Sends(0, 2, 0, {0, 0, 0, 0, 0, 0});
     }
 
-    // B10: raising count 1 to 2 before the second send leaves the template delaying every send after the first.
+    // B10: raising count 1 to 2 before the second send still delays every send after the first
     static RateScript CountOneRaisedToTwo()
     {
-        auto script = Sends(0, 1, 50, {50, 0, 50, 0, 50}, {0, 50, 50, 50, 50});
+        auto script = Sends(0, 1, 50, {0, 50, 50, 50, 50});
         script.m_steps[1].m_setBurstCountBefore = 2;
         return script;
     }
 
-    // B11: N = 4 over two cycles: delayed sends 4, 8 (legacy) vs 5, 9 (template)
+    // B11: N = 4 over two cycles: sends 5 and 9 are delayed
     static RateScript CountFourTwoCycles()
     {
-        return Sends(0, 4, 9, {0, 0, 0, 9, 0, 0, 0, 9, 0}, {0, 0, 0, 0, 9, 0, 0, 0, 9});
+        return Sends(0, 4, 9, {0, 0, 0, 0, 9, 0, 0, 0, 9});
     }
 
-    // B7: a negative rate (budget < 0) is not paced by rate, so legacy applies burst: same as B2
+    // B7: a negative rate (budget < 0) is not paced by rate, so burst applies: same as B2
     static RateScript NegativeRateUsesBurst()
     {
-        return Sends(-100, 2, 50, {0, 50, 0, 50, 0, 50}, {0, 0, 50, 0, 50, 0});
+        return Sends(-100, 2, 50, {0, 0, 50, 0, 50, 0});
     }
 
-    // Precedence: with a positive budget legacy rate-limits and never applies burst (count 1 would delay every send)
+    // Precedence: with a positive budget the rate limit applies and burst never does (count 1 would delay every send)
     static RateScript PositiveRateIgnoresBurst()
     {
         RateScript script{.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {}};
@@ -1329,82 +1232,82 @@ public:
     }
 
     ///
-    /// Differential: legacy engine vs the policy, both against hard-coded legacy values
+    /// Rate-limit scripts: the policy against hard-coded offsets
     ///
-    TEST_METHOD(Differential_WithinBudgetAtOneInstant)
+    TEST_METHOD(Script_WithinBudgetAtOneInstant)
     {
-        VerifyDifferential(RateScripts::WithinBudgetAtOneInstant());
+        VerifyPolicy(RateScripts::WithinBudgetAtOneInstant());
     }
 
-    TEST_METHOD(Differential_FillExactlyThenRestOfFutureQuantumReleased)
+    TEST_METHOD(Script_FillExactlyThenRestOfFutureQuantumReleased)
     {
-        VerifyDifferential(RateScripts::FillExactlyThenRestOfFutureQuantumReleased());
+        VerifyPolicy(RateScripts::FillExactlyThenRestOfFutureQuantumReleased());
     }
 
-    TEST_METHOD(Differential_StrictBoundaryAtExactlyOnePeriod)
+    TEST_METHOD(Script_StrictBoundaryAtExactlyOnePeriod)
     {
-        VerifyDifferential(RateScripts::StrictBoundaryAtExactlyOnePeriod());
+        VerifyPolicy(RateScripts::StrictBoundaryAtExactlyOnePeriod());
     }
 
-    TEST_METHOD(Differential_StrictBoundaryContrastJustBeforePeriod)
+    TEST_METHOD(Script_StrictBoundaryContrastJustBeforePeriod)
     {
-        VerifyDifferential(RateScripts::StrictBoundaryContrastJustBeforePeriod());
+        VerifyPolicy(RateScripts::StrictBoundaryContrastJustBeforePeriod());
     }
 
-    TEST_METHOD(Differential_OverBudgetAfterFullQuantum)
+    TEST_METHOD(Script_OverBudgetAfterFullQuantum)
     {
-        VerifyDifferential(RateScripts::OverBudgetAfterFullQuantum(99, 1));
+        VerifyPolicy(RateScripts::OverBudgetAfterFullQuantum(99, 1));
         ResetRateLimitTestState();
-        VerifyDifferential(RateScripts::OverBudgetAfterFullQuantum(100, 0));
+        VerifyPolicy(RateScripts::OverBudgetAfterFullQuantum(100, 0));
         ResetRateLimitTestState();
-        VerifyDifferential(RateScripts::OverBudgetAfterFullQuantum(101, 0));
+        VerifyPolicy(RateScripts::OverBudgetAfterFullQuantum(101, 0));
         ResetRateLimitTestState();
-        VerifyDifferential(RateScripts::OverBudgetAfterFullQuantum(250, 0));
+        VerifyPolicy(RateScripts::OverBudgetAfterFullQuantum(250, 0));
     }
 
-    TEST_METHOD(Differential_MultiQuantumBufferCarriesRemainder)
+    TEST_METHOD(Script_MultiQuantumBufferCarriesRemainder)
     {
-        VerifyDifferential(RateScripts::MultiQuantumBufferCarriesRemainder());
+        VerifyPolicy(RateScripts::MultiQuantumBufferCarriesRemainder());
     }
 
-    TEST_METHOD(Differential_IdleGapClampErasesBytes)
+    TEST_METHOD(Script_IdleGapClampErasesBytes)
     {
-        VerifyDifferential(RateScripts::IdleGapClampErasesBytes());
+        VerifyPolicy(RateScripts::IdleGapClampErasesBytes());
     }
 
-    TEST_METHOD(Differential_IdleGapPartialAdjust)
+    TEST_METHOD(Script_IdleGapPartialAdjust)
     {
-        VerifyDifferential(RateScripts::IdleGapPartialAdjust());
+        VerifyPolicy(RateScripts::IdleGapPartialAdjust());
     }
 
-    TEST_METHOD(Differential_FirstSendLongAfterCtorKeepsCtorGrid)
+    TEST_METHOD(Script_FirstSendLongAfterCtorKeepsCtorGrid)
     {
-        VerifyDifferential(RateScripts::FirstSendLongAfterCtorKeepsCtorGrid());
+        VerifyPolicy(RateScripts::FirstSendLongAfterCtorKeepsCtorGrid());
     }
 
-    TEST_METHOD(Differential_SlowSenderLargeBufferIgnoresElapsedTime)
+    TEST_METHOD(Script_SlowSenderLargeBufferIgnoresElapsedTime)
     {
-        VerifyDifferential(RateScripts::SlowSenderLargeBufferIgnoresElapsedTime());
+        VerifyPolicy(RateScripts::SlowSenderLargeBufferIgnoresElapsedTime());
     }
 
-    TEST_METHOD(Differential_LowRateLongPeriod)
+    TEST_METHOD(Script_LowRateLongPeriod)
     {
-        VerifyDifferential(RateScripts::LowRateLongPeriod());
+        VerifyPolicy(RateScripts::LowRateLongPeriod());
     }
 
-    TEST_METHOD(Differential_RateSampledBeforeQuantumStart)
+    TEST_METHOD(Script_RateSampledBeforeQuantumStart)
     {
-        VerifyDifferential(RateScripts::RateSampledBeforeQuantumStart());
+        VerifyPolicy(RateScripts::RateSampledBeforeQuantumStart());
     }
 
-    TEST_METHOD(Differential_RateSampledOnceAtConstruction)
+    TEST_METHOD(Script_RateSampledOnceAtConstruction)
     {
-        VerifyDifferential(RateScripts::RateSampledOnceAtConstruction());
+        VerifyPolicy(RateScripts::RateSampledOnceAtConstruction());
     }
 
-    TEST_METHOD(Differential_PeriodReadOnEverySend)
+    TEST_METHOD(Script_PeriodReadOnEverySend)
     {
-        VerifyDifferential(RateScripts::PeriodReadOnEverySend());
+        VerifyPolicy(RateScripts::PeriodReadOnEverySend());
     }
 
     ///
@@ -1423,8 +1326,7 @@ public:
         Assert::AreEqual(1UL, static_cast<unsigned long>(g_rateSampleCount));
     }
 
-    // P5: a UINT32_MAX length (beyond legacy's buffer capacity, so policy-only) uses 64-bit arithmetic
-    // and carries the remainder forward like legacy
+    // P5: a UINT32_MAX length uses 64-bit arithmetic and carries the remainder forward
     TEST_METHOD(Policy_MaxLengthCarriesRemainder)
     {
         RateScript script{.m_bytesPerSecond = 100, .m_periodMs = 100, .m_steps = {{.m_relativeTimeMs = 0, .m_length = UINT32_MAX, .m_expectedOffsetMs = 0}, {.m_relativeTimeMs = 0, .m_length = 1, .m_expectedOffsetMs = 42949672900LL}, {.m_relativeTimeMs = 0, .m_length = 1, .m_expectedOffsetMs = 0}}};
@@ -1471,57 +1373,57 @@ public:
     }
 
     ///
-    /// Burst (batch 2b): differential against legacy CreateNewTask's BurstCount branch
+    /// Burst (batch 2b)
     ///
-    TEST_METHOD(Differential_Burst_CountOneDelaysEverySend)
+    TEST_METHOD(Script_Burst_CountOneDelaysEverySend)
     {
-        VerifyBurstDifferential(BurstScripts::CountOneDelaysEverySend());
+        VerifyBurstPolicy(BurstScripts::CountOneDelaysEverySend());
     }
 
-    TEST_METHOD(Differential_Burst_CountTwoDelaysEverySecondSend)
+    TEST_METHOD(Script_Burst_CountTwoDelaysEverySecondSend)
     {
-        VerifyBurstDifferential(BurstScripts::CountTwoDelaysEverySecondSend());
+        VerifyBurstPolicy(BurstScripts::CountTwoDelaysEverySecondSend());
     }
 
-    TEST_METHOD(Differential_Burst_CountThreeDelaysEveryThirdSend)
+    TEST_METHOD(Script_Burst_CountThreeDelaysEveryThirdSend)
     {
-        VerifyBurstDifferential(BurstScripts::CountThreeDelaysEveryThirdSend());
+        VerifyBurstPolicy(BurstScripts::CountThreeDelaysEveryThirdSend());
     }
 
-    TEST_METHOD(Differential_Burst_CountReArmedFromLiveConfig)
+    TEST_METHOD(Script_Burst_CountReArmedFromLiveConfig)
     {
-        VerifyBurstDifferential(BurstScripts::CountReArmedFromLiveConfig());
+        VerifyBurstPolicy(BurstScripts::CountReArmedFromLiveConfig());
     }
 
-    TEST_METHOD(Differential_Burst_DelayCopiedAtConstruction)
+    TEST_METHOD(Script_Burst_DelayCopiedAtConstruction)
     {
-        VerifyBurstDifferential(BurstScripts::DelayCopiedAtConstruction());
+        VerifyBurstPolicy(BurstScripts::DelayCopiedAtConstruction());
     }
 
-    TEST_METHOD(Differential_Burst_NegativeRateUsesBurst)
+    TEST_METHOD(Script_Burst_NegativeRateUsesBurst)
     {
-        VerifyBurstDifferential(BurstScripts::NegativeRateUsesBurst());
+        VerifyBurstPolicy(BurstScripts::NegativeRateUsesBurst());
     }
 
-    TEST_METHOD(Differential_Burst_ZeroDelayNeverDelays)
+    TEST_METHOD(Script_Burst_ZeroDelayNeverDelays)
     {
-        VerifyBurstDifferential(BurstScripts::ZeroDelayNeverDelays());
+        VerifyBurstPolicy(BurstScripts::ZeroDelayNeverDelays());
     }
 
-    TEST_METHOD(Differential_Burst_CountOneRaisedToTwoOnlyChangesLegacy)
+    TEST_METHOD(Script_Burst_CountOneRaisedToTwo)
     {
-        VerifyBurstDifferential(BurstScripts::CountOneRaisedToTwo());
+        VerifyBurstPolicy(BurstScripts::CountOneRaisedToTwo());
     }
 
-    TEST_METHOD(Differential_Burst_CountFourDelaysNPlusOneAndTwoNPlusOne)
+    TEST_METHOD(Script_Burst_CountFourDelaysNPlusOneAndTwoNPlusOne)
     {
-        VerifyBurstDifferential(BurstScripts::CountFourTwoCycles());
+        VerifyBurstPolicy(BurstScripts::CountFourTwoCycles());
     }
 
-    // with a positive budget the Throttle policy matches legacy, which ignores the burst settings
-    TEST_METHOD(Differential_PositiveRateIgnoresBurst)
+    // with a positive budget the Throttle policy ignores the burst settings
+    TEST_METHOD(Script_PositiveRateIgnoresBurst)
     {
-        VerifyDifferential(BurstScripts::PositiveRateIgnoresBurst());
+        VerifyPolicy(BurstScripts::PositiveRateIgnoresBurst());
     }
 
     // B6 (policy half): non-Send tasks keep a preset offset and do not advance the burst counter
@@ -1567,297 +1469,6 @@ public:
 };
 
 ///
-/// Legacy characterization: the unchanged legacy ctsIoPattern rate algorithm is the oracle.
-/// These must pass against legacy at all times; a failure means the test is wrong, not legacy.
-///
-TEST_CLASS(ctsIOPatternRateLimitLegacyUnitTest)
-{
-private:
-    // Creates a pattern for the current config and completes the connection-ID exchange.
-    static std::shared_ptr<ctsIoPattern> MakeConnectedPattern(ctsTaskAction expectedConnectionIdAction)
-    {
-        std::shared_ptr pattern(ctsIoPattern::MakeIoPattern());
-        const auto task = pattern->InitiateIo();
-        Assert::AreEqual(expectedConnectionIdAction, task.m_ioAction);
-        Assert::AreEqual(ctsStatistics::ConnectionIdLength, task.m_bufferLength);
-        // the connection ID is never paced
-        Assert::AreEqual(0LL, task.m_timeOffsetMilliseconds);
-        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(task, ctsStatistics::ConnectionIdLength, 0));
-        return pattern;
-    }
-
-    static ctsTask InitiateAndCheck(const std::shared_ptr<ctsIoPattern>& pattern, ctsTaskAction action, uint32_t length, int64_t offset)
-    {
-        const auto task = pattern->InitiateIo();
-        Assert::AreEqual(action, task.m_ioAction);
-        Assert::AreEqual(length, task.m_bufferLength);
-        Assert::AreEqual(offset, task.m_timeOffsetMilliseconds);
-        return task;
-    }
-
-public:
-    TEST_METHOD_INITIALIZE(MethodSetup)
-    {
-        ResetRateLimitTestState();
-    }
-
-    TEST_METHOD(Legacy_WithinBudgetAtOneInstant)
-    {
-        VerifyLegacy(RateScripts::WithinBudgetAtOneInstant());
-    }
-
-    TEST_METHOD(Legacy_FillExactlyThenRestOfFutureQuantumReleased)
-    {
-        VerifyLegacy(RateScripts::FillExactlyThenRestOfFutureQuantumReleased());
-    }
-
-    TEST_METHOD(Legacy_StrictBoundaryAtExactlyOnePeriod)
-    {
-        VerifyLegacy(RateScripts::StrictBoundaryAtExactlyOnePeriod());
-    }
-
-    TEST_METHOD(Legacy_StrictBoundaryContrastJustBeforePeriod)
-    {
-        VerifyLegacy(RateScripts::StrictBoundaryContrastJustBeforePeriod());
-    }
-
-    TEST_METHOD(Legacy_OverBudgetAfterFullQuantum)
-    {
-        VerifyLegacy(RateScripts::OverBudgetAfterFullQuantum(99, 1));
-        ResetRateLimitTestState();
-        VerifyLegacy(RateScripts::OverBudgetAfterFullQuantum(100, 0));
-        ResetRateLimitTestState();
-        VerifyLegacy(RateScripts::OverBudgetAfterFullQuantum(101, 0));
-        ResetRateLimitTestState();
-        VerifyLegacy(RateScripts::OverBudgetAfterFullQuantum(250, 0));
-    }
-
-    TEST_METHOD(Legacy_MultiQuantumBufferCarriesRemainder)
-    {
-        VerifyLegacy(RateScripts::MultiQuantumBufferCarriesRemainder());
-    }
-
-    TEST_METHOD(Legacy_IdleGapClampErasesBytes)
-    {
-        VerifyLegacy(RateScripts::IdleGapClampErasesBytes());
-    }
-
-    TEST_METHOD(Legacy_IdleGapPartialAdjust)
-    {
-        VerifyLegacy(RateScripts::IdleGapPartialAdjust());
-    }
-
-    TEST_METHOD(Legacy_FirstSendLongAfterCtorKeepsCtorGrid)
-    {
-        VerifyLegacy(RateScripts::FirstSendLongAfterCtorKeepsCtorGrid());
-    }
-
-    TEST_METHOD(Legacy_SlowSenderLargeBufferIgnoresElapsedTime)
-    {
-        VerifyLegacy(RateScripts::SlowSenderLargeBufferIgnoresElapsedTime());
-    }
-
-    TEST_METHOD(Legacy_LowRateLongPeriod)
-    {
-        VerifyLegacy(RateScripts::LowRateLongPeriod());
-    }
-
-    // 11a: the server's connection-ID Send is not paced and consumes no budget
-    TEST_METHOD(Legacy_ConnectionIdSendNotPaced)
-    {
-        ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Pull;
-        g_IsListening = true;
-        g_TcpBytesPerSecond = 100LL;
-        g_TransferSize = 30ULL;
-        g_BufferSize = 10UL;
-
-        const auto pattern = MakeConnectedPattern(ctsTaskAction::Send);
-        // same offsets as with no connection-ID send at all
-        InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 0);
-        const auto delayed = InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 100);
-        // D1: the delayed Send completes before the next Send is returned; completion does not change the pacing
-        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(delayed, 10, 0));
-        InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 200);
-    }
-
-    // 11b: receives interleaved with sends (Duplex client) are not paced and consume no budget
-    TEST_METHOD(Legacy_DuplexInterleavedRecvNotPaced)
-    {
-        ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Duplex;
-        ctsConfig::g_configSettings->PrePostRecvs = 1;
-        ctsConfig::g_configSettings->PrePostSends = 1; // ideal send backlog == c_maxTestBufferSize (>= 15 bytes)
-        g_IsListening = false;
-        g_TcpBytesPerSecond = 100LL;
-        g_TransferSize = 30ULL; // even: 15 bytes each way
-        g_BufferSize = 5UL;
-
-        const auto pattern = MakeConnectedPattern(ctsTaskAction::Recv);
-        const auto heldRecv = InitiateAndCheck(pattern, ctsTaskAction::Recv, 5, 0);
-        InitiateAndCheck(pattern, ctsTaskAction::Send, 5, 0);
-        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(heldRecv, 5, 0));
-        InitiateAndCheck(pattern, ctsTaskAction::Recv, 5, 0);
-        // still under budget (10 bytes counted): had a recv consumed budget, this send would already be delayed
-        InitiateAndCheck(pattern, ctsTaskAction::Send, 5, 0);
-        InitiateAndCheck(pattern, ctsTaskAction::Send, 5, 100);
-    }
-
-    // 11c: the server's "DONE" completion Send is not paced, even with the budget exhausted
-    TEST_METHOD(Legacy_CompletionMessageSendNotPaced)
-    {
-        ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Pull;
-        g_IsListening = true;
-        g_TcpBytesPerSecond = 100LL;
-        g_TransferSize = 20ULL;
-        g_BufferSize = 10UL;
-
-        const auto pattern = MakeConnectedPattern(ctsTaskAction::Send);
-        const auto first = InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 0);
-        const auto second = InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 100);
-        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(first, 10, 0));
-        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(second, 10, 0));
-
-        const auto done = InitiateAndCheck(pattern, ctsTaskAction::Send, c_completionMessageSize, 0);
-        // pended on the DONE send: no further task
-        Assert::AreEqual(ctsTaskAction::None, pattern->InitiateIo().m_ioAction);
-        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(done, c_completionMessageSize, 0));
-        // then the FIN recv, not a payload Send
-        const auto fin = pattern->InitiateIo();
-        Assert::AreEqual(ctsTaskAction::Recv, fin.m_ioAction);
-        Assert::AreEqual(0LL, fin.m_timeOffsetMilliseconds);
-    }
-
-    TEST_METHOD(Legacy_RateSampledBeforeQuantumStart)
-    {
-        VerifyLegacy(RateScripts::RateSampledBeforeQuantumStart());
-        Assert::AreEqual(1UL, static_cast<unsigned long>(g_rateSampleCount));
-    }
-
-    TEST_METHOD(Legacy_RateSampledOnceAtConstruction)
-    {
-        VerifyLegacy(RateScripts::RateSampledOnceAtConstruction());
-    }
-
-    TEST_METHOD(Legacy_PeriodReadOnEverySend)
-    {
-        VerifyLegacy(RateScripts::PeriodReadOnEverySend());
-    }
-
-    TEST_METHOD(Legacy_NegativeRateNotPaced)
-    {
-        VerifyLegacy(RateScripts::NegativeRateNotPaced());
-    }
-
-    TEST_METHOD(Legacy_TruncatedZeroBudgetNotPaced)
-    {
-        VerifyLegacy(RateScripts::TruncatedZeroBudgetNotPaced());
-    }
-
-    TEST_METHOD(Legacy_ZeroRateNotPaced)
-    {
-        VerifyLegacy(RateScripts::ZeroRateNotPaced());
-    }
-
-    ///
-    /// Burst (batch 2b): legacy halves of the burst differential cases
-    ///
-    TEST_METHOD(Legacy_Burst_CountOneDelaysEverySend)
-    {
-        VerifyLegacy(BurstScripts::CountOneDelaysEverySend());
-    }
-
-    TEST_METHOD(Legacy_Burst_CountTwoDelaysEverySecondSend)
-    {
-        VerifyLegacy(BurstScripts::CountTwoDelaysEverySecondSend());
-    }
-
-    TEST_METHOD(Legacy_Burst_CountThreeDelaysEveryThirdSend)
-    {
-        VerifyLegacy(BurstScripts::CountThreeDelaysEveryThirdSend());
-    }
-
-    TEST_METHOD(Legacy_Burst_CountReArmedFromLiveConfig)
-    {
-        VerifyLegacy(BurstScripts::CountReArmedFromLiveConfig());
-    }
-
-    TEST_METHOD(Legacy_Burst_DelayCopiedAtConstruction)
-    {
-        VerifyLegacy(BurstScripts::DelayCopiedAtConstruction());
-    }
-
-    TEST_METHOD(Legacy_Burst_NegativeRateUsesBurst)
-    {
-        VerifyLegacy(BurstScripts::NegativeRateUsesBurst());
-    }
-
-    TEST_METHOD(Legacy_Burst_ZeroDelayNeverDelays)
-    {
-        VerifyLegacy(BurstScripts::ZeroDelayNeverDelays());
-    }
-
-    TEST_METHOD(Legacy_Burst_CountOneRaisedToTwo)
-    {
-        VerifyLegacy(BurstScripts::CountOneRaisedToTwo());
-    }
-
-    TEST_METHOD(Legacy_Burst_CountFourDelaysEveryFourthSend)
-    {
-        VerifyLegacy(BurstScripts::CountFourTwoCycles());
-    }
-
-    TEST_METHOD(Legacy_PositiveRateIgnoresBurst)
-    {
-        VerifyLegacy(BurstScripts::PositiveRateIgnoresBurst());
-    }
-
-    // B6: the connection-ID Recv and interleaved payload Recvs (Duplex client) are not delayed and do not
-    // advance the burst counter (engine-side rule; the policy half is Policy_Burst_NonSendTask...)
-    TEST_METHOD(Legacy_Burst_RecvNotCounted)
-    {
-        ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Duplex;
-        ctsConfig::g_configSettings->BurstCount = 2;
-        ctsConfig::g_configSettings->BurstDelay = 50;
-        g_IsListening = false;
-        g_TransferSize = 30ULL; // 15 bytes each way
-        g_BufferSize = 5UL;
-
-        const auto pattern = MakeConnectedPattern(ctsTaskAction::Recv);
-        const auto heldRecv = InitiateAndCheck(pattern, ctsTaskAction::Recv, 5, 0);
-        InitiateAndCheck(pattern, ctsTaskAction::Send, 5, 0);
-        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(heldRecv, 5, 0));
-        InitiateAndCheck(pattern, ctsTaskAction::Recv, 5, 0);
-        const auto delayed = InitiateAndCheck(pattern, ctsTaskAction::Send, 5, 50);
-        // D1: the delayed Send completes before the next Send is returned
-        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(delayed, 5, 0));
-        InitiateAndCheck(pattern, ctsTaskAction::Send, 5, 0);
-    }
-
-    // B6: the server's connection-ID Send and "DONE" Send are not delayed and do not advance the burst counter
-    TEST_METHOD(Legacy_Burst_ControlSendsNotCounted)
-    {
-        ctsConfig::g_configSettings->IoPattern = ctsConfig::IoPatternType::Pull;
-        ctsConfig::g_configSettings->BurstCount = 2;
-        ctsConfig::g_configSettings->BurstDelay = 50;
-        g_IsListening = true;
-        g_TransferSize = 30ULL;
-        g_BufferSize = 10UL;
-
-        // the connection-ID Send is checked for offset 0 in MakeConnectedPattern; had it counted, the first payload send would be delayed
-        const auto pattern = MakeConnectedPattern(ctsTaskAction::Send);
-        const auto first = InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 0);
-        const auto second = InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 50);
-        // D1: the delayed Send completes before the next Send is returned
-        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(first, 10, 0));
-        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(second, 10, 0));
-        const auto third = InitiateAndCheck(pattern, ctsTaskAction::Send, 10, 0);
-        Assert::AreEqual(ctsIoStatus::ContinueIo, pattern->CompleteIo(third, 10, 0));
-
-        // the counter is at 1: had the DONE send counted, it would be delayed by 50
-        InitiateAndCheck(pattern, ctsTaskAction::Send, c_completionMessageSize, 0);
-    }
-};
-
-///
 /// Policy cases with a budget <= 0. Kept in their own class and category: the pre-parity draft policy
 /// divides by zero for a zero budget, so these are run separately: vstest.console /TestCaseFilter:"FullyQualifiedName~ZeroBudgetUnitTest"
 /// (the native adapter does not expose the TestCategory attribute to /TestCaseFilter; it still shows in Test Explorer).
@@ -1870,28 +1481,28 @@ public:
         ResetRateLimitTestState();
     }
 
-    BEGIN_TEST_METHOD_ATTRIBUTE(Differential_NegativeRateNotPaced)
+    BEGIN_TEST_METHOD_ATTRIBUTE(Script_NegativeRateNotPaced)
         TEST_METHOD_ATTRIBUTE(L"TestCategory", L"RateLimitZeroBudget")
     END_TEST_METHOD_ATTRIBUTE()
-    TEST_METHOD(Differential_NegativeRateNotPaced)
+    TEST_METHOD(Script_NegativeRateNotPaced)
     {
-        VerifyDifferential(RateScripts::NegativeRateNotPaced());
+        VerifyPolicy(RateScripts::NegativeRateNotPaced());
     }
 
-    BEGIN_TEST_METHOD_ATTRIBUTE(Differential_TruncatedZeroBudgetNotPaced)
+    BEGIN_TEST_METHOD_ATTRIBUTE(Script_TruncatedZeroBudgetNotPaced)
         TEST_METHOD_ATTRIBUTE(L"TestCategory", L"RateLimitZeroBudget")
     END_TEST_METHOD_ATTRIBUTE()
-    TEST_METHOD(Differential_TruncatedZeroBudgetNotPaced)
+    TEST_METHOD(Script_TruncatedZeroBudgetNotPaced)
     {
-        VerifyDifferential(RateScripts::TruncatedZeroBudgetNotPaced());
+        VerifyPolicy(RateScripts::TruncatedZeroBudgetNotPaced());
     }
 
-    BEGIN_TEST_METHOD_ATTRIBUTE(Differential_ZeroRateNotPaced)
+    BEGIN_TEST_METHOD_ATTRIBUTE(Script_ZeroRateNotPaced)
         TEST_METHOD_ATTRIBUTE(L"TestCategory", L"RateLimitZeroBudget")
     END_TEST_METHOD_ATTRIBUTE()
-    TEST_METHOD(Differential_ZeroRateNotPaced)
+    TEST_METHOD(Script_ZeroRateNotPaced)
     {
-        VerifyDifferential(RateScripts::ZeroRateNotPaced());
+        VerifyPolicy(RateScripts::ZeroRateNotPaced());
     }
 
     // P3: negative rate -> negative budget -> not paced

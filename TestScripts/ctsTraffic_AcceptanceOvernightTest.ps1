@@ -26,7 +26,7 @@
         one-shot debugger-x86.txt wob re-arm, and Start-Peer -DebugCommandFile.
       - Test-Peer positive and discriminating negative cases:
         x64 and x86 WOW64 initial-break / resume-marker / exit-event checks,
-        compat client (-IsCompatClient:$true vs $false) PatternEngine: checks,
+        compat client (-IsCompatClient:$true vs $false) settings checks,
         verification level (-Verify:connection vs -Verify:data), 64-bit 10 GB
         Push/Pull/Duplex, odd Duplex (9999 -> 5000/5000), and PushPull
         (1000000 and 10000000000) byte math, and Exact / AtLeastOne mismatch
@@ -542,7 +542,7 @@ $resumeMarker
 $wow64ResumeMarker
 Last event: 1a2c.104: Exit process 0:1a2c, code d
 "@
-        $rejectMsg = 'Invalid argument specified: -MsgWaitAll:on cannot be used with -io:ReadWriteFile and -PatternEngine:template: ReadFile cannot pass MSG_WAITALL; use -io:iocp or -io:rioiocp, remove -MsgWaitAll, or use -PatternEngine:legacy'
+        $rejectMsg = 'Invalid argument specified: -MsgWaitAll:on cannot be used with -io:ReadWriteFile: ReadFile cannot pass MSG_WAITALL; use -io:iocp or -io:rioiocp, or remove -MsgWaitAll'
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout -Stderr $rejectMsg -ErrorsLog "[0.012] $rejectMsg" -WriteConnectionsAndStatus:$false
         $actual = Test-Peer $peer (New-ValidCase -ExpectedExit 13) 'template' $false 0 $true
         Assert-Equal $null $actual 'Valid x86 WOW64 exit-13 rejection peer log must pass'
@@ -801,7 +801,7 @@ $wow64ResumeMarker
         Assert-Equal 'C:\fake-run\debugger-x86.txt' $srvLaunch.DebugCommandFile 'Compat x86 server must use debugger-x86.txt'
         Assert-True ($srvLaunch.Arguments -contains '-ListenCompat:127.0.0.1') 'Compat server must receive -ListenCompat:127.0.0.1'
         Assert-True (-not ($srvLaunch.Arguments -contains '-Listen:127.0.0.1')) 'Compat server must not receive -Listen:127.0.0.1'
-        Assert-True ($srvLaunch.Arguments -contains '-PatternEngine:template') 'Compat server must receive -PatternEngine:template'
+        Assert-Equal 0 (@($srvLaunch.Arguments | Where-Object { $_ -like '-PatternEngine*' }).Count) 'Compat server must omit -PatternEngine'
 
         Assert-Equal 'C:\fake-repo\Releases\2.0.4.0\x64\ctsTraffic.exe' $cliLaunch.Exe 'Compat client must use $compatExe'
         Assert-Equal 'C:\fake-run\debugger.txt' $cliLaunch.DebugCommandFile 'Compat x64 client must use x64 $debugCommands even on x86-verifier flavor'
@@ -967,7 +967,7 @@ $casesText
 
     # --- TS-5: Test-Peer compat client & verification level contracts ---
 
-    $expectedSettingsDiag = 'Product: wrong engine, IO executor, pattern or verification level in settings'
+    $expectedSettingsDiag = 'Product: wrong IO executor, pattern or verification level in settings'
     $expectedByteCountDiag = 'Product: duplicate connection record or incorrect per-connection byte counts'
     $expectedVerifierDiag = 'Setup: verifier.dll module load not confirmed'
 
@@ -979,12 +979,12 @@ $casesText
         Assert-Equal $null $actual 'Compat client (-IsCompatClient:$true) must pass without PatternEngine: line'
     }
 
-    Invoke-TestCase 'TS5_RegularPeerRejectsMissingPatternEngineLine' {
+    Invoke-TestCase 'TS5_RegularPeerAcceptsMissingPatternEngineLine' {
         $connLog = New-ValidConnectionsLog -IncludeEngine:$false -Io 'iocp' -Pattern 'Push' -SendBytes 1000000 -RecvBytes 0
         $case = New-ValidCase -Id 'push-iocp-connectex-presends1' -Io 'iocp' -Pattern 'Push' -Transfer 1000000 -Verify 'data'
         $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $connLog
         $actual = Test-Peer $peer $case 'template' $false 0 $false $false
-        Assert-Equal $expectedSettingsDiag $actual 'Regular peer (-IsCompatClient:$false) must reject missing PatternEngine: line'
+        Assert-Equal $null $actual 'Regular peer (-IsCompatClient:$false) must accept missing PatternEngine: line'
     }
 
     Invoke-TestCase 'TS5_VerifyConnectionPassesWithConnectionsLevel' {

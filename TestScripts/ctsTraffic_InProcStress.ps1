@@ -64,7 +64,7 @@ $StressSuite = [ordered]@{
         'SynchronousCompleteStateIsSingleFlightAndDestroysWithoutDeadlock',
         'SingleThreadPool_ConcurrentClosingWithInFlightIocpCompletesWithoutDeadlock',
         'EarlyClosedPublicationVsBrokerRefreshDestruction_NoUafOrDeadlock')
-    'ctsConfigPatternEngineUnitTest.dll' = @(
+    'ctsConfigUnitTest.dll' = @(
         'SimpleAccept_ConcurrentEntrantsRacingShutdownCompleteCleanly',
         'SocketState_ConcurrentClosingDoesNotDeadlockSingleThreadBoundedPool',
         'AcceptEx_PartialStartRollbackOnSingleThreadPoolDoesNotDeadlock',
@@ -76,7 +76,7 @@ $StressSuite = [ordered]@{
     'ctsThreadIocpBaseUnitTest.dll' = @(
         'ThreadIocp_StateOwnedCallbackListSupportsConcurrentAndNestedCallbacksAndCloseAsync',
         'Shard_ExplicitShutdownRejectsNewRequestsDrainsInFlightAndIsSafeConcurrently',
-        'ThreadpoolQueue_CancelRacesSubmitWithResultsAndPostCancelReturnsAborted',
+        'ThreadpoolQueue_CancelRacesSubmitAndPostCancelSubmitIsRejected',
         'DestroyImmediatelyAfterWaitUntilZeroStress',
         'ConcurrentAndRepeatedShutdownAndWaitAreIdempotent',
         'MultiThreadedAdmissionStormRacingShutdownAndReset',

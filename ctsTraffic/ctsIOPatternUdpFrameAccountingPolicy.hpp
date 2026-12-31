@@ -26,10 +26,10 @@ See the Apache Version 2.0 License for specific language governing permissions a
 namespace ctsTraffic::details::pattern
 {
 //
-// UDP client frame accounting: the circular frame queue and the render decision of the legacy
-// ctsIoPatternMediaStreamClient (ctsIOPatternMediaStream.cpp, behavior contract section 8). Pure logic: the caller
+// UDP client frame accounting: the circular frame queue and the render decision
+// (behavior contract section 8). Pure logic: the caller
 // supplies the receive timestamps, holds the pattern lock, and updates the global and instance counters from the
-// returned results. The fields match ctsConfig::JitterFrameEntry so the hookup can convert one to the other.
+// returned results.
 //
 struct ctsIoPatternUdpFrameEntry
 {
@@ -78,11 +78,11 @@ struct ctsIoPatternUdpRenderResult
 class ctsIoPatternUdpFrameQueue // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
 public:
-    // Legacy constructor: the queue holds 2 x min(finalFrame, bufferedFrames) entries, with sequence numbers 1..N.
+    // The queue holds 2 x min(finalFrame, bufferedFrames) entries, with sequence numbers 1..N.
     // Throws ERROR_INVALID_DATA (as a wil::ResultException) when that would be fewer than 2 entries.
     ctsIoPatternUdpFrameQueue(int64_t finalFrame, int64_t bufferedFrames, uint32_t frameSizeBytes) :
         m_finalFrame(finalFrame),
-        m_initialBufferFrames(std::min(finalFrame, bufferedFrames)),
+        m_initialBufferFrames((std::min)(finalFrame, bufferedFrames)),
         m_frameSizeBytes(frameSizeBytes)
     {
         const auto queueSize = m_initialBufferFrames * 2;
@@ -111,11 +111,6 @@ public:
         return m_initialBufferFrames;
     }
 
-    [[nodiscard]] size_t QueueSize() const noexcept
-    {
-        return m_entries.size();
-    }
-
     [[nodiscard]] const ctsIoPatternUdpFrameEntry& Head() const noexcept
     {
         return m_entries[m_headIndex];
@@ -126,7 +121,7 @@ public:
         return m_entries;
     }
 
-    // true once any frame data has arrived or the head has moved (legacy ReceivedBufferedFrames)
+    // true once any frame data has arrived or the head has moved
     [[nodiscard]] bool ReceivedBufferedFrames() const noexcept
     {
         if (m_entries[0].m_sequenceNumber > 1)
@@ -140,7 +135,7 @@ public:
         return std::ranges::any_of(m_entries, [](const auto& entry) { return entry.m_bytesReceived > 0; });
     }
 
-    // Index of the entry for the sequence number inside the head..tail window, or nullopt (legacy FindSequenceNumber).
+    // Index of the entry for the sequence number inside the head..tail window, or nullopt.
     [[nodiscard]] std::optional<size_t> FindSequenceNumber(int64_t sequenceNumber) const noexcept
     {
         const auto headSequenceNumber = m_entries[m_headIndex].m_sequenceNumber;
@@ -159,7 +154,7 @@ public:
         return static_cast<size_t>(sequenceNumber - vectorEndSequenceNumber - 1);
     }
 
-    // Applies one received data datagram (legacy CompleteTaskBackToPattern, after validation and verification).
+    // Applies one received data datagram (after validation and verification).
     // The sender timestamps and the receiver timestamps always overwrite the frame's previous values.
     ctsIoPatternUdpRecordResult RecordDatagram(
         int64_t sequenceNumber,
@@ -192,8 +187,8 @@ public:
                    : ctsIoPatternUdpRecordResult::Recorded;
     }
 
-    // Time in flight of a frame relative to the first rendered frame (legacy RenderFrame): the milliseconds since the
-    // first receive minus the milliseconds since the first send. The multiply-then-divide order is legacy's (Q16).
+    // Time in flight of a frame relative to the first rendered frame: the milliseconds since the
+    // first receive minus the milliseconds since the first send. The multiply-then-divide order matters (Q16).
     [[nodiscard]] static double ComputeTimeInFlightMs(
         const ctsIoPatternUdpFrameEntry& frame,
         const ctsIoPatternUdpFrameEntry& firstFrame) noexcept
@@ -214,7 +209,7 @@ public:
         return std::isfinite(result) ? result : 0.0;
     }
 
-    // Renders the head frame and advances the head (legacy RenderFrame). The caller increments the global and
+    // Renders the head frame and advances the head. The caller increments the global and
     // instance counter that matches the outcome and prints the jitter update when m_printJitter is set.
     ctsIoPatternUdpRenderResult RenderHead() noexcept
     {

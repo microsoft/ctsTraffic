@@ -142,8 +142,8 @@ protected:
         return Services::AcquireSocketLock(m_parentSocket);
     }
 
-    // The shared part of legacy CompleteIo. Returns true when the derived engine's own completion step runs for this
-    // task (legacy: the task was requested from the pattern, has no error and is not a None task).
+    // The shared completion step. Returns true when the derived engine's own completion step runs for this
+    // task (the task was requested from the pattern, has no error and is not a None task).
     [[nodiscard]] bool BeginCompletion(const ctsTask& task, uint32_t completedBytes, uint32_t statusCode) noexcept
     {
         const bool wasIoRequestedFromPattern = !m_status.Failed();
@@ -168,13 +168,13 @@ protected:
         return m_totals.ConfirmedBytes() > 0 || m_statistics.GetBytesTransferred() > 0;
     }
 
-    // legacy GetNextPatternType for UDP: no IO once failed or once the transfer's bytes are all issued
+    // no IO once failed or once the transfer's bytes are all issued
     [[nodiscard]] bool MoreIo() const noexcept
     {
         return ctsIoStatus::ContinueIo == m_status.Current() && m_totals.MoreIo();
     }
 
-    // the end of legacy CompleteIo: a failed pattern ends the statistics; the status is the result
+    // the end of a completion: a failed pattern ends the statistics; the status is the result
     [[nodiscard]] ctsIoStatus EndCompletion() noexcept
     {
         if (m_status.Failed())
@@ -184,7 +184,7 @@ protected:
         return m_status.Current();
     }
 
-    // Updates the engine's per-connection counters, then forwards to the process-wide Services observer (legacy updated both)
+    // Updates the engine's per-connection counters, then forwards to the process-wide Services observer
     class StatsObserver final
     {
     public:

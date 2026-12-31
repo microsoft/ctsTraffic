@@ -16,17 +16,20 @@
   Questions marked decided there are implemented as stated; the remaining
   ones need the user's agreement before the work they gate.
 - **Status.** The template TCP and UDP engines (reachable
-  from the factory and config) are implemented. The
+  from the factory and config) are the only runtime engines. The legacy
+  implementation and `-PatternEngine` are removed; the option is rejected as an
+  unknown argument. The shipped `Releases\2.0.4.0` binary is retained for
+  historical comparison and rollback. The
   [refactor plan](ctsIoPatternT_RefactorPlan.md#remaining-work-and-exit-criteria)
   owns the current sequence, acceptance evidence and remaining gates. The
-  legacy subsections describe the code at this contract's pinned revision;
+  legacy subsections describe historical behavior at this contract's pinned revision;
   see the [wire protocol](ctsTraffic_WireProtocol.md) for the later template
   TCP ACK and Compatibility modes.
   The final production gate is a reliability and performance test suite; that suite has not yet been defined.
-- **Separation of legacy and proposal.** Each area has a **Legacy (current)**
+- **Separation of legacy and proposal.** Each area has a **Legacy (historical)**
   subsection and, where relevant, a **Proposed contract** subsection.
   Pre-existing legacy defects are listed separately (§13) and are not folded
-  into the proposed design.
+  into the proposed design. Current runtime behavior is template-only.
 
 Abbreviations:
 
@@ -748,14 +751,12 @@ initiated:
 
 ### Proposed contract
 
-- The template Protocol policy reports the legacy error contract directly
-  (U1, implemented in batch 2d): legacy `ctsIoPatternError`, the legacy codes
-  (`MAXINT` running, 0 success, `MAXINT-1`/`-2`/`-3` protocol errors, otherwise
-  the first Win32 error) and legacy `BuildProtocolErrorString`/
-  `IsProtocolError`. It has no richer internal error enum.
+- One status-code set (`ctsIOPatternInterface.h`): `MAXINT` running, 0 success,
+  `MAXINT-1..-5` protocol errors, otherwise the first Win32 error, with one
+  `IsProtocolError` and one `BuildProtocolErrorString`. This supersedes the
+  2026-12-12 split.
 - Running stays distinguishable from success: `GetLastError` is `MAXINT` until
-  the first `UpdateLastError`, which follows the legacy rule
-  (`ctsIOPattern.h:344-365`): 0 is stored immediately unless the protocol has
+  the first `UpdateLastError`: 0 is stored immediately unless the protocol has
   failed, so the engine calls `UpdateLastError(NO_ERROR)` only at the
   completion tail (§1 step 5).
 
@@ -847,14 +848,14 @@ reproduce the sum of these layers:
 **Wire protocol** (`ctsMediaStreamProtocol.hpp`):
 
 - The client's only message is the 5 bytes `START`
-  (`c_udpDatagramStartStringLength`). `ctsMediaStreamMessage::Extract` throws
+  (`c_udpFramingStartBytes`). `ctsIoPatternUdpFraming::ParseStartMessage` throws
   `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)` for anything else. No DONE and no
   RESEND message exists in code (Q11).
 - Datagram header: a `uint16` flag, Data = 0x0000, Id = 0x1000.
   - Connection-ID datagram: flag + 37-byte ID = 39 bytes.
   - Data datagram: flag (2) + sequence number (8) + sender QPC (8) + sender
-    QPF (8) = 26 bytes (`c_udpDatagramDataHeaderLength`), then payload.
-- `ValidateBufferLengthFromTask` rejects a length below 2, a Data datagram
+    QPF (8) = 26 bytes (`c_udpFramingDataHeaderBytes`), then payload.
+- `ctsIoPatternUdpFraming::Classify` rejects a length below 2, a Data datagram
   below 26 bytes, an Id datagram below 39 bytes and any other flag.
 - `ctsMediaStreamSendRequests` splits one frame into datagrams of at most
   `DatagramMaxSize` (default 1400, `ctsConfig.cpp:118`). If the remainder
@@ -1098,7 +1099,7 @@ flag serializes control tasks.
     acquisition (`:695-697`).
   - `m_buffer` is `char*` (`ctsIOTask.hpp:42`), but the bytes are read-only by
     contract: neither the policy nor any executor writes through a send lease.
-    Until batch 5, the policy makes one localized `const_cast` when it fills the task. In batch 5, `ctsTask` gains typed accessors over its single buffer pointer, `const char* SendBuffer() const` and `char* RecvBuffer()`, each FAIL_FAST on a mismatched `m_ioAction`; the cast moves inside `ctsTask` (`SetSendBuffer`). **Status (batch 5+6, deviation):** the accessors exist and fail fast, but **adoption is deferred**: executors and verification still read `m_buffer` directly. Existing tests build tasks without setting `m_ioAction`, so routing reads through the accessors would FAIL_FAST them; adopting them requires revising those tests and is left to a later item. Also remaining: the `const_cast` in the Buffer policy's `SendBufferForApi()` (`ctsIOPatternBufferPolicy.hpp:496-498`), which hands the shared send buffer to RIO registration, and the one in `ctsTask::SetSendBuffer`. A union is not used: reading an inactive member is undefined behavior, and `WSABUF.buf` is non-const regardless. The
+    Until batch 5, the policy makes one localized `const_cast` when it fills the task. In batch 5, the cast moves inside `ctsTask` (`SetSendBuffer`). **Status:** the typed `SendBuffer()`/`RecvBuffer()` accessors added in batch 5+6 had no production caller and were removed; executors and verification read `m_buffer` directly. Also remaining: the `const_cast` in the Buffer policy's `SendBufferForApi()` (`ctsIOPatternBufferPolicy.hpp:496-498`), which hands the shared send buffer to RIO registration, and the one in `ctsTask::SetSendBuffer`. A union is not used: reading an inactive member is undefined behavior, and `WSABUF.buf` is non-const regardless. The
     compiler does not enforce this end to end. Under Heap the buffer is
     `PAGE_READONLY` in production (`ctsIOPattern.cpp:82-87`).
 - **Receive.** The buffer is the next free slot, at offset 0, with
@@ -1415,6 +1416,11 @@ Layer key:
 
 ## 11. Differences between draft policies and legacy
 
+> **Historical record.** The legacy engine has been removed, so "legacy is
+> unchanged" notes below are not requirements. There is one status-code set
+> (`ctsIOPatternInterface.h`); it supersedes the 2026-12-12 split described in
+> the error-code rows and in decision U1. `-PatternEngine` no longer exists.
+
 | Area | Draft | Legacy | Evidence |
 | --- | --- | --- | --- |
 | Header coexistence | Resolved (batch 3+4): `ctsIOPatternTcp.h` was rewritten; it defines no `ctsIoStatus` or `ctsIoPattern`, uses the legacy `ctsIoStatus` and `c_status*` from `ctsIOPattern.h`, and the Pattern tags are named `ctsIoPatternPattern{Push,Pull,PushPull,Duplex}` because legacy owns `ctsIoPatternPush` and the others. | Defined in `ctsIOPattern.h:41-51` and `ctsIOPatternState.hpp:27-48` | Compiled together with the legacy headers in the batch 3+4 test projects |
@@ -1610,7 +1616,7 @@ this also changes legacy.
 - **Q6. Decided 2026-12-08:** role selection is compile-time specialization
   per role (as the draft does). Behavior must match legacy, and the factory
   picks the role from `IsListening()` at construction.
-- **Q7.** The first milestone was TCP-first; UDP is now selectable via `-PatternEngine:template`; legacy remains the default. The common interface carries out-of-band callbacks, Abort and FatalAbort.
+- **Q7.** The first milestone was TCP-first; UDP was historically selectable via `-PatternEngine:template`. The template is now the only runtime engine and the selection option is removed. The common interface carries out-of-band callbacks, Abort and FatalAbort.
 - **U1. Decided 2026-12-09:** the template Protocol policy uses the legacy
   error codes directly (legacy `ctsIoPatternError`, values and text, from
   `ctsIOPattern.h`); this replaces Q3's "map at the engine boundary", and the

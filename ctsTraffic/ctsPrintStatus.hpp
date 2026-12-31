@@ -589,14 +589,5 @@ namespace ctsTraffic
 
 		static constexpr uint32_t c_protocolErrorsOffset = 79;
 		static constexpr uint32_t c_protocolErrorsLength = 7;
-
-		static constexpr uint32_t c_detailedSentOffset = 23;
-		static constexpr uint32_t c_detailedSentLength = 10;
-
-		static constexpr uint32_t c_detailedRecvOffset = 35;
-		static constexpr uint32_t c_detailedRecvLength = 10;
-
-		static constexpr uint32_t c_detailedAddressOffset = 39;
-		static constexpr uint32_t c_detailedAddressLength = 46;
 	};
 } // namespace

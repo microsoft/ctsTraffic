@@ -20,7 +20,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <ctFailfast.hpp>
 // project headers
 #include "ctsConfig.h"
-#include "ctsIOPattern.h"
+#include "ctsIOPatternBufferPolicy.hpp"
 #include "ctsIOPatternTcp.h"
 #include "ctsIOPatternUdpClient.h"
 #include "ctsIOPatternUdpServer.h"
@@ -31,8 +31,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wil/network.h>
 
 //
-// The engine factory: selects the legacy or the policy-composed engine (-PatternEngine),
-// then, for the template engine, one concrete composition per connection from the resolved configuration.
+// The engine factory selects one concrete composition per connection from the resolved configuration.
 // Only valid combinations are instantiated.
 //
 namespace ctsTraffic
@@ -85,7 +84,6 @@ InterfacePtr SelectReceive(const Selection& s)
     {
         if constexpr (!std::is_same_v<Verification, ctsIoPatternVerifyNone>)
         {
-            // legacy also fails fast on this configuration (ctsIoPattern constructor)
             CTS_FAIL_FAST_MSG("Cannot use a shared buffer across connections and still verify buffers");
         }
         else
@@ -142,12 +140,12 @@ InterfacePtr SelectPattern(const Selection& s)
         case ctsConfig::IoPatternType::NoIoSet:
         default: // NOLINT(clang-diagnostic-covered-switch-default)
             CTS_FAIL_FAST_MSG(
-                "-PatternEngine:template does not support IoPattern (%d)",
+                "Unsupported IoPattern (%d)",
                 static_cast<int>(s.m_pattern));
     }
 }
 
-InterfacePtr MakeTemplateMediaStreamPattern(bool listening)
+InterfacePtr MakeMediaStreamPattern(bool listening)
 {
     const auto& media = ctsConfig::GetMediaStream();
     const auto shared = ctsIoPatternAccessSharedBuffers();
@@ -174,13 +172,14 @@ InterfacePtr MakeTemplateMediaStreamPattern(bool listening)
         settings,
         ctsConfig::g_configSettings->ShouldVerifyBuffers);
 }
+} // namespace
 
-InterfacePtr MakeTemplatePattern(bool requireAck)
+std::shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern(bool requireAck)
 {
     const bool listening = ctsConfig::IsListening();
     if (ctsConfig::IoPatternType::MediaStream == ctsConfig::g_configSettings->IoPattern)
     {
-        return MakeTemplateMediaStreamPattern(listening);
+        return MakeMediaStreamPattern(listening);
     }
 
     Selection selection{};
@@ -188,7 +187,7 @@ InterfacePtr MakeTemplatePattern(bool requireAck)
     selection.m_rio = WI_IsFlagSet(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO);
     selection.m_sharedReceive = ctsConfig::g_configSettings->UseSharedBuffer;
     selection.m_verify = ctsConfig::g_configSettings->ShouldVerifyBuffers;
-    // the config rejects -MsgWaitAll with the ReadWrite IO function (-PatternEngine:template), so the flag is
+    // the config rejects -MsgWaitAll with the ReadWrite IO function, so the flag is
     // only set when the executor can honor it
     selection.m_waitAll = (ctsConfig::g_configSettings->Options & ctsConfig::OptionType::MsgWaitAll) != 0;
     selection.m_pattern = ctsConfig::g_configSettings->IoPattern;
@@ -209,16 +208,5 @@ InterfacePtr MakeTemplatePattern(bool requireAck)
     return listening
         ? SelectPattern<ctsIoPatternProtocolTcpServer>(selection)
         : SelectPattern<ctsIoPatternProtocolTcpClient>(selection);
-}
-} // namespace
-
-std::shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern(bool requireAck)
-{
-    if (ctsConfig::PatternEngineType::Template == ctsConfig::g_configSettings->PatternEngine)
-    {
-        return MakeTemplatePattern(requireAck);
-    }
-
-    return ctsIoPattern::MakeIoPattern();
 }
 } // namespace ctsTraffic
