@@ -1,8 +1,16 @@
 # Leak Detection Workflow
 
-Status: **Draft; approved approach, thresholds TBD**. This document is the
-authoritative definition of how Goal 1B detects user-mode memory and kernel
-pool leaks. Scenarios reference it rather than restating it.
+Status: **Draft; approved collection approach. No thresholds and no leak
+verdict by design.** This document is the authoritative definition of how a
+scenario that requests leak checking collects user-mode memory and kernel pool
+data. Scenarios reference it rather than restating it.
+
+The lab is not final hardware, so the tooling **collects and returns the
+numbers** (slopes, deltas, normalized growth) as informational output and
+issues no leak / not-leak verdict. Later, with real data on final hardware,
+suspicious scenarios are rerun for a very long time for stronger evidence.
+Thresholds, floors and noise-floor multiples are optional scenario-supplied
+inputs for that later use; nothing is calibrated or approved now.
 
 ## Why a single before/after snapshot is not enough
 
@@ -14,7 +22,7 @@ identical workloads on the same boot.
 
 ## Scope and preconditions
 
-- Applies to verifier-disabled runs (Goal 1B). Verifiers change allocation
+- Applies to verifier-disabled runs (Goal 1B) whose scenario requests leak data. Verifiers change allocation
   behavior and are not used for leak or work-rate measurements.
 - All iterations run on the same boot of every VM. A reboot, crash, or
   verifier change invalidates the series; start over.
@@ -37,7 +45,8 @@ identical workloads on the same boot.
    capture `K` snapshots (default 3) at a fixed interval. The per-metric spread
    is the noise floor used by the analysis.
 3. **Warm-up iteration.** Run one full client iteration. Retain its artifacts
-   but exclude it from the trend; it absorbs first-use cache growth.
+   but exclude it from the trend; it absorbs first-use cache growth. Data
+   collected after the warm-up is critical for data quality.
 4. **Quiesce, then snapshot `S0`.** Apply the quiescence gate below and take
    the baseline snapshot.
 5. **Measured iterations.** Run `N` identical client iterations (approved
@@ -45,11 +54,14 @@ identical workloads on the same boot.
    `S1` … `SN`. During each iteration, sample the client process time series
    (private bytes, handles, threads) and the system pool counters every
    5 seconds.
-6. **Analyze** each metric as described below.
-7. **Confirm suspects.** A flagged metric triggers a confirmation run (more
-   iterations and/or a longer series) with targeted pool-allocation tracing for
-   the flagged tag. Do not run confirmation tracing during the measured series,
-   because tracing changes allocation behavior.
+6. **Cool down and take the final snapshot.** The cool-down/quiescence before
+   the final snapshot is equally critical for data quality; a non-quiescent
+   snapshot makes the series inconclusive for data quality.
+7. **Analyze** each metric as described below and return the numbers.
+8. **Optional follow-up (later).** With real data from final hardware, a
+   suspicious scenario is rerun for a very long time, optionally with targeted
+   pool-allocation tracing for the tag of interest. Do not run tracing during
+   the measured series, because tracing changes allocation behavior.
 
 ### Quiescence gate
 
@@ -93,25 +105,28 @@ For each metric, using `S0` … `SN`:
    different amounts of work, so normalization is required for comparison.
    Report both; workloads with few large connections depend mostly on the
    per-GiB value.
-3. Flag the metric as a **suspected leak** only if both hold:
-   - It grew in at least `N - 1` of the `N` intervals.
-   - Total growth `SN - S0` exceeds the larger of: the noise-floor multiple,
-     the absolute floor, and the relative floor for that metric class.
-4. Report every metric with its deltas, slope, normalized growth, and
-   flag state, sorted by normalized growth.
+3. Record, per metric, how many of the `N` intervals grew and the total growth
+   `SN - S0` next to the measured noise floor. These are informational.
+4. Report every metric with its deltas, slope, normalized growth, intervals
+   grown and noise floor, sorted by normalized growth. No leak / not-leak
+   verdict is issued. If a scenario optionally supplies thresholds, the
+   report may additionally state the comparison against them, labelled as
+   scenario-supplied.
 
 Thresholds (noise-floor multiple, absolute and relative floors per metric
-class) are **TBD**. They are calibrated by proposal and approval: run 3 pilot
-leak series with the scenario's workload, derive proposed values from their
-noise floors and growth, and record the derivation. The thresholds become
-approved only when the lab owner signs off. Until then, the analysis output is characterization
-only.
+class) are **optional scenario-supplied inputs for later use on final
+hardware**. They are not calibrated, proposed or approved now, and no threshold
+is wired into code. Without them the analysis output is informational only.
 
 ## Outcomes
 
 | Result | Meaning |
 | --- | --- |
-| No leak detected | No metric flagged, all snapshots quiescent, thresholds approved. |
-| Suspected leak | One or more metrics flagged; requires a confirmation run before filing. |
-| Confirmed leak | Growth continues in proportion to work in the confirmation run; file with tag, rate per 1,000 connections and per GiB, and trace evidence. |
-| Inconclusive | Missing snapshots, a non-quiescent snapshot, a reboot during the series, or unapproved thresholds. |
+| Collected | All snapshots present and quiescent, warm-up excluded, numbers returned; no verdict. |
+| Complete | Collected, plus every sample and artifact the scenario specified, with provenance. This is the infrastructure success condition. |
+| Inconclusive (data quality) | Missing snapshots, a non-quiescent snapshot, a reboot during the series, or incomplete samples. |
+
+Later, on final hardware, an owner may choose to rerun a scenario with
+suspicious numbers for a very long time and may supply thresholds; a
+suspected-leak or confirmed-leak judgement is made by people from that data,
+not by this tooling.

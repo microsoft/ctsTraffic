@@ -2072,7 +2072,7 @@ function Invoke-CtsG1bLiveStartServer {
         Assert-CtsPilotServerPortFree -GuestSession $State.sessions.Server `
             -ExpectedGuest $State.serverDeviceId -Port $State.serverPort -TimeoutSeconds 10
 
-        $srvArgStr = (@($State.approval['serverArguments']) -join ' ')
+        $srvArgStr = ConvertTo-CtsWindowsCommandLine -Argv @($State.approval['serverArguments']) -CtsTrafficRegistry -ApplicationPath $State.executable
         $srvSpecObj = [CtsReliability.PilotSuspended.LaunchSpec]::Create(
             $State.executable, $srvArgStr, $State.guestRunDir, $State.childEnv)
 
@@ -2136,6 +2136,7 @@ function Invoke-CtsG1bLiveStartServer {
             executablePath         = $State.executable
             workingDirectory       = $State.guestRunDir
             arguments              = @($State.approval['serverArguments'])
+            argumentPolicy         = 'ctsTraffic'
             environmentVariables   = $State.childEnv
             createNewProcessGroup  = $true
             stdoutPath             = $State.serverStdoutGuest
@@ -2358,7 +2359,7 @@ function Invoke-CtsG1bLiveStartClient {
 
         $cliArgs = @($State.approval['clientSlots'][$SlotIndex])
         $cliSpecObj = [CtsReliability.PilotSuspended.LaunchSpec]::Create(
-            $State.executable, ($cliArgs -join ' '), $State.guestRunDir, $State.childEnv)
+            $State.executable, (ConvertTo-CtsWindowsCommandLine -Argv $cliArgs -CtsTrafficRegistry -ApplicationPath $State.executable), $State.guestRunDir, $State.childEnv)
 
         $cliFb = [CtsFiniteBinding]::new()
         $cliFb.Run = $State.runId; $cliFb.Attempt = $State.attemptId; $cliFb.Epoch = $State.epoch
@@ -2451,6 +2452,7 @@ function Invoke-CtsG1bLiveStartClient {
             executablePath         = $State.executable
             workingDirectory       = $State.guestRunDir
             arguments              = $cliArgs
+            argumentPolicy         = 'ctsTraffic'
             environmentVariables   = $State.childEnv
             createNewProcessGroup  = $true
             stdoutPath             = $ac.stdoutGuest

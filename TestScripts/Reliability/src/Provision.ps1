@@ -36,7 +36,7 @@ $script:CtsCleanCheckpointName = 'ctsReliability-clean'
 # How long to look up the clean checkpoint by name when Checkpoint-VM -Passthru returns no object.
 $script:CtsCheckpointLookupSeconds = 30
 # Items whose Blocked verify status fails provisioning (other Blocked items are reported as findings only).
-$script:CtsGuestConfigFatalWhenBlocked = @('TimeSync', 'DefenderExclusions')
+$script:CtsGuestConfigFatalWhenBlocked = @('TimeSync', 'DefenderExclusions', 'Guard:HyperVHost')
 
 function Get-CtsProvisionMemorySpec {
     <#
@@ -474,13 +474,40 @@ function Invoke-CtsLabProvision {
 
     & $step "UpdateDebuggerCache:$arch" { Update-CtsDebuggerCache -Definition $Definition -Architecture $arch -LogPath $logPath }
     $findings = [System.Collections.Generic.List[string]]::new()
+    # Fail closed on a verify result that cannot prove compliance: null or nothing, more than one result, or an items value
+    # that is not a non-empty list (the guest always reports items). Runs before the evidence write so a null result
+    # reaches the GuestConfigVerified:<vm> step instead of throwing in Write-CtsJsonFile.
+    $checkVerifyShape = { param([string]$vmName, $verify, [string]$advice)
+        $verifyResults = @(if ($null -eq $verify) { } else { $verify })
+        $verifyProblem = $null
+        if ($verifyResults.Count -eq 0) { $verifyProblem = 'the verify returned no result' }
+        elseif ($verifyResults.Count -gt 1) { $verifyProblem = 'the verify returned more than one result' }
+        else {
+            $only = $verifyResults[0]
+            # Read the property directly: Get-CtsProp returns the value through the pipeline, which unrolls a list.
+            $verifyItems = $null
+            if ($only -is [System.Collections.IDictionary]) { if ($only.Contains('items')) { $verifyItems = $only['items'] } }
+            elseif ($null -ne $only.PSObject.Properties['items']) { $verifyItems = $only.PSObject.Properties['items'].Value }
+            if ($null -eq $verifyItems -or $verifyItems -is [string] -or $verifyItems -isnot [System.Collections.IEnumerable]) { $verifyProblem = 'the verify result has no items list' }
+            elseif (@($verifyItems).Count -eq 0) { $verifyProblem = 'the verify result has an empty items list' }
+        }
+        if ($null -ne $verifyProblem) {
+            & $step "GuestConfigVerified:$vmName" { throw "Guest configuration is not compliant: $verifyProblem.$advice" }
+        }
+    }
     # Records verify findings and stops when an item is non-compliant. Blocked items are fatal only when listed in
-    # CtsGuestConfigFatalWhenBlocked.
+    # CtsGuestConfigFatalWhenBlocked. Re-checks the shape so it is safe on its own.
     $assertVerified = { param([string]$vmName, $verify, [string]$advice)
-        $bad = @($verify.items | Where-Object { $_.status -notin 'Compliant' })
-        foreach ($b in $bad) { $findings.Add("$vmName $($b.item): $($b.status) $($b.error)") }
-        if (@($bad | Where-Object { $_.status -ne 'Blocked' -or $_.item -in $script:CtsGuestConfigFatalWhenBlocked }).Count -gt 0) {
-            & $step "GuestConfigVerified:$vmName" { throw "Guest configuration is not compliant: $(@($bad | ForEach-Object item) -join ', ')$advice" }
+        & $checkVerifyShape $vmName $verify $advice
+        # Property reads tolerate a verify item that lacks a member (StrictMode); a missing status is non-compliant and fatal.
+        $bad = @(@(Get-CtsProp $verify 'items') | Where-Object { -not (Test-CtsOrdinalEqual (Get-CtsProp $_ 'status') 'Compliant') })
+        foreach ($b in $bad) { $findings.Add("$vmName $(Get-CtsProp $b 'item'): $(Get-CtsProp $b 'status') $(Get-CtsProp $b 'error')") }
+        $fatal = @($bad | Where-Object {
+                $badItem = $_
+                -not (Test-CtsOrdinalEqual (Get-CtsProp $badItem 'status') 'Blocked') -or @($script:CtsGuestConfigFatalWhenBlocked | Where-Object { Test-CtsOrdinalEqual (Get-CtsProp $badItem 'item') $_ }).Count -gt 0
+            })
+        if ($fatal.Count -gt 0) {
+            & $step "GuestConfigVerified:$vmName" { throw "Guest configuration is not compliant: $(@($bad | ForEach-Object { Get-CtsProp $_ 'item' }) -join ', ')$advice" }
         }
     }
     foreach ($vm in $topology.Vms) {
@@ -496,12 +523,41 @@ function Invoke-CtsLabProvision {
                 # Provisioned earlier: verify read-only against today's definition. Never apply, reboot,
                 # checkpoint or restore here.
                 $verify = & $step "GuestConfigVerify:$($vm.Name)" { Invoke-CtsGuestConfiguration -Configuration $config -GuestSession $session }
+                $keptAdvice = ". '$($vm.Name)' already has its recorded clean checkpoint, so provisioning changed nothing; reconfiguring the guest or replacing its checkpoint needs separate approval."
+                & $checkVerifyShape $vm.Name $verify $keptAdvice
                 Write-CtsJsonFile -Path (Join-Path $evidence "guestconfig-verify-$($vm.Name).json") -InputObject $verify
-                & $assertVerified $vm.Name $verify ". '$($vm.Name)' already has its recorded clean checkpoint, so provisioning changed nothing; reconfiguring the guest or replacing its checkpoint needs separate approval."
+                & $assertVerified $vm.Name $verify $keptAdvice
                 continue
             }
             $applied = & $step "GuestConfigApply:$($vm.Name)" { Invoke-CtsGuestConfiguration -Configuration $config -GuestSession $session -Apply }
+            # A refused apply (Hyper-V host guard) changed nothing: stop before the debugger install, reboot and checkpoint.
+            # Fail closed (SEC-S5-12): a result that is null, an array element without an items list, or an item without
+            # item and status cannot prove there was no refusal, so it stops provisioning too.
+            $appliedResults = @(if ($null -eq $applied) { } else { $applied })
+            $refusals = [System.Collections.Generic.List[object]]::new()
+            $shapeProblem = $null
+            if ($appliedResults.Count -eq 0) { $shapeProblem = 'the apply returned no result' }
+            foreach ($result in $appliedResults) {
+                # Read the property directly: Get-CtsProp returns the value through the pipeline, which unrolls a list.
+                $resultItems = $null
+                if ($result -is [System.Collections.IDictionary]) { if ($result.Contains('items')) { $resultItems = $result['items'] } }
+                elseif ($null -ne $result -and $null -ne $result.PSObject.Properties['items']) { $resultItems = $result.PSObject.Properties['items'].Value }
+                if ($null -eq $resultItems -or $resultItems -is [string] -or $resultItems -isnot [System.Collections.IEnumerable]) { $shapeProblem = 'the apply result has no items list'; break }
+                foreach ($resultItem in $resultItems) {
+                    $itemName = Get-CtsProp $resultItem 'item'
+                    $itemStatus = Get-CtsProp $resultItem 'status'
+                    if ($itemName -isnot [string] -or $itemStatus -isnot [string]) { $shapeProblem = 'an apply result item has no item name or status'; break }
+                    if ((Test-CtsOrdinalEqual $itemName 'Guard:HyperVHost') -and (Test-CtsOrdinalEqual $itemStatus 'Blocked')) { $refusals.Add($resultItem) }
+                }
+                if ($null -ne $shapeProblem) { break }
+            }
+            if ($null -ne $shapeProblem) {
+                & $step "GuestConfigApplyResult:$($vm.Name)" { throw "The guest configuration apply result has an unexpected shape ($shapeProblem); provisioning stops because a Hyper-V host refusal could be missed." }
+            }
             Write-CtsJsonFile -Path (Join-Path $evidence "guestconfig-apply-$($vm.Name).json") -InputObject $applied
+            if ($refusals.Count -gt 0) {
+                & $step "GuestConfigApplyRefused:$($vm.Name)" { throw "The guest configuration apply was refused (Guard:HyperVHost): $(Format-CtsMessageValue (Get-CtsProp $refusals[0] 'error'))" }
+            }
             $debugger = & $step "InstallDebugger:$($vm.Name)" { Install-CtsDebuggerPackage -Definition $Definition -Architecture $arch -GuestSession $session -EvidenceDirectory $evidence }
             foreach ($t in @($debugger.missingTools)) { $findings.Add("$($vm.Name) debugger tool not found after install: $t") }
             # Always restart once after the setup phase, so verify and the clean checkpoint never depend on
@@ -533,6 +589,7 @@ function Invoke-CtsLabProvision {
             Write-CtsJsonFile -Path (Join-Path $evidence "reboot-$($vm.Name).json") -InputObject $boot
             $session = New-CtsGuestSession -VMName $vm.Name -Channel Direct -Credential $credential -LogPath $logPath
             $verify = & $step "GuestConfigVerify:$($vm.Name)" { Invoke-CtsGuestConfiguration -Configuration $config -GuestSession $session }
+            & $checkVerifyShape $vm.Name $verify ''
             Write-CtsJsonFile -Path (Join-Path $evidence "guestconfig-verify-$($vm.Name).json") -InputObject $verify
             & $assertVerified $vm.Name $verify ''
             if ($config.PSObject.Properties['timeSync'] -and $config.timeSync) {

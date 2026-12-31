@@ -2,7 +2,7 @@
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
-    $script:G1bScenarioJson = Get-Content (Join-Path $PSScriptRoot '..\scenarios\g1b-clean-baseline.v1.json') -Raw
+    $script:G1bScenarioJson = Get-Content (Join-Path $PSScriptRoot 'Fixtures\LegacyG1b\g1b-clean-baseline.v1.json') -Raw
 
     function New-G1bInventorySection($Data) {
         [ordered]@{ status = 'ok'; source = 'synthetic inventory'; capturedUtc = '2026-01-01T00:00:01Z'; data = $Data }
@@ -85,7 +85,7 @@ BeforeAll {
     }
 
     function New-G1bV2ScenarioFixture {
-        $path = Join-Path $PSScriptRoot '..\scenarios\g1b-clean-baseline.v2.json'
+        $path = Join-Path $PSScriptRoot 'Fixtures\LegacyG1b\g1b-clean-baseline.v2.json'
         Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
     }
 }
@@ -448,5 +448,40 @@ Describe 'Get-CtsG1bBaselinePlan' {
         $request.SnapshotBytes = [Text.Encoding]::UTF8.GetBytes(
             '{"snapshot\u0049d":"snap-20260101T000000Z-OTHER",' + $text.Substring(1))
         { Get-CtsG1bBaselinePlan @request } | Should -Throw '*duplicate member*'
+    }
+}
+
+Describe 'Legacy G1B preset fixtures (moved to Tests\Fixtures\LegacyG1b)' -Tag 'SchemaV2' {
+    It '<Name> keeps its committed content (SHA-256 of the LF-normalized bytes, so a CRLF checkout does not matter)' -ForEach @(
+        @{ Name = 'g1b-clean-baseline.v1.json'; Sha256 = '689FD1E199FEA9A03CF2AFB47E435A23BD709701F23BE2E490E3CD1B8573B763' }
+        @{ Name = 'g1b-clean-baseline.v2.json'; Sha256 = 'F21B32799E5243898401FEC942B43C05CF4073BE7657FECF846691B63E4817B7' }
+    ) {
+        $bytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot "Fixtures\LegacyG1b\$Name"))
+        $lf = New-Object System.Collections.Generic.List[byte]
+        for ($i = 0; $i -lt $bytes.Length; $i++) {
+            if ($bytes[$i] -eq 13 -and $i + 1 -lt $bytes.Length -and $bytes[$i + 1] -eq 10) { continue }
+            $lf.Add($bytes[$i])
+        }
+        $stream = [IO.MemoryStream]::new($lf.ToArray())
+        try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash } finally { $stream.Dispose() }
+        $actual | Should -BeExactly $Sha256
+    }
+
+    It '<Name> is schemaVersion 1 (the legacy shape that the v2 schema rejects)' -ForEach @(
+        @{ Name = 'g1b-clean-baseline.v1.json' }
+        @{ Name = 'g1b-clean-baseline.v2.json' }
+    ) {
+        $scenario = Get-Content -LiteralPath (Join-Path $PSScriptRoot "Fixtures\LegacyG1b\$Name") -Raw | ConvertFrom-Json
+        [int]$scenario.schemaVersion | Should -Be 1
+    }
+
+    It '<Name> is byte-identical to the original under scenarios\ while that copy still exists' -ForEach @(
+        @{ Name = 'g1b-clean-baseline.v1.json'; Original = (Join-Path $PSScriptRoot '..\scenarios\g1b-clean-baseline.v1.json') }
+        @{ Name = 'g1b-clean-baseline.v2.json'; Original = (Join-Path $PSScriptRoot '..\scenarios\g1b-clean-baseline.v2.json') }
+    ) {
+        if (-not (Test-Path -LiteralPath $Original)) { Set-ItResult -Skipped -Because 'the scenarios\ original is deleted (S11)'; return }
+        $moved = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot "Fixtures\LegacyG1b\$Name"))
+        $original = [IO.File]::ReadAllBytes($Original)
+        [Convert]::ToBase64String($moved) | Should -BeExactly ([Convert]::ToBase64String($original))
     }
 }

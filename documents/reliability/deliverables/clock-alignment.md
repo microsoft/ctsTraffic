@@ -38,8 +38,10 @@ handling. An unavailable timing measurement does not waive identity checks.
 
 Run `Set-CtsGuestClock.ps1 -PreTrafficCheck -ToleranceMilliseconds 1000
 -EvidencePath <new-json>`, omitting both `-PlanPath` and `-ApprovedPlanSha256`.
-For the current host, also pass `-LabDefinitionPath D:\ctsReliability\lab.v1.json`
-and use a new evidence path under `D:\ctsReliability`.
+Always pass `-LabDefinitionPath` explicitly and use a new evidence path under the
+host's lab root. The lab root is a parameter (`D:\ctsReliability` on the
+earlier AMD64 host, `C:\ctsReliability` on the current ARM64 host), not a
+constant.
 Direct module callers must explicitly add `-Policy Baseline`; the module's
 default is `Legacy`, and plan-bound checks retain that policy.
 The check verifies the entire declared topology against the existing
@@ -108,9 +110,10 @@ authorize clock writes or substitute for live host health. Failed queries,
 unusable status or disagreeing sources block planning. Existing approved
 plans need no new saved health fields; the live gate still applies.
 
-For the currently checked-in `lab.v1.json`, `vm.count` is 2 and
+For the committed `lab.v1.json`, `vm.count` is 2 (an uncommitted change in the
+working tree raises it to 3, one set of files; see [STATUS](../STATUS.md)) and
 `namePrefix` is `ctsRel`; the planned guest names are `ctsRel-A` / `CTSREL-A`
-and `ctsRel-B` / `CTSREL-B`, addressed only over PowerShell Direct. These are
+and `ctsRel-B` / `CTSREL-B` (plus `ctsRel-C` / `CTSREL-C` when `vm.count` is 3), addressed only over PowerShell Direct. These are
 configured names, not live identity evidence: the host UUID, Hyper-V VM IDs,
 guest MachineGuids, and live policy were not queried. A plan-only run must
 collect and pin those values before independent review; until then the exact

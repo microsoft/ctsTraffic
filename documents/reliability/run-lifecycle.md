@@ -10,11 +10,12 @@ through one transport layer while both are evaluated; see
 
 Before setup, resolve one immutable run definition containing:
 
-- Run ID, scenario, goal, acceptance criteria, and owner.
+- Run ID, scenario, goal, optional scenario-supplied acceptance criteria, and owner.
 - System class selected by the user: `desktop` or `server`.
 - VM inventory and roles (up to five VMs); host/hypervisor; switch and static
   IP plan.
-- IP-family selection (IPv4-only or IPv6-only) and ctsTraffic IO model.
+- IP-family selection for the run (the lab always carries both families) and
+  ctsTraffic IO model.
 - Guest OS, build, and architecture for each campaign, plus networking driver,
   ctsTraffic/tool versions, and available resources.
 - Verifier profile name ([verifier profiles](verifier-profiles.md)), IO
@@ -22,7 +23,7 @@ Before setup, resolve one immutable run definition containing:
   the ctsTraffic verification mode required by the scenario's
   [goal](goals-and-scenarios.md).
 - Remote control channel (PowerShell Direct or WinRM).
-- Campaign-calibrated load level, system-specific capacity assumptions,
+- Scenario-specified load level, system-specific capacity assumptions,
   monitored resource bounds, and stop conditions.
 - Fault schedule (if applicable), observation plan, cleanup/recovery policy,
   and required artifacts.
@@ -38,8 +39,10 @@ Before setup, resolve one immutable run definition containing:
   (`connections * iterations`), attempted versus successfully completed
   connections, expected replacement attempts, per-scenario existing-connection
   versus replacement-connection recovery requirement, and allowed rare-stall
-  threshold. Commands, tools, object counts, operation rates, timing, and
-  acceptance thresholds remain TBD until selected for the campaign.
+  threshold. Commands, tools, object counts, operation rates, and timing are
+  scenario inputs; acceptance thresholds are optional and, if supplied, are for
+  later use on final hardware. Without them the run reports `collected,
+  complete, no verdict`.
 
 Capture the resolved inputs with the results. A run must not silently proceed
 with missing or changed required configuration.
@@ -55,9 +58,10 @@ with missing or changed required configuration.
    Record adapter-to-switch and address mappings. Check the intended on-link
    paths and ensure there are no duplicate addresses or unintended routes.
    Configure static IP addresses as defined in [topologies](topologies.md).
-   Each
-   run uses a single address family, as defined in
-   [goals and scenarios](goals-and-scenarios.md).
+   Every VM is
+   deployed dual-stack, as defined in
+   [goals and scenarios](goals-and-scenarios.md); the setup tool is invoked
+   once per family (IPv4 first, then IPv6).
 3. **Stage tools and scripts.** Copy the approved ctsTraffic binaries,
    scenario scripts, support tools, and configuration to each guest. Verify
    versions and file integrity. Record the transfer and destination paths.
@@ -93,9 +97,10 @@ with missing or changed required configuration.
    compatible workload configuration or optionally characterize the system to
    derive one. Validate its load and safety envelope. Confirm the workload is
    not below the declared stress target, while remaining within approved
-   resource and safety limits and stop conditions. The exact calibration
-   signals and thresholds are TBD; this gate cannot be automated until they
-   are defined. For G1B, require the approved pool-tag snapshot tool before any
+   resource and safety limits and stop conditions. Only the numeric sizing/calibration gate (signals and
+   thresholds) is deferred: those are optional scenario inputs for later use on
+   final hardware. Resource and safety limits and stop conditions still apply
+   to every run. For G1B, require the approved pool-tag snapshot tool before any
    workload, including characterization pilots.
 8. **Prepare control-path churn (when in scope).** Before any test changes,
    capture and retain the baseline IP address, route, and neighbor state for
@@ -176,7 +181,7 @@ with missing or changed required configuration.
    on a stop condition, management-path risk, loss of required monitoring, or
    other declared abort trigger; preserve the observed state and do not
    continue blindly. Exact commands/tools, counts, rates, timing, interruption
-   expectations, and thresholds are TBD.
+   expectations, and any thresholds are scenario inputs.
 
 ## Phase 3 — Cooldown and recovery
 
@@ -238,7 +243,7 @@ partial-failure handling, and reuse gates.
   crash artifacts, including explicit "not collected" reasons.
 - Post-stress verification result when required.
 - Machine-readable artifact manifest and human-readable run summary with
-  acceptance criteria, outcome, deviations, and incident links.
+  optional acceptance criteria, outcome (`collected, complete, no verdict` when none), deviations, and incident links.
 
 The exact counter set, capture interval, pool tool/version, result format,
 retention, and recovery thresholds remain to be selected.

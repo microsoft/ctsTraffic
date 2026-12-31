@@ -16,14 +16,19 @@ Purpose:
     graceful stop (named exit event / CTRL_BREAK_EVENT with bounded grace up to
     60000 ms) and forced RequestStop fallback, and returns exact ChildProcessId,
     ChildStartFileTime, ChildExitCode, Reason, SelfFenced, StopRequested, and
-    StopDelivered evidence.
+    StopDelivered evidence. The child command line is the ConvertTo-CtsWindowsCommandLine
+    join of spec.arguments, checked against 32767 characters with the executable path.
+    spec.argumentPolicy = 'ctsTraffic' (any other value is refused) gates every token through the
+    ctsTraffic argument registry and is REQUIRED when the image is ctsTraffic.exe (file name, ASCII
+    fold); a violation fails the launch (LaunchFailed) before the executable is opened or any process
+    is created. Other images use the generic join.
 
 Preconditions:
     - Windows PowerShell 5.1 (.NET Framework 4.8) or PowerShell 7+ on Windows.
     - Invoked as a dedicated process with -SpecPath pointing to a non-root
       fixed-drive guardian-spec.json inside an ACL-protected bundle directory.
     - PilotSelfJob.cs is co-located in $PSScriptRoot and staged src\Pilot*.ps1
-      libraries exist under $PSScriptRoot\src (or Spec.ScriptRoot\src) matching
+      libraries plus src\SafePath.ps1 and src\CtsTrafficArguments.ps1 exist under $PSScriptRoot\src (or Spec.ScriptRoot\src) matching
       the SHA-256 digests in guardian-spec.json.
     - guardian-secret.bin exists with protected custody matching spec receipt.
 
@@ -685,7 +690,9 @@ try {
         'src\PilotFiniteFence.ps1',
         'src\PilotGuestReservation.ps1',
         'src\PilotSuspendedLaunch.ps1',
-        'src\PilotTransportAuth.ps1'
+        'src\PilotTransportAuth.ps1',
+        'src\SafePath.ps1',
+        'src\CtsTrafficArguments.ps1'
     )
     foreach ($rel in $depScripts) {
         if (-not $scriptHashes.ContainsKey($rel)) {
@@ -1182,10 +1189,32 @@ try {
                     ByteLength = [long]$rawExeReceipt['ByteLength']
                     Sha256 = ([string]$rawExeReceipt['Sha256']).ToUpperInvariant()
                 }
+                # Argument policy is bound to the image, decided before the executable is opened: argumentPolicy 'ctsTraffic'
+                # (ordinal) selects the registry gate; any other value is refused for every image; the ctsTraffic.exe image
+                # (file name folded with an ASCII-only A-Z fold, trailing dots and spaces ignored as Windows does, a '~' or ':' in the
+                # file name treated as a possible alias of it) REQUIRES the policy; other images use the generic join with no policy.
+                $argumentPolicy = if ($spec.ContainsKey('argumentPolicy')) { $spec['argumentPolicy'] } else { $null }
+                if ($null -ne $argumentPolicy -and ($argumentPolicy -isnot [string] -or -not [string]::Equals($argumentPolicy, 'ctsTraffic', [System.StringComparison]::Ordinal))) {
+                    throw 'LaunchFailed: guardian-spec.json argumentPolicy has an unknown value.'
+                }
+                $registryGate = $null -ne $argumentPolicy
+                $exeLeaf = $exePath.Substring($exePath.LastIndexOfAny([char[]]@([char]92, [char]47)) + 1).TrimEnd([char[]]@([char]46, [char]32))
+                $foldedLeaf = [System.Text.StringBuilder]::new()
+                foreach ($leafChar in $exeLeaf.ToCharArray()) {
+                    $leafCode = [int]$leafChar
+                    if ($leafCode -ge 65 -and $leafCode -le 90) { $leafCode += 32 }
+                    [void]$foldedLeaf.Append([char]$leafCode)
+                }
+                $imageIsCtsTraffic = [string]::Equals($foldedLeaf.ToString(), 'ctstraffic.exe', [System.StringComparison]::Ordinal) -or
+                    $exeLeaf.IndexOfAny([char[]]@([char]126, [char]58)) -ge 0
+                if ($imageIsCtsTraffic -and -not $registryGate) {
+                    throw 'LaunchFailed: guardian-spec.json argumentPolicy ctsTraffic is required for the ctsTraffic.exe image.'
+                }
                 $exeCustody = Open-CtsPilotVerifiedExecutable -TrustedRoot $exeRoot -FilePath $exePath `
                     -Receipt $exeReceipt -RequireAdminOwner:$requireAdminOwner -StrictVolumeRootAcl:$strictVolumeRootAcl
 
-                $argString = (@($spec['arguments']) -join ' ')
+                try { $argString = ConvertTo-CtsWindowsCommandLine -Argv @($spec['arguments']) -CtsTrafficRegistry:$registryGate -ApplicationPath $exePath }
+                catch { throw "LaunchFailed: argument vector rejected at the launch boundary: $($_.Exception.Message)" }
                 $baselineEnv = [System.Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
                 $baselineEnv['SystemRoot'] = 'C:\Windows'
                 $baselineEnv['WINDIR'] = 'C:\Windows'

@@ -1,14 +1,35 @@
-# G1B-CLEAN-BASELINE — Acceptance Calibration Proposal
+# G1B-CLEAN-BASELINE — Archived Shakedown Record and Threshold Proposal
 
-Status: **Proposed; nothing here is approved**. This document proposes how
-the five acceptance calibration items of
-[G1B-CLEAN-BASELINE](goal1b-clean-baseline.md) are derived from
-characterization data. It sets no threshold and authorizes no workload. The
-lab owner approves each item (see [decisions](#decisions-the-lab-owner-must-make)).
+Status: **Archived. Not needed, never approved, not a gate; nothing here is
+wired into code.** Owner decision 2026-12-27: the lab is not final hardware,
+so no baselines, thresholds, floors or ceilings are calibrated or approved now.
+Thresholds and verdicts are optional scenario-supplied inputs for later use on
+final hardware; without them a run reports `collected, complete, no verdict`.
+
+This document is kept as (1) the record of the AMD64 3-series **infrastructure
+shakedown evidence** (see [observed data](#observed-pre-hardening-amd64-data-2026-12-26-shakedown-evidence))
+and (2) a worked example of how a scenario author *could* derive optional
+thresholds from real data on final hardware. It sets no threshold, authorizes
+no workload, and no lab-owner approval is pending. The text below is the
+original proposal, preserved as an example method; where it says "blocker",
+"approve", "must" or "fail-closed" for thresholds, read it as describing that
+optional later use only.
+
+**Historical sections.** Everything from "Scope" through "Decisions the lab
+owner must make" is the original proposal and is stale: it refers to a
+"3-series rule", a "confirmation run", blockers and approvals that
+[leak detection](../leak-detection.md#analysis) no longer defines (that
+document now collects numbers with no verdict and has no such rule or step),
+and to the "Proposed" execution design, which has since been implemented (see
+[STATUS](../STATUS.md)). Read it only as an example method; the shakedown
+evidence section is the one part kept as a record.
 
 ## Scope
 
-`Get-CtsG1bBaselinePlan` (`TestScripts/Reliability/src/ScenarioPlan.ps1`)
+The code still has a `Characterization` / `Acceptance` mode; it stays unused or
+optional and is to be revisited with the generic translator.
+
+*(Archived description of the original proposal.)* `Get-CtsG1bBaselinePlan` (`TestScripts/Reliability/src/ScenarioPlan.ps1`)
 always reports `ExecutionUnsupported`, and on `v1` also reports
 `ServerWatchdogUnresolved` and `ServerStopProcedureUnresolved`. In `Acceptance`
 mode it adds five calibration blockers, which block acceptance but not
@@ -22,9 +43,11 @@ characterization:
 | `G1B-05.LeakThresholds` | G1B-05 | System memory and pool-total leak thresholds |
 | `G1B-06.LeakThresholds` | G1B-06 | Per-tag pool leak thresholds |
 
-The blockers clear only when the resolved scenario carries an approved value
+The blockers would clear only when the resolved scenario carries a value
 for each item (draft JSON fields `workTarget`, `workRateTolerance`,
-`leakThresholds`, currently `null`). Wiring that is separate work.
+`leakThresholds`, currently `null`). Under the 2026-12-27 decision these
+fields stay `null` and optional, and the `Acceptance` mode blockers are not a
+completion gate; no wiring is planned.
 
 ## Data that exist today
 
@@ -44,7 +67,7 @@ for each item (draft JSON fields `workTarget`, `workRateTolerance`,
 Everything below therefore needs **characterization run 1 (below)** first.
 The proposed path to running one series (watchdog, stop procedure, runner
 slice, clock gate, approvals) is in the
-[execution proposal](goal1b-execution.md).
+[execution design](goal1b-execution.md).
 
 ## Characterization run set
 
@@ -56,8 +79,9 @@ and by pool-tag, approval and preflight gates.
   (restored checkpoint) with the full G1B workload: persistent server, idle
   noise floor (3 snapshots, 60,000 ms apart, servers listening, no client
   traffic), one discarded warm-up, five measured 300,000 ms iterations,
-  `S0` through `S5` after each quiescence gate, on both VMs. This matches the
-  3-series rule in [leak detection](../leak-detection.md#analysis).
+  `S0` through `S5` after each quiescence gate, on both VMs. (The original
+  proposal called this the "3-series rule"; the current leak document has no
+  such rule.)
 - Yield: 15 measured iterations, 3 noise floors (9 idle snapshots) and 18
   `S` snapshots per VM.
 - **Validity of a series:** same boot throughout, no reboot or crash, both
@@ -125,8 +149,10 @@ and by pool-tag, approval and preflight gates.
 
 ## Items 3-5: leak thresholds (`G1B-04`, `G1B-05`, `G1B-06`)
 
-These share one method from [leak detection](../leak-detection.md#analysis).
-A suspected leak requires growth in at least `N - 1` of `N` = 5 intervals
+These share the method of the original proposal (the flag rule below is not
+in the current [leak detection](../leak-detection.md#analysis), which returns
+numbers with no verdict).
+A suspected leak would require growth in at least `N - 1` of `N` = 5 intervals
 **and** `SN - S0` above the largest of: the noise-floor multiple, the absolute
 floor and the relative floor of the metric's class. Each class therefore needs
 three numbers.
@@ -202,7 +228,7 @@ Per-class specifics:
   failure, still fails regardless of missing evidence.
 - **Starting values:** none. To be derived from characterization runs 1-3.
 
-## Order of work
+## Order of work (original proposal; superseded)
 
 1. Resolve the server watchdog and stop procedure and the other execution
    gates (outside this document).
@@ -214,15 +240,16 @@ Per-class specifics:
 5. Acceptance runs thereafter compare against the approved values; reapproval
    is needed if the workload, image, build, binary or topology changes.
 
-## Observed pre-hardening AMD64 data (2026-12-26; approvals deferred)
+## Observed pre-hardening AMD64 data (2026-12-26; shakedown evidence)
 
-Three valid clean-boot AMD64 characterization series (`2.0.4.0\x64\ctsTraffic.exe`,
+Three valid clean-boot AMD64 shakedown series (`2.0.4.0\x64\ctsTraffic.exe`,
 `9AC0F6A1...`, `4–8 GiB` Dynamic Memory, PowerShell Direct) were collected
 (`afc4ceb3-4d0d-46e5-8034-346a1f0c888c`, `09b83ae0-eb43-4bcc-8f5e-136ad031bdea`,
 `4bbc652d-4ab7-4f1c-95c5-d1aaa826545d`; `S0..S5` all quiescent, `0` missing
-samples). Per lab-owner direction on **2026-12-26**, numeric Acceptance
-thresholds remain **unapproved / deferred** until the updated production
-`ctsTraffic` binary is staged and recalibrated across AMD64 and ARM64:
+samples). These show the infrastructure collected complete data. Per lab-owner
+direction on **2026-12-27**, no threshold is derived from them: the proposal is
+archived, never approved. The figures below are recorded as shakedown evidence
+only, not as a baseline or calibration:
 
 - **`G1B-03` (15 measured iterations):** `Cmin = 532`, `Cmed = 1,070`,
   `Cmax = 1,409`, quantization floor `8 / Cmed = 0.75%`; `Bmin = 575,648,847,452`
@@ -236,9 +263,10 @@ thresholds remain **unapproved / deferred** until the updated production
   `poolTotals.nonPagedBytes` (`+19.73 MB`, `4/5`, `83%` driven by `AfdB`
   oscillating `4.8–30.2 MB` across `S0..S5`).
 
-## Decisions the lab owner must make
+## Decisions the lab owner must make (archived; not pending)
 
-All **Proposed**:
+All **Proposed** and **no longer needed** (owner decision 2026-12-27). Retained
+as the original proposal only:
 
 1. **Series count.** Approve 3 valid series (15 measured iterations) as the
    minimum derivation sample, as the leak document already states.

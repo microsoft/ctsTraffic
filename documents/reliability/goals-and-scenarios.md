@@ -1,19 +1,54 @@
 # Goals and Scenario Catalog
 
-Status: **Draft**. This catalog defines what the runs are intended to prove.
-Concrete ctsTraffic command lines, parameter values, thresholds, and
-automation are to be added after the open decisions in
-[the plan index](README.md) are answered.
+Status: **Draft; reference for later scenario design.** This catalog describes
+what runs could eventually prove. The project goal now is reliable
+infrastructure that can set up, run and verify **any user-defined scenario**
+that follows the versioned scenario schema (`schemaVersion` 2; implemented
+offline, with live wiring S10/S16 pending); the infrastructure does not author
+or hard-code scenarios, and scenario design happens only after the
+infrastructure is reliable (see the [completion roadmap](completion-roadmap.md)).
+Only one or two example scenarios (G1B clean baseline plus one different
+traffic shape such as multi-address connectivity) are used, as fixtures to
+prove the infrastructure end to end.
+
+Every pass/fail criterion, threshold, floor, ceiling, tolerance and "fail on"
+statement below is an **optional, scenario-supplied input for later use on
+final hardware**. The lab is not final hardware, so none is calibrated or
+approved now; without them a run reports `collected, complete, no verdict`.
+Concrete ctsTraffic command lines and parameter values belong to the scenarios
+users define.
+
+## Run outcomes: mandatory incidents versus optional verdicts
+
+This is the one authoritative statement; other documents point here.
+
+- **Mandatory infrastructure and safety incidents** are always reported and
+  stop the run (the run is then not a successful run, whatever the workload
+  did): a bugcheck, an unexpected reboot, loss of monitoring (missing samples
+  or heartbeat), incomplete evidence (missing or invalid snapshots, artifacts or
+  provenance), and an isolation breach. Upper resource/safety bounds and stop
+  conditions are mandatory for every scenario.
+- **Workload pass/fail exists only if the scenario supplies criteria**
+  (thresholds, tolerances, expected-failure rules, "fail on" statements). The
+  lab is not final hardware, so none is calibrated or approved now. Without
+  criteria a run reports `collected, complete, no verdict`; with them it reports
+  the criteria results in addition to any incidents.
 
 The initial VM scenarios are TCP-only, starting with two Hyper-V guests on one
 link and growing to three, with a maximum of five VMs. UDP is deferred until
 the TCP workflow works end to end. Select and record the Windows build and
 architecture for each
-campaign. IPv4-only and
-IPv6-only configurations are both required. Dual-stack runs are blocked until
-ctsTraffic implements the necessary support. Start with the duplex IO pattern.
+campaign. **Address deployment is always dual-stack:** every test VM carries
+one or more routable IPv4 addresses, one or more routable IPv6 addresses, and
+the stack-supported IPv6 link-local addresses at the same time; the lab is
+never deployed with a single family. ctsTraffic supports both IPv4 and IPv6.
+What it does not support yet is a *dual-mode socket* (one IPv6 socket carrying
+both IPv4 and IPv6 traffic); that is not required and is not a blocker. How a
+single run exercises the families is declared per scenario in the
+[scenario template](scenario-template.md) (address counts, optional explicit
+addresses, and how ctsTraffic runs on each role). Start with the duplex IO pattern.
 Vary connection count and transfer duration independently and in combinations,
-calibrating load per system and campaign. Goal 1 and Goal 3 TCP scenarios, and
+sizing load per system and campaign. Goal 1 and Goal 3 TCP scenarios, and
 every post-stress verification check, must explicitly use `-Verify:data`.
 Goal 2 stress scenarios may use `-Verify:connection` when the stress technique
 requires it (for example, protocol-level RST injection that aborts transfers
@@ -45,8 +80,10 @@ criteria or compare their performance numbers directly.
   connection/protocol/data errors, and system event/crash evidence.
 - Judge this variant on correctness and diagnostics, not throughput, elapsed
   work rate, or memory stability: verifier overhead changes those observations.
-- Fail on an unexpected verifier finding, bugcheck, data/protocol corruption,
-  any connection failure, or incomplete run.
+- If the scenario supplies pass/fail criteria, it may fail on an unexpected
+  verifier finding, data/protocol corruption, any connection failure, or
+  incomplete work. A bugcheck or other mandatory incident is always reported
+  and stops the run (see [Run outcomes](#run-outcomes-mandatory-incidents-versus-optional-verdicts)).
 
 ### 1B. Uninstrumented work and memory baseline
 
@@ -66,36 +103,38 @@ criteria or compare their performance numbers directly.
 - Capture the work-over-time series with `-StatusFilename` (and optionally
   `-TcpInfoFilename`) so throughput and errors can be compared across the run,
   not only as end totals.
-- Detect user-mode and kernel-pool leaks with the
-  [leak detection workflow](leak-detection.md): persistent servers, a noise
-  floor, a discarded warm-up, and five measured identical iterations analyzed
-  for steady growth normalized by work.
+- When the scenario requests leak data, collect user-mode and kernel-pool data
+  with the [leak detection workflow](leak-detection.md): persistent servers, a
+  noise floor, a discarded warm-up, and five measured identical iterations,
+  with a cool-down/quiescence before each snapshot. The numbers (slopes,
+  deltas, growth normalized by work) are returned as informational output with
+  no leak/not-leak verdict.
 - Compare repeated runs only under the same OS, driver, topology, workload,
   duration, and host-capacity conditions.
 - When connection success rate is an acceptance metric, enable and retain
   ctsTraffic per-connection CSV results (`-ConnectionFilename`) so each
   connection outcome is accounted for.
-- Fail on unexpected ctsTraffic errors, incomplete work, a repeatability
-  regression beyond the agreed tolerance, or memory growth beyond the agreed
-  threshold after accounting for expected warm-up and system noise.
+- A scenario may optionally supply criteria such as unexpected ctsTraffic
+  errors, incomplete work, a repeatability tolerance, or memory-growth
+  thresholds; without them nothing is judged.
 
-The initial concrete instance is
-[G1B-CLEAN-BASELINE](scenarios/goal1b-clean-baseline.md). Its first execution
-is a pilot to establish workload and memory observations; repeatability and
-leak thresholds remain open until calibrated and approved.
+The example fixture is
+[G1B-CLEAN-BASELINE](scenarios/goal1b-clean-baseline.md). It exists to prove
+the infrastructure end to end; no repeatability or leak threshold is
+calibrated or approved, and none is a gate.
 
 Application Verifier and Driver Verifier settings are defined by name in
 [verifier profiles](verifier-profiles.md). Fixed duration uses `-TimeLimit`
 and leak analysis uses the [leak detection workflow](leak-detection.md); the
 workload parameters and duration are set per scenario configuration (see
 [G1B configuration v1](scenarios/goal1b-clean-baseline.md#configuration-v1));
-the work-rate tolerance and leak thresholds are open decisions. Process memory and kernel
-pool use are distinct measurements and must have separate baselines and
-criteria.
+the work-rate tolerance and leak thresholds are optional scenario-supplied
+inputs. Process memory and kernel pool use are distinct measurements and must
+have separate criteria if criteria are supplied.
 
 ### Workload sizing
 
-Do not use one global connection count as the definition of load. Calibrate
+Do not use one global connection count as the definition of load. Size
 connection count and transfer duration for each system and campaign, against
 the capacity and configuration of the specific system under test. The scenario
 matrix should include high connection counts with short transfers, low
@@ -109,10 +148,11 @@ stop conditions. Use
 measured system behavior to show that the scenario applied enough pressure to
 meet its goal without exceeding those bounds. A run below its declared stress
 target is not evidence of resilience; a run beyond its approved envelope is
-an aborted/unsafe run, not a stronger pass. Exact sizing methodology,
-monitored signals, and thresholds remain to be set per system class. The
-signals and thresholds are TBD and must be resolved before automation can
-enforce this gate.
+an aborted/unsafe run, not a stronger pass. Upper resource/safety bounds and
+stop conditions remain **mandatory** for every scenario (safety is not
+optional). Exact sizing methodology and monitored signals are scenario inputs;
+only threshold values and pass/fail verdicts (for example a minimum stress
+target) are optional, for later use on final hardware.
 
 ## IO implementation coverage
 
@@ -144,8 +184,9 @@ simple verification workload.
 Run each stress scenario with its declared Goal 2
 [verifier profile](verifier-profiles.md); the exact settings remain TBD. Stress workloads may use
 `-Verify:connection` (declared per scenario); the post-stress verification
-workload must use `-Verify:data`. A verifier finding or bugcheck is a failure even if the fault was
-injected. For each test, specify expected connection-level effects separately
+workload must use `-Verify:data`. A bugcheck is a mandatory incident even if the
+fault was injected (see [Run outcomes](#run-outcomes-mandatory-incidents-versus-optional-verdicts)); a verifier finding is always recorded and is a failure only
+when the scenario supplies that criterion. For each test, specify expected connection-level effects separately
 from system-level acceptance criteria. At the end, disable/restore verifier
 configuration as prescribed, reboot if required, verify health, and run a
 known-good ctsTraffic check before declaring recovery.
@@ -210,7 +251,8 @@ do not assume that every object supports an in-place modify operation.
 | Neighbor entries | Add many entries; update in place where supported; remove and recreate entries; randomly select entries for changes. | Test traffic relying on the changed neighbor state and traffic relying on unaffected entries. A still-usable entry must not interrupt traffic; deletion or a breaking change requires declared recovery. |
 | Combined configuration | Exercise address, route, and neighbor additions and randomized updates/removals together. | Correlate each operation to affected and unaffected traffic; apply the same no-interruption and recovery criteria per operation. |
 
-For each scenario, define and record these separate acceptance dimensions:
+For each scenario, define and record these separate dimensions (judged only against criteria the scenario supplies; incidents follow
+[Run outcomes](#run-outcomes-mandatory-incidents-versus-optional-verdicts)):
 
 - **Operations:** attempted, successful, failed, and incomplete operations,
   including error details and declared versus unexpected failures.
@@ -250,9 +292,11 @@ The run-time inputs it must resolve are listed in
 [run lifecycle](run-lifecycle.md#run-inputs), and the required evidence in its
 [minimum result bundle](run-lifecycle.md#minimum-result-bundle).
 
-The initial acceptance matrix must keep these dimensions explicit:
+The matrix below lists the dimensions a scenario may keep explicit. The
+"Optional acceptance criteria" column is **optional, scenario-supplied** and applies only
+when a scenario provides criteria; it is not a gate on the infrastructure.
 
-| Goal / variant | Verifiers | Fault injection | Primary acceptance |
+| Goal / variant | Verifiers | Fault injection | Optional acceptance criteria |
 | --- | --- | --- | --- |
 | 1A correctness | `AV-DV-CORRECTNESS` | None | `-Verify:data`; correct completion; no verifier finding, bugcheck, connection, data, or protocol failure |
 | 1B baseline | `NONE` | None | `-Verify:data`; fixed-duration (`-TimeLimit`) work and error criteria plus the [leak detection](leak-detection.md) user-mode and kernel-pool criteria |

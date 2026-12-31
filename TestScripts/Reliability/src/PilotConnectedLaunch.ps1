@@ -14,9 +14,12 @@ Purpose:
     - Stage-bound ECDSA P-256 signed execution approvals
       (New-CtsPilotConnectedExecutionApproval / Test-CtsPilotConnectedExecutionApproval)
       restricted strictly to -Channel Direct without bypass switches.
-    - Tamper-checked guest bundle staging (SHA-256 verified PilotSelfJob.cs and
-      src\Pilot*.ps1 scripts) and ACL-protected guardian-secret.bin delivery via
+    - Tamper-checked guest bundle staging (SHA-256 verified PilotSelfJob.cs,
+      src\Pilot*.ps1 scripts, src\SafePath.ps1 and src\CtsTrafficArguments.ps1) and ACL-protected guardian-secret.bin delivery via
       New-CtsPilotProtectedMutableFile (never on command lines).
+    - LaunchSpec arguments are the ConvertTo-CtsWindowsCommandLine join of the
+      approved argument arrays (generic join here; the live adapter adds the
+      ctsTraffic registry gate and tells the guardian through argumentPolicy).
     - Request-nonce-bound Server listener and Client pre-spend readiness probes
       (ProbePort > 0 TcpConnect; ProbePort == 0 Route + ICMP Echo + Neighbor)
       with host-domain Stopwatch timestamping after authenticated Server probe.
@@ -1895,7 +1898,9 @@ function Get-CtsPilotConnectedDependencyManifest {
         @{ Rel = 'src\PilotFiniteFence.ps1'; Full = (Join-Path $root 'src\PilotFiniteFence.ps1') },
         @{ Rel = 'src\PilotGuestReservation.ps1'; Full = (Join-Path $root 'src\PilotGuestReservation.ps1') },
         @{ Rel = 'src\PilotSuspendedLaunch.ps1'; Full = (Join-Path $root 'src\PilotSuspendedLaunch.ps1') },
-        @{ Rel = 'src\PilotTransportAuth.ps1'; Full = (Join-Path $root 'src\PilotTransportAuth.ps1') }
+        @{ Rel = 'src\PilotTransportAuth.ps1'; Full = (Join-Path $root 'src\PilotTransportAuth.ps1') },
+        @{ Rel = 'src\SafePath.ps1'; Full = (Join-Path $root 'src\SafePath.ps1') },
+        @{ Rel = 'src\CtsTrafficArguments.ps1'; Full = (Join-Path $root 'src\CtsTrafficArguments.ps1') }
     )
     $hashes = @{}
     $bytesMap = @{}
@@ -3451,8 +3456,8 @@ function Invoke-CtsPilotConnectedLaunch {
         $childEnv['PATH'] = 'C:\Windows\System32;C:\Windows'
 
         # Compute LaunchSpec hashes identically to PilotSuspendedLaunch
-        $srvArgStr = $serverArgs -join ' '
-        $cliArgStr = $clientArgs -join ' '
+        $srvArgStr = ConvertTo-CtsWindowsCommandLine -Argv $serverArgs -ApplicationPath $exePath
+        $cliArgStr = ConvertTo-CtsWindowsCommandLine -Argv $clientArgs -ApplicationPath $exePath
         $srvSpecObj = [CtsReliability.PilotSuspended.LaunchSpec]::Create($exePath, $srvArgStr, $guestRunDir, $childEnv)
         $cliSpecObj = [CtsReliability.PilotSuspended.LaunchSpec]::Create($exePath, $cliArgStr, $guestRunDir, $childEnv)
 

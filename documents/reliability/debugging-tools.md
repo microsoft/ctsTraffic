@@ -127,7 +127,9 @@ version, but a host older than the guests' version produces a warning.
 
 The bugcheck capture test (`Invoke-CtsBugcheckCaptureTest.ps1`) reads the
 guest's MEMORY.DMP with the host's signed `cdb.exe` (or `-DebuggerPath`) and is
-Blocked when none is found. It runs `.bugcheck; .dumpdebug; q` with an empty
+Blocked when none is found. The debugger is host-matched (Microsoft-signed, host PE machine or AMD64 on an
+ARM64 host, not non-admin-writable), independently of `-Architecture`; rule in
+the [roadmap](completion-roadmap.md#decisions-and-work-that-cut-across-steps). It runs `.bugcheck; .dumpdebug; q` with an empty
 local symbol path. The output format it accepts comes from cdb
 10.0.26100.6584 on the first lab crash; see the dump rules in
 [crash capture](crash-capture-and-triage.md). That cdb version also starts
@@ -141,6 +143,6 @@ because each changes host configuration and needs user approval: dbgeng.dll
 `Implicit` or `Disable`) from `HKCU\Software\Microsoft\Debug Engine` (inferred
 from strings in the binary; undocumented), and cdb has a `-netsyms no` option
 whose effect on the gallery is unknown. Its Sysinternals NotMyFault executable is supplied
-by path. The executable must be Sysinternals-signed AMD64 and must match a
+by path. The executable must be Sysinternals-signed and match `-Architecture` (`amd64` default, or `arm64`, equal to the host architecture; signed ARM64 builds exist; rule in the [roadmap](completion-roadmap.md#decisions-and-work-that-cut-across-steps)) and must match a
 `metadata.json` in its folder or the folder above (`exeName`, `exeSha256`,
-`peMachine`). Downloading NotMyFault is a separately approved step.
+`peMachine`, which must name that architecture). Downloading NotMyFault is a separately approved step.

@@ -2,6 +2,9 @@
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
+    . (Join-Path $PSScriptRoot 'CtsTestLab.Fixture.ps1')
+    $script:Lab2 = New-CtsTestLab -VmCount 2
+    $script:Lab3 = New-CtsTestLab -VmCount 3
 }
 
 Describe 'finite pilot process specifications' {
@@ -94,12 +97,13 @@ Describe 'finite pilot process specifications' {
     }
 
     It 'binds operator approval to the exact commands, endpoints, directory, and hash' {
-        InModuleScope CtsReliability {
+        InModuleScope CtsReliability -Parameters @{ Lab = $script:Lab2 } {
+            param($Lab)
             $run = 'C:\ctsReliability\runs\pilot-0123456789abcdef0123456789abcdef'
             $exe = 'C:\ctsReliability\tools\ctsTraffic.exe'
             $server = New-CtsPilotProcessSpec -Role Server -Executable $exe -RunDirectory $run -ServerAddress '192.168.1.1'
             $client = New-CtsPilotProcessSpec -Role Client -Executable $exe -RunDirectory $run -ServerAddress '192.168.1.1' -ClientAddress '192.168.1.2'
-            $endpoint = Resolve-CtsTestEndpoint -Topology (Get-CtsLabTopology -Definition (Get-CtsLabDefinition)) -ServerVmName 'ctsRel-A' -ClientVmName 'ctsRel-B' -AddressFamily IPv4
+            $endpoint = Resolve-CtsTestEndpoint -Topology (Get-CtsLabTopology -Definition $Lab) -ServerVmName 'ctsRel-A' -ClientVmName 'ctsRel-B' -AddressFamily IPv4
             $approval = @{
                 ServerVMName = 'ctsRel-A'; ClientVMName = 'ctsRel-B'
                 ServerAddress = '192.168.1.1'; ClientAddress = '192.168.1.2'; AddressFamily = 'IPv4'; Link = 'AB'
@@ -178,10 +182,11 @@ Describe 'finite pilot process specifications' {
     }
 
     It 'rejects an approval whose family or link differs from the resolved endpoint, or addresses off the link' {
-        InModuleScope CtsReliability {
+        InModuleScope CtsReliability -Parameters @{ Lab = $script:Lab3 } {
+            param($Lab)
             $run = 'C:\ctsReliability\runs\pilot-0123456789abcdef0123456789abcdef'
             $exe = 'C:\ctsReliability\tools\ctsTraffic.exe'
-            $topology = Get-CtsLabTopology -Definition (Get-CtsLabDefinition) -VmCount 3
+            $topology = Get-CtsLabTopology -Definition $Lab -VmCount 3
             $endpoint = Resolve-CtsTestEndpoint -Topology $topology -ServerVmName 'ctsRel-A' -ClientVmName 'ctsRel-B' -AddressFamily IPv6
             $server = New-CtsPilotProcessSpec -Role Server -Executable $exe -RunDirectory $run -ServerAddress 'fd00:1::1'
             $client = New-CtsPilotProcessSpec -Role Client -Executable $exe -RunDirectory $run -ServerAddress 'fd00:1::1' -ClientAddress 'fd00:1::2'

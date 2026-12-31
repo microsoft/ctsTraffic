@@ -21,9 +21,9 @@ service, or interface filters; the guest configurator detects legacy filters.
 | `New-CtsGoldenImage.ps1 [-IsoPath <iso>] [-Apply]` | Plan or build the read-only golden VHDX, from the cached ISO by default | For `-Apply` |
 | `Invoke-CtsLabProvision.ps1 [-Apply]` | Plan or create switches, VMs and disks, configure guests, install the debugger, restart each guest once (a guest restart that must produce a new boot, never a hard reset), verify, then take and record the clean checkpoint. A VM whose recorded clean checkpoint exists is only verified, read-only; an unrecorded checkpoint with that name blocks the plan | For `-Apply` |
 | `Set-CtsGuestClock.ps1 -PreTrafficCheck -ToleranceMilliseconds 1000 -EvidencePath <new-json>` | Read-only baseline clock check for every declared guest; legacy plan and approved apply modes are separate | Hyper-V Administrators (all modes) |
-| `Set-CtsTestNetwork.ps1 -AddressFamily IPv4\|IPv6 [-PlanPath <json>] [-Apply -ApprovedPlanSha256 <hash> -EvidencePath <jsonl>] [-Verify -EvidencePath <json>]` | Plan one family's test-NIC addresses and the external-isolation check; apply only a reviewed, hash-pinned plan (guests only, never the host), or verify read-only before and after each run | Hyper-V Administrators (all modes) |
+| `Set-CtsTestNetwork.ps1 -AddressFamily IPv4\|IPv6 [-PlanPath <json>] [-Apply [-Mesh] -ApprovedPlanSha256 <hash> -EvidencePath <jsonl>] [-Verify [-Mesh] -EvidencePath <json>]` (`-Verify` also accepts `-AddressFamily Both`) | Plan one family's test-NIC addresses and the external-isolation check; apply only a reviewed, hash-pinned plan (guests only, never the host), or verify read-only before and after each run | Hyper-V Administrators (all modes) |
 | `New-CtsSystemSnapshot.ps1 [-HostOnly]` | Capture a read-only host and guest snapshot. By procedure (the script does not check), capture the reference and every later snapshot from an elevated session over the same guest channel, so Defender exclusions are readable in both | Yes, by procedure |
-| `Invoke-CtsBugcheckCaptureTest.ps1 -VMName <vm> -NotMyFaultPath <exe> -Stage Prepare\|Crash [-Apply]` | Plan, or with `-Apply` run, the deliberate bugcheck and MEMORY.DMP capture test on one guest with NotMyFault `crash 0x01`. `Prepare` stages the exe and verifies its EULA; `Crash` bugchecks the guest once, supervises recovery with a deadline, reads the dump with the host `cdb` and checks the bugcheck events and Defender. Both `-Apply` stages can crash the guest: each needs separate approval and is never retried, and both plans block unless the VM's `ctsReliability-clean` checkpoint is recorded in the ownership journal and the live checkpoint still has the recorded Id. The exe must be Sysinternals-signed AMD64 and sit next to (or one folder below) a `metadata.json` with `exeName`, `exeSha256` and `peMachine`. Evidence goes to `<labRoot>\lab\bugcheck-<time>-<vm>`; an unresolved attempt blocks the next one until `-PreviousAttemptReviewed <folder>` | Yes |
+| `Invoke-CtsBugcheckCaptureTest.ps1 -VMName <vm> -NotMyFaultPath <exe> [-Architecture amd64\|arm64] [-DebuggerPath <cdb>] -Stage Prepare\|Crash [-Apply]` | Plan, or with `-Apply` run, the deliberate bugcheck and MEMORY.DMP capture test on one guest with NotMyFault `crash 0x01`. `Prepare` stages the exe and verifies its EULA; `Crash` bugchecks the guest once, supervises recovery with a deadline, reads the dump with the host `cdb` and checks the bugcheck events and Defender. Both `-Apply` stages can crash the guest: each needs separate approval and is never retried, and both plans block unless the VM's `ctsReliability-clean` checkpoint is recorded in the ownership journal and the live checkpoint still has the recorded Id. The exe must be Sysinternals-signed for the selected `-Architecture` (default `amd64`; must equal the host architecture; rule in the [roadmap](../../documents/reliability/completion-roadmap.md#decisions-and-work-that-cut-across-steps)) and sit next to (or one folder below) a `metadata.json` with `exeName`, `exeSha256` and `peMachine` (naming the same architecture). Evidence goes to `<labRoot>\lab\bugcheck-<time>-<vm>`; an unresolved attempt blocks the next one until `-PreviousAttemptReviewed <folder>` | Yes |
 | `Compare-CtsSystemSnapshot.ps1 -Reference <dir> -Difference <dir>` | Report drift between two snapshots | No |
 | `Get-CtsPoolTagSnapshot.ps1 [-Path <csv>]` | Capture kernel pool usage per tag | Yes |
 | `Compare-CtsPoolTagSnapshot.ps1 -Reference <csv> -Difference <csv>` | Report pool growth per tag | No |
@@ -75,8 +75,8 @@ Provisioning disables interface learning (IPv4 DHCP and router discovery on
 every guest NIC; IPv6 router discovery, DHCP and managed or other stateful
 configuration on test NICs) so the isolation check can rely on it. The tool
 changes guest addresses and, if planned, stops and disables RemoteAccess in a
-guest; it never changes the host. The code has not been exercised against lab
-VMs. See [test network](../../documents/reliability/deliverables/test-network.md)
+guest; it never changes the host. The I6-Active echo probes are corroboration only: a reply fails the check, a missing reply proves nothing. IPv4 plan and verify have run live on the AMD64 and ARM64 labs (evidence in the
+[tooling results](../../documents/reliability/history/tooling-results.md)); IPv6 has not been verified live. See [test network](../../documents/reliability/deliverables/test-network.md)
 for the rules, the accepted host-trust risk and the commands.
 
 Microsoft does not offer a stable download URL for the Windows ISO, so
@@ -100,9 +100,38 @@ settings. Older v1 snapshots remain readable; comparing an older reference
 with a new capture reports this added field as drift and may require
 recapture and reapproval of the reference.
 
-The draft G1B scenario can be inspected with `Test-CtsScenario -Path
-<scenario.json>` after importing the module. This preliminary check always
-blocks execution; full scenario validation and a runner are not implemented.
+## Scenarios, architecture and runners (overview)
+
+- **Scenario schema (implemented offline; live wiring pending).** The validator
+  `Test-CtsScenario` (exported) accepts only
+  `schemaVersion` 2 (`schemaVersion` 1 is reported as `SCN-SCHEMA-LEGACY`),
+  reports every fault as `<code> <path>: <message>` (the schema logic is the
+  internal `Test-CtsScenarioSchema`) and always reports that execution is
+  unsupported. The exported `Resolve-CtsScenarioPlan` translates a valid
+  scenario to a plan; both are implemented offline (S3/S4/S5/S6/S7/S9a/S9b). Live
+  wiring (S10/S16) is pending: see the
+  [completion roadmap](../../documents/reliability/completion-roadmap.md) and the
+  [handoff](../../documents/reliability/HANDOFF-amd64.md). The prose
+  [scenario template](../../documents/reliability/scenario-template.md) remains
+  the human-readable form.
+- **One set of files.** No variants or versions of config files: one
+  `lab.v1.json` (raised to `vm.count = 3`) and one scenario schema; the legacy
+  G1B v1/v2 presets and `Get-CtsG1bBaselinePlan` are retired after an
+  equivalence proof.
+- **Architecture is a parameter (plan).** Today it is bound to the preset
+  version and hard-coded in the live adapter (see
+  [roadmap Step 7](../../documents/reliability/completion-roadmap.md#delivery-order-and-exit-gates));
+  the lab root (`C:` or `D:`) is likewise a parameter.
+- **Two different runners.** The finite-pilot runner
+  (`Invoke-CtsFinitePilotRun`) is plan-only: `-Apply` throws
+  `ExecutionUnsupported` (`PilotRunner.ps1`). The G1B example live series
+  runner is `Invoke-CtsG1bLiveSeries` (with
+  `Invoke-CtsG1bLiveFailureCleanupRehearsal`) in `G1bLiveSeriesAdapter.ps1`; it
+  is G1B-specific, was exercised on the AMD64 2-VM IPv4 lab, and no checked-in
+  generic driver for live gates exists yet.
+
+Thresholds and verdicts are optional scenario inputs; without them a run
+reports `collected, complete, no verdict`.
 
 For internal offline inspection, `Get-CtsG1bBaselinePlan -Scenario <object>
 -SnapshotBytes <byte[]> -RunId <id> -Mode Characterization|Acceptance
@@ -128,11 +157,14 @@ host root syntax without resolving it or checking physical containment.
 The v2 server vector has a 100-minute `-TimeLimit`; the watchdog and stop
 model returns decisions and intents, not actions. Neither version checks or
 reserves run paths, contacts the lab, approves or starts a workload. Both
-remain `ExecutionUnsupported`; acceptance also needs calibration.
+plans still carry the `ExecutionUnsupported` blocker. The `Characterization` /
+`Acceptance` modes stay unused or optional (`Acceptance` is valid only when
+thresholds are supplied; nothing is calibrated now) and are to be revisited
+with the generic translator.
 
 Internal pilot-runner building blocks (guardians, workers, coordinator,
 WER/system-dump collection, closeout, CSV readers) and their limits are
-described in [INTERNALS](INTERNALS.md). The finite-pilot runner is plan-only:
+described in [INTERNALS](INTERNALS.md). As above, the finite-pilot runner is plan-only:
 `-Apply` stops with `ExecutionUnsupported` before lab contact or evidence
 writes. Do not retry. The independent host supervisor and durable launch
 interlock required by the [unattended failure policy](../../documents/reliability/remote-control-and-firewall.md#loss-of-monitoring-or-control)

@@ -1,12 +1,23 @@
 # G1B-CLEAN-BASELINE — Execution Proposal (watchdog, stop, runner slice, clock gate)
 
-Status: **Offline-only slice.** The 100-minute watchdog and bounded stop
-design were approved for offline implementation on 2026-12-14. The AMD64
-IPv4 v2 preset and pure timing/stop model do not authorize lab contact or
-traffic. Version 1 retains its original planner blockers. The remaining
-proposal describes how to reach **one live characterization series**
-for the runs in [acceptance calibration](goal1b-calibration.md#characterization-run-set).
-It adds no acceptance threshold. The workload, `S0`-`S5` and quiescence
+Status: **Design record for the G1B example fixture; the original offline-only
+slice has been implemented and run.** The 100-minute watchdog and bounded stop
+design were approved on 2026-12-14. The live series runner and its adapter
+exist (`TestScripts\Reliability\src\G1bLiveSeriesAdapter.ps1`:
+`Invoke-CtsG1bLiveSeries`, `Invoke-CtsG1bLiveFailureCleanupRehearsal`, the
+server/client/sampler/stop/closeout helpers) and were exercised on the AMD64
+2-VM IPv4 lab; current state and evidence are in [STATUS](../STATUS.md) and
+the [completion roadmap](../completion-roadmap.md) (Steps 4-5), not in this
+document. Wording below such as "proposed", "not implemented" or "offline
+model" describes the design as it was first written and is historical unless
+a section says otherwise. No approval here authorizes lab contact or traffic;
+each live run needs its own approval. The document describes how to reach **one live example-scenario series** to
+prove the infrastructure (the series definition is archived in
+[goal1b-calibration](goal1b-calibration.md#characterization-run-set); that
+document is a shakedown record, not a gate). It adds no threshold and no
+verdict. The G1B-specific runner and adapter described here are fixtures for
+the planned generic live runner/driver; the architecture pin is described once, in
+[roadmap Step 7](../completion-roadmap.md#delivery-order-and-exit-gates). The workload, `S0`-`S5` and quiescence
 definitions stay as in [the scenario](goal1b-clean-baseline.md) and
 [leak detection](../leak-detection.md).
 
@@ -97,10 +108,9 @@ future adapter must validate ownership, enforce deadlines and handle any
 running client separately. It must not replay intents from an older state.
 
 An expired series is invalid even if exit is later proven. A future runner
-must preserve post-abort evidence and logs, exclude the series from
-calibration, and never retry in the same run directory.
+must preserve post-abort evidence and logs, mark the series invalid, and never retry in the same run directory.
 
-## 2. Server stop procedure (offline model; live adapter not implemented)
+## 2. Server stop procedure (design; implemented in the live adapter)
 
 ### Normal end (after `S5` and its quiescence gate)
 
@@ -140,10 +150,10 @@ Verification, reusing existing pieces: the guardian completion receipt and
 process handle show exit and exit code; the listener check
 (`Assert-CtsPilotServerPortFree`-style, port 4444) shows 0 listeners; test-port
 TCP connections are observed and the residual recorded; the final
-post-cooldown snapshot (leak workflow step 5) is then taken and the reboot
+post-cooldown snapshot (leak workflow step 6) is then taken and the reboot
 anchors are rechecked. A series that ended in a `Stopped*` state other than
 `StopUnknown` can still be **valid** only if every validity rule in the
-calibration document holds; a forced stop after `S5` does not invalidate
+archived calibration document holds; a forced stop after `S5` does not invalidate
 data already captured, but the stop type is recorded.
 
 ### Logs and summaries
@@ -161,7 +171,7 @@ data already captured, but the stop type is recorded.
   not fail the series; a missing client summary makes that iteration's G1B-03
   evidence missing, as already defined.
 
-## 3. Minimum slice to run ONE series (Proposed)
+## 3. Minimum slice to run ONE series (original design; implemented)
 
 ### What the finite pilot already does (`Invoke-CtsFinitePilotRun`)
 
@@ -172,8 +182,8 @@ exclusive run-directory reservation, before/after pool-tag capture, live
 Windows Update recheck, pinned workers under guardians, server-then-client
 coordination, reboot and crash peer-stop, the read-only 1000 ms baseline clock check at server
 release (`BeforeServerDispatch`), and verified closeout including WER/system
-dump collection. Per STATUS, the integrated clock guard has not passed live,
-and the finite pilot has not run with it.
+dump collection. The live status of the integrated clock guard and of the finite pilot is
+recorded in [STATUS](../STATUS.md) and the history, not here.
 
 ### Reuse vs new
 
@@ -191,7 +201,7 @@ and the finite pilot has not run with it.
 | 5 s counter sampling (client and system) | None | Sampler start/stop with missing-sample counts |
 | Watchdog, stop ladder, outcome states | Forced-stop helper, port check | Sections 1 and 2 |
 
-### Proposed implementation sequence
+### Implementation sequence (original plan; done on AMD64)
 
 Each batch is independently testable offline with mocks, in both PowerShell
 editions; no batch contacts the lab or starts a process on a guest.
@@ -210,7 +220,7 @@ editions; no batch contacts the lab or starts a process on a guest.
    marks `not quiescent`, no CPU/connection data is never "quiescent".
 4. **Server lifecycle controller:** the pure reducer models stop deadlines,
    intent and exit evidence. Start/readiness integration and the adapter to
-   guardian/process helpers are not implemented. Unknown start/stop must never
+   guardian/process helpers were added later in `G1bLiveSeriesAdapter.ps1`. Unknown start/stop must never
    be retried.
 5. **Series orchestrator and result writer:** state machine over injected
    steps and a fake clock; failure injection (watchdog expiry, client
@@ -219,13 +229,15 @@ editions; no batch contacts the lab or starts a process on a guest.
 6. **Closeout and approval integration:** evidence manifest with SHA-256,
    `partial` and `missing` markers, approval object, documentation. Review
    gate (code and security review) before any live step.
-7. **One approved live series** (characterization run 1), only after batches
+7. **One approved live example series** (infrastructure proof), only after batches
    1-6 pass and the current live baseline clock result has been reviewed,
    including any warnings or unavailable alignment. Review its evidence
    before series 2-3 are requested separately.
 
-Remaining blocker after batch 6: `ExecutionUnsupported` clears only when the
-runner exists; calibration blockers stay until approved values exist.
+Historical note: `ExecutionUnsupported` stays in the finite-pilot runner
+(`PilotRunner.ps1`: `-Apply` is refused there); the G1B live series is run
+through `Invoke-CtsG1bLiveSeries`. The threshold (`Acceptance`) blockers are not a completion gate:
+thresholds are optional scenario-supplied inputs and nothing is calibrated now.
 
 ## 4. Clock baseline: approved 2026-12-14
 
@@ -250,7 +262,7 @@ replay of a saved result. This point-in-time check does not guarantee alignment
 over the series. Proposed: an end-of-series read-only observation, retained as
 evidence rather than retroactively relabeling missing start-time measurements.
 
-## 5. Live-approval boundaries (Proposed)
+## 5. Live-approval boundaries (policy)
 
 Everything below needs **fresh Keith approval for that run** and is never
 inherited from an earlier approval, a prior `Ready`, or a pilot approval.

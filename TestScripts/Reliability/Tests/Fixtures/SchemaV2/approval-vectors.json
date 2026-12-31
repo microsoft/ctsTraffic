@@ -1,0 +1,179 @@
+{
+  "vectorsVersion": 1,
+  "note": "Golden values computed once with an independent reference canonicalizer (SchemaV2.Support.ps1) and cross-checked with Python json.dumps(sort_keys=True, separators=(\",\",\":\"), ensure_ascii=False). approvalSha256 = SHA-256(UTF-8(canonical preimage)).",
+  "baseline": {
+    "preimage": {
+      "approvalSchemaVersion": 1,
+      "subject": "run",
+      "scenarioId": "g1b-clean-baseline",
+      "scenarioVersion": 2,
+      "scenarioSha256": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+      "labSha256": "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b",
+      "addressPlanSha256": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+      "snapshotSha256": "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+      "architecture": "amd64",
+      "binary": {
+        "sha256": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+        "architecture": "amd64"
+      },
+      "runId": "run-0001",
+      "planSha256": "6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f",
+      "watchdogMs": 6000000,
+      "subjectDigest": "7070707070707070707070707070707070707070707070707070707070707070"
+    },
+    "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+    "sha256": "76aef92b22da51c6726306cc59adf8bca559e095891125293558b8c66e07048d"
+  },
+  "subjects": [
+    {
+      "subject": "run",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "76aef92b22da51c6726306cc59adf8bca559e095891125293558b8c66e07048d"
+    },
+    {
+      "subject": "networkApply",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"networkApply\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "c3ec85664f04a360ac15404db8126e88fdef39bce689d2b31feda6dff9cc4db5"
+    },
+    {
+      "subject": "firewall",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"firewall\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "153a58706b06966ae4a0cec5eefdf10f0a037d1744f69086936e0982d0129a0b"
+    },
+    {
+      "subject": "binary",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"binary\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "7d2b5cf0bf29f8c8bbf7da9519a8003ddeda5eaa643bb12579b2157a613c0894"
+    }
+  ],
+  "flips": [
+    {
+      "field": "subject",
+      "value": "firewall",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"firewall\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "153a58706b06966ae4a0cec5eefdf10f0a037d1744f69086936e0982d0129a0b"
+    },
+    {
+      "field": "scenarioId",
+      "value": "g1b-clean-baselinf",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baselinf\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "e78db352b20907a4cd29333d0b278a485d9d17446764f4b439e939fa0d052675"
+    },
+    {
+      "field": "scenarioVersion",
+      "value": 3,
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":3,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "70eac37d8ce1678cb6bc0254d2b70e7e0b684d7dc63641e9c8df839e8fda7fd3"
+    },
+    {
+      "field": "scenarioSha256",
+      "value": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "8563e79261e9e6cc8f3904c78544a334b45c15be931bf520cecf10e5e42595a2"
+    },
+    {
+      "field": "labSha256",
+      "value": "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2c",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2c\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "862eb391c61aa696c3ac6cc01c6cead68af2bb214b3f74febf12e6b889120545"
+    },
+    {
+      "field": "addressPlanSha256",
+      "value": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3d\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "84cf74d3a30879dc8a891a70db008292b8f044787e306510469f6683d3813c2e"
+    },
+    {
+      "field": "snapshotSha256",
+      "value": "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4e",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4e\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "732e7e7a9e8c264def8587bb5b9d8b1f0542289a193a1f50acbcf3ccbfa2aa66"
+    },
+    {
+      "field": "architecture",
+      "value": "arm64",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"arm64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "4d88229719bfadff8c6d830f91377793f4330be6e03a24a552be12b99f63164a"
+    },
+    {
+      "field": "binary.sha256",
+      "value": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5f",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5f\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "193333e789c0b8f1d5b2dc1d0400ae31af86353646e159bfc90976025d3148b8"
+    },
+    {
+      "field": "binary.architecture",
+      "value": "arm64",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"arm64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "50580120dfc1bb612b66a5ac2f5774d427d19a5b730b98c7741039f138878763"
+    },
+    {
+      "field": "runId",
+      "value": "run-0002",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0002\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "291f377886bcc54a2aa1b7c709d86e6dcf6b63b51de9a5c5d2968847318644c5"
+    },
+    {
+      "field": "planSha256",
+      "value": "6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f60",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f60\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "7bb36b69000c8e5f97a7442c6a8422254fdd107c58b74fdad9525fdb33938875"
+    },
+    {
+      "field": "watchdogMs",
+      "value": 6000001,
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000001}",
+      "sha256": "f5656e391277f1fccd1995a12db7f693dc30e1523477056cdc545ad1c2d06f92"
+    },
+    {
+      "field": "subjectDigest",
+      "value": "7070707070707070707070707070707070707070707070707070707070707071",
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":1,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707071\",\"watchdogMs\":6000000}",
+      "sha256": "fad5ad3b216c2b54b9a6075b63bfcbdde15ad9dd61567e74db97bf35b5b53173"
+    },
+    {
+      "field": "approvalSchemaVersion",
+      "value": 2,
+      "canonical": "{\"addressPlanSha256\":\"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c\",\"approvalSchemaVersion\":2,\"architecture\":\"amd64\",\"binary\":{\"architecture\":\"amd64\",\"sha256\":\"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\"},\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"planSha256\":\"6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioSha256\":\"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\",\"scenarioVersion\":2,\"snapshotSha256\":\"4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\",\"subject\":\"run\",\"subjectDigest\":\"7070707070707070707070707070707070707070707070707070707070707070\",\"watchdogMs\":6000000}",
+      "sha256": "e34c8fb976e524a11f83506e0f74fca487ecc986554f3caf2679081c7a8eb5d7"
+    }
+  ],
+  "planCore": {
+    "plan": {
+      "planSchemaVersion": 1,
+      "identity": {
+        "scenarioId": "g1b-clean-baseline",
+        "scenarioVersion": 2,
+        "architecture": "amd64",
+        "runId": "run-0001",
+        "labSha256": "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b"
+      },
+      "run": {
+        "instances": [
+          {
+            "id": "server-a",
+            "argvTemplate": [
+              "-Listen:192.168.1.1",
+              "-Port:44444"
+            ]
+          }
+        ],
+        "watchdogMs": 6000000
+      }
+    },
+    "canonical": "{\"identity\":{\"architecture\":\"amd64\",\"labSha256\":\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\",\"runId\":\"run-0001\",\"scenarioId\":\"g1b-clean-baseline\",\"scenarioVersion\":2},\"planSchemaVersion\":1,\"run\":{\"instances\":[{\"argvTemplate\":[\"-Listen:192.168.1.1\",\"-Port:44444\"],\"id\":\"server-a\"}],\"watchdogMs\":6000000}}",
+    "planSha256": "32dc0517da237515140868566679c018a8dfb6febcdd4eba2c739a30701fd111",
+    "approvalsExample": {
+      "required": [
+        {
+          "subject": "run",
+          "bindFields": [
+            "runId",
+            "planSha256"
+          ],
+          "approvalSha256": "abababababababababababababababababababababababababababababababab"
+        }
+      ]
+    }
+  }
+}

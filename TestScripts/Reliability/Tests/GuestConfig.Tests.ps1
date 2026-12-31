@@ -36,12 +36,51 @@ Post-conditions:
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
-    $script:Def = Get-CtsLabDefinition
+    . (Join-Path $PSScriptRoot 'CtsTestLab.Fixture.ps1')
+    # Pinned in-memory labs: neither the checked-in vm.count nor lab.local.json is read as a test input.
+    $script:Def = New-CtsTestLab -VmCount 2
+    $script:Def3 = New-CtsTestLab -VmCount 3
     $script:Top2 = Get-CtsLabTopology -Definition $script:Def -VmCount 2
-    $script:Top3 = Get-CtsLabTopology -Definition $script:Def -VmCount 3
+    $script:Top3 = Get-CtsLabTopology -Definition $script:Def3 -VmCount 3
     $script:GuestScript = [scriptblock]::Create((Get-CtsGuestConfigScript))
     function Invoke-Script($Config, [bool]$DryRun) { & $script:GuestScript -Config ([pscustomobject]$Config) -DryRun $DryRun }
     function Get-Item1($Result, $Name) { @($Result.items | Where-Object item -eq $Name)[0] }
+
+    # Host guard seam: this machine may run vmms, and an apply on a Hyper-V host is refused. The guest script uses a
+    # command of this name when one exists, so this test-scope mock makes every apply below behave as on a guest.
+    Mock Test-CtsGuestIsHyperVHost { $false }
+
+    # Tripwire: every command the guest script uses to change the machine is mocked for the whole file with a mock
+    # that throws, so a test that reaches one without mocking it itself fails loudly instead of changing the host.
+    # A Describe that applies those items mocks the command it needs, which takes precedence over these.
+    $script:TripwireCommands = @(
+        'Set-Service', 'Start-Service', 'Stop-Service', 'Restart-Service',
+        'Add-MpPreference', 'Set-MpPreference', 'Remove-MpPreference',
+        'New-NetFirewallRule', 'Remove-NetFirewallRule', 'Disable-NetFirewallRule', 'Enable-NetFirewallRule', 'Set-NetFirewallRule',
+        'Enable-PSRemoting', 'Set-CimInstance',
+        'Rename-NetAdapter', 'Set-NetIPInterface', 'Set-DnsClient', 'Enable-NetAdapterBinding', 'Disable-NetAdapterBinding',
+        'Remove-NetIPAddress', 'New-NetIPAddress'
+    )
+    foreach ($command in $script:TripwireCommands) {
+        Mock $command ([scriptblock]::Create("throw 'TRIPWIRE: the mutating command $command was called without a test mock.'"))
+    }
+    # The registry cmdlets are real against the HKCU test keys and the native tools are real for reads, so these default
+    # mocks pass through and throw only for the dangerous targets. They are defaults (not parameter-filtered) on purpose:
+    # a Describe's own default mock then takes precedence, while a filtered mock here would beat it.
+    $script:HklmPattern = '^(HKLM:|Registry::HKEY_LOCAL_MACHINE)'
+    Mock New-ItemProperty { if ("$LiteralPath$Path" -match $script:HklmPattern) { throw 'TRIPWIRE: New-ItemProperty wrote under HKLM.' }; & (Get-Command -Name New-ItemProperty -CommandType Cmdlet) @PesterBoundParameters }
+    Mock Set-ItemProperty { if ("$LiteralPath$Path" -match $script:HklmPattern) { throw 'TRIPWIRE: Set-ItemProperty wrote under HKLM.' }; & (Get-Command -Name Set-ItemProperty -CommandType Cmdlet) @PesterBoundParameters }
+    Mock New-Item { if ("$Path" -match $script:HklmPattern) { throw 'TRIPWIRE: New-Item created under HKLM.' }; & (Get-Command -Name New-Item -CommandType Cmdlet) @PesterBoundParameters }
+    Mock Remove-Item { if ("$LiteralPath$Path" -match $script:HklmPattern -or "$LiteralPath$Path" -like "$env:WINDIR*") { throw 'TRIPWIRE: Remove-Item removed under HKLM or the Windows directory.' }; & (Get-Command -Name Remove-Item -CommandType Cmdlet) @PesterBoundParameters }
+    Mock powercfg.exe { if ("$args" -match '/(setactive|duplicatescheme|hibernate|change)') { throw 'TRIPWIRE: powercfg changed power settings.' }; & (Get-Command -Name powercfg.exe -CommandType Application) @args }
+    Mock w32tm.exe { if ("$args" -match '/(config|register|unregister|resync|update)') { throw 'TRIPWIRE: w32tm changed the time configuration.' }; & (Get-Command -Name w32tm.exe -CommandType Application) @args }
+
+    # The same registry and file tripwires for code that runs inside the module (Clear-CtsGuestTimeSyncActivation runs the
+    # guest block there): the real HKLM time-sync marker can never be removed or written by a test.
+    Mock -ModuleName CtsReliability New-ItemProperty { if ("$LiteralPath$Path" -match $script:HklmPattern) { throw 'TRIPWIRE: module New-ItemProperty wrote under HKLM.' }; & (Get-Command -Name New-ItemProperty -CommandType Cmdlet) @PesterBoundParameters }
+    Mock -ModuleName CtsReliability Set-ItemProperty { if ("$LiteralPath$Path" -match $script:HklmPattern) { throw 'TRIPWIRE: module Set-ItemProperty wrote under HKLM.' }; & (Get-Command -Name Set-ItemProperty -CommandType Cmdlet) @PesterBoundParameters }
+    Mock -ModuleName CtsReliability New-Item { if ("$Path" -match $script:HklmPattern) { throw 'TRIPWIRE: module New-Item created under HKLM.' }; & (Get-Command -Name New-Item -CommandType Cmdlet) @PesterBoundParameters }
+    Mock -ModuleName CtsReliability Remove-Item { if ("$LiteralPath$Path" -match $script:HklmPattern -or "$LiteralPath$Path" -like "$env:WINDIR*") { throw 'TRIPWIRE: module Remove-Item removed under HKLM or the Windows directory.' }; & (Get-Command -Name Remove-Item -CommandType Cmdlet) @PesterBoundParameters }
 }
 
 Describe 'Get-CtsGuestConfiguration' {
@@ -57,24 +96,28 @@ Describe 'Get-CtsGuestConfiguration' {
         $c.adapters[1].ipv6Enabled | Should -BeTrue
     }
 
-    It 'scopes the ctsTraffic rule to the port and test IP addresses' {
-        $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top3 -VmName 'ctsRel-A'
-        $tcp = @($c.firewall.rules | Where-Object name -eq 'ctsRel-ctsTraffic-TCP')[0]
-        $tcp.group | Should -Be 'ctsTraffic Reliability'
-        $tcp.localPort | Should -Be '4444'
-        $tcp.localAddress | Should -Be @('192.168.1.1', '192.168.2.1', 'fd00:1::1', 'fd00:2::1')
-        $tcp.remoteAddress | Should -Be @('192.168.1.0/24', '192.168.2.0/24', 'fd00:1::/64', 'fd00:2::/64')
-        $tcp.Contains('program') | Should -BeFalse
-        $tcp.Contains('interfaceAlias') | Should -BeFalse
+    It 'scopes one ctsTraffic rule per link to the port and that link''s own test IP addresses and prefixes' {
+        $c = Get-CtsGuestConfiguration -Definition $script:Def3 -Topology $script:Top3 -VmName 'ctsRel-A'
+        @($c.firewall.rules | Where-Object name -like 'ctsRel-ctsTraffic-*').Count | Should -Be 2
+        $ab = @($c.firewall.rules | Where-Object name -ceq 'ctsRel-ctsTraffic-TCP-4444-AB')[0]
+        $ab.group | Should -Be 'ctsTraffic Reliability'
+        $ab.localPort | Should -Be '4444'
+        $ab.localAddress | Should -Be @('192.168.1.1', 'fd00:1::1')
+        $ab.remoteAddress | Should -Be @('192.168.1.0/24', 'fd00:1::/64')
+        $ab.Contains('program') | Should -BeFalse
+        $ab.Contains('interfaceAlias') | Should -BeFalse
+        $ac = @($c.firewall.rules | Where-Object name -ceq 'ctsRel-ctsTraffic-TCP-4444-AC')[0]
+        $ac.localAddress | Should -Be @('192.168.2.1', 'fd00:2::1')
+        $ac.remoteAddress | Should -Be @('192.168.2.0/24', 'fd00:2::/64')
     }
 
-    It 'splits ICMP rules by IP family and scopes WinRM to management IP addresses' {
+    It 'splits ICMP rules by IP family and link and scopes WinRM to management IP addresses' {
         $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-B'
         $rules = @{}; foreach ($r in $c.firewall.rules) { $rules[$r.name] = $r }
-        $rules['ctsRel-ICMPv4-Echo'].localAddress | Should -Be @('192.168.1.2')
-        $rules['ctsRel-ICMPv4-Echo'].remoteAddress | Should -Be @('192.168.1.0/24')
-        $rules['ctsRel-ICMPv6-Echo'].localAddress | Should -Be @('fd00:1::2')
-        $rules['ctsRel-ICMPv6-Echo'].remoteAddress | Should -Be @('fd00:1::/64')
+        $rules['ctsRel-ICMPv4-Echo-AB'].localAddress | Should -Be @('192.168.1.2')
+        $rules['ctsRel-ICMPv4-Echo-AB'].remoteAddress | Should -Be @('192.168.1.0/24')
+        $rules['ctsRel-ICMPv6-Echo-AB'].localAddress | Should -Be @('fd00:1::2')
+        $rules['ctsRel-ICMPv6-Echo-AB'].remoteAddress | Should -Be @('fd00:1::/64')
         $rules['ctsRel-WinRM-HTTP'].localAddress | Should -Be @('192.168.250.2')
         $rules['ctsRel-WinRM-HTTP'].remoteAddress | Should -Be @('192.168.250.0/24')
         $rules['ctsRel-WinRM-HTTP'].localPort | Should -Be '5985'
@@ -947,7 +990,7 @@ Describe 'Guest script: interface learning settings, G5-Cfg (mocked)' {
     }
 
     It 'plans learning settings for every adapter, IPv6 only where IPv6 is bound' {
-        $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top3 -VmName 'ctsRel-A'
+        $c = Get-CtsGuestConfiguration -Definition $script:Def3 -Topology $script:Top3 -VmName 'ctsRel-A'
         @($c.interfaceLearning | ForEach-Object { "$($_.name)/$($_.mac)/$($_.ipv6)" }) |
             Should -Be @($c.adapters | ForEach-Object { "$($_.name)/$($_.mac)/$([bool]$_.ipv6Enabled)" })
         @($c.interfaceLearning | Where-Object { -not $_.ipv6 } | ForEach-Object name) | Should -Be @('NIC-Mgmt')
@@ -1067,6 +1110,1415 @@ Describe 'Guest script: firewall rules (mocked)' {
         $r = Get-Item1 (Invoke-Script @{ firewall = @{ rules = @(); disableBuiltinWinRMRules = $true } } $false) 'Firewall:BuiltinWinRMRulesDisabled'
         Should -Invoke Disable-NetFirewallRule -Times 1 -Exactly -ParameterFilter { $Name -eq 'WINRM-HTTP-In-TCP' }
         $r.status | Should -Be 'Failed' -Because 'the mock keeps reporting the rule as enabled'
+    }
+}
+
+Describe 'Firewall rule generation per link (S5)' {
+    BeforeAll {
+        # Independent oracle: the spec's address scheme 192.168.L.V and fd00:L::V (L = link number, V = VM number).
+        $script:LinkNumber = @{ AB = 1; AC = 2; BC = 3 }
+        $script:VmNumber = @{ A = 1; B = 2; C = 3 }
+        $script:VmLinks = @{ A = @('AB', 'AC'); B = @('AB', 'BC'); C = @('AC', 'BC') }
+        $script:Lab = 'ctsTraffic Reliability'
+        function Get-LinkPrefixes([string]$Link) { $n = $script:LinkNumber[$Link]; return @("192.168.$n.0/24", "fd00:${n}::/64") }
+        function Copy-Deep($Object) { return ($Object | ConvertTo-Json -Depth 20 | ConvertFrom-Json) }
+        function Sort-Ordinal([string[]]$Values) { $list = [string[]]@($Values); [Array]::Sort($list, [System.StringComparer]::Ordinal); return $list }
+        function Get-Line($Rule) {
+            return ('{0}|{1}|{2}|{3}|{4}|{5}' -f $Rule.name, $Rule.protocol, $Rule.localPort, $Rule.icmpType, (@($Rule.localAddress) -join ','), (@($Rule.remoteAddress) -join ','))
+        }
+        function Get-RuleByName($Rules, [string]$Name) { return , @($Rules | Where-Object { $_.name -ceq $Name }) }
+        $script:Def3N = New-CtsTestLab -VmCount 3 -Ipv4Count 2 -Ipv6Count 2
+        $script:Top3N = Get-CtsLabTopology -Definition $script:Def3N -VmCount 3
+        $script:WinRmLine = 'ctsRel-WinRM-HTTP|TCP|5985||192.168.250.1|192.168.250.0/24'
+    }
+
+    It 'exports the six new public functions' {
+        foreach ($name in 'Get-CtsGuestFirewallRules', 'Test-CtsGuestFirewallPortSpec', 'ConvertTo-CtsGuestFirewallPortSpec', 'Test-CtsOwnedFirewallRuleName', 'Get-CtsGuestFirewallStaleRuleNames', 'Get-CtsGuestNicAddresses') {
+            Get-Command -Name $name -Module CtsReliability -ErrorAction SilentlyContinue | Should -Not -BeNullOrEmpty -Because "$name must be exported"
+        }
+    }
+
+    It 'generates, for the two-VM lab, exactly the one-link rule set (semantically the old rules; the names carry the link)' {
+        $rules = @(Get-CtsGuestFirewallRules -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A')
+        @($rules | ForEach-Object { Get-Line $_ }) | Should -BeExactly @(
+            'ctsRel-ICMPv4-Echo-AB|ICMPv4||8|192.168.1.1|192.168.1.0/24'
+            'ctsRel-ICMPv6-Echo-AB|ICMPv6||128|fd00:1::1|fd00:1::/64'
+            'ctsRel-ctsTraffic-TCP-4444-AB|TCP|4444||192.168.1.1,fd00:1::1|192.168.1.0/24,fd00:1::/64'
+            $script:WinRmLine)
+        foreach ($rule in $rules) {
+            $rule.group | Should -BeExactly $script:Lab
+            $rule.direction | Should -BeExactly 'Inbound'
+            $rule.action | Should -BeExactly 'Allow'
+            $rule.profile | Should -BeExactly 'Any'
+            $rule.Contains('program') | Should -BeFalse
+            $rule.Contains('interfaceAlias') | Should -BeFalse
+        }
+    }
+
+    It 'uses test.ctsTrafficPort as the default TCP port' {
+        $d = New-CtsTestLab -VmCount 2 -Mutate { param($x) $x.test.ctsTrafficPort = 5151 }
+        $t = Get-CtsLabTopology -Definition $d -VmCount 2
+        $rules = @(Get-CtsGuestFirewallRules -Definition $d -Topology $t -VmName 'ctsRel-A')
+        @($rules | Where-Object name -like 'ctsRel-ctsTraffic-*' | ForEach-Object { Get-Line $_ }) | Should -BeExactly @('ctsRel-ctsTraffic-TCP-5151-AB|TCP|5151||192.168.1.1,fd00:1::1|192.168.1.0/24,fd00:1::/64')
+    }
+
+    Context 'F1 pairing: a link''s rule never admits another link''s addresses' {
+        It 'gives VM <Vm> of the three-VM lab one traffic, one ICMPv4 and one ICMPv6 rule per attached link, sorted by name, WinRM last' -ForEach @(@{ Vm = 'A' }, @{ Vm = 'B' }, @{ Vm = 'C' }) {
+            $rules = @(Get-CtsGuestFirewallRules -Definition $script:Def3 -Topology $script:Top3 -VmName "ctsRel-$Vm")
+            $l1, $l2 = $script:VmLinks[$Vm]
+            @($rules.name) | Should -BeExactly @("ctsRel-ICMPv4-Echo-$l1", "ctsRel-ICMPv4-Echo-$l2", "ctsRel-ICMPv6-Echo-$l1", "ctsRel-ICMPv6-Echo-$l2", "ctsRel-ctsTraffic-TCP-4444-$l1", "ctsRel-ctsTraffic-TCP-4444-$l2", 'ctsRel-WinRM-HTTP')
+        }
+
+        It 'pairs each link''s local addresses with only that link''s two prefixes, for VM <Vm> (no cross-product)' -ForEach @(@{ Vm = 'A' }, @{ Vm = 'B' }, @{ Vm = 'C' }) {
+            $rules = @(Get-CtsGuestFirewallRules -Definition $script:Def3 -Topology $script:Top3 -VmName "ctsRel-$Vm")
+            $v = $script:VmNumber[$Vm]
+            foreach ($link in $script:VmLinks[$Vm]) {
+                $n = $script:LinkNumber[$link]
+                $rule = Get-RuleByName $rules "ctsRel-ctsTraffic-TCP-4444-$link"
+                $rule.Count | Should -Be 1
+                @($rule[0].localAddress) | Should -BeExactly @("192.168.$n.$v", "fd00:${n}::$v")
+                @($rule[0].remoteAddress) | Should -BeExactly (Get-LinkPrefixes $link)
+                foreach ($other in ($script:LinkNumber.Keys | Where-Object { $_ -ne $link })) {
+                    $on = $script:LinkNumber[$other]
+                    foreach ($prefix in (Get-LinkPrefixes $other)) { @($rule[0].remoteAddress) | Should -Not -Contain $prefix }
+                    @($rule[0].localAddress | Where-Object { $_ -like "192.168.$on.*" -or $_ -like "fd00:${on}::*" }).Count | Should -Be 0
+                }
+                # ICMP is per family and per link too.
+                $v4 = Get-RuleByName $rules "ctsRel-ICMPv4-Echo-$link"
+                @($v4[0].localAddress) | Should -BeExactly @("192.168.$n.$v")
+                @($v4[0].remoteAddress) | Should -BeExactly @("192.168.$n.0/24")
+                $v6 = Get-RuleByName $rules "ctsRel-ICMPv6-Echo-$link"
+                @($v6[0].localAddress) | Should -BeExactly @("fd00:${n}::$v")
+                @($v6[0].remoteAddress) | Should -BeExactly @("fd00:${n}::/64")
+            }
+        }
+
+        It 'keeps the union of the per-link scopes equal to the old single-rule scope without letting any one rule span links' {
+            $rules = @(Get-CtsGuestFirewallRules -Definition $script:Def3 -Topology $script:Top3 -VmName 'ctsRel-A')
+            $traffic = @($rules | Where-Object name -like 'ctsRel-ctsTraffic-*')
+            @(Sort-Ordinal @($traffic | ForEach-Object { $_.localAddress })) | Should -BeExactly @('192.168.1.1', '192.168.2.1', 'fd00:1::1', 'fd00:2::1')
+            @(Sort-Ordinal @($traffic | ForEach-Object { $_.remoteAddress })) | Should -BeExactly @('192.168.1.0/24', '192.168.2.0/24', 'fd00:1::/64', 'fd00:2::/64')
+            foreach ($rule in $traffic) { @($rule.localAddress).Count | Should -Be 2; @($rule.remoteAddress).Count | Should -Be 2 }
+        }
+
+        It 'carries only its own family in ICMP rules with the right type and protocol' {
+            $rules = @(Get-CtsGuestFirewallRules -Definition $script:Def3N -Topology $script:Top3N -VmName 'ctsRel-A')
+            foreach ($rule in @($rules | Where-Object name -like 'ctsRel-ICMPv4-Echo-*')) {
+                $rule.protocol | Should -BeExactly 'ICMPv4'; $rule.icmpType | Should -Be '8'; $rule.localPort | Should -BeNullOrEmpty
+                @($rule.localAddress | Where-Object { $_ -match ':' }).Count | Should -Be 0
+                @($rule.remoteAddress | Where-Object { $_ -match ':' }).Count | Should -Be 0
+            }
+            foreach ($rule in @($rules | Where-Object name -like 'ctsRel-ICMPv6-Echo-*')) {
+                $rule.protocol | Should -BeExactly 'ICMPv6'; $rule.icmpType | Should -Be '128'; $rule.localPort | Should -BeNullOrEmpty
+                @($rule.localAddress | Where-Object { $_ -notmatch ':' }).Count | Should -Be 0
+                @($rule.remoteAddress | Where-Object { $_ -notmatch ':' }).Count | Should -Be 0
+            }
+        }
+
+        It 'pairs a link''s own addresses when the families have different counts (IPv4 x<V4>, IPv6 x<V6>)' -ForEach @(@{ V4 = 3; V6 = 1 }, @{ V4 = 1; V6 = 3 }, @{ V4 = 2; V6 = 2 }) {
+            $d = New-CtsTestLab -VmCount 3 -Ipv4Count $V4 -Ipv6Count $V6
+            $t = Get-CtsLabTopology -Definition $d -VmCount 3
+            $plan = Get-CtsTestAddressPlan -Definition $d -Topology $t
+            $rules = @(Get-CtsGuestFirewallRules -Definition $d -Topology $t -VmName 'ctsRel-B' -AddressPlan $plan)
+            foreach ($link in 'AB', 'BC') {
+                $n = $script:LinkNumber[$link]
+                $want4 = @($plan.Entries | Where-Object { $_.Vm -ceq 'B' -and $_.Link -ceq $link -and $_.Family -ceq 'IPv4' } | ForEach-Object Address)
+                $want6 = @($plan.Entries | Where-Object { $_.Vm -ceq 'B' -and $_.Link -ceq $link -and $_.Family -ceq 'IPv6' } | ForEach-Object Address)
+                $want4.Count | Should -Be $V4
+                $want6.Count | Should -Be $V6
+                $traffic = (Get-RuleByName $rules "ctsRel-ctsTraffic-TCP-4444-$link")[0]
+                @($traffic.localAddress) | Should -BeExactly (Sort-Ordinal ($want4 + $want6))
+                @($traffic.remoteAddress) | Should -BeExactly (Get-LinkPrefixes $link)
+                @($traffic.localAddress | Where-Object { $_ -notlike "192.168.$n.*" -and $_ -notlike "fd00:${n}::*" }).Count | Should -Be 0
+                $icmp4 = (Get-RuleByName $rules "ctsRel-ICMPv4-Echo-$link")[0]
+                @($icmp4.localAddress) | Should -BeExactly (Sort-Ordinal $want4)
+                @($icmp4.remoteAddress) | Should -BeExactly @("192.168.$n.0/24")
+                $icmp6 = (Get-RuleByName $rules "ctsRel-ICMPv6-Echo-$link")[0]
+                @($icmp6.localAddress) | Should -BeExactly (Sort-Ordinal $want6)
+                @($icmp6.remoteAddress) | Should -BeExactly @("fd00:${n}::/64")
+            }
+        }
+    }
+
+    Context 'protocols, ports and link-local' {
+        It 'emits a UDP rule per link for a UDP port, normalising the protocol case, and no TCP rule' {
+            $rules = @(Get-CtsGuestFirewallRules -Definition $script:Def3 -Topology $script:Top3 -VmName 'ctsRel-A' -Ports @(@{ Protocol = 'udp'; Port = 5000 }))
+            @($rules | Where-Object name -like 'ctsRel-ctsTraffic-*' | ForEach-Object { Get-Line $_ }) | Should -BeExactly @(
+                'ctsRel-ctsTraffic-UDP-5000-AB|UDP|5000||192.168.1.1,fd00:1::1|192.168.1.0/24,fd00:1::/64'
+                'ctsRel-ctsTraffic-UDP-5000-AC|UDP|5000||192.168.2.1,fd00:2::1|192.168.2.0/24,fd00:2::/64')
+            @($rules | Where-Object { $_.protocol -ceq 'TCP' -and $_.localPort -ne '5985' }).Count | Should -Be 0
+        }
+
+        It 'emits ports x links traffic rules (no cross-product beyond that), merging duplicate ports' {
+            $ports = @(@{ Protocol = 'UDP'; Port = 5000 }, @{ Protocol = 'TCP'; Port = 4445 }, @{ Protocol = 'tcp'; Port = 4444 }, @{ Protocol = 'TCP'; Port = 4444 })
+            $rules = @(Get-CtsGuestFirewallRules -Definition $script:Def3 -Topology $script:Top3 -VmName 'ctsRel-A' -Ports $ports)
+            @($rules.name | Where-Object { $_ -like 'ctsRel-ctsTraffic-*' }) | Should -BeExactly @(
+                'ctsRel-ctsTraffic-TCP-4444-AB', 'ctsRel-ctsTraffic-TCP-4444-AC', 'ctsRel-ctsTraffic-TCP-4445-AB', 'ctsRel-ctsTraffic-TCP-4445-AC',
+                'ctsRel-ctsTraffic-UDP-5000-AB', 'ctsRel-ctsTraffic-UDP-5000-AC')
+            @($rules.name | Select-Object -Unique).Count | Should -Be @($rules).Count
+        }
+
+        It 'emits no traffic rule for an empty or null port list but keeps ICMP and WinRM' -ForEach @(@{ Case = 'empty'; Ports = @() }, @{ Case = 'null'; Ports = $null }) {
+            $rules = @(Get-CtsGuestFirewallRules -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A' -Ports $Ports)
+            @($rules.name) | Should -BeExactly @('ctsRel-ICMPv4-Echo-AB', 'ctsRel-ICMPv6-Echo-AB', 'ctsRel-WinRM-HTTP')
+        }
+
+        It 'throws for an invalid port list instead of skipping the entry' {
+            { Get-CtsGuestFirewallRules -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A' -Ports @(@{ Protocol = 'TCP'; Port = 0 }) } | Should -Throw '*Unsupported firewall port list*'
+            { Get-CtsGuestFirewallRules -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A' -Ports @(@{ Protocol = 'ICMP'; Port = 7 }) } | Should -Throw '*Unsupported firewall port list*'
+        }
+
+        It 'adds exactly one -LL rule per VM (local = remote = fe80::/64) for a LinkLocal port, even with two links' {
+            $rules = @(Get-CtsGuestFirewallRules -Definition $script:Def3 -Topology $script:Top3 -VmName 'ctsRel-A' -Ports @(@{ Protocol = 'TCP'; Port = 4444; LinkLocal = $true }, @{ Protocol = 'UDP'; Port = 5000 }))
+            @($rules | Where-Object name -like '*-LL' | ForEach-Object { Get-Line $_ }) | Should -BeExactly @('ctsRel-ctsTraffic-TCP-4444-LL|TCP|4444||fe80::/64|fe80::/64')
+            @($rules.name) | Should -Not -Contain 'ctsRel-ctsTraffic-UDP-5000-LL'
+            # Routable rules never carry the link-local prefix.
+            foreach ($rule in @($rules | Where-Object { $_.name -notlike '*-LL' })) {
+                @($rule.localAddress + $rule.remoteAddress | Where-Object { $_ -like 'fe80:*' }).Count | Should -Be 0
+            }
+        }
+
+        It 'adds the ICMPv6 -LL rule only with -IcmpLinkLocal' {
+            $without = @(Get-CtsGuestFirewallRules -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A')
+            @($without.name) | Should -Not -Contain 'ctsRel-ICMPv6-Echo-LL'
+            $with = @(Get-CtsGuestFirewallRules -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A' -IcmpLinkLocal)
+            @($with | Where-Object name -ceq 'ctsRel-ICMPv6-Echo-LL' | ForEach-Object { Get-Line $_ }) | Should -BeExactly @('ctsRel-ICMPv6-Echo-LL|ICMPv6||128|fe80::/64|fe80::/64')
+            @($with.name | Where-Object { $_ -like '*ICMPv4*-LL' }).Count | Should -Be 0
+        }
+
+        It 'passes -Ports, -IcmpLinkLocal and -AddressPlan through Get-CtsGuestConfiguration' {
+            $plan = Get-CtsTestAddressPlan -Definition $script:Def -Topology $script:Top2
+            $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A' -Ports @(@{ Protocol = 'UDP'; Port = 7000; LinkLocal = $true }) -IcmpLinkLocal -AddressPlan $plan
+            @($c.firewall.rules.name) | Should -BeExactly @('ctsRel-ICMPv4-Echo-AB', 'ctsRel-ICMPv6-Echo-AB', 'ctsRel-ICMPv6-Echo-LL', 'ctsRel-ctsTraffic-UDP-7000-AB', 'ctsRel-ctsTraffic-UDP-7000-LL', 'ctsRel-WinRM-HTTP')
+            $other = Get-CtsTestAddressPlan -Definition $script:Def3N -Topology $script:Top3N
+            { Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A' -AddressPlan $other } | Should -Throw '*different address plan*'
+        }
+    }
+
+    Context 'the WinRM management rule is preserved and never owned' {
+        It 'is always last and identical whatever the traffic, ICMP and link-local settings (<Case>)' -ForEach @(
+            @{ Case = 'default'; Splat = @{} }
+            @{ Case = 'no ports'; Splat = @{ Ports = @() } }
+            @{ Case = 'udp+ll'; Splat = @{ Ports = @(@{ Protocol = 'UDP'; Port = 5000; LinkLocal = $true }); IcmpLinkLocal = $true } }
+            @{ Case = 'many ports'; Splat = @{ Ports = @(@{ Protocol = 'TCP'; Port = 1 }, @{ Protocol = 'TCP'; Port = 65535 }, @{ Protocol = 'UDP'; Port = 1 }) } }
+        ) {
+            $rules = @(Get-CtsGuestFirewallRules -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A' @Splat)
+            $rules[-1].name | Should -BeExactly 'ctsRel-WinRM-HTTP'
+            @($rules | Where-Object name -ceq 'ctsRel-WinRM-HTTP').Count | Should -Be 1
+            Get-Line $rules[-1] | Should -BeExactly $script:WinRmLine
+            $rules[-1].group | Should -BeExactly $script:Lab
+            $rules[-1].direction | Should -BeExactly 'Inbound'
+            $rules[-1].action | Should -BeExactly 'Allow'
+            $rules[-1].profile | Should -BeExactly 'Any'
+            @($rules | Where-Object { $_.localPort -eq '5985' }).Count | Should -Be 1 -Because 'only the management rule opens 5985'
+        }
+
+        It 'is not an owned name and never appears in the stale list, with any ports or extras' {
+            Test-CtsOwnedFirewallRuleName -Name 'ctsRel-WinRM-HTTP' | Should -BeFalse
+            $c = Get-CtsGuestConfiguration -Definition $script:Def3 -Topology $script:Top3 -VmName 'ctsRel-A' -Ports @() -StaleRuleNames @('ctsRel-ctsTraffic-TCP-4444-AB')
+            @($c.firewall.staleRuleNames) | Should -Not -Contain 'ctsRel-WinRM-HTTP'
+            { Get-CtsGuestFirewallStaleRuleNames -ExtraNames @('ctsRel-WinRM-HTTP') } | Should -Throw '*not an owned*'
+            { Get-CtsGuestFirewallStaleRuleNames -ExtraNames @('ctsrel-winrm-http') } | Should -Throw '*not an owned*'
+            @(Get-CtsGuestFirewallStaleRuleNames -PlannedRuleNames @('ctsRel-WinRM-HTTP')) | Should -Not -Contain 'ctsRel-WinRM-HTTP'
+        }
+    }
+
+    Context 'refuses a topology that does not match the address plan' {
+        It 'throws when the supplied plan is not the plan the topology was derived from' {
+            $other = Get-CtsTestAddressPlan -Definition $script:Def3N -Topology $script:Top3N
+            { Get-CtsGuestFirewallRules -Definition $script:Def3 -Topology $script:Top3 -VmName 'ctsRel-A' -AddressPlan $other } | Should -Throw '*different address plan*'
+        }
+
+        It 'throws when the topology carries a different plan hash than the plan' {
+            $t = Copy-Deep $script:Top2
+            $t.AddressPlanSha256 = ('0' * 64)
+            { Get-CtsGuestFirewallRules -Definition $script:Def -Topology $t -VmName 'ctsRel-A' } | Should -Throw '*different address plan*'
+        }
+
+        It 'throws when a NIC address differs from the plan (<Case>)' -ForEach @(
+            @{ Case = 'changed address'; Mutate = { param($nic) $nic.Addresses[0].Address = '192.168.1.99' } }
+            @{ Case = 'address of another link'; Mutate = { param($nic) $nic.Addresses[0].Address = '192.168.2.1' } }
+            @{ Case = 'address removed'; Mutate = { param($nic) $nic.Addresses = @($nic.Addresses[0]) } }
+            @{ Case = 'extra address'; Mutate = { param($nic) $extra = Copy-Deep $nic.Addresses[0]; $extra.Address = '192.168.1.77'; $extra.Index = 5; $nic.Addresses = @($nic.Addresses) + $extra } }
+        ) {
+            $t = Copy-Deep $script:Top2
+            & $Mutate $t.Vms[0].TestNics[0]
+            { Get-CtsGuestFirewallRules -Definition $script:Def -Topology $t -VmName 'ctsRel-A' } | Should -Throw '*differ from the address plan*'
+            { Get-CtsGuestConfiguration -Definition $script:Def -Topology $t -VmName 'ctsRel-A' } | Should -Throw
+        }
+
+        It 'throws when a NIC has no planned addresses (absent, null or empty)' -ForEach @(@{ Case = 'absent' }, @{ Case = 'null' }, @{ Case = 'empty' }) {
+            $t = Copy-Deep $script:Top2
+            $nic = $t.Vms[0].TestNics[0]
+            switch ($Case) {
+                'absent' { $nic.PSObject.Properties.Remove('Addresses') }
+                'null' { $nic.Addresses = $null }
+                'empty' { $nic.Addresses = @() }
+            }
+            $pattern = if ($Case -eq 'null') { '*' } else { '*no planned addresses*' }
+            { Get-CtsGuestFirewallRules -Definition $script:Def -Topology $t -VmName 'ctsRel-A' } | Should -Throw $pattern
+        }
+
+        It 'throws for a NIC on a link that is not in the plan and for an unknown VM' {
+            $t = Copy-Deep $script:Top2
+            $t.Vms[0].TestNics[0].Link = 'ZZ'
+            { Get-CtsGuestFirewallRules -Definition $script:Def -Topology $t -VmName 'ctsRel-A' } | Should -Throw '*not in the address plan*'
+            { Get-CtsGuestFirewallRules -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-Z' } | Should -Throw '*not in the topology*'
+        }
+    }
+
+    Context 'forged address plans are rejected before any rule is generated (SEC-S5-05)' {
+        BeforeAll {
+            $script:Sha = {
+                param([string]$Text)
+                $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($Text)
+                return ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)) -replace '-', '').ToLowerInvariant()
+            }
+            $script:Plan3 = Get-CtsTestAddressPlan -Definition $script:Def3N -Topology $script:Top3N
+            # Copies the plan and the topology, changes link AB's prefix in the Links, the canonical JSON (written as the JSON
+            # text the caller gives) and re-hashes both, so only the validation can reject the result. Rebase maps an old address
+            # to a new one in the plan's entries, its canonical JSON and the topology's NIC addresses, so the entries follow a moved prefix.
+            $script:Forge = {
+                param([string]$Family, [string]$NewLinkValue, [string]$NewJsonText, [hashtable]$Rebase = @{})
+                $plan = Copy-Deep $script:Plan3
+                $topology = Copy-Deep $script:Top3N
+                $key = if ($Family -eq 'v4') { 'ipv4Prefix' } else { 'ipv6Prefix' }
+                $old = if ($Family -eq 'v4') { '"ipv4Prefix":"192.168.1.0/24"' } else { '"ipv6Prefix":"fd00:1::/64"' }
+                $plan.CanonicalJson.Contains($old) | Should -BeTrue -Because 'the oracle prefix must be in the plan'
+                $plan.CanonicalJson = $plan.CanonicalJson.Replace($old, ('"{0}":"{1}"' -f $key, $NewJsonText))
+                $link = @($plan.Links | Where-Object Pair -ceq 'AB')[0]
+                if ($Family -eq 'v4') { $link.IPv4Prefix = $NewLinkValue } else { $link.IPv6Prefix = $NewLinkValue }
+                foreach ($old in $Rebase.Keys) {
+                    $new = $Rebase[$old]
+                    $plan.CanonicalJson.Contains(('"address":"{0}"' -f $old)) | Should -BeTrue -Because 'the address to move must be in the plan'
+                    $plan.CanonicalJson = $plan.CanonicalJson.Replace(('"address":"{0}"' -f $old), ('"address":"{0}"' -f $new))
+                    foreach ($entry in @($plan.Entries | Where-Object Address -ceq $old)) { $entry.Address = $new }
+                }
+                if ($Rebase.Count -gt 0) {
+                    $text = $topology | ConvertTo-Json -Depth 20
+                    foreach ($old in $Rebase.Keys) { $text = $text.Replace(('"{0}"' -f $old), ('"{0}"' -f $Rebase[$old])) }
+                    $topology = $text | ConvertFrom-Json
+                }
+                $plan.AddressPlanSha256 = (& $script:Sha $plan.CanonicalJson)
+                $topology.AddressPlanSha256 = $plan.AddressPlanSha256
+                return @{ Plan = $plan; Topology = $topology }
+            }
+            $script:Generate = { param($Forged) Get-CtsGuestFirewallRules -Definition $script:Def3N -Topology $Forged.Topology -VmName 'ctsRel-A' -AddressPlan $Forged.Plan }
+        }
+
+        It 'accepts a valid re-hashed plan and uses its prefix (the oracle of this test is a plan that is valid)' {
+            # The entries (and the NIC addresses) move into the new prefix with the link, as a real plan would have them.
+            $forged = & $script:Forge 'v4' '10.77.1.0/24' '10.77.1.0/24' @{ '192.168.1.1' = '10.77.1.1'; '192.168.1.11' = '10.77.1.11'; '192.168.1.2' = '10.77.1.2'; '192.168.1.12' = '10.77.1.12' }
+            $rules = @(& $script:Generate $forged)
+            $rule = @($rules | Where-Object name -ceq 'ctsRel-ctsTraffic-TCP-4444-AB')[0]
+            @($rule.localAddress) | Should -Be @('10.77.1.1', '10.77.1.11', 'fd00:1::1', 'fd00:1::1:1')
+            @($rule.remoteAddress) | Should -Be @('10.77.1.0/24', 'fd00:1::/64')
+        }
+
+        It 'rejects the IPv4 prefix <Value> (<Why>)' -ForEach @(
+            @{ Value = '192.168.1.0/0'; Json = '192.168.1.0/0'; Why = 'a /0'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = '0.0.0.0/0'; Json = '0.0.0.0/0'; Why = 'the whole IPv4 space'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = 'any'; Json = 'any'; Why = 'any'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = 'Any'; Json = 'Any'; Why = 'Any in another case'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = ''; Json = ''; Why = 'empty'; Message = '*Link ''AB'' IPv4 prefix*' }
+            @{ Value = '*'; Json = '*'; Why = 'a wildcard'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = '192.168.1.0'; Json = '192.168.1.0'; Why = 'no prefix length'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = "192.168.1.0/24`n"; Json = '192.168.1.0/24\u000a'; Why = 'a trailing newline'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = '192.168.1.0/24 '; Json = '192.168.1.0/24 '; Why = 'a trailing space'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = '192.168.1.5/24'; Json = '192.168.1.5/24'; Why = 'host bits set'; Message = '*has host bits set*' }
+            @{ Value = '192.168.1.1/32'; Json = '192.168.1.1/32'; Why = 'a canonical /32 that does not hold the link''s four addresses'; Message = '*address ''192.168.1.11'' is not inside the link prefix ''192.168.1.1/32''*' }
+            @{ Value = 'fd00:1::/64'; Json = 'fd00:1::/64'; Why = 'an IPv6 prefix in the IPv4 slot'; Message = '*is not an IPv4 prefix*' }
+            @{ Value = '192.168.1.0/33'; Json = '192.168.1.0/33'; Why = 'a length above 32'; Message = '*prefix length out of range*' }
+            @{ Value = '192.168.01.0/24'; Json = '192.168.01.0/24'; Why = 'a leading zero'; Message = '*Link ''AB'' IPv4 prefix*' }
+            @{ Value = '192.168.1.0%5/24'; Json = '192.168.1.0%5/24'; Why = 'a scope id'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = '192.168.250.0/24'; Json = '192.168.250.0/24'; Why = 'the management subnet'; Message = '*overlaps management.subnet*' }
+            @{ Value = '192.168.0.0/16'; Json = '192.168.0.0/16'; Why = 'a superset of the management subnet'; Message = '*overlaps management.subnet*' }
+            @{ Value = '192.168.250.128/25'; Json = '192.168.250.128/25'; Why = 'a subset of the management subnet'; Message = '*overlaps management.subnet*' }
+            @{ Value = '128.0.0.0/1'; Json = '128.0.0.0/1'; Why = 'a huge range containing the management subnet'; Message = '*overlaps management.subnet*' }
+            @{ Value = '192.168.249.0/24'; Json = '192.168.249.0/24'; Why = 'the neighbour of the management subnet, entries left in the old prefix'; Message = '*Link ''AB'' IPv4 address ''192.168.1.1'' is not inside the link prefix ''192.168.249.0/24''*' }
+        ) {
+            $forged = & $script:Forge 'v4' $Value $Json
+            if ($Message) { { & $script:Generate $forged } | Should -Throw $Message }
+            else { { & $script:Generate $forged } | Should -Not -Throw }
+        }
+
+        It 'rejects the IPv6 prefix <Value> (<Why>)' -ForEach @(
+            @{ Value = 'fd00:1::/0'; Json = 'fd00:1::/0'; Why = 'a /0'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = '::/0'; Json = '::/0'; Why = 'the whole IPv6 space'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = 'any'; Json = 'any'; Why = 'any'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = ''; Json = ''; Why = 'empty'; Message = '*Link ''AB'' IPv6 prefix*' }
+            @{ Value = '*'; Json = '*'; Why = 'a wildcard'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = "fd00:1::/64`n"; Json = 'fd00:1::/64\u000a'; Why = 'a trailing newline'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = 'fd00:1::5/64'; Json = 'fd00:1::5/64'; Why = 'host bits set'; Message = '*has host bits set*' }
+            @{ Value = '192.168.1.0/24'; Json = '192.168.1.0/24'; Why = 'an IPv4 prefix in the IPv6 slot'; Message = '*is not an IPv6 prefix*' }
+            @{ Value = '::ffff:192.168.1.0/120'; Json = '::ffff:192.168.1.0/120'; Why = 'an IPv4-mapped prefix'; Message = '*is not an IPv6 prefix*' }
+            @{ Value = 'fd00:1::%5/64'; Json = 'fd00:1::%5/64'; Why = 'a scope id'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = 'FD00:1::/64'; Json = 'FD00:1::/64'; Why = 'upper case'; Message = '*is not in canonical address form*' }
+            @{ Value = 'fd00:0001::/64'; Json = 'fd00:0001::/64'; Why = 'leading zeros in a group'; Message = '*is not in canonical address form*' }
+            @{ Value = 'fd00:1::/129'; Json = 'fd00:1::/129'; Why = 'a length above 128'; Message = '*prefix length out of range*' }
+            @{ Value = 'fd00:1::/064'; Json = 'fd00:1::/064'; Why = 'a leading zero in the length'; Message = '*is not an address/prefix-length CIDR*' }
+            @{ Value = 'fd00:9::/64'; Json = 'fd00:9::/64'; Why = 'a different but valid prefix, entries left in the old prefix'; Message = '*Link ''AB'' IPv6 address ''fd00:1::1'' is not inside the link prefix ''fd00:9::/64''*' }
+        ) {
+            $forged = & $script:Forge 'v6' $Value $Json
+            if ($Message) { { & $script:Generate $forged } | Should -Throw $Message }
+            else { { & $script:Generate $forged } | Should -Not -Throw }
+        }
+
+        It 'rejects an unvalidated plan edit: <Case>' -ForEach @(
+            @{ Case = 'canonical JSON changed, hash not'; Message = '*do not match its canonical JSON*' }
+            @{ Case = 'canonical JSON changed and re-hashed but entries and links not'; Message = '*do not match its canonical JSON*' }
+            @{ Case = 'an entry address changed'; Message = '*do not match its canonical JSON*' }
+            @{ Case = 'a link prefix changed'; Message = '*do not match its canonical JSON*' }
+            @{ Case = 'the hash changed in plan and topology'; Message = '*hash does not match its canonical JSON*' }
+            @{ Case = 'the hash changed in the plan only'; Message = '*different address plan*' }
+            @{ Case = 'the hash upper-cased'; Message = '*hash does not match its canonical JSON*' }
+            @{ Case = 'canonical JSON missing'; Message = '*address plan is incomplete*' }
+            @{ Case = 'hash missing'; Message = '*address plan is incomplete*' }
+            @{ Case = 'entries empty'; Message = '*address plan is incomplete*' }
+            @{ Case = 'links empty'; Message = '*address plan is incomplete*' }
+        ) {
+            $plan = Copy-Deep $script:Plan3
+            $topology = Copy-Deep $script:Top3N
+            switch ($Case) {
+                'canonical JSON changed, hash not' { $plan.CanonicalJson = $plan.CanonicalJson.Replace('"192.168.1.0/24"', '"192.168.9.0/24"') }
+                'canonical JSON changed and re-hashed but entries and links not' {
+                    $plan.CanonicalJson = $plan.CanonicalJson.Replace('"192.168.1.0/24"', '"192.168.9.0/24"')
+                    $plan.AddressPlanSha256 = (& $script:Sha $plan.CanonicalJson); $topology.AddressPlanSha256 = $plan.AddressPlanSha256
+                }
+                'an entry address changed' { $plan.Entries[0].Address = '192.168.1.200' }
+                'a link prefix changed' { @($plan.Links | Where-Object Pair -ceq 'AB')[0].IPv4Prefix = '192.168.9.0/24' }
+                'the hash changed in plan and topology' { $plan.AddressPlanSha256 = ('a' * 64); $topology.AddressPlanSha256 = ('a' * 64) }
+                'the hash changed in the plan only' { $plan.AddressPlanSha256 = ('a' * 64) }
+                'the hash upper-cased' { $plan.AddressPlanSha256 = $plan.AddressPlanSha256.ToUpperInvariant(); $topology.AddressPlanSha256 = $plan.AddressPlanSha256 }
+                'canonical JSON missing' { $plan.CanonicalJson = $null }
+                'hash missing' { $plan.AddressPlanSha256 = $null; $topology.AddressPlanSha256 = $null }
+                'entries empty' { $plan.Entries = @() }
+                'links empty' { $plan.Links = @() }
+            }
+            { Get-CtsGuestFirewallRules -Definition $script:Def3N -Topology $topology -VmName 'ctsRel-A' -AddressPlan $plan } | Should -Throw $Message
+        }
+
+        It 'applies the same validation through Get-CtsGuestConfiguration' {
+            $forged = & $script:Forge 'v4' '0.0.0.0/0' '0.0.0.0/0'
+            { Get-CtsGuestConfiguration -Definition $script:Def3N -Topology $forged.Topology -VmName 'ctsRel-A' -AddressPlan $forged.Plan } | Should -Throw '*Link ''AB'' IPv4 prefix*'
+        }
+
+        It 'checks a plan that is not supplied by the same rules (the plan derived from the topology is accepted)' {
+            { Get-CtsGuestFirewallRules -Definition $script:Def3N -Topology $script:Top3N -VmName 'ctsRel-A' } | Should -Not -Throw
+        }
+    }
+    Context 'every plan address lies inside its own link prefix (SEC-S5-10)' {
+        BeforeAll {
+            $script:Sha10 = {
+                param([string]$Text)
+                $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($Text)
+                return ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)) -replace '-', '').ToLowerInvariant()
+            }
+            $script:Plan10 = Get-CtsTestAddressPlan -Definition $script:Def3N -Topology $script:Top3N
+            $script:EntryA0 = '{"address":"192.168.1.1","family":"IPv4","index":0,"link":"AB","prefixLength":24,"source":"Derived","vm":"A"}'
+            $script:Forge10 = {
+                # Replaces exact text in the canonical JSON, applies the matching edit to the plan objects, re-hashes plan and topology.
+                param([string]$Old, [string]$New, [scriptblock]$Edit)
+                $plan = Copy-Deep $script:Plan10
+                $topology = Copy-Deep $script:Top3N
+                $plan.CanonicalJson.Contains($Old) | Should -BeTrue -Because 'the text to forge must be in the canonical JSON'
+                $plan.CanonicalJson = $plan.CanonicalJson.Replace($Old, $New)
+                & $Edit $plan
+                $plan.AddressPlanSha256 = (& $script:Sha10 $plan.CanonicalJson)
+                $topology.AddressPlanSha256 = $plan.AddressPlanSha256
+                return @{ Plan = $plan; Topology = $topology }
+            }
+            $script:Rules10 = { param($Forged) Get-CtsGuestFirewallRules -Definition $script:Def3N -Topology $Forged.Topology -VmName 'ctsRel-A' -AddressPlan $Forged.Plan }
+        }
+
+        It 'rejects an address that moved to another link''s prefix: <Case>' -ForEach @(
+            @{ Case = 'IPv4 in the AC prefix'; Family = 'v4'; Old = '192.168.1.2'; New = '192.168.2.2'; Message = '*Link ''AB'' IPv4 address ''192.168.2.2'' is not inside the link prefix ''192.168.1.0/24''; refusing to generate firewall rules.*' }
+            @{ Case = 'IPv4 outside every link'; Family = 'v4'; Old = '192.168.1.12'; New = '10.0.0.12'; Message = '*Link ''AB'' IPv4 address ''10.0.0.12'' is not inside the link prefix ''192.168.1.0/24''*' }
+            @{ Case = 'IPv4 in the management subnet'; Family = 'v4'; Old = '192.168.1.12'; New = '192.168.250.12'; Message = '*Link ''AB'' IPv4 address ''192.168.250.12'' is not inside the link prefix ''192.168.1.0/24''*' }
+            @{ Case = 'IPv6 in the AC prefix'; Family = 'v6'; Old = 'fd00:1::2'; New = 'fd00:2::2'; Message = '*Link ''AB'' IPv6 address ''fd00:2::2'' is not inside the link prefix ''fd00:1::/64''; refusing to generate firewall rules.*' }
+            @{ Case = 'IPv6 outside every link'; Family = 'v6'; Old = 'fd00:1::1:2'; New = 'fd01:1::1:2'; Message = '*Link ''AB'' IPv6 address ''fd01:1::1:2'' is not inside the link prefix ''fd00:1::/64''*' }
+            @{ Case = 'the neighbouring IPv4 address of a /25'; Family = 'v4p25'; Old = '192.168.1.2'; New = '192.168.1.200'; Message = '*Link ''AB'' IPv4 address ''192.168.1.200'' is not inside the link prefix ''192.168.1.0/25''*' }
+            @{ Case = 'a non-canonical IPv4 form (leading zero)'; Family = 'v4'; Old = '192.168.1.2'; New = '192.168.01.2'; Message = '*Link ''AB'' IPv4 address ''192.168.01.2'' is not inside the link prefix*' }
+            @{ Case = 'upper-case IPv6'; Family = 'v6'; Old = 'fd00:1::2'; New = 'FD00:1::2'; Message = '*Link ''AB'' IPv6 address ''FD00:1::2'' is not inside the link prefix*' }
+            @{ Case = 'expanded IPv6'; Family = 'v6'; Old = 'fd00:1::2'; New = 'fd00:1:0:0:0:0:0:2'; Message = '*address ''fd00:1:0:0:0:0:0:2'' is not inside the link prefix ''fd00:1::/64''*' }
+            @{ Case = 'an IPv4-mapped IPv6 address'; Family = 'v6'; Old = 'fd00:1::2'; New = '::ffff:192.168.1.2'; Message = '*Link ''AB'' IPv6 address ''::ffff:192.168.1.2'' is not inside the link prefix ''fd00:1::/64''*' }
+            @{ Case = 'an address with a trailing space'; Family = 'v4'; Old = '192.168.1.2'; New = '192.168.1.2 '; Message = '*address ''192.168.1.2 '' is not inside the link prefix*' }
+            @{ Case = 'an empty address'; Family = 'v4'; Old = '192.168.1.2'; New = ''; Message = '*Link ''AB'' IPv4 address '''' is not inside the link prefix*' }
+            @{ Case = 'an IPv6 address with a zone id'; Family = 'v6'; Old = 'fd00:1::2'; New = 'fd00:1::2%3'; Message = '*Link ''AB'' IPv6 address ''fd00:1::2%3'' is not inside the link prefix ''fd00:1::/64''*' }
+            @{ Case = 'an IPv4 address with a zone id'; Family = 'v4'; Old = '192.168.1.2'; New = '192.168.1.2%3'; Message = '*Link ''AB'' IPv4 address ''192.168.1.2%3'' is not inside the link prefix ''192.168.1.0/24''*' }
+        ) {
+            $prefix = if ($Family -eq 'v4p25') { '192.168.1.0/25' } elseif ($Family -eq 'v4') { '192.168.1.0/24' } else { 'fd00:1::/64' }
+            $forged = $null
+            $oldPrefix = if ($Family -eq 'v6') { 'fd00:1::/64' } else { '192.168.1.0/24' }
+            $key = if ($Family -eq 'v6') { 'ipv6Prefix' } else { 'ipv4Prefix' }
+            $forged = & $script:Forge10 ('"{0}":"{1}"' -f $key, $oldPrefix) ('"{0}":"{1}"' -f $key, $prefix) {
+                param($plan)
+                $link = @($plan.Links | Where-Object Pair -ceq 'AB')[0]
+                if ($key -eq 'ipv4Prefix') { $link.IPv4Prefix = $prefix } else { $link.IPv6Prefix = $prefix }
+            }
+            # A second pass moves the address itself, so the prefix text and the address text are each forged exactly once.
+            $plan = $forged.Plan
+            $token = '"address":"{0}"' -f $Old
+            $plan.CanonicalJson.Contains($token) | Should -BeTrue
+            $plan.CanonicalJson = $plan.CanonicalJson.Replace($token, ('"address":"{0}"' -f ($New.Replace('\', '\\'))))
+            foreach ($entry in @($plan.Entries | Where-Object Address -ceq $Old)) { $entry.Address = $New }
+            $plan.AddressPlanSha256 = (& $script:Sha10 $plan.CanonicalJson)
+            $forged.Topology.AddressPlanSha256 = $plan.AddressPlanSha256
+            { & $script:Rules10 $forged } | Should -Throw $Message
+        }
+
+        It 'rejects an entry whose link is not exactly one plan link: <Case>' -ForEach @(
+            @{ Case = 'an unknown link'; NewLink = 'ZZ'; Message = '*names link ''ZZ'', which is not exactly one plan link; refusing to generate firewall rules.*' }
+            @{ Case = 'the link in another case'; NewLink = 'ab'; Message = '*names link ''ab'', which is not exactly one plan link*' }
+            @{ Case = 'an empty link'; NewLink = ''; Message = '*names link '''', which is not exactly one plan link*' }
+        ) {
+            $new = $script:EntryA0.Replace('"link":"AB"', ('"link":"{0}"' -f $NewLink))
+            $forged = & $script:Forge10 $script:EntryA0 $new { param($plan) @($plan.Entries | Where-Object { $_.Address -ceq '192.168.1.1' })[0].Link = $NewLink }
+            { & $script:Rules10 $forged } | Should -Throw $Message
+        }
+
+        It 'rejects a plan that lists the same link twice' {
+            $dup = ',{"ipv4Prefix":"192.168.1.0/24","ipv6Prefix":"fd00:1::/64","link":"AB","number":1}'
+            $forged = & $script:Forge10 '"number":3}],"schema"' ('"number":3}' + $dup + '],"schema"') { param($plan) $plan.Links = @($plan.Links) + @($plan.Links[0]) }
+            { & $script:Rules10 $forged } | Should -Throw '*names link ''AB'', which is not exactly one plan link*'
+        }
+
+        It 'rejects an entry whose family is not IPv4 or IPv6: <Family>' -ForEach @(
+            @{ Family = 'IPv5' }
+            @{ Family = 'ipv4' }
+            @{ Family = '' }
+        ) {
+            $new = $script:EntryA0.Replace('"family":"IPv4"', ('"family":"{0}"' -f $Family))
+            $forged = & $script:Forge10 $script:EntryA0 $new { param($plan) @($plan.Entries | Where-Object { $_.Address -ceq '192.168.1.1' })[0].Family = $Family }
+            { & $script:Rules10 $forged } | Should -Throw ('*Address plan entry for link ''AB'' has family ''{0}''; refusing to generate firewall rules.*' -f $Family)
+        }
+
+        It 'rejects an IPv4-mapped address labelled IPv4' {
+            $new = $script:EntryA0.Replace('"address":"192.168.1.1"', '"address":"::ffff:192.168.1.1"')
+            $forged = & $script:Forge10 $script:EntryA0 $new { param($plan) @($plan.Entries | Where-Object { $_.Address -ceq '192.168.1.1' })[0].Address = '::ffff:192.168.1.1' }
+            { & $script:Rules10 $forged } | Should -Throw '*Link ''AB'' IPv4 address ''::ffff:192.168.1.1'' is not inside the link prefix ''192.168.1.0/24''*'
+        }
+
+        It 'rejects an IPv6 address labelled IPv4 and an IPv4 address labelled IPv6' {
+            $v4InV6 = '{"address":"fd00:1::1","family":"IPv6","index":0,"link":"AB","prefixLength":64,"source":"Derived","vm":"A"}'
+            $forged = & $script:Forge10 $v4InV6 $v4InV6.Replace('"family":"IPv6"', '"family":"IPv4"') { param($plan) @($plan.Entries | Where-Object { $_.Address -ceq 'fd00:1::1' })[0].Family = 'IPv4' }
+            { & $script:Rules10 $forged } | Should -Throw '*Link ''AB'' IPv4 address ''fd00:1::1'' is not inside the link prefix ''192.168.1.0/24''*'
+            $forged = & $script:Forge10 $script:EntryA0 $script:EntryA0.Replace('"family":"IPv4"', '"family":"IPv6"') { param($plan) @($plan.Entries | Where-Object { $_.Address -ceq '192.168.1.1' })[0].Family = 'IPv6' }
+            { & $script:Rules10 $forged } | Should -Throw '*Link ''AB'' IPv6 address ''192.168.1.1'' is not inside the link prefix ''fd00:1::/64''*'
+        }
+
+        It 'accepts a plan whose entries moved into a new valid prefix with the link: <Case>' -ForEach @(
+            @{ Case = 'IPv4 10.77.1.0/24'; Family = 'v4'; NewPrefix = '10.77.1.0/24'; Rebase = @{ '192.168.1.1' = '10.77.1.1'; '192.168.1.11' = '10.77.1.11'; '192.168.1.2' = '10.77.1.2'; '192.168.1.12' = '10.77.1.12' }; Local = @('10.77.1.1', '10.77.1.11', 'fd00:1::1', 'fd00:1::1:1'); Remote = @('10.77.1.0/24', 'fd00:1::/64') }
+            @{ Case = 'IPv4 neighbour of the management subnet'; Family = 'v4'; NewPrefix = '192.168.249.0/24'; Rebase = @{ '192.168.1.1' = '192.168.249.1'; '192.168.1.11' = '192.168.249.11'; '192.168.1.2' = '192.168.249.2'; '192.168.1.12' = '192.168.249.12' }; Local = @('192.168.249.1', '192.168.249.11', 'fd00:1::1', 'fd00:1::1:1'); Remote = @('192.168.249.0/24', 'fd00:1::/64') }
+            @{ Case = 'IPv6 fd00:9::/64'; Family = 'v6'; NewPrefix = 'fd00:9::/64'; Rebase = @{ 'fd00:1::1' = 'fd00:9::1'; 'fd00:1::1:1' = 'fd00:9::1:1'; 'fd00:1::2' = 'fd00:9::2'; 'fd00:1::1:2' = 'fd00:9::1:2' }; Local = @('192.168.1.1', '192.168.1.11', 'fd00:9::1', 'fd00:9::1:1'); Remote = @('192.168.1.0/24', 'fd00:9::/64') }
+        ) {
+            $forged = & $script:Forge $Family $NewPrefix $NewPrefix $Rebase
+            $rule = @(@(& $script:Generate $forged) | Where-Object name -ceq 'ctsRel-ctsTraffic-TCP-4444-AB')[0]
+            @($rule.localAddress) | Should -Be $Local
+            @($rule.remoteAddress) | Should -Be $Remote
+        }
+
+        It 'accepts the last address of a narrower prefix and rejects the first address after it' {
+            $edge = & $script:Forge 'v4' '192.168.1.0/25' '192.168.1.0/25' @{ '192.168.1.2' = '192.168.1.127' }
+            { & $script:Generate $edge } | Should -Not -Throw
+            $past = & $script:Forge 'v4' '192.168.1.0/25' '192.168.1.0/25' @{ '192.168.1.2' = '192.168.1.128' }
+            { & $script:Generate $past } | Should -Throw '*address ''192.168.1.128'' is not inside the link prefix ''192.168.1.0/25''*'
+        }
+
+        It 'still accepts the default plan of a <Count>-VM lab for every VM' -ForEach @(
+            @{ Count = 2 }, @{ Count = 3 }, @{ Count = 4 }, @{ Count = 5 }
+        ) {
+            $definition = New-CtsTestLab -VmCount $Count -Ipv4Count 2 -Ipv6Count 2
+            $topology = Get-CtsLabTopology -Definition $definition -VmCount $Count
+            $names = @($topology.Vms | ForEach-Object { $_.Name })
+            $names.Count | Should -Be $Count
+            foreach ($name in $names) {
+                { Get-CtsGuestFirewallRules -Definition $definition -Topology $topology -VmName $name } | Should -Not -Throw
+            }
+        }
+
+        Context 'Test-CtsFirewallAddressInPrefix' {
+            It 'answers <Expected> for address <Address> in prefix <Prefix> and never throws' -ForEach @(
+                @{ Address = '192.168.1.5'; Prefix = '192.168.1.0/24'; Expected = $true }
+                @{ Address = '192.168.1.255'; Prefix = '192.168.1.0/24'; Expected = $true }
+                @{ Address = '192.168.2.5'; Prefix = '192.168.1.0/24'; Expected = $false }
+                @{ Address = '192.168.1.127'; Prefix = '192.168.1.0/25'; Expected = $true }
+                @{ Address = '192.168.1.128'; Prefix = '192.168.1.0/25'; Expected = $false }
+                @{ Address = '192.168.1.5'; Prefix = '192.168.1.5/32'; Expected = $true }
+                @{ Address = '192.168.1.6'; Prefix = '192.168.1.5/32'; Expected = $false }
+                @{ Address = 'fd00:1::5'; Prefix = 'fd00:1::/64'; Expected = $true }
+                @{ Address = 'fd00:1:0:1::5'; Prefix = 'fd00:1::/64'; Expected = $false }
+                @{ Address = 'fd00:2::5'; Prefix = 'fd00:1::/64'; Expected = $false }
+                @{ Address = 'fd00:1::5'; Prefix = '192.168.1.0/24'; Expected = $false }
+                @{ Address = '192.168.1.5'; Prefix = 'fd00:1::/64'; Expected = $false }
+                @{ Address = '::ffff:192.168.1.5'; Prefix = '::ffff:192.168.1.0/120'; Expected = $false }
+                @{ Address = '::ffff:192.168.1.5'; Prefix = '192.168.1.0/24'; Expected = $false }
+                @{ Address = 'FD00:1::5'; Prefix = 'fd00:1::/64'; Expected = $false }
+                @{ Address = '192.168.01.5'; Prefix = '192.168.1.0/24'; Expected = $false }
+                @{ Address = '192.168.1.5 '; Prefix = '192.168.1.0/24'; Expected = $false }
+                @{ Address = '192.168.1.5%2'; Prefix = '192.168.1.0/24'; Expected = $false }
+                @{ Address = 'fd00:1::2%3'; Prefix = 'fd00:1::/64'; Expected = $false }
+                @{ Address = 'fd00:1::2'; Prefix = 'fd00:1::/64'; Expected = $true }
+                @{ Address = 'fd00:1::2%0'; Prefix = 'fd00:1::/64'; Expected = $false }
+                @{ Address = 'fd00:1::2%'; Prefix = 'fd00:1::/64'; Expected = $false }
+                @{ Address = 'fe80::1%12'; Prefix = 'fe80::/64'; Expected = $false }
+                @{ Address = 'fe80::1'; Prefix = 'fe80::/64'; Expected = $true }
+                @{ Address = 'fd00:1::2%eth0'; Prefix = 'fd00:1::/64'; Expected = $false }
+                @{ Address = ''; Prefix = '192.168.1.0/24'; Expected = $false }
+                @{ Address = '192.168.1.5'; Prefix = '192.168.1.0/0'; Expected = $false }
+                @{ Address = '192.168.1.5'; Prefix = '192.168.1.0/33'; Expected = $false }
+                @{ Address = 'fd00:1::5'; Prefix = 'fd00:1::/129'; Expected = $false }
+                @{ Address = 'fd00:1::'; Prefix = 'fd00:1::/129'; Expected = $false }
+                @{ Address = '192.168.1.0'; Prefix = '192.168.1.0/33'; Expected = $false }
+                @{ Address = '0.0.0.5'; Prefix = '::/8'; Expected = $false }
+                @{ Address = '::5'; Prefix = '0.0.0.0/8'; Expected = $false }
+                @{ Address = '192.168.1.5'; Prefix = "192.168.1.0/24`n"; Expected = $false }
+                @{ Address = '192.168.1.5'; Prefix = 'garbage'; Expected = $false }
+                @{ Address = '192.168.1.5'; Prefix = ''; Expected = $false }
+                @{ Address = $null; Prefix = '192.168.1.0/24'; Expected = $false }
+                @{ Address = '192.168.1.5'; Prefix = $null; Expected = $false }
+                @{ Address = 5; Prefix = '192.168.1.0/24'; Expected = $false }
+                @{ Address = '192.168.1.5'; Prefix = 24; Expected = $false }
+            ) {
+                $result = InModuleScope CtsReliability -Parameters @{ A = $Address; P = $Prefix } { param($A, $P) Test-CtsFirewallAddressInPrefix $A $P }
+                $result | Should -BeOfType ([bool])
+                $result | Should -Be $Expected
+            }
+        }
+    }
+    Context 'determinism' {
+        It 'gives byte-identical output for the same inputs and for any input ordering' {
+            $ports = @(@{ Protocol = 'UDP'; Port = 5000; LinkLocal = $true }, @{ Protocol = 'TCP'; Port = 4445 }, @{ Protocol = 'tcp'; Port = 4444 }, @{ Protocol = 'TCP'; Port = 4444; LinkLocal = $true })
+            $reverse = @($ports[3], $ports[2], $ports[1], $ports[0])
+            $a = Get-CtsGuestFirewallRules -Definition $script:Def3N -Topology $script:Top3N -VmName 'ctsRel-A' -Ports $ports -IcmpLinkLocal | ConvertTo-Json -Depth 6
+            $b = Get-CtsGuestFirewallRules -Definition $script:Def3N -Topology $script:Top3N -VmName 'ctsRel-A' -Ports $ports -IcmpLinkLocal | ConvertTo-Json -Depth 6
+            $b | Should -BeExactly $a
+            (Get-CtsGuestFirewallRules -Definition $script:Def3N -Topology $script:Top3N -VmName 'ctsRel-A' -Ports $reverse -IcmpLinkLocal | ConvertTo-Json -Depth 6) | Should -BeExactly $a
+
+            $shuffled = Copy-Deep $script:Top3N
+            $shuffled.Vms = @($shuffled.Vms[2], $shuffled.Vms[0], $shuffled.Vms[1])
+            foreach ($vm in $shuffled.Vms) {
+                $nics = @($vm.TestNics); [Array]::Reverse($nics); $vm.TestNics = $nics
+                foreach ($nic in $vm.TestNics) { $addresses = @($nic.Addresses); [Array]::Reverse($addresses); $nic.Addresses = $addresses }
+            }
+            (Get-CtsGuestFirewallRules -Definition $script:Def3N -Topology $shuffled -VmName 'ctsRel-A' -Ports $reverse -IcmpLinkLocal | ConvertTo-Json -Depth 6) | Should -BeExactly $a
+        }
+
+        It 'sorts rules by name ordinally, and addresses ordinally within a rule' {
+            $rules = @(Get-CtsGuestFirewallRules -Definition $script:Def3N -Topology $script:Top3N -VmName 'ctsRel-C' -Ports @(@{ Protocol = 'UDP'; Port = 9; LinkLocal = $true }, @{ Protocol = 'TCP'; Port = 10 }, @{ Protocol = 'TCP'; Port = 9 }) -IcmpLinkLocal)
+            $names = @($rules.name | Where-Object { $_ -ne 'ctsRel-WinRM-HTTP' })
+            $names | Should -BeExactly (Sort-Ordinal $names)
+            $rules[-1].name | Should -BeExactly 'ctsRel-WinRM-HTTP'
+            foreach ($rule in $rules) {
+                @($rule.localAddress) | Should -BeExactly (Sort-Ordinal $rule.localAddress)
+                @($rule.remoteAddress) | Should -BeExactly (Sort-Ordinal $rule.remoteAddress)
+            }
+        }
+
+        It 'only generates names that the owned-name grammar accepts, except WinRM' {
+            $rules = @(Get-CtsGuestFirewallRules -Definition $script:Def3N -Topology $script:Top3N -VmName 'ctsRel-B' -Ports @(@{ Protocol = 'UDP'; Port = 65535; LinkLocal = $true }, @{ Protocol = 'TCP'; Port = 1 }) -IcmpLinkLocal)
+            foreach ($rule in $rules) { Test-CtsOwnedFirewallRuleName -Name $rule.name | Should -Be ($rule.name -cne 'ctsRel-WinRM-HTTP') -Because $rule.name }
+        }
+    }
+}
+
+Describe 'Test-CtsGuestFirewallPortSpec and ConvertTo-CtsGuestFirewallPortSpec' {
+    It 'accepts <Case>' -ForEach @(
+        @{ Case = 'an empty list'; Ports = @() }
+        @{ Case = 'a null list'; Ports = $null }
+        @{ Case = 'TCP and UDP, any case'; Ports = @(@{ Protocol = 'TCP'; Port = 4444 }, @{ Protocol = 'udp'; Port = 5000 }, @{ Protocol = 'Tcp'; Port = 1 }) }
+        @{ Case = 'the port range ends'; Ports = @(@{ Protocol = 'TCP'; Port = 1 }, @{ Protocol = 'TCP'; Port = 65535 }) }
+        @{ Case = 'canonical digit strings'; Ports = @(@{ Protocol = 'TCP'; Port = '4444' }, @{ Protocol = 'TCP'; Port = '65535' }) }
+        @{ Case = 'a long port'; Ports = @(@{ Protocol = 'TCP'; Port = [long]4444 }) }
+        @{ Case = 'LinkLocal booleans'; Ports = @(@{ Protocol = 'TCP'; Port = 4444; LinkLocal = $true }, @{ Protocol = 'UDP'; Port = 4444; LinkLocal = $false }) }
+        @{ Case = 'objects as well as dictionaries'; Ports = @([pscustomobject]@{ Protocol = 'TCP'; Port = 4444; LinkLocal = $true }) }
+    ) {
+        @(Test-CtsGuestFirewallPortSpec -Ports $Ports).Count | Should -Be 0
+        { ConvertTo-CtsGuestFirewallPortSpec -Ports $Ports } | Should -Not -Throw
+    }
+
+    It 'reports a problem naming <Expect> for <Case>, and never throws' -ForEach @(
+        @{ Case = 'port 0'; Ports = @(@{ Protocol = 'TCP'; Port = 0 }); Expect = 'Ports[0].Port' }
+        @{ Case = 'port 65536'; Ports = @(@{ Protocol = 'TCP'; Port = 65536 }); Expect = 'Ports[0].Port' }
+        @{ Case = 'port -1'; Ports = @(@{ Protocol = 'TCP'; Port = -1 }); Expect = 'Ports[0].Port' }
+        @{ Case = 'a fractional port'; Ports = @(@{ Protocol = 'TCP'; Port = 4444.5 }); Expect = 'Ports[0].Port' }
+        @{ Case = 'a string port with a leading zero'; Ports = @(@{ Protocol = 'TCP'; Port = '04444' }); Expect = 'Ports[0].Port' }
+        @{ Case = 'a string port with a trailing newline'; Ports = @(@{ Protocol = 'TCP'; Port = "4444`n" }); Expect = 'Ports[0].Port' }
+        @{ Case = 'a string port with a space'; Ports = @(@{ Protocol = 'TCP'; Port = ' 4444' }); Expect = 'Ports[0].Port' }
+        @{ Case = 'a hex string port'; Ports = @(@{ Protocol = 'TCP'; Port = '0x115C' }); Expect = 'Ports[0].Port' }
+        @{ Case = 'a six-digit string port'; Ports = @(@{ Protocol = 'TCP'; Port = '100000' }); Expect = 'Ports[0].Port' }
+        @{ Case = 'a string port just over the range'; Ports = @(@{ Protocol = 'TCP'; Port = '65536' }); Expect = 'Ports[0].Port' }
+        @{ Case = 'a five-digit string port over the range'; Ports = @(@{ Protocol = 'TCP'; Port = '99999' }); Expect = 'Ports[0].Port' }
+        @{ Case = 'a wildcard port'; Ports = @(@{ Protocol = 'TCP'; Port = '*' }); Expect = 'Ports[0].Port' }
+        @{ Case = 'a non-numeric port'; Ports = @(@{ Protocol = 'TCP'; Port = 'abc' }); Expect = 'Ports[0].Port' }
+        @{ Case = 'a null port'; Ports = @(@{ Protocol = 'TCP'; Port = $null }); Expect = 'Ports[0].Port' }
+        @{ Case = 'a missing port'; Ports = @(@{ Protocol = 'TCP' }); Expect = 'Ports[0].Port' }
+        @{ Case = 'a boolean port'; Ports = @(@{ Protocol = 'TCP'; Port = $true }); Expect = 'Ports[0].Port' }
+        @{ Case = 'protocol ICMP'; Ports = @(@{ Protocol = 'ICMP'; Port = 7 }); Expect = 'Ports[0].Protocol' }
+        @{ Case = 'protocol TCPX'; Ports = @(@{ Protocol = 'TCPX'; Port = 7 }); Expect = 'Ports[0].Protocol' }
+        @{ Case = 'a padded protocol'; Ports = @(@{ Protocol = ' TCP'; Port = 7 }); Expect = 'Ports[0].Protocol' }
+        @{ Case = 'an empty protocol'; Ports = @(@{ Protocol = ''; Port = 7 }); Expect = 'Ports[0].Protocol' }
+        @{ Case = 'a null protocol'; Ports = @(@{ Protocol = $null; Port = 7 }); Expect = 'Ports[0].Protocol' }
+        @{ Case = 'a missing protocol'; Ports = @(@{ Port = 7 }); Expect = 'Ports[0].Protocol' }
+        @{ Case = 'a numeric protocol'; Ports = @(@{ Protocol = 6; Port = 7 }); Expect = 'Ports[0].Protocol' }
+        @{ Case = 'a non-boolean LinkLocal string'; Ports = @(@{ Protocol = 'TCP'; Port = 7; LinkLocal = 'yes' }); Expect = 'Ports[0].LinkLocal' }
+        @{ Case = 'a non-boolean LinkLocal number'; Ports = @(@{ Protocol = 'TCP'; Port = 7; LinkLocal = 1 }); Expect = 'Ports[0].LinkLocal' }
+        @{ Case = 'an unknown member'; Ports = @(@{ Protocol = 'TCP'; Port = 7; Extra = 1 }); Expect = 'unknown member' }
+        @{ Case = 'a member with the wrong case'; Ports = @(@{ protocol = 'TCP'; port = 7 }); Expect = 'unknown member' }
+        @{ Case = 'a null entry'; Ports = @($null); Expect = 'Ports[0] must be an object' }
+        @{ Case = 'a string entry'; Ports = @('TCP:4444'); Expect = 'Ports[0] must be an object' }
+        @{ Case = 'a number entry'; Ports = @(4444); Expect = 'Ports[0] must be an object' }
+    ) {
+        $problems = @(Test-CtsGuestFirewallPortSpec -Ports $Ports)
+        $problems.Count | Should -BeGreaterThan 0
+        ($problems -join ' ') | Should -Match ([regex]::Escape($Expect))
+        { ConvertTo-CtsGuestFirewallPortSpec -Ports $Ports } | Should -Throw '*Unsupported firewall port list*'
+    }
+
+    It 'reports every bad entry with its own index' {
+        $problems = @(Test-CtsGuestFirewallPortSpec -Ports @(@{ Protocol = 'TCP'; Port = 4444 }, @{ Protocol = 'TCP'; Port = 0 }, $null, @{ Protocol = 'ICMP'; Port = 7 }))
+        ($problems -join ' ') | Should -Match ([regex]::Escape('Ports[1].Port'))
+        ($problems -join ' ') | Should -Match ([regex]::Escape('Ports[2] must be an object'))
+        ($problems -join ' ') | Should -Match ([regex]::Escape('Ports[3].Protocol'))
+        ($problems -join ' ') | Should -Not -Match ([regex]::Escape('Ports[0]'))
+    }
+
+    It 'keeps control characters of a bad value out of the problem text' {
+        $problems = @(Test-CtsGuestFirewallPortSpec -Ports @(@{ Protocol = "TC`e[31mP`r`nforged"; Port = "4`t4" }))
+        $problems.Count | Should -BeGreaterThan 0
+        foreach ($problem in $problems) { $problem | Should -Not -Match '[\x00-\x1F\x7F]' }
+    }
+
+    It 'returns distinct entries sorted by protocol then numeric port with LinkLocal OR-merged' {
+        $result = @(ConvertTo-CtsGuestFirewallPortSpec -Ports @(
+                @{ Protocol = 'udp'; Port = '100' }, @{ Protocol = 'TCP'; Port = 100 }, @{ Protocol = 'tcp'; Port = 10; LinkLocal = $true }, @{ Protocol = 'TCP'; Port = 9 },
+                @{ Protocol = 'TCP'; Port = 10; LinkLocal = $false }, @{ Protocol = 'UDP'; Port = 100; LinkLocal = $true }, @{ Protocol = 'UDP'; Port = 100 }, @{ Protocol = 'TCP'; Port = 9; LinkLocal = $false }))
+        @($result | ForEach-Object { '{0}/{1}/{2}' -f $_.Protocol, $_.Port, $_.LinkLocal }) | Should -BeExactly @('TCP/9/False', 'TCP/10/True', 'TCP/100/False', 'UDP/100/True')
+        $result[0].Port | Should -BeOfType [int]
+        $result[0].Protocol | Should -BeOfType [string]
+        $result[0].LinkLocal | Should -BeOfType [bool]
+        @($result[0].PSObject.Properties.Name) | Should -BeExactly @('Protocol', 'Port', 'LinkLocal')
+    }
+
+    It 'returns nothing for an empty or null list' {
+        @(ConvertTo-CtsGuestFirewallPortSpec -Ports @()).Count | Should -Be 0
+        @(ConvertTo-CtsGuestFirewallPortSpec -Ports $null).Count | Should -Be 0
+    }
+
+    It 'does not depend on the input order' {
+        $items = @(@{ Protocol = 'UDP'; Port = 5000; LinkLocal = $true }, @{ Protocol = 'TCP'; Port = 4445 }, @{ Protocol = 'TCP'; Port = 4444 }, @{ Protocol = 'tcp'; Port = 4444; LinkLocal = $true })
+        $reverse = @($items[3], $items[2], $items[1], $items[0])
+        (ConvertTo-CtsGuestFirewallPortSpec -Ports $reverse | ConvertTo-Json -Compress) | Should -BeExactly (ConvertTo-CtsGuestFirewallPortSpec -Ports $items | ConvertTo-Json -Compress)
+    }
+
+    Context 'the 64-entry cap (SEC-S5-06)' {
+        It 'accepts 64 entries and rejects 65 in every entry point, counting duplicates' {
+            $ok = @(1..64 | ForEach-Object { @{ Protocol = 'TCP'; Port = 5000 + $_ } })
+            $tooMany = @(1..65 | ForEach-Object { @{ Protocol = 'TCP'; Port = 5000 + $_ } })
+            $duplicates = @(1..65 | ForEach-Object { @{ Protocol = 'TCP'; Port = 4444 } })
+            @(Test-CtsGuestFirewallPortSpec -Ports $ok).Count | Should -Be 0
+            @(ConvertTo-CtsGuestFirewallPortSpec -Ports $ok).Count | Should -Be 64
+            @(Test-CtsGuestFirewallPortSpec -Ports $tooMany) | Should -Contain 'Ports has 65 entries; the limit is 64.'
+            @(Test-CtsGuestFirewallPortSpec -Ports $duplicates) | Should -Contain 'Ports has 65 entries; the limit is 64.'
+            { ConvertTo-CtsGuestFirewallPortSpec -Ports $tooMany } | Should -Throw '*Unsupported firewall port list*the limit is 64*'
+            { ConvertTo-CtsGuestFirewallPortSpec -Ports $duplicates } | Should -Throw '*the limit is 64*'
+            @(Get-CtsGuestFirewallRules -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A' -Ports $ok | Where-Object name -like 'ctsRel-ctsTraffic-*').Count | Should -Be 64
+            { Get-CtsGuestFirewallRules -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A' -Ports $tooMany } | Should -Throw '*the limit is 64*'
+            { Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A' -Ports $tooMany } | Should -Throw '*the limit is 64*'
+        }
+
+        It 'reports the exact count' {
+            @(Test-CtsGuestFirewallPortSpec -Ports @(1..100 | ForEach-Object { @{ Protocol = 'UDP'; Port = $_ } })) | Should -Contain 'Ports has 100 entries; the limit is 64.'
+        }
+    }
+    Context 'bounded validation of hostile port items (SEC-S5-11)' {
+        It 'rejects an item with 50,000 keys quickly, without listing them' {
+            $big = @{ Protocol = 'TCP'; Port = 4444 }
+            foreach ($i in 1..50000) { $big["Key$i"] = $i }
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $problems = @(Test-CtsGuestFirewallPortSpec -Ports @($big))
+            $watch.Stop()
+            $problems | Should -Be @('Ports[0] has 50002 members; the limit is 8.')
+            $watch.ElapsedMilliseconds | Should -BeLessThan 1000
+        }
+
+        It 'rejects an object with more than 8 properties the same way' {
+            $object = [pscustomobject]@{ Protocol = 'TCP'; Port = 4444 }
+            foreach ($i in 1..500) { Add-Member -InputObject $object -NotePropertyName "Extra$i" -NotePropertyValue $i }
+            @(Test-CtsGuestFirewallPortSpec -Ports @($object)) | Should -Be @('Ports[0] has 502 members; the limit is 8.')
+        }
+
+        It 'refuses the oversized item in every entry point' {
+            $big = @{ Protocol = 'TCP'; Port = 4444 }
+            foreach ($i in 1..1000) { $big["Key$i"] = $i }
+            { ConvertTo-CtsGuestFirewallPortSpec -Ports @($big) } | Should -Throw '*Unsupported firewall port list*Ports[[]0[]] has 1002 members; the limit is 8.*'
+            { Get-CtsGuestFirewallRules -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A' -Ports @($big) } | Should -Throw '*has 1002 members; the limit is 8*'
+            { Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A' -Ports @($big) } | Should -Throw '*has 1002 members; the limit is 8*'
+        }
+
+        It 'lists the members of an item at the limit of 8 and rejects an item with 9 without listing them' {
+            $eight = @{ Protocol = 'TCP'; Port = 4444; LinkLocal = $true; E1 = 1; E2 = 2; E3 = 3; E4 = 4; E5 = 5 }
+            $nine = @{ Protocol = 'TCP'; Port = 4444; LinkLocal = $true; E1 = 1; E2 = 2; E3 = 3; E4 = 4; E5 = 5; E6 = 6 }
+            @(Test-CtsGuestFirewallPortSpec -Ports @($eight) | Sort-Object) | Should -Be @(
+                "Ports[0] has unknown member 'E1'.", "Ports[0] has unknown member 'E2'.", "Ports[0] has unknown member 'E3'.",
+                "Ports[0] has unknown member 'E4'.", "Ports[0] has unknown member 'E5'.")
+            @(Test-CtsGuestFirewallPortSpec -Ports @($nine)) | Should -Be @('Ports[0] has 9 members; the limit is 8.')
+        }
+
+        It 'treats a property named Count as an unknown member of the item' {
+            $property = [pscustomobject]@{ Protocol = 'TCP'; Port = 4444; Count = 100 }
+            @(Test-CtsGuestFirewallPortSpec -Ports @($property)) | Should -Be @("Ports[0] has unknown member 'Count'.")
+        }
+
+        It 'counts the members of a dictionary, not the value of a key named Count' {
+            $keyed = @{ Protocol = 'TCP'; Port = 4444; Count = 100 }
+            @(Test-CtsGuestFirewallPortSpec -Ports @($keyed)) | Should -Be @("Ports[0] has unknown member 'Count'.")
+            $hostile = @{ Protocol = 'TCP'; Port = 4444; Count = 1 }
+            foreach ($i in 1..50000) { $hostile["Key$i"] = $i }
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $problems = @(Test-CtsGuestFirewallPortSpec -Ports @($hostile))
+            $watch.Stop()
+            $problems | Should -Be @('Ports[0] has 50003 members; the limit is 8.')
+            $watch.ElapsedMilliseconds | Should -BeLessThan 1000
+            $text = @{ Protocol = 'TCP'; Port = 4444; Count = 'x' }
+            foreach ($i in 1..20) { $text["Key$i"] = $i }
+            @(Test-CtsGuestFirewallPortSpec -Ports @($text)) | Should -Be @('Ports[0] has 23 members; the limit is 8.')
+        }
+
+        It 'reports a key named Keys as an unknown member, not as the key list' {
+            @(Test-CtsGuestFirewallPortSpec -Ports @(@{ Protocol = 'TCP'; Port = 4444; Keys = 'x' })) | Should -Be @("Ports[0] has unknown member 'Keys'.")
+            @(Test-CtsGuestFirewallPortSpec -Ports @(@{ Protocol = 'TCP'; Port = 4444; Keys = @('Protocol', 'Port') })) | Should -Be @("Ports[0] has unknown member 'Keys'.")
+            @(Test-CtsGuestFirewallPortSpec -Ports @(@{ Protocol = 'TCP'; Port = 4444; Keys = 1; Count = 1 }) | Sort-Object) | Should -Be @("Ports[0] has unknown member 'Count'.", "Ports[0] has unknown member 'Keys'.")
+            @(ConvertTo-CtsGuestFirewallPortSpec -Ports @(@{ Protocol = 'TCP'; Port = 4444 })).Count | Should -Be 1
+            { ConvertTo-CtsGuestFirewallPortSpec -Ports @(@{ Protocol = 'TCP'; Port = 4444; Keys = 'x' }) } | Should -Throw "*unknown member 'Keys'*"
+        }
+
+        It 'rejects a <Kind> with 50,000 keys plus keys named Count and Keys quickly, whatever those keys hold' -ForEach @(
+            @{ Kind = 'hashtable'; Count = 1; Keys = 1 }
+            @{ Kind = 'ordered dictionary'; Count = 3; Keys = 'x' }
+            @{ Kind = 'generic Dictionary[string,object]'; Count = 'x'; Keys = @('Protocol') }
+            @{ Kind = 'hashtable'; Count = $null; Keys = $null }
+            @{ Kind = 'ordered dictionary'; Count = 100000; Keys = 0 }
+        ) {
+            $big = switch ($Kind) {
+                'hashtable' { @{} }
+                'ordered dictionary' { [ordered]@{} }
+                default { [System.Collections.Generic.Dictionary[string, object]]::new() }
+            }
+            $big['Protocol'] = 'TCP'
+            $big['Port'] = 4444
+            $big['Count'] = $Count
+            $big['Keys'] = $Keys
+            foreach ($i in 1..50000) { $big["Key$i"] = $i }
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $problems = @(Test-CtsGuestFirewallPortSpec -Ports @($big))
+            $watch.Stop()
+            $problems | Should -Be @('Ports[0] has 50004 members; the limit is 8.')
+            $watch.ElapsedMilliseconds | Should -BeLessThan 1000
+            { ConvertTo-CtsGuestFirewallPortSpec -Ports @($big) } | Should -Throw '*Ports[[]0[]] has 50004 members; the limit is 8.*'
+        }
+
+        It 'counts the properties of an object that has members named Count and Keys' {
+            $object = [pscustomobject]@{ Protocol = 'TCP'; Port = 4444; Count = 1; Keys = 'x' }
+            @(Test-CtsGuestFirewallPortSpec -Ports @($object) | Sort-Object) | Should -Be @("Ports[0] has unknown member 'Count'.", "Ports[0] has unknown member 'Keys'.")
+            $many = [pscustomobject]@{ Protocol = 'TCP'; Port = 4444; Count = 1; Keys = 'x' }
+            foreach ($i in 1..300) { Add-Member -InputObject $many -NotePropertyName "P$i" -NotePropertyValue $i }
+            @(Test-CtsGuestFirewallPortSpec -Ports @($many)) | Should -Be @('Ports[0] has 304 members; the limit is 8.')
+        }
+
+        It 'still reports the entries after an oversized one' {
+            $big = @{ Protocol = 'TCP'; Port = 4444 }
+            foreach ($i in 1..20) { $big["Key$i"] = $i }
+            @(Test-CtsGuestFirewallPortSpec -Ports @($big, @{ Protocol = 'ICMP'; Port = 1 })) | Should -Be @(
+                'Ports[0] has 22 members; the limit is 8.',
+                "Ports[1].Protocol 'ICMP' must be TCP or UDP.")
+        }
+
+        It 'lists at most 16 problems, then one line with the number left out' {
+            $problems = @(Test-CtsGuestFirewallPortSpec -Ports @(1..10 | ForEach-Object { @{} }))
+            $problems.Count | Should -Be 17
+            $problems[0] | Should -Be "Ports[0].Protocol '' must be TCP or UDP."
+            $problems[15] | Should -Be "Ports[7].Port '' must be an integer from 1 through 65535."
+            $problems[16] | Should -Be '+4 more problems.'
+        }
+
+        It 'adds no extra line at exactly 16 problems and counts one over' {
+            @(Test-CtsGuestFirewallPortSpec -Ports @(1..16 | ForEach-Object { 'x' })).Count | Should -Be 16
+            @(Test-CtsGuestFirewallPortSpec -Ports @(1..16 | ForEach-Object { 'x' })) | Should -Not -Contain '+0 more problems.'
+            $over = @(Test-CtsGuestFirewallPortSpec -Ports @(1..17 | ForEach-Object { 'x' }))
+            $over.Count | Should -Be 17
+            $over[16] | Should -Be '+1 more problems.'
+            $over[15] | Should -Be 'Ports[15] must be an object with Protocol and Port.'
+        }
+
+        It 'caps the problems of a 64-entry list and counts the rest' {
+            $problems = @(Test-CtsGuestFirewallPortSpec -Ports @(1..64 | ForEach-Object { 'x' }))
+            $problems.Count | Should -Be 17
+            $problems[16] | Should -Be '+48 more problems.'
+        }
+
+        It 'does not let a thrown error or a huge problem list leak into the translator message beyond the cap' {
+            $message = ''
+            try { ConvertTo-CtsGuestFirewallPortSpec -Ports @(1..64 | ForEach-Object { 'x' }) } catch { $message = $_.Exception.Message }
+            $message | Should -BeLike '*+48 more problems.'
+            ([regex]::Matches($message, 'must be an object')).Count | Should -Be 16
+        }
+    }
+}
+
+Describe 'Test-CtsOwnedFirewallRuleName' {
+    It 'owns <Name>' -ForEach @(
+        @{ Name = 'ctsRel-ctsTraffic-TCP-4444-AB' }
+        @{ Name = 'ctsRel-ctsTraffic-UDP-1-BC' }
+        @{ Name = 'ctsRel-ctsTraffic-TCP-65535-AE' }
+        @{ Name = 'ctsRel-ctsTraffic-UDP-5000-LL' }
+        @{ Name = 'ctsRel-ctsTraffic-TCP-4444' }
+        @{ Name = 'ctsRel-ICMPv4-Echo-AB' }
+        @{ Name = 'ctsRel-ICMPv6-Echo-AC' }
+        @{ Name = 'ctsRel-ICMPv6-Echo-LL' }
+        @{ Name = 'ctsRel-ctsTraffic-TCP' }
+        @{ Name = 'ctsRel-ICMPv4-Echo' }
+        @{ Name = 'ctsRel-ICMPv6-Echo' }
+    ) {
+        Test-CtsOwnedFirewallRuleName -Name $Name | Should -BeTrue
+    }
+
+    It 'does not own <Why>' -ForEach @(
+        @{ Why = 'the management rule'; Name = 'ctsRel-WinRM-HTTP' }
+        @{ Why = 'port 0'; Name = 'ctsRel-ctsTraffic-TCP-0-AB' }
+        @{ Why = 'port 65536'; Name = 'ctsRel-ctsTraffic-TCP-65536-AB' }
+        @{ Why = 'a six-digit port'; Name = 'ctsRel-ctsTraffic-TCP-100000-AB' }
+        @{ Why = 'a port with a leading zero'; Name = 'ctsRel-ctsTraffic-TCP-04444-AB' }
+        @{ Why = 'a lower-case prefix'; Name = 'ctsrel-ctsTraffic-TCP-4444-AB' }
+        @{ Why = 'a lower-case protocol'; Name = 'ctsRel-ctsTraffic-tcp-4444-AB' }
+        @{ Why = 'a lower-case link'; Name = 'ctsRel-ctsTraffic-TCP-4444-ab' }
+        @{ Why = 'a prefix before an ICMPv6 name'; Name = 'xctsRel-ICMPv6-Echo-AB' }
+        @{ Why = 'a prefix before an ICMPv4 name'; Name = 'xctsRel-ICMPv4-Echo-AB' }
+        @{ Why = 'a prefix before a traffic name'; Name = 'xctsRel-ctsTraffic-TCP-4444-AB' }
+        @{ Why = 'a lower-case ICMPv6 name'; Name = 'ctsRel-icmpv6-echo-AB' }
+        @{ Why = 'a lower-case ICMPv6 prefix'; Name = 'ctsrel-ICMPv6-Echo-AB' }
+        @{ Why = 'a lower-case ICMPv4 name'; Name = 'ctsRel-icmpv4-echo-AB' }
+        @{ Why = 'port 65536 with -LL'; Name = 'ctsRel-ctsTraffic-UDP-65536-LL' }
+        @{ Why = 'a lower-case ICMPv6 link-local suffix'; Name = 'ctsRel-ICMPv6-Echo-ll' }
+        @{ Why = 'a link outside A..E'; Name = 'ctsRel-ctsTraffic-TCP-4444-AF' }
+        @{ Why = 'a three-letter link'; Name = 'ctsRel-ctsTraffic-TCP-4444-ABC' }
+        @{ Why = 'a trailing space'; Name = 'ctsRel-ctsTraffic-TCP-4444-AB ' }
+        @{ Why = 'a leading space'; Name = ' ctsRel-ctsTraffic-TCP-4444-AB' }
+        @{ Why = 'a trailing newline'; Name = "ctsRel-ctsTraffic-TCP-4444-AB`n" }
+        @{ Why = 'an embedded newline'; Name = "ctsRel-ICMPv4-Echo`nOther-Rule" }
+        @{ Why = 'a prefix only'; Name = 'ctsRel-ctsTraffic-' }
+        @{ Why = 'a suffix after -LL'; Name = 'ctsRel-ctsTraffic-TCP-4444-LL-x' }
+        @{ Why = 'ICMPv4 link-local'; Name = 'ctsRel-ICMPv4-Echo-LL' }
+        @{ Why = 'ICMPv6 link plus -LL'; Name = 'ctsRel-ICMPv6-Echo-AB-LL' }
+        @{ Why = 'an unknown protocol'; Name = 'ctsRel-ctsTraffic-ICMP-4444-AB' }
+        @{ Why = 'a bare wildcard'; Name = '*' }
+        @{ Why = 'a prefix wildcard'; Name = 'ctsRel-*' }
+        @{ Why = 'a trailing wildcard'; Name = 'ctsRel-ctsTraffic-TCP-*' }
+        @{ Why = 'a single-character wildcard'; Name = 'ctsRel-ICMPv?-Echo' }
+        @{ Why = 'a character class'; Name = 'ctsRel-ctsTraffic-TCP-[0-9]' }
+        @{ Why = 'a semicolon'; Name = 'ctsRel-ICMPv4-Echo;calc' }
+        @{ Why = 'a pipe'; Name = 'ctsRel-ICMPv4-Echo|x' }
+        @{ Why = 'a subexpression'; Name = 'ctsRel-ICMPv4-Echo$(calc)' }
+        @{ Why = 'a quote'; Name = "ctsRel-ICMPv4-Echo'" }
+        @{ Why = 'a backtick'; Name = 'ctsRel-ICMPv4-Echo`n' }
+        @{ Why = 'non-ASCII digits'; Name = ('ctsRel-ctsTraffic-TCP-' + ([string][char]0x0664 * 4) + '-AB') }
+        @{ Why = 'an empty name'; Name = '' }
+        @{ Why = 'an unrelated rule'; Name = 'Core Networking - Echo Request' }
+    ) {
+        Test-CtsOwnedFirewallRuleName -Name $Name | Should -BeFalse
+    }
+
+    It 'returns false, never throws, for a non-string name (<Case>)' -ForEach @(
+        @{ Case = 'null'; Value = $null }
+        @{ Case = 'number'; Value = 4444 }
+        @{ Case = 'array'; Value = @('ctsRel-ICMPv4-Echo') }
+        @{ Case = 'object'; Value = [pscustomobject]@{ Name = 'ctsRel-ICMPv4-Echo' } }
+    ) {
+        { Test-CtsOwnedFirewallRuleName -Name $Value } | Should -Not -Throw
+        Test-CtsOwnedFirewallRuleName -Name $Value | Should -BeFalse
+    }
+}
+
+Describe 'Get-CtsGuestFirewallStaleRuleNames' {
+    It 'returns the three legacy names, ordinal-sorted, when nothing else is given' {
+        @(Get-CtsGuestFirewallStaleRuleNames) | Should -BeExactly @('ctsRel-ICMPv4-Echo', 'ctsRel-ICMPv6-Echo', 'ctsRel-ctsTraffic-TCP')
+        @(Get-CtsGuestFirewallStaleRuleNames -PlannedRuleNames $null -ExtraNames $null) | Should -BeExactly @('ctsRel-ICMPv4-Echo', 'ctsRel-ICMPv6-Echo', 'ctsRel-ctsTraffic-TCP')
+    }
+
+    It 'adds validated extras, drops duplicates (case-insensitively), sorts ordinally and ignores input order' {
+        $extras = @('ctsRel-ctsTraffic-UDP-5000-AB', 'ctsRel-ICMPv6-Echo-LL', 'ctsRel-ctsTraffic-TCP-4444-AB', 'ctsRel-ctsTraffic-UDP-5000-AB', 'ctsRel-ICMPv4-Echo')
+        $expected = @('ctsRel-ICMPv4-Echo', 'ctsRel-ICMPv6-Echo', 'ctsRel-ICMPv6-Echo-LL', 'ctsRel-ctsTraffic-TCP', 'ctsRel-ctsTraffic-TCP-4444-AB', 'ctsRel-ctsTraffic-UDP-5000-AB')
+        @(Get-CtsGuestFirewallStaleRuleNames -ExtraNames $extras) | Should -BeExactly $expected
+        @(Get-CtsGuestFirewallStaleRuleNames -ExtraNames @($extras[4], $extras[3], $extras[2], $extras[1], $extras[0])) | Should -BeExactly $expected
+    }
+
+    It 'never lists a planned rule, whatever the case, whether legacy or an extra' {
+        $stale = @(Get-CtsGuestFirewallStaleRuleNames -PlannedRuleNames @('CTSREL-CTSTRAFFIC-TCP', 'ctsRel-ctsTraffic-TCP-4444-AB') -ExtraNames @('ctsRel-ctsTraffic-TCP-4444-AB', 'ctsRel-ctsTraffic-TCP-4445-AB'))
+        $stale | Should -BeExactly @('ctsRel-ICMPv4-Echo', 'ctsRel-ICMPv6-Echo', 'ctsRel-ctsTraffic-TCP-4445-AB')
+    }
+
+    It 'throws for an extra outside the owned grammar: <Name>' -ForEach @(
+        @{ Name = '*' }, @{ Name = 'ctsRel-*' }, @{ Name = 'ctsRel-ctsTraffic-TCP-*' }, @{ Name = 'ctsRel-WinRM-HTTP' }, @{ Name = 'Block-All' }, @{ Name = '' }
+        @{ Name = 'ctsrel-ctsTraffic-tcp-4444-AB' }, @{ Name = "ctsRel-ICMPv4-Echo`n" }, @{ Name = 'ctsRel-ctsTraffic-TCP-65536-AB' }
+    ) {
+        { Get-CtsGuestFirewallStaleRuleNames -ExtraNames @('ctsRel-ICMPv4-Echo-AB', $Name) } | Should -Throw '*not an owned ctsRel rule name*'
+    }
+
+    It 'is not widened by the planned list: an unowned planned name does not become removable' {
+        @(Get-CtsGuestFirewallStaleRuleNames -PlannedRuleNames @('Block-All', '*')) | Should -BeExactly @('ctsRel-ICMPv4-Echo', 'ctsRel-ICMPv6-Echo', 'ctsRel-ctsTraffic-TCP')
+    }
+
+    It 'lists no planned or WinRM rule in a configuration, and adds the extras' {
+        $c = Get-CtsGuestConfiguration -Definition $script:Def3 -Topology $script:Top3 -VmName 'ctsRel-A' -StaleRuleNames @('ctsRel-ctsTraffic-UDP-5000-AB', 'ctsRel-ctsTraffic-TCP-4444-AB')
+        @($c.firewall.staleRuleNames) | Should -BeExactly @('ctsRel-ICMPv4-Echo', 'ctsRel-ICMPv6-Echo', 'ctsRel-ctsTraffic-TCP', 'ctsRel-ctsTraffic-UDP-5000-AB')
+        foreach ($name in $c.firewall.staleRuleNames) { @($c.firewall.rules.name) | Should -Not -Contain $name }
+        { Get-CtsGuestConfiguration -Definition $script:Def3 -Topology $script:Top3 -VmName 'ctsRel-A' -StaleRuleNames @('ctsRel-*') } | Should -Throw '*not an owned*'
+    }
+}
+
+Describe 'Get-CtsGuestNicAddresses and the configuration address lists' {
+    It 'returns the addresses sorted by family then index, whatever the order given' {
+        $entries = @(
+            [pscustomobject]@{ Family = 'IPv6'; Index = 1; Address = 'fd00:1::1:1' }, [pscustomobject]@{ Family = 'IPv4'; Index = 10; Address = '192.168.1.10' }
+            [pscustomobject]@{ Family = 'IPv6'; Index = 0; Address = 'fd00:1::1' }, [pscustomobject]@{ Family = 'IPv4'; Index = 2; Address = '192.168.1.2' }, [pscustomobject]@{ Family = 'IPv4'; Index = 0; Address = '192.168.1.1' })
+        $nic = [pscustomobject]@{ Name = 'NIC-AB'; Addresses = $entries }
+        @(Get-CtsGuestNicAddresses -Nic $nic | ForEach-Object Address) | Should -BeExactly @('192.168.1.1', '192.168.1.2', '192.168.1.10', 'fd00:1::1', 'fd00:1::1:1')
+    }
+
+    It 'throws when the Addresses property is <Case>' -ForEach @(
+        @{ Case = 'absent'; Nic = [pscustomobject]@{ Name = 'NIC-X' } }
+        @{ Case = 'null'; Nic = [pscustomobject]@{ Name = 'NIC-X'; Addresses = $null } }
+        @{ Case = 'empty'; Nic = [pscustomobject]@{ Name = 'NIC-X'; Addresses = @() } }
+    ) {
+        { Get-CtsGuestNicAddresses -Nic $Nic } | Should -Throw '*no planned addresses*'
+    }
+
+    It 'adds ipv4Addresses and ipv6Addresses to the adapters and keeps the scalar fields' {
+        $d = New-CtsTestLab -VmCount 2 -Ipv4Count 2 -Ipv6Count 2
+        $t = Get-CtsLabTopology -Definition $d -VmCount 2
+        $c = Get-CtsGuestConfiguration -Definition $d -Topology $t -VmName 'ctsRel-A'
+        $mgmt = $c.adapters[0]
+        @($mgmt.ipv4Addresses) | Should -BeExactly @('192.168.250.1/24')
+        @($mgmt.ipv6Addresses).Count | Should -Be 0
+        $mgmt.ipv4 | Should -Be '192.168.250.1'
+        $test = $c.adapters[1]
+        @($test.ipv4Addresses).Count | Should -Be 2
+        @($test.ipv6Addresses).Count | Should -Be 2
+        $test.ipv4Addresses[0] | Should -BeExactly '192.168.1.1/24'
+        $test.ipv6Addresses[0] | Should -BeExactly 'fd00:1::1/64'
+        foreach ($a in $test.ipv4Addresses) { $a | Should -Match '^192\.168\.1\.\d+/24$' }
+        foreach ($a in $test.ipv6Addresses) { $a | Should -Match '^fd00:1::[0-9a-f:]+/64$' }
+        $test.ipv4 | Should -Be '192.168.1.1'
+        $test.ipv6 | Should -Be 'fd00:1::1'
+        $test.ipv4Prefix | Should -Be 24
+        $test.ipv6Prefix | Should -Be 64
+    }
+
+    It 'shapes firewall as exactly group, rules, staleRuleNames and disableBuiltinWinRMRules and survives JSON' {
+        $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A'
+        @($c.firewall.Keys) | Should -BeExactly @('group', 'rules', 'staleRuleNames', 'disableBuiltinWinRMRules')
+        $c.firewall.group | Should -BeExactly 'ctsTraffic Reliability'
+        $c.firewall.disableBuiltinWinRMRules | Should -BeTrue
+        $j = $c | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+        @($j.firewall.staleRuleNames) | Should -BeExactly @('ctsRel-ICMPv4-Echo', 'ctsRel-ICMPv6-Echo', 'ctsRel-ctsTraffic-TCP')
+        @($j.firewall.rules.name) | Should -BeExactly @($c.firewall.rules.name)
+        @($j.adapters[1].ipv4Addresses) | Should -BeExactly @('192.168.1.1/24')
+    }
+}
+
+Describe 'Guest script: stale and unplanned firewall rules (mocked NetSecurity)' {
+    BeforeAll {
+        $script:Lab = 'ctsTraffic Reliability'
+        $script:Winrm = 'ctsRel-WinRM-HTTP'
+        function New-FakeRule([string]$Name, [string]$Group = $script:Lab, [string]$Protocol = 'TCP', [string]$LocalPort = '4444', [string[]]$Local = @('192.168.1.1'), [string[]]$Remote = @('192.168.1.0/24')) {
+            return [pscustomobject]@{ Name = $Name; Enabled = 'True'; Group = $Group; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'
+                Protocol = $Protocol; LocalPort = $LocalPort; IcmpType = ''; LocalAddress = $Local; RemoteAddress = $Remote }
+        }
+        function New-RuleDefinition([string]$Name) {
+            return [pscustomobject]@{ name = $Name; displayName = $Name; group = $script:Lab; direction = 'Inbound'; action = 'Allow'; profile = 'Any'
+                protocol = 'TCP'; localPort = '4444'; icmpType = $null; localAddress = @('192.168.1.1'); remoteAddress = @('192.168.1.0/24') }
+        }
+        function Add-Fake([string]$Name, [string]$Group = $script:Lab) { $script:Fw[$Name] = New-FakeRule -Name $Name -Group $Group }
+    }
+
+    BeforeEach {
+        $script:Fw = [ordered]@{}
+        $script:WildcardSeen = [System.Collections.Generic.List[string]]::new()
+        $script:QueriedNames = [System.Collections.Generic.List[string]]::new()
+        Mock Get-NetFirewallRule {
+            if ($Group) { return @($script:Fw.Values | Where-Object { $_.Group -eq $Group }) }
+            if ($Name) {
+                $key = [string]@($Name)[0]
+                $script:QueriedNames.Add($key)
+                if ($key -match '[*?\[]') { $script:WildcardSeen.Add($key) }
+                if ($script:Fw.Contains($key)) { return $script:Fw[$key] }
+                return $null
+            }
+        }
+        Mock Get-NetFirewallPortFilter { $e = $AssociatedNetFirewallRule; [pscustomobject]@{ Protocol = $e.Protocol; LocalPort = $(if ($e.LocalPort) { $e.LocalPort } else { 'Any' }); IcmpType = $(if ($e.IcmpType) { $e.IcmpType } else { 'Any' }) } } -RemoveParameterType AssociatedNetFirewallRule
+        Mock Get-NetFirewallApplicationFilter { [pscustomobject]@{ Program = 'Any'; Package = $null } } -RemoveParameterType AssociatedNetFirewallRule
+        Mock Get-NetFirewallServiceFilter { [pscustomobject]@{ Service = 'Any' } } -RemoveParameterType AssociatedNetFirewallRule
+        Mock Get-NetFirewallInterfaceFilter { [pscustomobject]@{ InterfaceAlias = 'Any' } } -RemoveParameterType AssociatedNetFirewallRule
+        Mock Get-NetFirewallAddressFilter { $e = $AssociatedNetFirewallRule; [pscustomobject]@{ LocalAddress = $e.LocalAddress; RemoteAddress = $e.RemoteAddress } } -RemoveParameterType AssociatedNetFirewallRule
+        Mock Remove-NetFirewallRule { foreach ($n in $Name) { $script:Fw.Remove($n) } }
+        Mock Disable-NetFirewallRule { }
+        Mock New-NetFirewallRule {
+            $script:Fw[$Name] = [pscustomobject]@{ Name = $Name; Enabled = 'True'; Group = $Group; Direction = $Direction; Action = $Action; Profile = $Profile
+                Protocol = $Protocol; LocalPort = $LocalPort; IcmpType = $IcmpType; LocalAddress = @($LocalAddress); RemoteAddress = @($RemoteAddress) }
+        }
+    }
+
+    Context 'Firewall:StaleRules' {
+        It 'removes only the exactly listed rules that are in the lab group, by name, and is then Compliant' {
+            Add-Fake 'ctsRel-ctsTraffic-TCP'
+            Add-Fake 'ctsRel-ICMPv4-Echo'
+            Add-Fake 'ctsRel-ICMPv6-Echo' -Group 'Some Other Group'
+            Add-Fake $script:Winrm
+            $cfg = @{ firewall = @{ group = $script:Lab; rules = @(); staleRuleNames = @('ctsRel-ctsTraffic-TCP', 'ctsRel-ICMPv6-Echo', 'ctsRel-ctsTraffic-UDP-1-AB') } }
+            $r = Get-Item1 (Invoke-Script $cfg $false) 'Firewall:StaleRules'
+            $r.status | Should -Be 'Changed'
+            @($r.before) | Should -BeExactly @('ctsRel-ctsTraffic-TCP')
+            @($script:Fw.Keys) | Should -BeExactly @('ctsRel-ICMPv4-Echo', 'ctsRel-ICMPv6-Echo', $script:Winrm)
+            Should -Invoke Remove-NetFirewallRule -Times 1 -Exactly
+            Should -Invoke Remove-NetFirewallRule -Times 1 -Exactly -ParameterFilter { $Name -ceq 'ctsRel-ctsTraffic-TCP' }
+            (Get-Item1 (Invoke-Script $cfg $false) 'Firewall:StaleRules').status | Should -Be 'Compliant'
+        }
+
+        It 'does not remove a listed rule whose group differs only by case or by an invisible character' -ForEach @(@{ Group = 'CTSTRAFFIC RELIABILITY' }, @{ Group = ('ctsTraffic' + [char]0x200B + ' Reliability') }) {
+            Add-Fake 'ctsRel-ctsTraffic-TCP' -Group $Group
+            $cfg = @{ firewall = @{ group = $script:Lab; rules = @(); staleRuleNames = @('ctsRel-ctsTraffic-TCP') } }
+            (Get-Item1 (Invoke-Script $cfg $false) 'Firewall:StaleRules').status | Should -Be 'Compliant'
+            Should -Invoke Remove-NetFirewallRule -Times 0 -Exactly
+        }
+
+        It 'changes nothing in a dry run' {
+            Add-Fake 'ctsRel-ctsTraffic-TCP'
+            $cfg = @{ firewall = @{ group = $script:Lab; rules = @(); staleRuleNames = @('ctsRel-ctsTraffic-TCP') } }
+            (Get-Item1 (Invoke-Script $cfg $true) 'Firewall:StaleRules').status | Should -Be 'WouldChange'
+            Should -Invoke Remove-NetFirewallRule -Times 0 -Exactly
+            @($script:Fw.Keys) | Should -BeExactly @('ctsRel-ctsTraffic-TCP')
+        }
+
+        It 'does not touch a rule that is not in the lab group even when it is listed' {
+            Add-Fake 'ctsRel-ICMPv4-Echo' -Group 'Core Networking'
+            $cfg = @{ firewall = @{ group = $script:Lab; rules = @(); staleRuleNames = @('ctsRel-ICMPv4-Echo') } }
+            (Get-Item1 (Invoke-Script $cfg $false) 'Firewall:StaleRules').status | Should -Be 'Compliant'
+            Should -Invoke Remove-NetFirewallRule -Times 0 -Exactly
+            @($script:Fw.Keys) | Should -BeExactly @('ctsRel-ICMPv4-Echo')
+        }
+
+        It 'refuses wildcard name <Pattern>: Failed, nothing removed (also a legitimate name listed before it), nothing queried with the pattern' -ForEach @(
+            @{ Pattern = '*' }, @{ Pattern = 'ctsRel-*' }, @{ Pattern = 'ctsRel-ctsTraffic-TCP*' }, @{ Pattern = 'ctsRel-ICMPv?-Echo' }, @{ Pattern = 'ctsRel-ctsTraffic-TCP-[0-9]*' }
+        ) {
+            Add-Fake 'ctsRel-ctsTraffic-TCP'
+            Add-Fake 'ctsRel-ICMPv4-Echo'
+            Add-Fake $script:Winrm
+            $cfg = @{ firewall = @{ group = $script:Lab; rules = @(); staleRuleNames = @('ctsRel-ctsTraffic-TCP', $Pattern) } }
+            foreach ($dryRun in $true, $false) {
+                $r = Get-Item1 (Invoke-Script $cfg $dryRun) 'Firewall:StaleRules'
+                $r.status | Should -Be 'Failed'
+                $r.error | Should -BeLike '*wildcard*'
+            }
+            Should -Invoke Remove-NetFirewallRule -Times 0 -Exactly
+            @($script:Fw.Keys) | Should -BeExactly @('ctsRel-ctsTraffic-TCP', 'ctsRel-ICMPv4-Echo', $script:Winrm)
+            $script:WildcardSeen.Count | Should -Be 0 -Because 'a wildcard name must never reach Get-NetFirewallRule'
+        }
+
+        It 'never removes a planned rule or the management rule even when they are listed (<Listed>)' -ForEach @(
+            @{ Listed = 'exact case'; WinrmCase = 'ctsRel-WinRM-HTTP' }
+            @{ Listed = 'other case'; WinrmCase = 'CTSREL-WINRM-HTTP' }
+        ) {
+            $planned = 'ctsRel-ctsTraffic-TCP-4444-AB'
+            $cfg = @{ firewall = @{ group = $script:Lab; rules = @((New-RuleDefinition $planned), (New-RuleDefinition $script:Winrm)); staleRuleNames = @($planned, $WinrmCase, 'ctsRel-ctsTraffic-TCP') } }
+            Add-Fake 'ctsRel-ctsTraffic-TCP'
+            $items = Invoke-Script $cfg $false
+            @($script:Fw.Keys) | Should -Contain $planned
+            @($script:Fw.Keys) | Should -Contain $script:Winrm
+            @($script:Fw.Keys) | Should -Not -Contain 'ctsRel-ctsTraffic-TCP'
+            Should -Invoke Remove-NetFirewallRule -Times 0 -ParameterFilter { $Name -ieq 'ctsRel-ctsTraffic-TCP-4444-AB' -or $Name -ieq 'ctsRel-WinRM-HTTP' }
+            (Get-Item1 $items 'Firewall:StaleRules').status | Should -Be 'Changed'
+            $second = Invoke-Script $cfg $false
+            (Get-Item1 $second 'Firewall:StaleRules').status | Should -Be 'Compliant'
+            @($second.items | Where-Object { $_.item -like 'Firewall:ctsRel-*' -and $_.status -ne 'Compliant' }).Count | Should -Be 0
+        }
+
+        It 'protects the management rule when only the stale list names it' {
+            Add-Fake $script:Winrm
+            foreach ($listed in 'ctsRel-WinRM-HTTP', 'ctsrel-winrm-http') {
+                $cfg = @{ firewall = @{ group = $script:Lab; rules = @(); staleRuleNames = @($listed) } }
+                (Get-Item1 (Invoke-Script $cfg $false) 'Firewall:StaleRules').status | Should -Be 'Compliant'
+            }
+            Should -Invoke Remove-NetFirewallRule -Times 0 -Exactly
+            @($script:Fw.Keys) | Should -BeExactly @($script:Winrm)
+        }
+
+        It 'adds no stale item for an absent or empty list' {
+            foreach ($cfg in @{ firewall = @{ group = $script:Lab; rules = @() } }, @{ firewall = @{ group = $script:Lab; rules = @(); staleRuleNames = @() } }) {
+                @((Invoke-Script $cfg $false).items | ForEach-Object item) | Should -Not -Contain 'Firewall:StaleRules'
+            }
+        }
+
+        It 'runs after the rule items so a rule is created before an old one is removed' {
+            Add-Fake 'ctsRel-ctsTraffic-TCP'
+            $cfg = @{ firewall = @{ group = $script:Lab; rules = @((New-RuleDefinition 'ctsRel-ctsTraffic-TCP-4444-AB')); staleRuleNames = @('ctsRel-ctsTraffic-TCP') } }
+            $names = @((Invoke-Script $cfg $true).items | ForEach-Object item)
+            $names.IndexOf('Firewall:ctsRel-ctsTraffic-TCP-4444-AB') | Should -BeLessThan $names.IndexOf('Firewall:StaleRules')
+            $names.IndexOf('Firewall:StaleRules') | Should -BeLessThan $names.IndexOf('Firewall:UnplannedRules')
+        }
+    }
+
+    Context 'Firewall:UnplannedRules' {
+        It 'lists lab-group rules that are neither planned nor stale-listed as Blocked, in dry run and apply, and removes nothing' {
+            $cfg = @{ firewall = @{ group = $script:Lab; rules = @((New-RuleDefinition 'ctsRel-ctsTraffic-TCP-4444-AB')); staleRuleNames = @('ctsRel-ICMPv4-Echo') } }
+            Add-Fake 'ctsRel-ctsTraffic-TCP-4444-AB'
+            Add-Fake 'ctsRel-ICMPv4-Echo'
+            Add-Fake 'ctsRel-ctsTraffic-TCP-9999-AB'
+            Add-Fake 'Hand-Made-Rule'
+            Add-Fake 'Foreign-Rule' -Group 'Another Group'
+            foreach ($dryRun in $true, $false) {
+                $r = Get-Item1 (Invoke-Script $cfg $dryRun) 'Firewall:UnplannedRules'
+                $r.status | Should -Be 'Blocked'
+                $r.error | Should -BeLike '*ctsRel-ctsTraffic-TCP-9999-AB*'
+                $r.error | Should -BeLike '*Hand-Made-Rule*'
+                $r.error | Should -Not -BeLike '*Foreign-Rule*'
+                $r.error | Should -Not -BeLike '*ctsRel-ctsTraffic-TCP-4444-AB*'
+                $r.error | Should -Not -BeLike '*ctsRel-ICMPv4-Echo*'
+            }
+            Should -Invoke Remove-NetFirewallRule -Times 0 -ParameterFilter { @($Name | Where-Object { $_ -in @('ctsRel-ctsTraffic-TCP-9999-AB', 'Hand-Made-Rule', 'Foreign-Rule') }).Count -gt 0 }
+            @($script:Fw.Keys) | Should -Contain 'ctsRel-ctsTraffic-TCP-9999-AB'
+            @($script:Fw.Keys) | Should -Contain 'Hand-Made-Rule'
+            @($script:Fw.Keys) | Should -Contain 'Foreign-Rule'
+        }
+
+        It 'is Compliant when every lab-group rule is planned or stale-listed' {
+            Add-Fake 'ctsRel-ctsTraffic-TCP-4444-AB'
+            Add-Fake 'ctsRel-ICMPv4-Echo'
+            $cfg = @{ firewall = @{ group = $script:Lab; rules = @((New-RuleDefinition 'ctsRel-ctsTraffic-TCP-4444-AB')); staleRuleNames = @('ctsRel-ICMPv4-Echo') } }
+            (Get-Item1 (Invoke-Script $cfg $true) 'Firewall:UnplannedRules').status | Should -Be 'Compliant'
+        }
+
+        It 'shows at most ten names, then says there are more, and strips control characters' {
+            1..12 | ForEach-Object { Add-Fake ('Extra-{0:d2}' -f $_) }
+            Add-Fake "Bad`e[31m-Name"
+            $r = Get-Item1 (Invoke-Script @{ firewall = @{ group = $script:Lab; rules = @() } } $true) 'Firewall:UnplannedRules'
+            $r.status | Should -Be 'Blocked'
+            $r.error | Should -BeLike '*Extra-10*'
+            $r.error | Should -Not -BeLike '*Extra-11*'
+            $r.error | Should -BeLike '*(and more)*'
+            $r.error | Should -Not -Match '[\x00-\x1F\x7F]'
+        }
+
+        It 'replaces control characters in a listed name with a question mark' {
+            Add-Fake "Bad`e[31m-Name"
+            $r = Get-Item1 (Invoke-Script @{ firewall = @{ group = $script:Lab; rules = @() } } $true) 'Firewall:UnplannedRules'
+            $r.status | Should -Be 'Blocked'
+            $r.error | Should -Not -Match '[\x00-\x1F\x7F]'
+            $r.error | Should -BeLike '*Bad?[[]31m-Name*'
+        }
+
+        It 'is not run without a group and never creates, removes or disables anything' {
+            @((Invoke-Script @{ firewall = @{ rules = @() } } $false).items | ForEach-Object item) | Should -Not -Contain 'Firewall:UnplannedRules'
+            Add-Fake 'Hand-Made-Rule'
+            $null = Invoke-Script @{ firewall = @{ group = $script:Lab; rules = @() } } $false
+            Should -Invoke Remove-NetFirewallRule -Times 0 -Exactly
+            Should -Invoke New-NetFirewallRule -Times 0 -Exactly
+            Should -Invoke Disable-NetFirewallRule -Times 0 -Exactly
+        }
+    }
+
+    Context 'end to end from Get-CtsGuestConfiguration (rename migration, WinRM untouched)' {
+        It 'migrates the legacy rules to per-link rules and leaves the WinRM rule and foreign rules alone' {
+            # Only the firewall section is applied: the full configuration also changes the host (power, Defender, WinRM, time).
+            $cfg = @{ firewall = (Get-CtsGuestConfiguration -Definition $script:Def3 -Topology $script:Top3 -VmName 'ctsRel-A').firewall }
+            Add-Fake 'ctsRel-ctsTraffic-TCP'
+            Add-Fake 'ctsRel-ICMPv4-Echo'
+            Add-Fake 'ctsRel-ICMPv6-Echo'
+            Add-Fake 'Foreign-Rule' -Group 'Another Group'
+            Add-Fake 'ctsRel-ctsTraffic-TCP-9999-AB'
+            $apply = Invoke-Script $cfg $false
+            @($apply.items | Where-Object status -eq 'Failed').Count | Should -Be 0 -Because ((@($apply.items | Where-Object status -eq 'Failed') | ForEach-Object { "$($_.item): $($_.error)" }) -join '; ')
+            foreach ($rule in $cfg.firewall.rules) { @($script:Fw.Keys) | Should -Contain $rule.name }
+            foreach ($legacy in 'ctsRel-ctsTraffic-TCP', 'ctsRel-ICMPv4-Echo', 'ctsRel-ICMPv6-Echo') { @($script:Fw.Keys) | Should -Not -Contain $legacy }
+            @($script:Fw.Keys) | Should -Contain 'Foreign-Rule'
+            @($script:Fw.Keys) | Should -Contain 'ctsRel-ctsTraffic-TCP-9999-AB'
+            (Get-Item1 $apply 'Firewall:UnplannedRules').status | Should -Be 'Blocked'
+            (Get-Item1 $apply 'Firewall:UnplannedRules').error | Should -BeLike '*ctsRel-ctsTraffic-TCP-9999-AB*'
+            $script:Fw['ctsRel-ctsTraffic-TCP-4444-AC'].LocalAddress | Should -Be @('192.168.2.1', 'fd00:2::1')
+            $script:Fw['ctsRel-ctsTraffic-TCP-4444-AC'].RemoteAddress | Should -Be @('192.168.2.0/24', 'fd00:2::/64')
+
+            $winrm = $script:Fw[$script:Winrm]
+            $winrmScope = (@($winrm.LocalAddress) + @($winrm.RemoteAddress) + $winrm.LocalPort) -join ','
+            $second = Invoke-Script $cfg $false
+            @($second.items | Where-Object { $_.status -in 'Changed', 'WouldChange', 'Failed' }).Count | Should -Be 0
+            [object]::ReferenceEquals($script:Fw[$script:Winrm], $winrm) | Should -BeTrue -Because 'the compliant management rule is not re-created'
+
+            # Every traffic rule removed by name: the management rule stays, exists and unchanged.
+            $stale = @($cfg.firewall.rules.name | Where-Object { $_ -like 'ctsRel-ctsTraffic-*' })
+            $none = @{ firewall = (Get-CtsGuestConfiguration -Definition $script:Def3 -Topology $script:Top3 -VmName 'ctsRel-A' -Ports @() -StaleRuleNames $stale).firewall }
+            $removal = Invoke-Script $none $false
+            (Get-Item1 $removal 'Firewall:StaleRules').status | Should -Be 'Changed'
+            foreach ($name in $stale) { @($script:Fw.Keys) | Should -Not -Contain $name }
+            [object]::ReferenceEquals($script:Fw[$script:Winrm], $winrm) | Should -BeTrue
+            ((@($script:Fw[$script:Winrm].LocalAddress) + @($script:Fw[$script:Winrm].RemoteAddress) + $script:Fw[$script:Winrm].LocalPort) -join ',') | Should -BeExactly $winrmScope
+            $winrmScope | Should -BeExactly '192.168.250.1,192.168.250.0/24,5985'
+        }
+    }
+
+    Context 'planned rule names the guest refuses (SEC-S5-02)' {
+        It 'refuses planned name <Case>: Failed item, no query or create or remove with it, a good rule alongside is still created' -ForEach @(
+            @{ Case = 'with a star'; Name = 'ctsRel-ctsTraffic-TCP-*'; Shown = 'ctsRel-ctsTraffic-TCP-*' }
+            @{ Case = 'with a question mark'; Name = 'ctsRel-ctsTraffic-TCP-44?4-AB'; Shown = 'ctsRel-ctsTraffic-TCP-44?4-AB' }
+            @{ Case = 'with a bracket'; Name = 'ctsRel-ctsTraffic-TCP-[4]444-AB'; Shown = 'ctsRel-ctsTraffic-TCP-[4]444-AB' }
+            @{ Case = 'only a star'; Name = '*'; Shown = '*' }
+            @{ Case = 'outside the grammar'; Name = 'Some-Other-Rule'; Shown = 'Some-Other-Rule' }
+            @{ Case = 'with a trailing space'; Name = 'ctsRel-ctsTraffic-TCP-4444-AB '; Shown = 'ctsRel-ctsTraffic-TCP-4444-AB ' }
+            @{ Case = 'with a leading-zero port'; Name = 'ctsRel-ctsTraffic-TCP-04444-AB'; Shown = 'ctsRel-ctsTraffic-TCP-04444-AB' }
+            @{ Case = 'with a lowercase prefix'; Name = 'ctsrel-ctsTraffic-TCP-4444-AB'; Shown = 'ctsrel-ctsTraffic-TCP-4444-AB' }
+            @{ Case = 'with a lowercase management name'; Name = 'ctsrel-winrm-http'; Shown = 'ctsrel-winrm-http' }
+            @{ Case = 'with a zero-width space in the protocol'; Name = ('ctsRel-ctsTraffic-T' + [char]0x200B + 'CP-4444-AB'); Shown = 'ctsRel-ctsTraffic-T?CP-4444-AB' }
+            @{ Case = 'with a soft hyphen in the protocol'; Name = ('ctsRel-ctsTraffic-TC' + [char]0x00AD + 'P-4444-AB'); Shown = 'ctsRel-ctsTraffic-TC?P-4444-AB' }
+            @{ Case = 'with a word joiner'; Name = ('ctsRel-ctsTraffic-TCP-4444' + [char]0x2060 + '-AB'); Shown = 'ctsRel-ctsTraffic-TCP-4444?-AB' }
+            @{ Case = 'with a newline'; Name = "ctsRel-ctsTraffic-TCP-4444-AB`n"; Shown = 'ctsRel-ctsTraffic-TCP-4444-AB?' }
+        ) {
+            $good = 'ctsRel-ctsTraffic-TCP-4444-AC'
+            $bad = New-RuleDefinition $Name
+            $script:BadPlannedName = $Name
+            foreach ($dryRun in $true, $false) {
+                $script:Fw.Clear()
+                $script:WildcardSeen.Clear()
+                $cfg = @{ firewall = @{ group = $script:Lab; rules = @($bad, (New-RuleDefinition $good)) } }
+                $result = Invoke-Script $cfg $dryRun
+                $item = Get-Item1 $result "Firewall:$Shown"
+                $item.status | Should -Be 'Failed'
+                $item.error | Should -BeLike 'Refusing a planned firewall rule name that is not an owned ctsRel name*'
+                (Get-Item1 $result "Firewall:$good").status | Should -Be $(if ($dryRun) { 'WouldChange' } else { 'Changed' })
+                $result.counts.failed | Should -Be 1
+                $script:WildcardSeen.Count | Should -Be 0
+            }
+            Should -Invoke Remove-NetFirewallRule -Times 0 -Exactly
+            $script:QueriedNames | Should -Not -Contain $Name
+            Should -Invoke New-NetFirewallRule -Times 0 -Exactly -ParameterFilter { $Name -ceq $script:BadPlannedName }
+            @($script:Fw.Keys) | Should -BeExactly @($good)
+        }
+
+        It 'does not remove an existing rule that matches a refused wildcard planned name' {
+            Add-Fake 'ctsRel-ctsTraffic-TCP-4444-AB'
+            Add-Fake 'ctsRel-ICMPv4-Echo-AB'
+            $cfg = @{ firewall = @{ group = $script:Lab; rules = @((New-RuleDefinition 'ctsRel-*')) } }
+            (Get-Item1 (Invoke-Script $cfg $false) 'Firewall:ctsRel-*').status | Should -Be 'Failed'
+            Should -Invoke Remove-NetFirewallRule -Times 0 -Exactly
+            Should -Invoke New-NetFirewallRule -Times 0 -Exactly
+            @($script:Fw.Keys) | Should -BeExactly @('ctsRel-ctsTraffic-TCP-4444-AB', 'ctsRel-ICMPv4-Echo-AB')
+        }
+
+        It 'accepts the management rule name exactly and every grammar name for TCP, UDP and ICMP' {
+            foreach ($name in $script:Winrm, 'ctsRel-ctsTraffic-TCP-4444-AB', 'ctsRel-ctsTraffic-UDP-65535-BC', 'ctsRel-ctsTraffic-TCP-4444-AB-LL', 'ctsRel-ICMPv4-Echo-AB', 'ctsRel-ICMPv6-Echo-AB') {
+                $script:Fw.Clear()
+                $r = Invoke-Script @{ firewall = @{ group = $script:Lab; rules = @((New-RuleDefinition $name)) } } $false
+                (Get-Item1 $r "Firewall:$name").status | Should -Be 'Changed' -Because $name
+            }
+        }
+    }
+
+    Context 'a same-name rule in another group is drift, never replaced (SEC-S5-02)' {
+        It 'reports <Case> as Blocked in dry run and apply and neither removes nor creates anything' -ForEach @(
+            @{ Case = 'a rule in a foreign group'; Name = 'ctsRel-ctsTraffic-TCP-4444-AB'; Group = 'Some Other Group'; Shown = 'Some Other Group' }
+            @{ Case = 'a rule in the empty group'; Name = 'ctsRel-ctsTraffic-TCP-4444-AB'; Group = ''; Shown = '' }
+            @{ Case = 'a rule in a group that differs only by case'; Name = 'ctsRel-ctsTraffic-TCP-4444-AB'; Group = 'CTSTRAFFIC RELIABILITY'; Shown = 'CTSTRAFFIC RELIABILITY' }
+            @{ Case = 'a rule in a group that differs by a zero-width space'; Name = 'ctsRel-ctsTraffic-TCP-4444-AB'; Group = ('ctsTraffic' + [char]0x200B + ' Reliability'); Shown = 'ctsTraffic? Reliability' }
+            @{ Case = 'a management-named rule in a foreign group'; Name = 'ctsRel-WinRM-HTTP'; Group = 'Windows Remote Management'; Shown = 'Windows Remote Management' }
+        ) {
+            foreach ($dryRun in $true, $false) {
+                $script:Fw.Clear()
+                $script:Fw[$Name] = New-FakeRule -Name $Name -Group $Group
+                $original = $script:Fw[$Name]
+                $cfg = @{ firewall = @{ group = $script:Lab; rules = @((New-RuleDefinition $Name)) } }
+                $item = Get-Item1 (Invoke-Script $cfg $dryRun) "Firewall:$Name"
+                $item.status | Should -Be 'Blocked'
+                $item.error | Should -BeLike "Firewall rule '$Name' already exists in group '$Shown', not '$($script:Lab)'*"
+                [object]::ReferenceEquals($script:Fw[$Name], $original) | Should -BeTrue
+            }
+            Should -Invoke Remove-NetFirewallRule -Times 0 -Exactly
+            Should -Invoke New-NetFirewallRule -Times 0 -Exactly
+            Should -Invoke Disable-NetFirewallRule -Times 0 -Exactly
+        }
+
+        It 'still creates a missing planned rule and keeps a compliant one when another planned rule is drifted' {
+            $script:Fw['ctsRel-ctsTraffic-TCP-4444-AB'] = New-FakeRule -Name 'ctsRel-ctsTraffic-TCP-4444-AB' -Group 'Some Other Group'
+            $cfg = @{ firewall = @{ group = $script:Lab; rules = @((New-RuleDefinition 'ctsRel-ctsTraffic-TCP-4444-AB'), (New-RuleDefinition 'ctsRel-ctsTraffic-TCP-4444-AC')) } }
+            $r = Invoke-Script $cfg $false
+            (Get-Item1 $r 'Firewall:ctsRel-ctsTraffic-TCP-4444-AB').status | Should -Be 'Blocked'
+            (Get-Item1 $r 'Firewall:ctsRel-ctsTraffic-TCP-4444-AC').status | Should -Be 'Changed'
+            $script:Fw['ctsRel-ctsTraffic-TCP-4444-AB'].Group | Should -Be 'Some Other Group'
+        }
+
+        It 'does not call a rule in the lab group drift' {
+            Add-Fake 'ctsRel-ctsTraffic-TCP-4444-AB'
+            $cfg = @{ firewall = @{ group = $script:Lab; rules = @((New-RuleDefinition 'ctsRel-ctsTraffic-TCP-4444-AB')) } }
+            (Get-Item1 (Invoke-Script $cfg $false) 'Firewall:ctsRel-ctsTraffic-TCP-4444-AB').status | Should -Be 'Compliant'
+        }
+    }
+
+    Context 'Firewall:StaleRules names outside the grammar (SEC-S5-02)' {
+        It 'refuses stale name <Case> that has no wildcard: Failed, nothing queried or removed, a listed legitimate name is not removed either' -ForEach @(
+            @{ Case = 'outside the grammar'; Name = 'Some-Other-Rule' }
+            @{ Case = 'a core networking rule'; Name = 'CoreNet-ICMP4-EchoRequest-In' }
+            @{ Case = 'a zero-width-space protocol'; Name = ('ctsRel-ctsTraffic-T' + [char]0x200B + 'CP-4444-AB') }
+            @{ Case = 'a trailing newline'; Name = "ctsRel-ctsTraffic-TCP-4444-AB`n" }
+            @{ Case = 'a lowercase prefix'; Name = 'ctsrel-ctsTraffic-TCP-4444-AB' }
+        ) {
+            Add-Fake 'ctsRel-ctsTraffic-TCP'
+            Add-Fake $Name.Trim()
+            $cfg = @{ firewall = @{ group = $script:Lab; rules = @(); staleRuleNames = @('ctsRel-ctsTraffic-TCP', $Name) } }
+            foreach ($dryRun in $true, $false) {
+                $r = Get-Item1 (Invoke-Script $cfg $dryRun) 'Firewall:StaleRules'
+                $r.status | Should -Be 'Failed'
+                $r.error | Should -BeLike 'Refusing a firewall rule name that is not an owned ctsRel name*'
+            }
+            Should -Invoke Remove-NetFirewallRule -Times 0 -Exactly
+            @($script:Fw.Keys) | Should -Contain 'ctsRel-ctsTraffic-TCP'
+        }
+
+        It 'ignores an empty stale entry without removing or failing' {
+            Add-Fake 'ctsRel-ctsTraffic-TCP'
+            $r = Invoke-Script @{ firewall = @{ group = $script:Lab; rules = @(); staleRuleNames = @('') } } $false
+            @($r.items | Where-Object status -eq 'Failed').Count | Should -Be 0
+            Should -Invoke Remove-NetFirewallRule -Times 0 -Exactly
+        }
+
+        It 'skips a planned name and the management name in the stale list before the grammar check, even in another case' {
+            $planned = 'ctsRel-ctsTraffic-TCP-4444-AB'
+            $cfg = @{ firewall = @{ group = $script:Lab; rules = @((New-RuleDefinition $planned)); staleRuleNames = @($planned.ToUpperInvariant(), 'ctsrel-winrm-http', 'ctsRel-WinRM-HTTP') } }
+            Add-Fake $planned
+            Add-Fake $script:Winrm
+            $r = Invoke-Script $cfg $false
+            $stale = @($r.items | Where-Object item -eq 'Firewall:StaleRules')
+            @($stale | Where-Object status -eq 'Failed').Count | Should -Be 0
+            Should -Invoke Remove-NetFirewallRule -Times 0 -Exactly
+            @($script:Fw.Keys) | Should -Contain $planned
+            @($script:Fw.Keys) | Should -Contain $script:Winrm
+        }
+    }
+    Context 'guest script text' {
+        It 'removes rules only by an exact name variable, never by group, display name or wildcard' {
+            $text = Get-CtsGuestConfigScript
+            @([regex]::Matches($text, 'Remove-NetFirewallRule')).Count | Should -BeGreaterThan 0
+            [regex]::Matches($text, 'Remove-NetFirewallRule(?! -Name \$(rule\.name|n)\b)').Count | Should -Be 0
+            $text | Should -Not -Match 'Remove-NetFirewallRule[^\r\n]*-(Group|DisplayName|DisplayGroup|All|Description|PolicyStore)\b'
+        }
+
+        It 'refuses wildcard names and protects planned and management rules before querying a stale name' {
+            $text = Get-CtsGuestConfigScript
+            $start = $text.IndexOf("Name 'Firewall:StaleRules'")
+            $start | Should -BeGreaterThan 0
+            $block = $text.Substring($start, [Math]::Min(900, $text.Length - $start))
+            $block | Should -Match 'ContainsWildcardCharacters'
+            $block | Should -Match 'staleProtected'
+            $block.IndexOf('ContainsWildcardCharacters') | Should -BeLessThan $block.IndexOf('Get-NetFirewallRule')
+            $block.IndexOf('staleProtected') | Should -BeLessThan $block.IndexOf('Get-NetFirewallRule')
+            $block | Should -Match '\.Group'
+            $text | Should -Match "'ctsRel-WinRM-HTTP'"
+        }
     }
 }
 
@@ -1568,6 +3020,17 @@ Describe 'Guest script: TimeSync, Hyper-V time provider only (HKCU test key, moc
         $script:TsHive.DeleteSubKeyTree($script:TsRel, $false)
     }
 
+    It 'S5-A4: every registry path the TimeSync tests hand to the guest script is an HKCU test key, so the .NET marker write cannot reach HKLM' {
+        $script:TsHive | Should -Be ([Microsoft.Win32.Registry]::CurrentUser)
+        foreach ($activation in 'Activation', 'Other', 'A\B') {
+            $time = (Get-TsConfig $activation).timeSync
+            foreach ($name in 'w32TimeRegistryPath', 'policyRegistryPath', 'activationRegistryPath') {
+                $time[$name] | Should -Match '\AHKCU:\\Software\\ctsReliabilityPester-[0-9a-f]{32}\\' -Because "$name must stay under an HKCU test key"
+                $time[$name] | Should -Not -Match '(?i)HKLM|HKEY_LOCAL_MACHINE|Registry::'
+            }
+        }
+    }
+
     It 'plans the Hyper-V-only time source with an HKLM marker path, and the plan round-trips through JSON' {
         $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A'
         $j = $c | ConvertTo-Json -Depth 8 | ConvertFrom-Json
@@ -1815,6 +3278,15 @@ Describe 'Clear-CtsGuestTimeSyncActivation (HKCU marker)' {
     BeforeEach {
         $script:ClrRel = "Software\ctsReliabilityPester-$([guid]::NewGuid().ToString('n'))"
         $script:ClrPath = "HKCU:\$script:ClrRel\Activation"
+        # The function only ever touches the owned marker path, so these tests redirect that constant to an HKCU test key (never
+        # HKLM) and treat this machine as a guest. Both are restored in AfterEach, which also proves the real constant is intact.
+        Mock Test-CtsGuestIsHyperVHost { $false } -ModuleName CtsReliability
+        InModuleScope CtsReliability -Parameters @{ P = $script:ClrPath } {
+            param($P)
+            $script:ClrSavedOwnedPath = $script:CtsTimeSyncActivationRegistryPath
+            $script:CtsTimeSyncActivationRegistryPath = $P
+            if ($script:CtsTimeSyncActivationRegistryPath -notmatch '^HKCU:\\Software\\ctsReliabilityPester-') { throw 'TRIPWIRE: the owned marker path is not redirected to an HKCU test key.' }
+        }
         $script:ClrSet = {
             param([string]$State)
             $hive = [Microsoft.Win32.Registry]::CurrentUser
@@ -1835,7 +3307,94 @@ Describe 'Clear-CtsGuestTimeSyncActivation (HKCU marker)' {
         }
         $script:ClrState = { InModuleScope CtsReliability -Parameters @{ P = $script:ClrPath } { param($P) (Get-CtsTimeSyncActivationState $P).state } }
     }
-    AfterEach { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($script:ClrRel, $false) }
+    AfterEach {
+        InModuleScope CtsReliability { $script:CtsTimeSyncActivationRegistryPath = $script:ClrSavedOwnedPath }
+        [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($script:ClrRel, $false)
+        $owned = InModuleScope CtsReliability { $script:CtsTimeSyncActivationRegistryPath }
+        if ($owned -cne 'HKLM:\SOFTWARE\ctsReliability\TimeSyncActivation') { throw "The owned marker path was not restored: $owned" }
+    }
+
+    It 'S5-A4: the marker path of the Clear tests is an HKCU test key, the module constant is redirected to it, and the real constant is HKLM only outside the test body' {
+        $script:ClrPath | Should -Match '\AHKCU:\\Software\\ctsReliabilityPester-[0-9a-f]{32}\\Activation\z'
+        (InModuleScope CtsReliability { $script:CtsTimeSyncActivationRegistryPath }) | Should -BeExactly $script:ClrPath
+    }
+
+    It 'can never reach the real HKLM marker: removal and writes under HKLM throw inside the module' {
+        $hklm = 'HKLM:\SOFTWARE\ctsReliability\TimeSyncActivation'
+        InModuleScope CtsReliability -Parameters @{ K = $hklm } {
+            param($K)
+            { Remove-Item -LiteralPath $K -Recurse -Force -WhatIf } | Should -Throw 'TRIPWIRE*'
+            { New-Item -Path $K -Force -WhatIf } | Should -Throw 'TRIPWIRE*'
+            { New-ItemProperty -LiteralPath $K -Name Pending -Value 1 -WhatIf } | Should -Throw 'TRIPWIRE*'
+            { Set-ItemProperty -LiteralPath $K -Name Pending -Value 1 -WhatIf } | Should -Throw 'TRIPWIRE*'
+            $script:CtsTimeSyncActivationRegistryPath | Should -Not -BeLike 'HKLM:*'
+        }
+    }
+
+    It 'refuses a path other than the owned marker before running anything: <Case>' -ForEach @(
+        @{ Case = 'a different HKCU key'; Path = 'HKCU:\Software\ctsReliabilityPester-other\Activation' }
+        @{ Case = 'a case variant of the owned path'; Path = '<UPPER>' }
+        @{ Case = 'a case variant of the real HKLM path'; Path = 'hklm:\software\ctsreliability\timesyncactivation' }
+        @{ Case = 'the owned path with a trailing backslash'; Path = '<SLASH>' }
+        @{ Case = 'the owned path with a trailing space'; Path = '<SPACE>' }
+        @{ Case = 'a parent key'; Path = 'HKLM:\SOFTWARE\ctsReliability' }
+        @{ Case = 'a wildcard'; Path = 'HKLM:\SOFTWARE\*' }
+        @{ Case = 'an empty path'; Path = '' }
+        @{ Case = 'the owned path with a zero-width space'; Path = ('HKLM:\SOFTWARE\ctsReliability\TimeSync' + [char]0x200B + 'Activation') }
+    ) {
+        $Path = switch ($Path) { '<UPPER>' { $script:ClrPath.ToUpperInvariant() } '<SLASH>' { $script:ClrPath + '\' } '<SPACE>' { $script:ClrPath + ' ' } default { $Path } }
+        & $script:ClrSet 'PendingRebooted'
+        Mock Invoke-CtsGuestCommand { throw 'the guest must not be reached' } -ModuleName CtsReliability
+        $verify = & $script:ClrVerify
+        # Any path other than the (redirected) owned constant must be refused before a Remove-Item could run.
+        { InModuleScope CtsReliability -Parameters @{ V = $verify; P = $Path } { param($V, $P) Clear-CtsGuestTimeSyncActivation -VerifyResult $V -ActivationRegistryPath $P } } |
+            Should -Throw '*Refusing to clear*only the owned time-sync activation marker*'
+        Should -Invoke Remove-Item -ModuleName CtsReliability -Times 0 -Exactly
+        Should -Invoke Invoke-CtsGuestCommand -ModuleName CtsReliability -Times 0 -Exactly
+        & $script:ClrState | Should -Be 'PendingRebooted'
+    }
+
+    It 'refuses before the Hyper-V check and the verify check' {
+        Mock Test-CtsGuestIsHyperVHost { throw 'must not be asked' } -ModuleName CtsReliability
+        { InModuleScope CtsReliability { Clear-CtsGuestTimeSyncActivation -VerifyResult ([pscustomobject]@{ items = @() }) -ActivationRegistryPath 'HKCU:\Software\x' } } | Should -Throw '*Refusing to clear*'
+        Should -Invoke Test-CtsGuestIsHyperVHost -ModuleName CtsReliability -Times 0 -Exactly
+    }
+
+    It 'is Blocked on a Hyper-V host before any removal, and keeps the marker (<Case>)' -ForEach @(
+        @{ Case = 'host'; Body = { $true } }
+        @{ Case = 'probe throws'; Body = { throw 'probe failed' } }
+        @{ Case = 'probe returns nothing'; Body = { } }
+        @{ Case = 'probe returns a non-boolean'; Body = { 'False' } }
+        @{ Case = 'probe returns two values'; Body = { $false; $false } }
+    ) {
+        & $script:ClrSet 'PendingRebooted'
+        Mock Test-CtsGuestIsHyperVHost -MockWith $Body -ModuleName CtsReliability
+        { & $script:ClrClear (& $script:ClrVerify) } | Should -Throw '*Blocked*Hyper-V host*not cleared*'
+        Should -Invoke Remove-Item -ModuleName CtsReliability -Times 0 -Exactly
+        & $script:ClrState | Should -Be 'PendingRebooted'
+    }
+
+    It 'clears the marker on a Hyper-V host only with -AllowHyperVHost' {
+        & $script:ClrSet 'PendingRebooted'
+        Mock Test-CtsGuestIsHyperVHost { $true } -ModuleName CtsReliability
+        $r = InModuleScope CtsReliability -Parameters @{ V = (& $script:ClrVerify) } { param($V) Clear-CtsGuestTimeSyncActivation -VerifyResult $V -AllowHyperVHost }
+        $r.cleared | Should -BeTrue
+        & $script:ClrState | Should -Be 'None'
+        Should -Invoke Test-CtsGuestIsHyperVHost -ModuleName CtsReliability -Times 0 -Exactly
+    }
+
+    It 'does not ask a guest session for the override unless it is given, and embeds the fixed path with no path parameter' {
+        Mock Invoke-CtsGuestCommand { [pscustomobject]@{ cleared = $false } } -ModuleName CtsReliability
+        $verify = & $script:ClrVerify
+        $session = [pscustomobject]@{ Name = 'guest' }
+        $null = InModuleScope CtsReliability -Parameters @{ V = $verify; S = $session } { param($V, $S) Clear-CtsGuestTimeSyncActivation -GuestSession $S -VerifyResult $V }
+        Should -Invoke Invoke-CtsGuestCommand -ModuleName CtsReliability -Times 1 -Exactly -ParameterFilter {
+            $Operation -eq 'ClearTimeSyncActivation' -and @($ArgumentList).Count -eq 1 -and $ArgumentList[0] -is [bool] -and $ArgumentList[0] -eq $false -and
+            $ScriptBlock.ToString().Contains("`$Path = '$($script:ClrPath)'") -and $ScriptBlock.ToString() -match 'param\(\[bool\]\$AllowHyperVHost = \$false\)'
+        }
+        $null = InModuleScope CtsReliability -Parameters @{ V = $verify; S = $session } { param($V, $S) Clear-CtsGuestTimeSyncActivation -GuestSession $S -VerifyResult $V -AllowHyperVHost }
+        Should -Invoke Invoke-CtsGuestCommand -ModuleName CtsReliability -Times 1 -Exactly -ParameterFilter { $ArgumentList[0] -is [bool] -and $ArgumentList[0] -eq $true }
+    }
 
     It 'deletes a PendingRebooted marker after a Compliant verify (Defender <Defender>) and records before and after' -ForEach @(
         @{ Defender = 'Compliant' }, @{ Defender = 'Blocked' }
@@ -1889,6 +3448,429 @@ Describe 'Clear-CtsGuestTimeSyncActivation (HKCU marker)' {
     }
 }
 
+Describe 'Test tripwire: no apply test can change this machine' {
+    It 'mocks every mutating command in force for the file: <Command>' -ForEach @(
+        foreach ($name in @('Set-Service', 'Start-Service', 'Stop-Service', 'Restart-Service', 'Add-MpPreference', 'Set-MpPreference', 'Remove-MpPreference',
+                'New-NetFirewallRule', 'Remove-NetFirewallRule', 'Disable-NetFirewallRule', 'Enable-NetFirewallRule', 'Set-NetFirewallRule',
+                'Enable-PSRemoting', 'Set-CimInstance', 'Rename-NetAdapter', 'Set-NetIPInterface', 'Set-DnsClient',
+                'Enable-NetAdapterBinding', 'Disable-NetAdapterBinding', 'Remove-NetIPAddress', 'New-NetIPAddress',
+                'New-ItemProperty', 'Set-ItemProperty', 'New-Item', 'Remove-Item', 'powercfg.exe', 'w32tm.exe', 'Test-CtsGuestIsHyperVHost')) { @{ Command = $name } }
+    ) {
+        (Get-Command -Name $Command | Select-Object -First 1).CommandType | Should -BeIn 'Function', 'Alias' -Because 'a Pester mock resolves as a function or alias; a cmdlet or application here means the real command would run'
+    }
+
+    It 'throws from the unmocked default of <Command>' -ForEach @(
+        @{ Command = 'Set-Service'; Run = { Set-Service -Name ctsRelNoSuchService -StartupType Manual } }
+        @{ Command = 'Start-Service'; Run = { Start-Service -Name ctsRelNoSuchService } }
+        @{ Command = 'Add-MpPreference'; Run = { Add-MpPreference -ExclusionPath 'C:\ctsRelNoSuch\dir' } }
+        @{ Command = 'New-NetFirewallRule'; Run = { New-NetFirewallRule -Name ctsRel-NoSuch -DisplayName x } }
+        @{ Command = 'Remove-NetFirewallRule'; Run = { Remove-NetFirewallRule -Name ctsRel-NoSuch } }
+        @{ Command = 'Disable-NetFirewallRule'; Run = { Disable-NetFirewallRule -Name ctsRel-NoSuch } }
+        @{ Command = 'Enable-PSRemoting'; Run = { Enable-PSRemoting -Force } }
+        @{ Command = 'Set-NetIPInterface'; Run = { Set-NetIPInterface -InterfaceIndex 99999 -Dhcp Disabled } }
+        @{ Command = 'New-NetIPAddress'; Run = { New-NetIPAddress -InterfaceIndex 99999 -IPAddress 192.0.2.1 -PrefixLength 24 } }
+    ) {
+        $thrown = $null
+        try { & $Run } catch { $thrown = $_.Exception.Message }
+        $thrown | Should -BeLike 'TRIPWIRE:*'
+        $thrown | Should -BeLike "*$Command*"
+    }
+
+    It 'throws for a write to HKLM, a removal under HKLM, powercfg changes and w32tm changes' {
+        # -WhatIf keeps these harmless even if the tripwire were missing.
+        { New-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\ctsRelTripwire' -Name A -Value 1 -WhatIf } | Should -Throw 'TRIPWIRE*'
+        { Set-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\ctsRelTripwire' -Name A -Value 1 -WhatIf } | Should -Throw 'TRIPWIRE*'
+        { New-Item -Path 'HKLM:\SOFTWARE\ctsRelTripwire' -WhatIf } | Should -Throw 'TRIPWIRE*'
+        { Remove-Item -LiteralPath 'HKLM:\SOFTWARE\ctsRelTripwire' -Recurse -WhatIf } | Should -Throw 'TRIPWIRE*'
+        { Remove-Item -LiteralPath (Join-Path $env:WINDIR 'Panther\ctsRelTripwire.xml') -WhatIf } | Should -Throw 'TRIPWIRE*'
+        { powercfg.exe /setactive 00000000-0000-0000-0000-000000000000 } | Should -Throw 'TRIPWIRE*'
+        { powercfg.exe /hibernate off } | Should -Throw 'TRIPWIRE*'
+        { w32tm.exe /resync } | Should -Throw 'TRIPWIRE*'
+        { w32tm.exe /config /update } | Should -Throw 'TRIPWIRE*'
+    }
+
+    It 'lets the HKCU test keys and TestDrive work for real' {
+        $key = "HKCU:\Software\ctsReliabilityPester-$([guid]::NewGuid().ToString('n'))"
+        try {
+            $null = New-Item -Path $key -Force
+            $null = New-ItemProperty -LiteralPath $key -Name A -Value 1 -PropertyType DWord -Force
+            (Get-ItemProperty -LiteralPath $key).A | Should -Be 1
+        }
+        finally { Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction SilentlyContinue }
+        Test-Path -LiteralPath $key | Should -BeFalse
+        $file = Join-Path $TestDrive 'tripwire.txt'
+        Set-Content -LiteralPath $file -Value x
+        Remove-Item -LiteralPath $file
+        Test-Path -LiteralPath $file | Should -BeFalse
+    }
+
+    It 'covers every mutating command the guest script can run (a new one in src must be tripwired here)' {
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput((Get-CtsGuestConfigScript), [ref]$null, [ref]$null)
+        $defined = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object Name)
+        $used = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ } | Sort-Object -Unique)
+        $readOnly = '^(Get|Test|Join|Where|ForEach|Select|Sort|Measure|Format|ConvertTo|ConvertFrom|Out|Write|Compare|Split|Resolve)-'
+        $candidates = @($used | Where-Object { $_ -notin $defined -and $_ -notmatch $readOnly })
+        $tripwired = @($script:TripwireCommands) + 'New-ItemProperty', 'Set-ItemProperty', 'New-Item', 'Remove-Item', 'powercfg.exe', 'w32tm.exe'
+        # Set-StrictMode and Start-Sleep change nothing on the machine; sc.exe is only used to read trigger information.
+        $harmless = 'Set-StrictMode', 'Start-Sleep', 'sc.exe'
+        @($candidates | Where-Object { $_ -notin $tripwired -and $_ -notin $harmless }) | Should -BeNullOrEmpty -Because 'every other command that can change the machine needs a file-level tripwire'
+    }
+}
+
+Describe 'Guest script: Hyper-V host guard (mocked)' {
+    BeforeAll {
+        function New-GuardConfig([string]$Dir, [string]$RegKey) {
+            [pscustomobject]@{
+                directories  = @($Dir)
+                crashControl = @{ registryPath = $RegKey; values = [ordered]@{ CrashDumpEnabled = 1 } }
+                winrm        = @{ enable = $true }
+                firewall     = @{
+                    group = 'ctsRel-Guard'; staleRuleNames = @('ctsRel-ICMPv4-Echo')
+                    rules = @(@{ name = 'ctsRel-ICMPv4-Echo-AB'; displayName = 'x'; group = 'ctsRel-Guard'; direction = 'Inbound'; action = 'Allow'; profile = 'Any'; protocol = 'ICMPv4'
+                            icmpType = '8'; localAddress = @('192.168.1.1'); remoteAddress = @('192.168.1.0/24') })
+                }
+                defender     = @{ exclusionPaths = @('C:\ctsGuard\a\b'); exclusionProcesses = @() }
+                pageFile     = @{ path = 'C:\pagefile.sys'; initialMB = 1; maximumMB = 2 }
+                power        = @{ schemeGuid = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'; hibernate = $false }
+            }
+        }
+        function Assert-NoMutatingCommandRan {
+            foreach ($name in $script:TripwireCommands) { Should -Invoke -CommandName $name -Times 0 -Exactly -Scope It }
+        }
+    }
+
+    BeforeEach {
+        $script:GuardDir = Join-Path $TestDrive "guard-$([guid]::NewGuid().ToString('n'))"
+        $script:GuardKey = "HKCU:\Software\ctsReliabilityPester-$([guid]::NewGuid().ToString('n'))"
+        $script:GuardConfig = New-GuardConfig $script:GuardDir $script:GuardKey
+    }
+    AfterEach { Remove-Item -LiteralPath $script:GuardKey -Recurse -Force -ErrorAction SilentlyContinue }
+
+    It 'refuses an apply on a Hyper-V host with one Blocked Guard:HyperVHost item and changes nothing' {
+        Mock Test-CtsGuestIsHyperVHost { $true }
+        $r = & $script:GuestScript -Config $script:GuardConfig -DryRun $false
+        $r.dryRun | Should -BeFalse
+        @($r.items).Count | Should -Be 1
+        $r.items[0].item | Should -BeExactly 'Guard:HyperVHost'
+        $r.items[0].status | Should -Be 'Blocked'
+        $r.items[0].error | Should -BeLike '*Hyper-V host*'
+        $r.items[0].error | Should -BeLike '*Nothing was changed*'
+        $r.items[0].rebootRequired | Should -BeFalse
+        $r.rebootRequired | Should -BeFalse
+        $r.counts.blocked | Should -Be 1
+        $r.counts.compliant | Should -Be 0
+        $r.counts.changed | Should -Be 0
+        $r.counts.wouldChange | Should -Be 0
+        $r.counts.failed | Should -Be 0
+        Test-Path -LiteralPath $script:GuardDir | Should -BeFalse
+        Test-Path -LiteralPath $script:GuardKey | Should -BeFalse
+        Assert-NoMutatingCommandRan
+        Should -Invoke New-ItemProperty -Times 0 -Exactly -Scope It
+        Should -Invoke New-Item -Times 0 -Exactly -Scope It
+        Should -Invoke powercfg.exe -Times 0 -Exactly -Scope It
+    }
+
+    It 'refuses before any item reads the machine' {
+        Mock Test-CtsGuestIsHyperVHost { $true }
+        Mock Get-NetFirewallRule { throw 'read before the guard' }
+        Mock Get-MpPreference { throw 'read before the guard' }
+        Mock Get-Service { throw 'read before the guard' }
+        $r = & $script:GuestScript -Config $script:GuardConfig -DryRun $false
+        @($r.items | ForEach-Object item) | Should -BeExactly @('Guard:HyperVHost')
+        Should -Invoke Get-NetFirewallRule -Times 0 -Exactly -Scope It
+        Should -Invoke Get-MpPreference -Times 0 -Exactly -Scope It
+        Should -Invoke Get-Service -Times 0 -Exactly -Scope It
+    }
+
+    It 'still runs a dry run on a Hyper-V host' {
+        Mock Test-CtsGuestIsHyperVHost { $true }
+        $r = & $script:GuestScript -Config ([pscustomobject]@{ directories = @($script:GuardDir) }) -DryRun $true
+        $r.dryRun | Should -BeTrue
+        @($r.items | ForEach-Object item) | Should -Not -Contain 'Guard:HyperVHost'
+        (Get-Item1 $r 'Directories').status | Should -Be 'WouldChange'
+        Test-Path -LiteralPath $script:GuardDir | Should -BeFalse
+    }
+
+    It 'defaults to a dry run, which the guard never blocks' {
+        Mock Test-CtsGuestIsHyperVHost { $true }
+        $r = & $script:GuestScript -Config ([pscustomobject]@{ directories = @($script:GuardDir) })
+        (Get-Item1 $r 'Directories').status | Should -Be 'WouldChange'
+    }
+
+    It 'applies on a Hyper-V host only with an explicit -AllowHyperVHost $true' {
+        Mock Test-CtsGuestIsHyperVHost { $true }
+        $cfg = [pscustomobject]@{ directories = @($script:GuardDir) }
+        $r = & $script:GuestScript -Config $cfg -DryRun $false -AllowHyperVHost $true
+        @($r.items | ForEach-Object item) | Should -Not -Contain 'Guard:HyperVHost'
+        (Get-Item1 $r 'Directories').status | Should -Be 'Changed'
+        Test-Path -LiteralPath $script:GuardDir | Should -BeTrue
+        Should -Invoke Test-CtsGuestIsHyperVHost -Times 0 -Exactly -Scope It
+    }
+
+    It 'does not let -AllowHyperVHost $false, or a missing value, bypass the guard' {
+        Mock Test-CtsGuestIsHyperVHost { $true }
+        $cfg = [pscustomobject]@{ directories = @($script:GuardDir) }
+        foreach ($r in @((& $script:GuestScript -Config $cfg -DryRun $false -AllowHyperVHost $false), (& $script:GuestScript -Config $cfg -DryRun $false))) {
+            @($r.items | ForEach-Object item) | Should -BeExactly @('Guard:HyperVHost')
+        }
+        Test-Path -LiteralPath $script:GuardDir | Should -BeFalse
+    }
+
+    It 'fails closed when the probe throws' {
+        Mock Test-CtsGuestIsHyperVHost { throw 'probe failed' }
+        $r = & $script:GuestScript -Config $script:GuardConfig -DryRun $false
+        @($r.items | ForEach-Object item) | Should -BeExactly @('Guard:HyperVHost')
+        $r.items[0].status | Should -Be 'Blocked'
+        $r.counts.blocked | Should -Be 1
+        Test-Path -LiteralPath $script:GuardDir | Should -BeFalse
+        Assert-NoMutatingCommandRan
+    }
+
+    It 'applies normally when the probe says this is not a Hyper-V host' {
+        Mock Test-CtsGuestIsHyperVHost { $false }
+        $r = & $script:GuestScript -Config ([pscustomobject]@{ directories = @($script:GuardDir) }) -DryRun $false
+        (Get-Item1 $r 'Directories').status | Should -Be 'Changed'
+        Should -Invoke Test-CtsGuestIsHyperVHost -Times 1 -Exactly -Scope It
+    }
+
+    It 'places the guard before the first configuration item in the script text' {
+        $text = Get-CtsGuestConfigScript
+        $guard = $text.IndexOf('Guard:HyperVHost', [System.StringComparison]::Ordinal)
+        $guard | Should -BeGreaterThan 0
+        $text.IndexOf('Invoke-ConfigItem -Name', [System.StringComparison]::Ordinal) | Should -BeGreaterThan $guard
+        $text | Should -Match '(?s)if \(-not \$DryRun -and -not \$AllowHyperVHost\)'
+        $text | Should -Match '\[bool\]\$AllowHyperVHost = \$false'
+    }
+}
+
+Describe 'Hyper-V host probe' {
+    BeforeAll {
+        # What Get-Service -ErrorAction Stop really throws for an absent service, produced by the real cmdlet.
+        $script:NoServiceBody = { & (Get-Command -Name Get-Service -CommandType Cmdlet) -Name 'ctsRelNoSuchService-0d1c' -ErrorAction Stop }
+        $script:OtherServiceFaultBody = {
+            $exception = [Microsoft.PowerShell.Commands.ServiceCommandException]::new('Cannot open Service Control Manager on computer.')
+            throw [System.Management.Automation.ErrorRecord]::new($exception, 'CouldNotGetServiceController', [System.Management.Automation.ErrorCategory]::PermissionDenied, 'vmms')
+        }
+        $script:ProbeCases = @(
+            @{ Case = 'vmms exists'; Body = { [pscustomobject]@{ Name = 'vmms' } }; Expected = 'true' }
+            @{ Case = 'the service manager says there is no such service'; Body = $script:NoServiceBody; Expected = 'false' }
+            @{ Case = 'a service manager fault that is not NoServiceFound'; Body = $script:OtherServiceFaultBody; Expected = 'throws' }
+            @{ Case = 'an access error'; Body = { throw [System.UnauthorizedAccessException]::new('Access is denied.') }; Expected = 'throws' }
+            @{ Case = 'a plain error'; Body = { throw 'service control manager unavailable' }; Expected = 'throws' }
+            @{ Case = 'nothing returned'; Body = { }; Expected = 'false' }
+        )
+    }
+
+    It 'in the module: <Case>' -ForEach @(
+        @{ Case = 'vmms exists'; Expected = 'true'; Index = 0 }
+        @{ Case = 'the service manager says there is no such service'; Expected = 'false'; Index = 1 }
+        @{ Case = 'a service manager fault that is not NoServiceFound'; Expected = 'throws'; Index = 2 }
+        @{ Case = 'an access error'; Expected = 'throws'; Index = 3 }
+        @{ Case = 'a plain error'; Expected = 'throws'; Index = 4 }
+        @{ Case = 'nothing returned'; Expected = 'false'; Index = 5 }
+    ) {
+        Mock Get-Service -MockWith $script:ProbeCases[$Index].Body -ModuleName CtsReliability
+        if ($Expected -eq 'throws') { { InModuleScope CtsReliability { Test-CtsGuestIsHyperVHost } } | Should -Throw }
+        else { InModuleScope CtsReliability { Test-CtsGuestIsHyperVHost } | Should -Be ($Expected -eq 'true') }
+    }
+
+    It 'asks for the vmms service by name and stops on error' {
+        Mock Get-Service { [pscustomobject]@{ Name = 'vmms' } } -ModuleName CtsReliability
+        $null = InModuleScope CtsReliability { Test-CtsGuestIsHyperVHost }
+        Should -Invoke Get-Service -ModuleName CtsReliability -Times 1 -Exactly -ParameterFilter { $Name -eq 'vmms' -and $ErrorAction -eq 'Stop' }
+    }
+
+    It 'the guard treats a throwing probe as a host (and a service manager fault is not mistaken for an absent service)' {
+        Mock Get-Service -MockWith $script:OtherServiceFaultBody -ModuleName CtsReliability
+        InModuleScope CtsReliability { Test-CtsGuestApplyBlockedByHyperVHost } | Should -BeTrue
+        Mock Get-Service -MockWith $script:NoServiceBody -ModuleName CtsReliability
+        InModuleScope CtsReliability { Test-CtsGuestApplyBlockedByHyperVHost } | Should -BeFalse
+        Mock Get-Service { [pscustomobject]@{ Name = 'vmms' } } -ModuleName CtsReliability
+        InModuleScope CtsReliability { Test-CtsGuestApplyBlockedByHyperVHost } | Should -BeTrue
+    }
+
+    It 'has the same definition embedded in the guest script: <Case>' -ForEach @(
+        @{ Case = 'vmms exists'; Expected = 'true'; Index = 0 }
+        @{ Case = 'the service manager says there is no such service'; Expected = 'false'; Index = 1 }
+        @{ Case = 'a service manager fault that is not NoServiceFound'; Expected = 'throws'; Index = 2 }
+        @{ Case = 'a plain error'; Expected = 'throws'; Index = 4 }
+    ) {
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput((Get-CtsGuestConfigScript), [ref]$null, [ref]$null)
+        $function = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-CtsGuestIsHyperVHost' }, $true))
+        $function.Count | Should -Be 1
+        # Renamed so it does not collide with the file-level mock of the real name.
+        . ([scriptblock]::Create($function[0].Extent.Text.Replace('Test-CtsGuestIsHyperVHost', 'Test-EmbeddedHyperVProbe')))
+        Mock Get-Service -MockWith $script:ProbeCases[$Index].Body
+        if ($Expected -eq 'throws') { { Test-EmbeddedHyperVProbe } | Should -Throw }
+        else { Test-EmbeddedHyperVProbe | Should -Be ($Expected -eq 'true') }
+    }
+}
+
+Describe 'Hyper-V apply guard: only a single [bool] $false proceeds' {
+    BeforeAll {
+        $script:GuardCases = @(
+            @{ Case = '$null'; Body = { $null }; Proceeds = $false }
+            @{ Case = 'nothing'; Body = { }; Proceeds = $false }
+            @{ Case = 'an empty array'; Body = { , @() }; Proceeds = $false }
+            @{ Case = '0'; Body = { 0 }; Proceeds = $false }
+            @{ Case = 'an empty string'; Body = { '' }; Proceeds = $false }
+            @{ Case = "the string 'false'"; Body = { 'false' }; Proceeds = $false }
+            @{ Case = "the string 'False'"; Body = { 'False' }; Proceeds = $false }
+            @{ Case = 'two $false values'; Body = { $false; $false }; Proceeds = $false }
+            @{ Case = '$false then $true'; Body = { $false; $true }; Proceeds = $false }
+            @{ Case = 'a $false array'; Body = { , @($false) }; Proceeds = $false }
+            @{ Case = 'a non-terminating error'; Body = { Write-Error 'probe warning' -ErrorAction Continue }; Proceeds = $false }
+            @{ Case = 'a non-terminating error then $false'; Body = { Write-Error 'probe warning' -ErrorAction Continue; $false }; Proceeds = $false }
+            @{ Case = 'a throw'; Body = { throw 'probe failed' }; Proceeds = $false }
+            @{ Case = '$true'; Body = { $true }; Proceeds = $false }
+            @{ Case = 'a single [bool] $false'; Body = { $false }; Proceeds = $true }
+            @{ Case = 'a single [bool] $false from an expression'; Body = { [bool]0 }; Proceeds = $true }
+        )
+    }
+    BeforeEach {
+        $script:MatrixDir = Join-Path $TestDrive "matrix-$([guid]::NewGuid().ToString('n'))"
+    }
+
+    It 'the guest script on an apply: <Case>' -ForEach @(
+        @{ Case = '$null'; Index = 0 }, @{ Case = 'nothing'; Index = 1 }, @{ Case = 'an empty array'; Index = 2 }, @{ Case = '0'; Index = 3 }
+        @{ Case = 'an empty string'; Index = 4 }, @{ Case = "the string 'false'"; Index = 5 }, @{ Case = "the string 'False'"; Index = 6 }
+        @{ Case = 'two $false values'; Index = 7 }, @{ Case = '$false then $true'; Index = 8 }, @{ Case = 'a $false array'; Index = 9 }
+        @{ Case = 'a non-terminating error'; Index = 10 }, @{ Case = 'a non-terminating error then $false'; Index = 11 }
+        @{ Case = 'a throw'; Index = 12 }, @{ Case = '$true'; Index = 13 }
+        @{ Case = 'a single [bool] $false'; Index = 14 }, @{ Case = 'a single [bool] $false from an expression'; Index = 15 }
+    ) {
+        $case = $script:GuardCases[$Index]
+        Mock Test-CtsGuestIsHyperVHost -MockWith $case.Body
+        $r = & $script:GuestScript -Config ([pscustomobject]@{ directories = @($script:MatrixDir) }) -DryRun $false
+        if ($case.Proceeds) {
+            @($r.items | ForEach-Object item) | Should -BeExactly @('Directories')
+            $r.items[0].status | Should -Be 'Changed'
+            Test-Path -LiteralPath $script:MatrixDir | Should -BeTrue
+        }
+        else {
+            @($r.items | ForEach-Object item) | Should -BeExactly @('Guard:HyperVHost')
+            $r.items[0].status | Should -Be 'Blocked'
+            $r.counts.blocked | Should -Be 1
+            Test-Path -LiteralPath $script:MatrixDir | Should -BeFalse
+        }
+    }
+
+    It 'the module guard: <Case>' -ForEach @(
+        @{ Case = '$null'; Index = 0 }, @{ Case = 'nothing'; Index = 1 }, @{ Case = 'an empty array'; Index = 2 }, @{ Case = '0'; Index = 3 }
+        @{ Case = 'an empty string'; Index = 4 }, @{ Case = "the string 'false'"; Index = 5 }, @{ Case = "the string 'False'"; Index = 6 }
+        @{ Case = 'two $false values'; Index = 7 }, @{ Case = '$false then $true'; Index = 8 }, @{ Case = 'a $false array'; Index = 9 }
+        @{ Case = 'a non-terminating error'; Index = 10 }, @{ Case = 'a non-terminating error then $false'; Index = 11 }
+        @{ Case = 'a throw'; Index = 12 }, @{ Case = '$true'; Index = 13 }
+        @{ Case = 'a single [bool] $false'; Index = 14 }, @{ Case = 'a single [bool] $false from an expression'; Index = 15 }
+    ) {
+        $case = $script:GuardCases[$Index]
+        Mock Test-CtsGuestIsHyperVHost -MockWith $case.Body -ModuleName CtsReliability
+        InModuleScope CtsReliability { Test-CtsGuestApplyBlockedByHyperVHost } | Should -Be (-not $case.Proceeds)
+    }
+
+    It 'never asks the probe on a dry run, whatever it would say' {
+        Mock Test-CtsGuestIsHyperVHost { $true }
+        $r = & $script:GuestScript -Config ([pscustomobject]@{ directories = @($script:MatrixDir) }) -DryRun $true
+        @($r.items | ForEach-Object item) | Should -BeExactly @('Directories')
+        Should -Invoke Test-CtsGuestIsHyperVHost -Times 0 -Exactly
+    }
+}
+Describe 'Invoke-CtsGuestConfiguration and the Hyper-V host guard (mocked)' {
+    BeforeEach {
+        $script:ApplyDir = Join-Path $TestDrive "invoke-$([guid]::NewGuid().ToString('n'))"
+        $script:ApplyCfg = [pscustomobject]@{ directories = @($script:ApplyDir) }
+        Mock Test-CtsGuestIsHyperVHost { $true } -ModuleName CtsReliability
+    }
+
+    It 'refuses -Apply on a Hyper-V host by default and changes nothing' {
+        $r = Invoke-CtsGuestConfiguration -Configuration $script:ApplyCfg -Apply
+        @($r.items | ForEach-Object item) | Should -BeExactly @('Guard:HyperVHost')
+        $r.items[0].status | Should -Be 'Blocked'
+        Test-Path -LiteralPath $script:ApplyDir | Should -BeFalse
+    }
+
+    It 'runs a dry run on a Hyper-V host' {
+        $r = Invoke-CtsGuestConfiguration -Configuration $script:ApplyCfg
+        (Get-Item1 $r 'Directories').status | Should -Be 'WouldChange'
+    }
+
+    It 'applies on a Hyper-V host only when -AllowHyperVHost is given' {
+        $r = Invoke-CtsGuestConfiguration -Configuration $script:ApplyCfg -Apply -AllowHyperVHost
+        (Get-Item1 $r 'Directories').status | Should -Be 'Changed'
+    }
+
+    It 'does not pass the override to a guest session unless asked (apply, verify, and explicit override)' {
+        Mock Invoke-CtsGuestCommand { [pscustomobject]@{ items = @() } } -ModuleName CtsReliability
+        $session = [pscustomobject]@{ Name = 'guest' }
+        $null = Invoke-CtsGuestConfiguration -Configuration $script:ApplyCfg -GuestSession $session -Apply
+        Should -Invoke Invoke-CtsGuestCommand -ModuleName CtsReliability -Times 1 -Exactly -ParameterFilter {
+            $Operation -eq 'GuestConfigApply' -and @($ArgumentList).Count -eq 3 -and $ArgumentList[1] -is [bool] -and $ArgumentList[1] -eq $false -and $ArgumentList[2] -is [bool] -and $ArgumentList[2] -eq $false }
+        $null = Invoke-CtsGuestConfiguration -Configuration $script:ApplyCfg -GuestSession $session
+        Should -Invoke Invoke-CtsGuestCommand -ModuleName CtsReliability -Times 1 -Exactly -ParameterFilter {
+            $Operation -eq 'GuestConfigDryRun' -and $ArgumentList[1] -is [bool] -and $ArgumentList[1] -eq $true -and $ArgumentList[2] -is [bool] -and $ArgumentList[2] -eq $false }
+        $null = Invoke-CtsGuestConfiguration -Configuration $script:ApplyCfg -GuestSession $session -Apply -AllowHyperVHost
+        Should -Invoke Invoke-CtsGuestCommand -ModuleName CtsReliability -Times 1 -Exactly -ParameterFilter {
+            $Operation -eq 'GuestConfigApply' -and $ArgumentList[1] -eq $false -and $ArgumentList[2] -is [bool] -and $ArgumentList[2] -eq $true }
+    }
+
+    It 'declares -AllowHyperVHost as a switch with no default' {
+        $parameter = (Get-Command Invoke-CtsGuestConfiguration).Parameters['AllowHyperVHost']
+        $parameter.ParameterType | Should -Be ([switch])
+    }
+}
+
+Describe 'The time-sync tests never point a registry path at HKLM (S5-A4, source check)' {
+    BeforeAll {
+        $script:OwnSource = @(Get-Content -LiteralPath (Join-Path $PSScriptRoot 'GuestConfig.Tests.ps1'))
+    }
+
+    It 'reads its own source, so the check is not vacuous' {
+        @($script:OwnSource | Where-Object { $_ -match 'activationRegistryPath' }).Count | Should -BeGreaterThan 3
+    }
+
+    It 'never assigns an HKLM or Registry:: literal to a time-sync registry path' {
+        $assign = '(?i)(w32TimeRegistryPath|policyRegistryPath|activationRegistryPath|CtsTimeSyncActivationRegistryPath)\s*=\s*[''"]\s*(HKLM|HKEY_LOCAL_MACHINE|Registry::)'
+        @($script:OwnSource | Where-Object { $_ -match $assign }) | Should -BeNullOrEmpty
+    }
+
+    It 'every assignment of the owned marker path constant takes a variable, never a literal' {
+        $lines = @($script:OwnSource | Where-Object { $_ -match 'CtsTimeSyncActivationRegistryPath\s*=(?!=)' -and $_ -notmatch '^\s*#' })
+        $lines.Count | Should -BeGreaterThan 0
+        foreach ($line in $lines) { $line | Should -Match 'CtsTimeSyncActivationRegistryPath\s*=\s*(\$|\[string\]\$)' }
+    }
+}
+
+Describe 'No provisioning or runner code passes -AllowHyperVHost (source check)' {
+    BeforeAll {
+        $script:ReliabilityRoot = Split-Path -Parent $PSScriptRoot
+        $script:ProductionFiles = @(Get-ChildItem -LiteralPath $script:ReliabilityRoot -Recurse -File -Include '*.ps1', '*.psm1' |
+                Where-Object { $_.FullName -notmatch '[\\/]Tests[\\/]' })
+    }
+
+    It 'finds the production sources, so the check is not vacuous' {
+        @($script:ProductionFiles | Where-Object Name -eq 'Provision.ps1').Count | Should -Be 1
+        @($script:ProductionFiles | Where-Object Name -eq 'GuestConfig.ps1').Count | Should -Be 1
+        @($script:ProductionFiles | Where-Object Name -eq 'CtsReliability.psm1').Count | Should -Be 1
+    }
+
+    It 'mentions AllowHyperVHost only in src\GuestConfig.ps1' {
+        $hits = @($script:ProductionFiles | Where-Object { Select-String -LiteralPath $_.FullName -Pattern 'AllowHyperVHost' -Quiet } | ForEach-Object Name)
+        $hits | Should -BeExactly @('GuestConfig.ps1')
+    }
+
+    It 'never defaults or passes the override as true in src\GuestConfig.ps1' {
+        $text = Get-Content -LiteralPath (Join-Path $script:ReliabilityRoot 'src\GuestConfig.ps1') -Raw
+        $text | Should -Not -Match '\$AllowHyperVHost\s*=\s*\$true'
+        $text | Should -Not -Match '-AllowHyperVHost\s+(\$true|:\$true|1)\b'
+        $text | Should -Match '\[switch\]\$AllowHyperVHost\r?\n'
+    }
+
+    It 'has the provisioning apply call without any override' {
+        $provision = Get-Content -LiteralPath (Join-Path $script:ReliabilityRoot 'src\Provision.ps1') -Raw
+        $provision | Should -Match 'Invoke-CtsGuestConfiguration -Configuration \$config -GuestSession \$session -Apply \}'
+    }
+}
+
 Describe 'Guest script: live dry run on this machine' -Tag 'Live' {
     It 'reads every section of a real VM configuration and changes nothing' {
         $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A'
@@ -1902,7 +3884,7 @@ Describe 'Guest script: live dry run on this machine' -Tag 'Live' {
         else { $defender[0].status | Should -BeIn @('Compliant', 'WouldChange') }
         @($r.items).Count | Should -Be ($r.counts.compliant + $r.counts.wouldChange + $r.counts.blocked + $r.counts.failed)
         @($r.items | ForEach-Object item) | Should -Contain 'PageFile'
-        @($r.items | ForEach-Object item) | Should -Contain 'Firewall:ctsRel-ctsTraffic-TCP'
+        @($r.items | ForEach-Object item) | Should -Contain 'Firewall:ctsRel-ctsTraffic-TCP-4444-AB'
         foreach ($f in @($r.items | Where-Object { $_.status -eq 'Failed' -and $_.item -ne 'DefenderExclusions' })) { $f.item | Should -BeLike 'Adapter:*' -Because 'only the lab MACs are absent on the host' }
     }
 }

@@ -1,0 +1,2 @@
+# The canonical JSON golden file is byte-exact (it ends with one LF); never normalize its line endings.
+canonical-json-golden.bin binary

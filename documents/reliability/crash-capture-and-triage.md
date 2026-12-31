@@ -39,7 +39,8 @@ Detection and collection:
   operator approval; synthetic tests do not prove dump creation.
 - `Invoke-CtsBugcheckCaptureTest.ps1` is the real bugcheck test, run on one
   guest with Defender real-time protection on and the lab exclusions in place
-  (`C:\Windows\MEMORY.DMP` is not excluded). `-Stage Prepare -Apply` stages
+  (`C:\Windows\MEMORY.DMP` is not excluded). `-Architecture amd64|arm64` (default `amd64`) selects the NotMyFault build and must
+  equal the host architecture (rule: [roadmap](completion-roadmap.md#decisions-and-work-that-cut-across-steps)). `-Stage Prepare -Apply` stages
   Sysinternals NotMyFault and verifies its EULA; `-Stage Crash -Apply` runs
   `crash 0x01` once (expected bugcheck 0xD1). Both stages can crash the guest,
   so each needs separate approval and neither is retried automatically; both
@@ -155,8 +156,8 @@ are kept separate from harness and lab problems.
 | User-mode verifier stop | Application Verifier log and process dump | Analyze the verifier stop and stack. |
 | Process crash | WER dump of `ctsTraffic.exe` or a scenario helper | Determine whether ctsTraffic or the stack is at fault. |
 | Unexpected connection or data error | ctsTraffic error output, connection CSV, status file | Correlate with time series, faults, and system events. |
-| Suspected leak | [Leak detection](leak-detection.md) analysis | Run the confirmation workflow before filing. |
-| Work-rate regression | Normalized work compared with the approved baseline | Rerun to rule out noise; compare configuration and host load. |
+| Suspected leak | [Leak detection](leak-detection.md) analysis | A suspicious scenario is rerun for a much longer time for stronger evidence; no verdict is issued now. |
+| Work-rate regression | Normalized work compared with a scenario-supplied reference, if any | Rerun to rule out noise; compare configuration and host load. |
 | Harness or lab failure | Runner logs, WinRM/PowerShell Direct errors, host issues | Fix the harness; the run is aborted, not a product failure. |
 | Inconclusive | Missing or unreadable required evidence | Fix evidence collection; never counted as a pass. |
 

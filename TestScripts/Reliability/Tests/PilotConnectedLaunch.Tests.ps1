@@ -5,7 +5,7 @@ Purpose:
     Independent offline Pester 6.2.0 contract tests for Slice 3B-2:
     `src\PilotConnectedLaunch.ps1` and `support\PilotConnectedGuardian.ps1`.
     Covers:
-    - CtsReliability.psm1 non-export boundary (exact 68 exports) and preserved
+    - CtsReliability.psm1 non-export boundary (exact pinned 77-name export list incl. Get-CtsTestAddressPlan) and preserved
       live-operation refusals (PilotSupervisorUnavailable,
       PilotGuestReservationUnavailable, ExecutionUnsupported).
     - Singleton host enrollment registry pointer (RequireMachineScope=$true
@@ -326,6 +326,7 @@ public static class PilotTestBenignWorker
         int exitCode = 0;
         int sleepMs = 0;
         string markerPath = null;
+        string echoArgvPath = null;
         string exitEventName = null;
         bool ignoreCtrlBreak = false;
         string listenIp = null;
@@ -338,6 +339,7 @@ public static class PilotTestBenignWorker
             else if (a == "--exit-code" && i + 1 < args.Length) { exitCode = int.Parse(args[++i]); }
             else if (a == "--sleep-ms" && i + 1 < args.Length) { sleepMs = int.Parse(args[++i]); }
             else if (a == "--marker" && i + 1 < args.Length) { markerPath = args[++i]; }
+            else if (a == "--echo-argv" && i + 1 < args.Length) { echoArgvPath = args[++i]; }
             else if (a == "--exit-event" && i + 1 < args.Length) { exitEventName = args[++i]; }
             else if (a == "--ignore-ctrl-break") { ignoreCtrlBreak = true; }
             else if (a == "--listen" && i + 2 < args.Length)
@@ -345,6 +347,12 @@ public static class PilotTestBenignWorker
                 listenIp = args[++i];
                 listenPort = int.Parse(args[++i]);
             }
+        }
+
+        if (!string.IsNullOrEmpty(echoArgvPath))
+        {
+            // One argv element per line as this process received it (used to prove the guardian's command line round-trips).
+            File.WriteAllLines(echoArgvPath, args, new UTF8Encoding(false));
         }
 
         if (!string.IsNullOrEmpty(markerPath))
@@ -463,13 +471,16 @@ $workerCs
             [Parameter(Mandatory)][string]$RootDir,
             [Parameter(Mandatory)][ValidateSet('Server', 'Client')][string]$Role,
             [Parameter(Mandatory)][ValidateSet('NamedPipe', 'Stdio')][string]$PipeMode,
-            [Parameter(Mandatory)][string[]]$Arguments,
+            [Parameter(Mandatory)][AllowEmptyString()][string[]]$Arguments,
             [int]$GracefulStopTimeoutMs = 300,
             [long]$MaxLeaseMs = 60000,
             [long]$MaxListenerAgeMs = 15000,
             [string]$GracefulStopEventName = '',
             [string]$TamperManifestRel = '',
             [string]$OverrideExpectedSha256 = '',
+            [switch]$CanonicalJoin,
+            [string]$ArgumentPolicy = '',
+            [string]$ImageLeaf = '',
             [guid]$RunId = ([guid]::NewGuid()),
             [guid]$AttemptId = ([guid]::NewGuid()),
             [long]$Epoch = 1L,
@@ -501,13 +512,28 @@ $workerCs
             # Keep expected hash untouched so guardian catches the tamper before dot-sourcing
         }
 
-        $argString = $Arguments -join ' '
+        # The default join stays the legacy plain join (identical to the helper for tokens without spaces or quotes);
+        # -CanonicalJoin uses the production helper so the spec hash covers exactly what the guardian will build.
+        $argString = if ($CanonicalJoin) { ConvertTo-CtsWindowsCommandLine -Argv @($Arguments) } else { $Arguments -join ' ' }
+        # -ImageLeaf runs a byte copy of the benign fake worker under another file name (e.g. ctsTraffic.exe); the real ctsTraffic.exe is never used.
+        $imagePath = $script:WorkerExePath
+        if (-not [string]::IsNullOrEmpty($ImageLeaf)) {
+            $imagePath = Join-Path $script:BinDir $ImageLeaf
+            if (-not [IO.File]::Exists($imagePath)) {
+                $copy = New-CtsPilotProtectedMutableFile -TrustedRoot $script:BinDir -FilePath $imagePath -RequireAdminOwner:$false
+                try {
+                    $workerBytes = [IO.File]::ReadAllBytes($script:WorkerExePath)
+                    $cs = $copy.BorrowStream(); $cs.Write($workerBytes, 0, $workerBytes.Length); $cs.Flush($true)
+                }
+                finally { $copy.Dispose() }
+            }
+        }
         $childEnv = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
         $childEnv['SystemRoot'] = 'C:\Windows'
         $childEnv['WINDIR'] = 'C:\Windows'
         $childEnv['SystemDrive'] = 'C:'
         $childEnv['PATH'] = 'C:\Windows\System32;C:\Windows'
-        $launchSpec = New-CtsPilotLaunchSpec -ApplicationPath $script:WorkerExePath -Arguments $argString -WorkingDirectory $workDir -EnvironmentVariables $childEnv
+        $launchSpec = New-CtsPilotLaunchSpec -ApplicationPath $imagePath -Arguments $argString -WorkingDirectory $workDir -EnvironmentVariables $childEnv
         $secObj = New-CtsPilotGuardianSecret -VmId $VmId -GuardianPin $GuardianPin
         $case.Disposables.Add($secObj)
 
@@ -543,7 +569,7 @@ $workerCs
             guestInstallation      = $GuestInstallation.ToString('D')
             specHash               = $launchSpec.SpecSha256
             executableHash         = $exeSha
-            executablePath         = $script:WorkerExePath
+            executablePath         = $imagePath
             workingDirectory       = $workDir
             arguments              = @($Arguments)
             environmentVariables   = $childEnv
@@ -560,6 +586,9 @@ $workerCs
         }
         if (-not [string]::IsNullOrEmpty($GracefulStopEventName)) {
             $specTemplate['gracefulStopEventName'] = $GracefulStopEventName
+        }
+        if (-not [string]::IsNullOrEmpty($ArgumentPolicy)) {
+            $specTemplate['argumentPolicy'] = $ArgumentPolicy
         }
 
         $secretBytes = $secObj.Secret
@@ -605,7 +634,7 @@ $workerCs
         }
         else {
             $staged = & $script:CtsPilotConnectedGuestStageScript `
-                $guestDir $b64 $hashes $secretBase64 $secObj.SecretSha256 $specTemplate $roleBinding $false $false $script:WorkerExePath $script:WorkerSha256
+                $guestDir $b64 $hashes $secretBase64 $secObj.SecretSha256 $specTemplate $roleBinding $false $false $imagePath $script:WorkerSha256
             if (-not [string]::IsNullOrEmpty($OverrideExpectedSha256)) {
                 $specMap = ConvertFrom-CtsConnectedJson -Value (Get-Content -LiteralPath $staged.SpecPath -Raw | ConvertFrom-Json)
                 $specMap['executableHash'] = $OverrideExpectedSha256
@@ -727,6 +756,83 @@ exit `$LASTEXITCODE
                 }
             }
         }
+    }
+
+    # Rewrites guardian-spec.json after staging. The edit scriptblock receives the spec hashtable.
+    function Edit-TestGuardianSpec {
+        param([Parameter(Mandatory)]$Bundle, [Parameter(Mandatory)][scriptblock]$Edit)
+        $m = ConvertFrom-CtsConnectedJson -Value (Get-Content -LiteralPath $Bundle.Staged.SpecPath -Raw | ConvertFrom-Json)
+        & $Edit $m
+        [IO.File]::WriteAllText($Bundle.Staged.SpecPath, ($m | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
+    }
+
+    # Drives Claim + SpendAndLaunch against a staged bundle that is expected to be refused. Returns what the guardian recorded.
+    function Invoke-TestGuardianRefusedLaunch {
+        param([Parameter(Mandatory)]$Bundle)
+        $t = Start-LocalGuardianTransport -Bundle $Bundle
+        $null = Invoke-CtsPilotConnectedAuthHandshake -HostAuthSession $Bundle.HostAuth -Token 'pipe' -TimeoutSeconds 15 -LocalConnection $t.LocalConnection
+        $null = Send-CtsPilotConnectedAuthFrameRpc -HostAuthSession $Bundle.HostAuth -FrameType 'Claim' `
+            -Body @{ hostUseReceipt = $Bundle.HostUseReceipt; leaseDurationMs = 15000 } `
+            -Token 'pipe' -TimeoutSeconds 15 -LocalConnection $t.LocalConnection
+        $threw = $false
+        try {
+            $null = Send-CtsPilotConnectedAuthFrameRpc -HostAuthSession $Bundle.HostAuth -FrameType 'SpendAndLaunch' `
+                -Body @{ startId = ([guid]$Bundle.HostUseReceipt.RecordId).ToString('D'); childPin = ([guid]::NewGuid()).ToString('D'); hostUseReceipt = $Bundle.HostUseReceipt } `
+                -Token 'pipe' -TimeoutSeconds 15 -LocalConnection $t.LocalConnection
+        }
+        catch { $threw = $true }
+        $exited = $t.Process.WaitForExit(10000)
+        $res = Get-Content -LiteralPath (Join-Path $Bundle.Staged.BundleDirectory 'guardian-result.json') -Raw | ConvertFrom-Json
+        return [pscustomobject]@{
+            Threw = $threw; Exited = $exited; ExitCode = $(if ($exited) { $t.Process.ExitCode } else { $null })
+            Reason = [string]$res.Reason; Detail = [string]$res.Detail; ChildProcessId = $res.ChildProcessId
+        }
+    }
+
+    function Assert-TestGuardianRefused {
+        param([Parameter(Mandatory)]$Outcome, [Parameter(Mandatory)][string]$DetailPattern, [Parameter(Mandatory)][string]$Marker)
+        $Outcome.Threw | Should -BeTrue
+        $Outcome.Exited | Should -BeTrue
+        $Outcome.ExitCode | Should -Be 1
+        $Outcome.Reason | Should -BeExactly 'LaunchFailed' -Because "Detail: $($Outcome.Detail)"
+        $Outcome.Detail | Should -Match $DetailPattern
+        $Outcome.ChildProcessId | Should -BeNullOrEmpty
+        # Tripwire: the fake worker writes this file the moment a process is created from the image.
+        [IO.File]::Exists($Marker) | Should -BeFalse
+    }
+
+    # Drives a staged bundle to a clean exit over the NamedPipe transport (Claim, SpendAndLaunch, PollStatus, Shutdown).
+    function Invoke-TestGuardianCleanLaunch {
+        param([Parameter(Mandatory)]$Bundle)
+        $t = Start-LocalGuardianTransport -Bundle $Bundle
+        $null = Invoke-CtsPilotConnectedAuthHandshake -HostAuthSession $Bundle.HostAuth -Token 'pipe' -TimeoutSeconds 15 -LocalConnection $t.LocalConnection
+        $null = Send-CtsPilotConnectedAuthFrameRpc -HostAuthSession $Bundle.HostAuth -FrameType 'Claim' `
+            -Body @{ hostUseReceipt = $Bundle.HostUseReceipt; leaseDurationMs = 15000 } `
+            -Token 'pipe' -TimeoutSeconds 15 -LocalConnection $t.LocalConnection
+        $launch = $null
+        try {
+            $launch = Send-CtsPilotConnectedAuthFrameRpc -HostAuthSession $Bundle.HostAuth -FrameType 'SpendAndLaunch' `
+                -Body @{ startId = ([guid]$Bundle.HostUseReceipt.RecordId).ToString('D'); childPin = ([guid]::NewGuid()).ToString('D'); hostUseReceipt = $Bundle.HostUseReceipt } `
+                -Token 'pipe' -TimeoutSeconds 15 -LocalConnection $t.LocalConnection
+        }
+        catch {
+            $null = $t.Process.WaitForExit(10000)
+            $why = Get-Content -LiteralPath (Join-Path $Bundle.Staged.BundleDirectory 'guardian-result.json') -Raw -ErrorAction SilentlyContinue
+            throw "SpendAndLaunch failed: $($_.Exception.Message); guardian-result: $why"
+        }
+        $case.Pids.Add([uint32]$launch.Body.childProcessId)
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $status = $null
+        while ($sw.ElapsedMilliseconds -lt 10000) {
+            $poll = Send-CtsPilotConnectedAuthFrameRpc -HostAuthSession $Bundle.HostAuth -FrameType 'PollStatus' -Body @{} `
+                -Token 'pipe' -TimeoutSeconds 15 -LocalConnection $t.LocalConnection
+            if ($poll.Body.exited) { $status = $poll.Body; break }
+            Start-Sleep -Milliseconds 50
+        }
+        $final = Send-CtsPilotConnectedAuthFrameRpc -HostAuthSession $Bundle.HostAuth -FrameType 'Shutdown' -Body @{} `
+            -Token 'pipe' -TimeoutSeconds 15 -LocalConnection $t.LocalConnection
+        $exited = $t.Process.WaitForExit(10000)
+        return [pscustomobject]@{ Launch = $launch; Status = $status; Final = $final; GuardianExited = $exited; GuardianExitCode = $(if ($exited) { $t.Process.ExitCode } else { $null }) }
     }
 
     function Assert-TestProcessNotRunning {
@@ -971,8 +1077,40 @@ AfterAll {
 }
 
 Context 'Legacy invariants and module non-export boundaries' {
-    It 'keeps exact 68 exports on CtsReliability.psm1 and exports zero PilotConnectedLaunch functions' {
-        $script:ProductModule.ExportedCommands.Count | Should -Be 68
+    It 'pins the exact 77-name export list of CtsReliability.psm1 (including Get-CtsTestAddressPlan) and exports zero PilotConnectedLaunch functions' {
+        $expectedExports = @(
+            'Compare-CtsPoolTagSnapshot', 'Compare-CtsSnapshot', 'Compare-CtsVersion',
+            'ConvertTo-CtsGuestFirewallPortSpec', 'ConvertTo-CtsSnapshotReport', 'Copy-CtsFromGuest',
+            'Copy-CtsToGuest', 'Get-CtsDebuggerCacheEntry', 'Get-CtsDebuggerPackageScript',
+            'Get-CtsDeviceInventory', 'Get-CtsDeviceInventoryScript', 'Get-CtsG1bBaselinePlan',
+            'Get-CtsG1bLeakSeriesAnalysis', 'Get-CtsGuestBcdDebugState', 'Get-CtsGuestClockPlan',
+            'Get-CtsGuestConfigScript', 'Get-CtsGuestConfiguration', 'Get-CtsGuestFirewallRules',
+            'Get-CtsGuestFirewallStaleRuleNames', 'Get-CtsGuestNicAddresses', 'Get-CtsHostArchitecture',
+            'Get-CtsHyperVInventory', 'Get-CtsHyperVState', 'Get-CtsIsoCacheEntry',
+            'Get-CtsLabDefinition', 'Get-CtsLabTopology', 'Get-CtsMsiProperty',
+            'Get-CtsOwnershipJournal', 'Get-CtsPilotGuestSample', 'Get-CtsPilotLiveBinary',
+            'Get-CtsPoolTagSnapshot', 'Get-CtsProvisionPlan', 'Get-CtsSettingsEvidenceFindings',
+            'Get-CtsStoredCredential', 'Get-CtsTestAddressPlan', 'Get-CtsTestNetworkPlan',
+            'Get-CtsTrafficTcpConnectionResults', 'Get-CtsTrafficTcpStatus', 'Get-CtsTrafficTcpSummary',
+            'Get-CtsWindowsIso', 'Install-CtsDebuggerPackage', 'Invoke-CtsBugcheckCaptureTest',
+            'Invoke-CtsG1bIdleNoiseSchedule', 'Invoke-CtsG1bOfflineSeries', 'Invoke-CtsGuestCommand',
+            'Invoke-CtsGuestConfiguration', 'Invoke-CtsLabProvision', 'New-CtsG1bSnapshotBundle',
+            'New-CtsGoldenImage', 'New-CtsGuestSession', 'New-CtsSnapshot',
+            'New-CtsUnattendXml', 'Remove-CtsStoredCredential', 'Resolve-CtsScenarioPlan',
+            'Resolve-CtsTestEndpoint', 'Save-CtsGuestClockPlan', 'Save-CtsTestNetworkPlan',
+            'Set-CtsGuestClock', 'Set-CtsLocalConfig', 'Set-CtsStoredCredential',
+            'Set-CtsTestNetwork', 'Test-CtsElevated', 'Test-CtsExternalIsolation',
+            'Test-CtsG1bQuiescence', 'Test-CtsGuestClock', 'Test-CtsGuestFirewallPortSpec',
+            'Test-CtsGuestIsHyperVHost', 'Test-CtsOwnedFirewallRuleName', 'Test-CtsPilotGuestSample',
+            'Test-CtsPilotPreflight', 'Test-CtsPilotRunReview', 'Test-CtsScenario',
+            'Test-CtsSnapshot', 'Test-CtsSubnetOverlap', 'Test-CtsTestNetwork',
+            'Update-CtsDebuggerCache', 'Write-CtsLogEntry'
+        )
+        $expectedExports.Count | Should -Be 77
+        $script:ProductModule.ExportedCommands.Count | Should -Be 77
+        $diff = @(Compare-Object -ReferenceObject $expectedExports -DifferenceObject @($script:ProductModule.ExportedCommands.Keys) -CaseSensitive)
+        ($diff | ForEach-Object { '{0}{1}' -f $_.SideIndicator, $_.InputObject }) -join ',' | Should -BeNullOrEmpty -Because 'any added, removed or renamed export must be a deliberate change to this pinned list'
+        $script:ProductModule.ExportedCommands.ContainsKey('Get-CtsTestAddressPlan') | Should -BeTrue
         foreach ($fnName in $script:ConnectedLaunchFunctions) {
             $script:ProductModule.ExportedCommands.ContainsKey($fnName) | Should -BeFalse -Because "$fnName must stay internal"
         }
@@ -1582,6 +1720,101 @@ Context 'Real local connected guardian and host supervisor (NamedPipe & Stdio)' 
         (Get-CtsPilotConnectedHostState -RequireMachineScope $false -EnrollmentRegistryPath $case.Singleton).Disposition | Should -BeExactly 'Idle'
     }
 
+    It 'host supervisor joins argv with ConvertTo-CtsWindowsCommandLine: the spaced and quoted client argv reaches the child exactly and the signed spec hash matches the guardian rebuild' {
+        $storeDir = Join-Path $case.Work 'host-store'
+        $hostRunDir = Join-Path $case.Work 'host-run'
+        $guestRunDir = Join-Path $case.Work 'guest-run'
+        $null = [IO.Directory]::CreateDirectory($guestRunDir)
+        Set-TestProtectedDirAcl -Path $guestRunDir
+
+        $kn = 'ctsPilotAuth-' + [guid]::NewGuid().ToString('N')
+        $case.KeyNames.Add($kn)
+        $case.Singletons.Add($case.Singleton)
+        $reg = Register-CtsPilotConnectedHost -HostStoreDirectory $storeDir -RequireMachineScope $false `
+            -EnrollmentRegistryPath $case.Singleton -AuthorityKeyName $kn
+        $case.AnchorPaths.Add($reg.RegistryAnchorPath)
+        $case.Disposables.Add($reg.Signer)
+
+        $port = Get-FreeLoopbackPort
+        $echo = Join-Path $case.Work 'host argv echo.txt'
+        $echoSrv = Join-Path $case.Work 'host srv argv echo.txt'
+        $cliArgv = @('--echo-argv', $echo, 'a b', 'q"x', 'trail\', 'sp ace\', '--sleep-ms', '250', '--exit0')
+        $srvArgv = @('--echo-argv', $echoSrv, 'srv arg', 'say"hi', 'back\', '--listen', '127.0.0.1', "$port", '--sleep-ms', '2200', '--exit0')
+        $approval = New-CtsPilotConnectedExecutionApproval `
+            -Signer $reg.Signer -Stage 'Benign' -Channel 'Direct' `
+            -RunId ([guid]::NewGuid()) -AttemptId ([guid]::NewGuid()) -Epoch 1L `
+            -ServerVMName 'ctsRel-JoinS' -ClientVMName 'ctsRel-JoinC' `
+            -ServerAddress '127.0.0.1' -ClientAddress '127.0.0.2' `
+            -Executable $script:WorkerExePath -ExpectedSha256 $script:WorkerSha256 `
+            -ServerArguments $srvArgv `
+            -ClientArguments $cliArgv `
+            -HostRunDirectory $hostRunDir -GuestRunDirectory $guestRunDir
+
+        $global:CtsTestConnectedMockState.VmIds = @{ 'ctsRel-JoinS' = [guid]::NewGuid(); 'ctsRel-JoinC' = [guid]::NewGuid() }
+        $global:CtsTestConnectedMockState.MachineIds = @{ 'ctsRel-JoinS' = [guid]::NewGuid().ToString('D'); 'ctsRel-JoinC' = [guid]::NewGuid().ToString('D') }
+        $global:CtsTestConnectedMockState.RoleRunspaces = @{}
+        foreach ($roleName in @('Server', 'Client')) {
+            $rs = [runspacefactory]::CreateRunspace()
+            $rs.Open()
+            $global:CtsTestConnectedMockState.RoleRunspaces[$roleName] = $rs
+            $case.Runspaces.Add($rs)
+        }
+
+        Mock Get-VM {
+            param($Name)
+            $vmKey = [string]@($Name)[0]
+            [pscustomobject]@{ Name = $vmKey; Id = $global:CtsTestConnectedMockState.VmIds[$vmKey] }
+        }
+        Mock New-CtsGuestSession {
+            param($VMName, $Channel, $Credential, $LogPath)
+            $role = if ($VMName -ceq 'ctsRel-JoinS') { 'Server' } else { 'Client' }
+            [pscustomobject]@{
+                Channel = $Channel; VMName = $VMName; Target = $VMName; LogPath = $LogPath
+                Session = [pscustomobject]@{ Role = $role; VMName = $VMName; Runspace = $global:CtsTestConnectedMockState.RoleRunspaces[$role] }
+            }
+        }
+        Mock Invoke-CtsGuestCommand {
+            param($GuestSession, $ScriptBlock, $ArgumentList, $Operation)
+            if ($Operation -ceq 'ProbeBootIdentity') {
+                return [pscustomobject]@{
+                    ComputerName = $GuestSession.VMName
+                    MachineGuid  = $global:CtsTestConnectedMockState.MachineIds[$GuestSession.VMName]
+                    BootUtc      = '2026-12-23T00:00:00.0000000Z'
+                }
+            }
+            throw "Unexpected Invoke-CtsGuestCommand operation: $Operation"
+        }
+        Mock Invoke-Command -RemoveParameterType Session {
+            param($Session, $ScriptBlock, $ArgumentList, [switch]$AsJob)
+            $argsCopy = @($ArgumentList)
+            if ($argsCopy.Count -eq 11 -and $argsCopy[2] -is [hashtable] -and $argsCopy[2].ContainsKey('PilotConnectedGuardian.ps1')) {
+                $argsCopy[0] = Join-Path ([string]$argsCopy[0]) $Session.Role
+            }
+            $ps = [powershell]::Create()
+            $ps.Runspace = $Session.Runspace
+            $null = $ps.AddScript($ScriptBlock.ToString())
+            foreach ($a in $argsCopy) { $null = $ps.AddArgument($a) }
+            return [TestPilotConnectedJob]::new($ps, 'MockInvokeCommand')
+        }
+        Mock Remove-PSSession -RemoveParameterType Session { }
+
+        $cred = [pscredential]::new('offline', (ConvertTo-SecureString 'offline' -AsPlainText -Force))
+        $result = Invoke-CtsPilotConnectedLaunch -Approval $approval -Credential $cred -RequireMachineScope $false `
+            -EnrollmentRegistryPath $case.Singleton -ServerPort $port -ClientProbePort $port `
+            -LeaseDurationMs 12000 -MaxLeaseMs 30000 -MaxListenerAgeMs 6000 -MonitorTimeoutMs 45000 -PollIntervalMs 150 `
+            -GracefulStopTimeoutMs 500 -PowerShellPath $script:CurrentEditionExe -ReconcileSigner $reg.Signer
+
+        # A hash computed over a different join string than the guardian rebuilds would be refused (LaunchSpec SHA-256 mismatch) and never reach Completed.
+        $result.Outcome | Should -BeExactly 'Completed' -Because "LossReason=$($result.LossReason)"
+        $result.Client.childExitCode | Should -Be 0
+        $got = @([IO.File]::ReadAllLines($echo, [Text.UTF8Encoding]::new($false)))
+        $got.Count | Should -Be $cliArgv.Count
+        for ($i = 0; $i -lt $cliArgv.Count; $i++) { $got[$i] | Should -BeExactly $cliArgv[$i] -Because "argv[$i]" }
+        $gotSrv = @([IO.File]::ReadAllLines($echoSrv, [Text.UTF8Encoding]::new($false)))
+        $gotSrv.Count | Should -Be $srvArgv.Count
+        for ($i = 0; $i -lt $srvArgv.Count; $i++) { $gotSrv[$i] | Should -BeExactly $srvArgv[$i] -Because "server argv[$i]" }
+    }
+
     It 'executes clean exit over Stdio guardian transport and writes SelfFenced guardian-result.json' {
         $bundle = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'Stdio' -Arguments @('--exit0')
         $tr = Start-LocalGuardianTransport -Bundle $bundle
@@ -2185,6 +2418,208 @@ function Get-NetNeighbor {
         $res2.Reason | Should -BeExactly 'LaunchFailed'
         $res2.Detail | Should -Match 'environmentVariables must match the fixed Windows baseline'
         $res2.ChildProcessId | Should -BeNullOrEmpty
+    }
+
+    It 'refuses the ctsTraffic.exe image <Name> without argumentPolicy ctsTraffic before any process is created' -ForEach @(
+        @{ Name = 'exact name'; Leaf = 'ctsTraffic.exe'; Mode = 'absent' }
+        @{ Name = 'upper case'; Leaf = 'CTSTRAFFIC.EXE'; Mode = 'absent' }
+        @{ Name = 'trailing dot'; Leaf = 'ctsTraffic.exe.'; Mode = 'absent' }
+        @{ Name = 'trailing space'; Leaf = 'ctsTraffic.exe '; Mode = 'absent' }
+        @{ Name = 'trailing dots and spaces'; Leaf = 'ctsTraffic.exe . .'; Mode = 'absent' }
+        @{ Name = '8.3 alias'; Leaf = 'CTSTRA~1.EXE'; Mode = 'absent' }
+        @{ Name = 'alternate data stream'; Leaf = 'ctsTraffic.exe:x'; Mode = 'absent' }
+        @{ Name = 'stream type suffix'; Leaf = 'ctsTraffic.exe::$DATA'; Mode = 'absent' }
+        @{ Name = 'forward slash separator'; Leaf = 'sub/ctsTraffic.exe'; Mode = 'absent' }
+        @{ Name = 'explicit null policy'; Leaf = 'ctsTraffic.exe'; Mode = 'null' }
+    ) {
+        $marker = Join-Path $case.Work ('req-' + [guid]::NewGuid().ToString('N') + '.marker')
+        $bundle = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'NamedPipe' `
+            -Arguments @('--marker', $marker, '--exit0') -ImageLeaf 'ctsTraffic.exe'
+        $imagePath = $script:BinDir + '\' + $Leaf
+        $edit = { param($m) $m['executablePath'] = $imagePath; if ($Mode -ceq 'null') { $m['argumentPolicy'] = $null } }.GetNewClosure()
+        Edit-TestGuardianSpec -Bundle $bundle -Edit $edit
+        $o = Invoke-TestGuardianRefusedLaunch -Bundle $bundle
+        Assert-TestGuardianRefused -Outcome $o -Marker $marker -DetailPattern 'argumentPolicy ctsTraffic is required for the ctsTraffic\.exe image'
+    }
+
+    It 'refuses argumentPolicy <Name> on image <Image> (any value other than the ordinal string ctsTraffic) before any process is created' -ForEach @(
+        @{ Name = 'wrong case'; Policy = 'CtsTraffic'; Image = '' }
+        @{ Name = 'lower case'; Policy = 'ctstraffic'; Image = '' }
+        @{ Name = 'trailing space'; Policy = 'ctsTraffic '; Image = '' }
+        @{ Name = 'empty string'; Policy = ''; Image = '' }
+        @{ Name = 'other word'; Policy = 'none'; Image = '' }
+        @{ Name = 'number'; Policy = 1; Image = '' }
+        @{ Name = 'boolean'; Policy = $true; Image = '' }
+        @{ Name = 'wrong case'; Policy = 'CtsTraffic'; Image = 'ctsTraffic.exe' }
+        @{ Name = 'empty string'; Policy = ''; Image = 'ctsTraffic.exe' }
+    ) {
+        $marker = Join-Path $case.Work ('pol-' + [guid]::NewGuid().ToString('N') + '.marker')
+        $bundle = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'NamedPipe' `
+            -Arguments @('--marker', $marker, '--exit0') -ImageLeaf $Image
+        $edit = { param($m) $m['argumentPolicy'] = $Policy }.GetNewClosure()
+        Edit-TestGuardianSpec -Bundle $bundle -Edit $edit
+        $o = Invoke-TestGuardianRefusedLaunch -Bundle $bundle
+        Assert-TestGuardianRefused -Outcome $o -Marker $marker -DetailPattern 'argumentPolicy has an unknown value'
+    }
+
+    It 'refuses argv <Name> under argumentPolicy ctsTraffic on image <Image> at the launch boundary before any process is created' -ForEach @(
+        @{ Name = 'unknown option'; Argv = @('-Foo:1'); Image = '' }
+        @{ Name = 'forbidden option'; Argv = @('-Iterations:5'); Image = '' }
+        @{ Name = 'a non-ctsTraffic worker option'; Argv = @(); Image = '' }
+        @{ Name = 'duplicate of a non-repeatable option'; Argv = @('-PrePostRecvs:8', '-PrePostRecvs:9'); Image = '' }
+        @{ Name = 'wrong case of a safe option'; Argv = @('-prepostrecvs:8'); Image = '' }
+        @{ Name = 'abbreviated safe option'; Argv = @('-PrePost:8'); Image = '' }
+        @{ Name = 'relative host-owned path'; Argv = @('-ConnectionFilename:rel.csv'); Image = '' }
+        @{ Name = 'host-owned UNC path'; Argv = @('-StatusFilename:\\host\share\s.csv'); Image = '' }
+        @{ Name = 'unknown option'; Argv = @('-Foo:1'); Image = 'ctsTraffic.exe' }
+        @{ Name = 'forbidden option'; Argv = @('-Iterations:5'); Image = 'ctsTraffic.exe' }
+    ) {
+        $marker = Join-Path $case.Work ('arg-' + [guid]::NewGuid().ToString('N') + '.marker')
+        $bundle = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'NamedPipe' `
+            -Arguments @('--marker', $marker, '--exit0') -ImageLeaf $Image
+        # The worker option --marker is not a ctsTraffic option, so it is refused even when the rest of the vector is clean.
+        $vector = @($Argv) + @('--marker', $marker)
+        $edit = { param($m) $m['argumentPolicy'] = 'ctsTraffic'; $m['arguments'] = $vector }.GetNewClosure()
+        Edit-TestGuardianSpec -Bundle $bundle -Edit $edit
+        $o = Invoke-TestGuardianRefusedLaunch -Bundle $bundle
+        Assert-TestGuardianRefused -Outcome $o -Marker $marker -DetailPattern 'argument vector rejected at the launch boundary: LAUNCH-ARGV-'
+    }
+
+    It 'refuses a control character in argv on the generic (no policy) image and an over-long command line, before any process is created' {
+        $marker = Join-Path $case.Work ('gen-' + [guid]::NewGuid().ToString('N') + '.marker')
+        $bundleTab = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'NamedPipe' -Arguments @('--marker', $marker, '--exit0')
+        $vector = @('--marker', $marker, ('a' + [char]9 + 'b'))
+        Edit-TestGuardianSpec -Bundle $bundleTab -Edit ({ param($m) $m['arguments'] = $vector }.GetNewClosure())
+        $o = Invoke-TestGuardianRefusedLaunch -Bundle $bundleTab
+        Assert-TestGuardianRefused -Outcome $o -Marker $marker -DetailPattern 'argument vector rejected at the launch boundary: argv\[2\] contains a control character'
+
+        $marker2 = Join-Path $case.Work ('long-' + [guid]::NewGuid().ToString('N') + '.marker')
+        $bundleLong = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'NamedPipe' -Arguments @('--marker', $marker2, '--exit0')
+        $long = @('--marker', $marker2, ('x' * 40000))
+        Edit-TestGuardianSpec -Bundle $bundleLong -Edit ({ param($m) $m['arguments'] = $long }.GetNewClosure())
+        $o2 = Invoke-TestGuardianRefusedLaunch -Bundle $bundleLong
+        Assert-TestGuardianRefused -Outcome $o2 -Marker $marker2 -DetailPattern 'argument vector rejected at the launch boundary: The command line must be strictly less than 32767'
+    }
+
+    It 'bounds the guardian command line using the verified image path: 32766 characters launch, 32767 are refused' {
+        $prefix = '--exit0 '
+        $k = 32766 - 3 - $script:WorkerExePath.Length - $prefix.Length
+        $bundleOk = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'NamedPipe' -CanonicalJoin `
+            -Arguments @('--exit0', ('x' * $k))
+        $bundleOk.LaunchSpec.CommandLine.Length | Should -Be 32766
+        $r = Invoke-TestGuardianCleanLaunch -Bundle $bundleOk
+        $r.Launch.FrameType | Should -BeExactly 'ChildStarted'
+        $r.Final.Body.Reason | Should -BeExactly 'Exited'
+        $r.GuardianExitCode | Should -Be 0
+
+        $marker = Join-Path $case.Work ('edge-' + [guid]::NewGuid().ToString('N') + '.marker')
+        $bundleBad = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'NamedPipe' -Arguments @('--exit0')
+        $over = @('--marker', $marker, ('x' * (32754 - $script:WorkerExePath.Length - $marker.Length)))
+        Edit-TestGuardianSpec -Bundle $bundleBad -Edit ({ param($m) $m['arguments'] = $over }.GetNewClosure())
+        $o = Invoke-TestGuardianRefusedLaunch -Bundle $bundleBad
+        Assert-TestGuardianRefused -Outcome $o -Marker $marker -DetailPattern 'strictly less than 32767'
+    }
+
+    It 'launches the generic image with the canonical join: the child receives exactly the approved argv and the spec hash covers the same string' {
+        $echo = Join-Path $case.Work 'argv echo.txt'
+        $argv = @('--echo-argv', $echo, 'a b', '', 'q"x', 'trail\', 'two\\', 'sp ace\', '-x:"y z"', ('caf' + [char]0xE9 + [string][char]0x2603))
+        $bundle = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'NamedPipe' -CanonicalJoin -Arguments $argv
+        $r = Invoke-TestGuardianCleanLaunch -Bundle $bundle
+        $r.Launch.FrameType | Should -BeExactly 'ChildStarted'
+        $r.Final.Body.Reason | Should -BeExactly 'Exited'
+        $got = @([IO.File]::ReadAllLines($echo, [Text.UTF8Encoding]::new($false)))
+        $got.Count | Should -Be $argv.Count
+        for ($i = 0; $i -lt $argv.Count; $i++) { $got[$i] | Should -BeExactly $argv[$i] -Because "argv[$i]" }
+    }
+
+    It 'refuses a plain space join of an argv with a spaced token (spec hash is over the quoted canonical join) before any process is created' {
+        $marker = Join-Path $case.Work ('hash-' + [guid]::NewGuid().ToString('N') + '.marker')
+        $bundle = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'NamedPipe' -Arguments @('--marker', $marker, 'a b')
+        $o = Invoke-TestGuardianRefusedLaunch -Bundle $bundle
+        Assert-TestGuardianRefused -Outcome $o -Marker $marker -DetailPattern 'LaunchSpec SHA-256 mismatch'
+    }
+
+    It 'launches the ctsTraffic.exe image only with argumentPolicy ctsTraffic and a registry-approved argv (a fake worker copy, never the real binary)' {
+        $bundle = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'NamedPipe' -CanonicalJoin `
+            -Arguments @('-PrePostRecvs:8', '-Listen:127.0.0.1') -ArgumentPolicy 'ctsTraffic' -ImageLeaf 'ctsTraffic.exe'
+        $r = Invoke-TestGuardianCleanLaunch -Bundle $bundle
+        $r.Launch.FrameType | Should -BeExactly 'ChildStarted'
+        $r.Final.Body.Reason | Should -BeExactly 'Exited'
+        $r.GuardianExitCode | Should -Be 0
+    }
+
+    It 'treats only the exact ctsTraffic.exe name as the policy image: ctsTraffic2.exe and the worker keep the generic join and launch without a policy' {
+        $bundle = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'NamedPipe' -CanonicalJoin `
+            -Arguments @('--exit0', 'free text') -ImageLeaf 'ctsTraffic2.exe'
+        $r = Invoke-TestGuardianCleanLaunch -Bundle $bundle
+        $r.Launch.FrameType | Should -BeExactly 'ChildStarted'
+        $r.Final.Body.Reason | Should -BeExactly 'Exited'
+    }
+
+    It 'fails closed when guardian-spec.json scriptHashes lacks <Rel> (the guardian needs the launch-boundary scripts before it can run)' -ForEach @(
+        @{ Rel = 'src\SafePath.ps1' }
+        @{ Rel = 'src\CtsTrafficArguments.ps1' }
+    ) {
+        $bundle = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'Stdio' -Arguments @('--exit0')
+        Edit-TestGuardianSpec -Bundle $bundle -Edit ({ param($m) $m['scriptHashes'].Remove($Rel) | Out-Null }.GetNewClosure())
+        $psi = [Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $script:CurrentEditionExe
+        $psi.Arguments = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File `"$($bundle.Staged.GuardianScriptPath)`" -SpecPath `"$($bundle.Staged.SpecPath)`""
+        $psi.WorkingDirectory = $bundle.Staged.BundleDirectory
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $psi.RedirectStandardError = $true; $psi.RedirectStandardOutput = $true
+        $p = [Diagnostics.Process]::Start($psi)
+        $case.Procs.Add($p); $case.Pids.Add([uint32]$p.Id)
+        $p.WaitForExit(15000) | Should -BeTrue
+        $p.ExitCode | Should -Be 1
+        $res = Get-Content -LiteralPath (Join-Path $bundle.Staged.BundleDirectory 'guardian-result.json') -Raw | ConvertFrom-Json
+        $res.Detail | Should -Match ([regex]::Escape("missing required dependency '$Rel'"))
+    }
+
+    It 'rejects a tampered <Rel> in the staged bundle before the guardian dot-sources it' -ForEach @(
+        @{ Rel = 'src\SafePath.ps1' }
+        @{ Rel = 'src\CtsTrafficArguments.ps1' }
+    ) {
+        $bundle = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'Stdio' -Arguments @('--exit0') -TamperManifestRel $Rel
+        $psi = [Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $script:CurrentEditionExe
+        $psi.Arguments = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File `"$($bundle.Staged.GuardianScriptPath)`" -SpecPath `"$($bundle.Staged.SpecPath)`""
+        $psi.WorkingDirectory = $bundle.Staged.BundleDirectory
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $psi.RedirectStandardError = $true; $psi.RedirectStandardOutput = $true
+        $p = [Diagnostics.Process]::Start($psi)
+        $case.Procs.Add($p); $case.Pids.Add([uint32]$p.Id)
+        $p.WaitForExit(15000) | Should -BeTrue
+        $p.ExitCode | Should -Be 1
+        $res = Get-Content -LiteralPath (Join-Path $bundle.Staged.BundleDirectory 'guardian-result.json') -Raw | ConvertFrom-Json
+        $res.Detail | Should -Match 'Bundle integrity check failed'
+    }
+
+    It 'pins SafePath.ps1 and CtsTrafficArguments.ps1 in the dependency manifest with the SHA-256 of the exact bytes, and the guardian loads SafePath.ps1 before CtsTrafficArguments.ps1' {
+        $manifest = Get-CtsPilotConnectedDependencyManifest
+        foreach ($rel in @('src\SafePath.ps1', 'src\CtsTrafficArguments.ps1')) {
+            $full = Join-Path $script:ReliabilityRoot $rel
+            $bytes = [IO.File]::ReadAllBytes($full)
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $expected = ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '') } finally { $sha.Dispose() }
+            $manifest.Hashes[$rel] | Should -BeExactly $expected
+            $manifest.Base64Files[$rel] | Should -BeExactly ([Convert]::ToBase64String($bytes))
+        }
+        $manifest.Hashes.Count | Should -Be 10
+        $manifest.Base64Files.Count | Should -Be 10
+
+        # The guardian loads dependencies in a fixed array order; CtsTrafficArguments.ps1 calls Get-CtsPathSegmentProblem from SafePath.ps1.
+        $guardianText = [IO.File]::ReadAllText($script:GuardianScriptPath)
+        $m = [regex]::Match($guardianText, '\$depScripts = @\((?<body>[^)]*)\)')
+        $m.Success | Should -BeTrue
+        $order = @([regex]::Matches($m.Groups['body'].Value, "'(src\\[^']+)'") | ForEach-Object { $_.Groups[1].Value })
+        $order.Count | Should -Be 8
+        $order.IndexOf('src\SafePath.ps1') | Should -BeGreaterOrEqual 0
+        $order.IndexOf('src\SafePath.ps1') | Should -BeLessThan $order.IndexOf('src\CtsTrafficArguments.ps1')
+        # Every src script the guardian loads is pinned by the manifest, and nothing is loaded that the manifest does not pin.
+        foreach ($rel in $order) { $manifest.Hashes.ContainsKey($rel) | Should -BeTrue -Because $rel }
+        $manifestSrc = @($manifest.Hashes.Keys | Where-Object { $_ -like 'src\*' })
+        $manifestSrc.Count | Should -Be $order.Count
     }
 
     It 'rejects pre-existing bundle directory fail-closed during guest staging' {

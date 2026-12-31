@@ -31,8 +31,8 @@ BeforeAll {
 }
 
 Describe 'Get-CtsLabDefinition' {
-    It 'loads the checked-in lab.v1.json by default' {
-        $d = Get-CtsLabDefinition
+    It 'loads the checked-in lab.v1.json (a nonexistent local override path keeps the host lab.local.json out)' {
+        $d = Get-CtsLabDefinition -LocalPath (Join-Path $TestDrive 'none.json')
         $d.labId | Should -Be 'ctsrel-v1'
         $d.management.subnet | Should -Be '192.168.250.0/24'
     }
@@ -173,7 +173,7 @@ Describe 'Get-CtsLabDefinition' {
         @{ Root = 'C:\Windows.old.cts'; Expected = 'C:\Windows.old.cts' }
     ) {
         $path = New-TestDefinitionFile -Mutate { param($d) $d.guest.rootPath = $Root }
-        (Get-CtsLabDefinition -Path $path).guest.rootPath | Should -BeExactly $Expected
+        (Get-CtsLabDefinition -Path $path -LocalPath (Join-Path $TestDrive 'none.json')).guest.rootPath | Should -BeExactly $Expected
     }
 
     # The root's tools, dumps and runs folders become Defender exclusions, so a broad root must not load.
@@ -211,7 +211,7 @@ Describe 'Get-CtsLabDefinition' {
             param($d)
             if ($null -eq $Root) { $d.guest.PSObject.Properties.Remove('rootPath') } else { $d.guest.rootPath = $Root }
         }
-        { Get-CtsLabDefinition -Path $path } | Should -Throw -ExpectedMessage '*guest.rootPath*must be a dedicated folder below a drive root*'
+        { Get-CtsLabDefinition -Path $path -LocalPath (Join-Path $TestDrive 'none.json') } | Should -Throw -ExpectedMessage '*guest.rootPath*must be a dedicated folder below a drive root*'
     }
 }
 
@@ -246,7 +246,7 @@ Describe 'IPv4 helpers' {
 }
 
 Describe 'Get-CtsLabTopology' {
-    BeforeAll { $script:Definition = Get-CtsLabDefinition }
+    BeforeAll { $script:Definition = Get-CtsLabDefinition -LocalPath (Join-Path $TestDrive 'none.json') }
 
     It 'derives <Links> links and <NicsPerVm> test NICs per VM for <Count> VMs' -ForEach @(
         @{ Count = 2; Links = 1; NicsPerVm = 1 }
@@ -297,5 +297,120 @@ Describe 'Get-CtsLabTopology' {
 
     It 'defaults to vm.count from the definition' {
         (Get-CtsLabTopology -Definition $script:Definition).VmCount | Should -Be $script:Definition.vm.count
+    }
+}
+
+Describe 'IPv4 prefix parsing and operator-value escaping (no raw control characters, no cast errors)' {
+    BeforeAll {
+        function Assert-CleanMessage([string]$Message, [string]$Escaped) {
+            $Message | Should -Match 'invalid prefix length' -Because "message: $Message"
+            $Message | Should -Not -Match 'Cannot convert' -Because "a cast error must not leak: $Message"
+            @($Message.ToCharArray() | Where-Object { [int]$_ -lt 0x20 -or ([int]$_ -ge 0x7f -and [int]$_ -le 0x9f) -or [int]$_ -eq 0x202E }).Count | Should -Be 0 -Because "a raw control character reached the message: $Message"
+            if ($Escaped) { $Message.Contains($Escaped) | Should -BeTrue -Because "expected $Escaped in: $Message" }
+        }
+    }
+
+    It 'ConvertTo-CtsIPv4Network refuses a <Name> prefix with the fixed text and no raw control character' -ForEach @(
+        @{ Name = 'non-numeric'; Prefix = 'abc'; Escaped = $null }
+        @{ Name = 'ESC'; Prefix = "$([char]27)"; Escaped = '\u001b' }
+        @{ Name = 'LF'; Prefix = "`n"; Escaped = '\u000a' }
+        @{ Name = 'trailing LF'; Prefix = "24`n"; Escaped = '\u000a' }
+        @{ Name = 'CR LF'; Prefix = "24`r`n"; Escaped = '\u000d\u000a' }
+        @{ Name = 'empty'; Prefix = ''; Escaped = $null }
+        @{ Name = 'leading space'; Prefix = ' 24'; Escaped = $null }
+        @{ Name = 'trailing space'; Prefix = '24 '; Escaped = $null }
+        @{ Name = 'plus sign'; Prefix = '+24'; Escaped = $null }
+        @{ Name = 'minus sign'; Prefix = '-1'; Escaped = $null }
+        @{ Name = 'above 32'; Prefix = '33'; Escaped = $null }
+        @{ Name = 'int32 overflow'; Prefix = '99999999999'; Escaped = $null }
+        @{ Name = 'a decimal'; Prefix = '24.5'; Escaped = $null }
+        @{ Name = 'a hex number'; Prefix = '0x18'; Escaped = $null }
+        @{ Name = 'a bidi override'; Prefix = "$([char]0x202E)24"; Escaped = '\u202e' }
+    ) {
+        $message = InModuleScope CtsReliability -Parameters @{ Cidr = "192.168.250.0/$Prefix" } {
+            param($Cidr)
+            try { $null = ConvertTo-CtsIPv4Network $Cidr; 'NO ERROR' } catch { $_.Exception.Message }
+        }
+        $message | Should -Not -Be 'NO ERROR'
+        Assert-CleanMessage $message $Escaped
+    }
+
+    It 'ConvertTo-CtsIPv4Network accepts /<Prefix> and returns the exact mask and network' -ForEach (0..32 | ForEach-Object { @{ Prefix = $_ } }) {
+        $n = InModuleScope CtsReliability -Parameters @{ Cidr = "10.171.205.77/$Prefix" } { param($Cidr) ConvertTo-CtsIPv4Network $Cidr }
+        $expectedMask = if ($Prefix -eq 0) { [uint64]0 } else { ([uint64]4294967295 -shl (32 - $Prefix)) -band [uint64]4294967295 }
+        $address = [uint64](10 * 16777216 + 171 * 65536 + 205 * 256 + 77)
+        $n.Prefix | Should -Be $Prefix
+        [uint64]$n.Mask | Should -Be $expectedMask
+        [uint64]$n.Network | Should -Be ($address -band $expectedMask)
+    }
+
+    It 'Test-CtsSubnetOverlap refuses a <Name> prefix in the subnet it is asked about, escaped and without a cast error' -ForEach @(
+        @{ Name = 'non-numeric'; Prefix = 'abc'; Escaped = $null }
+        @{ Name = 'ESC'; Prefix = "$([char]27)"; Escaped = '\u001b' }
+        @{ Name = 'LF'; Prefix = "`n"; Escaped = '\u000a' }
+        @{ Name = 'empty'; Prefix = ''; Escaped = $null }
+        @{ Name = 'leading space'; Prefix = ' 24'; Escaped = $null }
+        @{ Name = 'plus sign'; Prefix = '+24'; Escaped = $null }
+        @{ Name = 'int32 overflow'; Prefix = '99999999999'; Escaped = $null }
+    ) {
+        $message = try { $null = Test-CtsSubnetOverlap -Cidr "192.168.1.0/$Prefix" -Existing @(); 'NO ERROR' } catch { $_.Exception.Message }
+        $message | Should -Not -Be 'NO ERROR'
+        Assert-CleanMessage $message $Escaped
+    }
+
+    It 'Test-CtsSubnetOverlap refuses a malformed prefix length on an existing host address (<Name>)' -ForEach @(
+        @{ Name = 'ESC'; Prefix = "$([char]27)"; Escaped = '\u001b' }
+        @{ Name = 'non-numeric'; Prefix = 'abc'; Escaped = $null }
+        @{ Name = 'overflow'; Prefix = '99999999999'; Escaped = $null }
+    ) {
+        $existing = @([pscustomobject]@{ IPAddress = '192.168.1.80'; PrefixLength = $Prefix })
+        $message = try { $null = Test-CtsSubnetOverlap -Cidr '192.168.1.0/24' -Existing $existing; 'NO ERROR' } catch { $_.Exception.Message }
+        $message | Should -Not -Be 'NO ERROR'
+        Assert-CleanMessage $message $Escaped
+    }
+
+    It 'Test-CtsSubnetOverlap still accepts every /0../32 subnet and a valid existing prefix' {
+        foreach ($prefix in 0..32) {
+            { Test-CtsSubnetOverlap -Cidr "192.168.1.0/$prefix" -Existing @([pscustomobject]@{ IPAddress = '192.168.1.80'; PrefixLength = $prefix }) } | Should -Not -Throw
+        }
+        @(Test-CtsSubnetOverlap -Cidr '192.168.1.0/32' -Existing @([pscustomobject]@{ IPAddress = '192.168.1.80'; PrefixLength = 32 })).Count | Should -Be 0
+        @(Test-CtsSubnetOverlap -Cidr '0.0.0.0/0' -Existing @([pscustomobject]@{ IPAddress = '192.168.1.80'; PrefixLength = 32 })).Count | Should -Be 1
+    }
+
+    It 'the lab loader reports a <Name> management.subnet prefix as management.subnet: ... invalid prefix length' -ForEach @(
+        @{ Name = 'non-numeric'; Prefix = 'abc'; Escaped = $null }
+        @{ Name = 'ESC'; Prefix = "$([char]27)"; Escaped = '\u001b' }
+        @{ Name = 'LF'; Prefix = "`n"; Escaped = '\u000a' }
+        @{ Name = 'empty'; Prefix = ''; Escaped = $null }
+        @{ Name = 'leading space'; Prefix = ' 24'; Escaped = $null }
+        @{ Name = 'plus sign'; Prefix = '+24'; Escaped = $null }
+        @{ Name = 'int32 overflow'; Prefix = '99999999999'; Escaped = $null }
+        @{ Name = 'above 32'; Prefix = '33'; Escaped = $null }
+    ) {
+        $subnet = "192.168.250.0/$Prefix"
+        $path = New-TestDefinitionFile -Mutate { param($d) $d.management.subnet = $subnet }.GetNewClosure()
+        $message = try { $null = Get-CtsLabDefinition -Path $path -LocalPath (Join-Path $TestDrive 'none.json'); 'NO ERROR' } catch { $_.Exception.Message }
+        $message | Should -Not -Be 'NO ERROR'
+        $message | Should -Match 'management\.subnet: '
+        Assert-CleanMessage $message $Escaped
+    }
+
+    It 'the lab loader still accepts a /25 management subnet that contains the host address' {
+        $path = New-TestDefinitionFile -Mutate { param($d) $d.management.subnet = '192.168.250.128/25' }
+        (Get-CtsLabDefinition -Path $path -LocalPath (Join-Path $TestDrive 'none.json')).management.subnet | Should -BeExactly '192.168.250.128/25'
+    }
+
+    It 'escapes an unsupported schemaVersion value (<Name>) in the message' -ForEach @(
+        @{ Name = 'trailing LF'; Value = "2`n"; Expected = "unsupported schemaVersion '2\u000a'" }
+        @{ Name = 'ESC'; Value = "2$([char]27)[0m"; Expected = "unsupported schemaVersion '2\u001b[0m'" }
+        @{ Name = 'CR LF'; Value = "x`r`ny"; Expected = "unsupported schemaVersion 'x\u000d\u000ay'" }
+        @{ Name = 'a bidi override'; Value = "$([char]0x202E)2"; Expected = "unsupported schemaVersion '\u202e2'" }
+        @{ Name = 'a plain number'; Value = 2; Expected = "unsupported schemaVersion '2'" }
+    ) {
+        $version = $Value
+        $path = New-TestDefinitionFile -Mutate { param($d) $d.schemaVersion = $version }.GetNewClosure()
+        $message = try { $null = Get-CtsLabDefinition -Path $path -LocalPath (Join-Path $TestDrive 'none.json'); 'NO ERROR' } catch { $_.Exception.Message }
+        $message.Contains($Expected) | Should -BeTrue -Because "expected [$Expected] in: $message"
+        @($message.ToCharArray() | Where-Object { [int]$_ -lt 0x20 -or [int]$_ -eq 0x202E }).Count | Should -Be 0 -Because "raw control character in: $message"
     }
 }

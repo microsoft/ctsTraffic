@@ -13,6 +13,9 @@ recognized, fail. Evidence goes to
 user approval and is never retried automatically. Both plans block unless the VM's ctsReliability-clean
 checkpoint is recorded in the ownership journal and the live checkpoint still has the recorded Id.
 -SupervisedRecovery is the internal child-process mode and is not run by hand.
+-Architecture (amd64 or arm64, default amd64) is the guest architecture: it selects the expected PE machine of the
+NotMyFault exe and its metadata.json peMachine, and must match the guest. The debugger is checked against the host
+architecture separately (use -DebuggerPath to override the host-selected default cdb path).
 
 .EXAMPLE
 .\TestScripts\Reliability\Invoke-CtsBugcheckCaptureTest.ps1 -VMName ctsRel-A -Stage Prepare -NotMyFaultPath C:\ctsReliability\cache\notmyfault\<version>\notmyfaultc64.exe
@@ -28,6 +31,7 @@ param(
     [Parameter(ParameterSetName = 'Run')][ValidateRange(1, 600)][int]$StepTimeoutSeconds = 600,
     [Parameter(ParameterSetName = 'Run')][ValidateRange(300, 14400)][int]$RecoveryDeadlineSeconds = 3600,
     [Parameter(ParameterSetName = 'Run')][string]$DebuggerPath,
+    [Parameter(ParameterSetName = 'Run')][ValidateSet('amd64', 'arm64')][string]$Architecture = 'amd64',
     [Parameter(ParameterSetName = 'Run')][string]$PreviousAttemptReviewed,
     [Parameter(Mandatory, ParameterSetName = 'Supervisor')][switch]$SupervisedRecovery,
     [Parameter(Mandatory, ParameterSetName = 'Supervisor')][string]$EvidenceDirectory

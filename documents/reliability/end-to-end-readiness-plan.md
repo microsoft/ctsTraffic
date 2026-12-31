@@ -2,7 +2,45 @@
 
 Status: **Implementation plan; execution remains gated**. Complete the
 deliverables and validation below before attempting the first full end-to-end
-scenario. This document does not authorize or perform a test run.
+example scenario. This document does not authorize or perform a test run.
+
+## Framing (lab-owner decisions, 2026-12-27)
+
+- **Goal:** reliable **infrastructure** that can set up, run and verify any
+  user-defined scenario that follows the scenario schema. We do not author or
+  hard-code scenarios; scenario design happens only after the infrastructure
+  is reliable.
+- **Example scenarios:** 1-2 (G1B clean baseline plus one different traffic
+  shape, for example multi-address connectivity) prove the infrastructure end
+  to end. They are fixtures, not requirements or deliverables. Wherever this
+  plan says "the first scenario" or lists G1B criteria (`G1B-00`..`G1B-08`,
+  `SET-`/`EXE-`/`CLN-`), read them as **checks the infrastructure must be able
+  to perform and report for the example scenario**; the IDs are kept because
+  other documents reference them.
+- **No calibration now:** the lab is not final hardware. No baselines,
+  thresholds, floors or ceilings are calibrated or approved, and an
+  acceptance verdict is not a completion gate. Thresholds and pass/fail rules
+  are optional scenario-supplied inputs for later use on final hardware;
+  without them a run reports `collected, complete, no verdict`.
+- **Infrastructure completion gates:** it sets up reliably; runs reliably
+  (including cleanup and stop paths); collects all data the scenario specifies
+  with complete samples, valid snapshots and provenance; over IPv4 first, then
+  IPv4 + IPv6 (routable IPv4 x N, routable IPv6 x N, link-local); on AMD64 and
+  ARM64 with provable parity (same schema, plan and approval logic; AMD64
+  behavior pinned by tests; ARM64 is tooling qualification only, no baselines).
+- **Early stages (implemented offline; live wiring pending)**, ahead of any scenario-matrix work:
+  versioned machine-readable scenario schema and generic scenario-to-plan
+  translator (implemented offline in S3/S4/S5/S6/S7/S9a/S9b: `Test-CtsScenario` and
+  `Resolve-CtsScenarioPlan` are exported; live wiring is S10/S16, and
+  `Get-CtsG1bBaselinePlan` stays G1B-specific until S11; see
+  [roadmap Step 7](completion-roadmap.md#delivery-order-and-exit-gates));
+  translation test suite with two example scenarios (S9a/S9b);
+  multi-address tooling; IPv6 setup then IPv4 + IPv6 validation; a generic live
+  runner/driver (S16, not started) and one-time host enrollment on ARM64
+  (deferred until end-to-end runs are reproducible; the exact command, store
+  path and key name are shown and explicit approval is obtained first);
+  3-VM topologies; Phase 3B and second-operator runbook reproduction. The
+  order and status are in the [completion roadmap](completion-roadmap.md).
 
 ## Objective and user workflow
 
@@ -28,12 +66,14 @@ baseline, execution measurements, and post-run measurements. Do not treat
 machine class (`desktop` or `server`) as a load profile or infer connection
 counts, duration, or safety limits from it.
 
-The first end-to-end implementation is limited to
+The first end-to-end example fixture is
 [G1B-CLEAN-BASELINE](scenarios/goal1b-clean-baseline.md): a clean,
 uninstrumented TCP/IOCP duplex workload with `-Verify:data`, no injected
-faults, connection CSVs, and memory/pool observations. Stress, verifier-enabled,
-control-path mutation, additional IO models, and five-VM scale are later
-extensions.
+faults, connection CSVs, and memory/pool observations. A second example with a
+different traffic shape (for example multi-address connectivity) follows.
+Stress, verifier-enabled, control-path mutation, additional IO models, and
+five-VM scale are later extensions, and scenario design is the owner's, after
+the infrastructure is reliable.
 
 ## Approved first-run policies
 
@@ -72,9 +112,10 @@ extensions.
 - **Fixed duration:** Goal 1B iterations use ctsTraffic `-TimeLimit`; the
   time-limit notice is the expected end. Classifying an error as a cutoff
   effect requires supporting evidence (see [goals](goals-and-scenarios.md)).
-- **Leak detection:** use the [leak detection workflow](leak-detection.md)
-  with persistent servers, a noise floor, a discarded warm-up, and five
-  measured iterations.
+- **Leak detection:** when a scenario requests leak data, use the
+  [leak detection workflow](leak-detection.md) with persistent servers, a noise
+  floor, a discarded warm-up, and five measured iterations, plus a
+  cool-down/quiescence; return the numbers with no leak verdict.
 - **Crash capture:** every test VM always writes a complete memory dump;
   KDNET debugger attachment is an optional per-campaign opt-in (see
   [crash capture and triage](crash-capture-and-triage.md)).
@@ -83,9 +124,19 @@ extensions.
 
 ### IPv4 and IPv6 scripting and execution
 
-The scenario setup and runner must support both address families. IPv4-only
-and IPv6-only are separate runs; simultaneous dual-stack workloads remain
-deferred. The initial address plan in [topologies](topologies.md) uses private
+The scenario setup and runner must support both address families. Every VM is
+always deployed with IPv4, IPv6 and link-local addresses together (dual-stack
+deployment is required, never one family only). A dual-mode socket (one IPv6
+socket serving IPv4 and IPv6) is not required. Each scenario declares the number
+of routable IPv4 and IPv6 addresses (and optionally the explicit addresses) and
+how ctsTraffic runs on each role ([scenario template](scenario-template.md)).
+Order of work: verify the infrastructure and workload runner over IPv4 first, then
+validate IPv4 + IPv6 together. Until the dual-family scenarios are implemented,
+a run may exercise one family as its traffic while both families stay
+configured; link-local addresses may carry traffic (on-link between peers).
+The routable-address setup tools plan and apply one family per invocation (see
+[test network](deliverables/test-network.md)). The initial address plan in
+[topologies](topologies.md) uses private
 IPv4 and IPv6 unique-local addresses routable between the intended peers on
 each isolated link. Test VMs must have no external network connectivity,
 including through the host or management network. A different topology or
@@ -173,11 +224,12 @@ record:
   dedicated lab initially; validate and reuse it on subsequent runs.
 - The initial two-VM topology (then three), private-switch and NIC mapping, management
   path isolation, static addresses, selected address family, and address
-  restoration procedure. IPv4-only and IPv6-only remain separate runs.
+  restoration procedure. Both families are always deployed; per-run workload
+  family selection is a stepping stone (IPv4 first, then IPv4 + IPv6).
 - ctsTraffic build/hash, server/client role, exact supported command/config,
   IOCP duplex workload, transfer settings, connection/iteration target,
   duration, and repetitions. Confirm the semantics of CSV outcomes, retries,
-  and successful completion before fixing acceptance calculations.
+  and successful completion before fixing any optional acceptance calculations.
 - Workload-configuration selection and an optional characterization procedure
   that sets target work, monitors, stop conditions, and duration within the
   approved resource policy (numeric bounds or an explicit owner-approved
@@ -185,17 +237,17 @@ record:
 - Exact sources, units, sampling interval, and capture times for process
   memory, system memory, paged/nonpaged pool, pool-tag snapshots, connection
   outcomes, process status, and crash/reboot evidence.
-- The work-rate comparison method and tolerance, and the leak-analysis
-  thresholds for the [leak detection workflow](leak-detection.md), supplied
-  by a reviewed configuration or established through optional
-  characterization. Without approved thresholds, a workload
-  can only be characterization, not a repeatability or leak pass.
+- The work-rate comparison method and, optionally, a tolerance and leak-analysis
+  thresholds for the [leak detection workflow](leak-detection.md), supplied by
+  the scenario for later use on final hardware. They are not calibrated or
+  approved now; without them a workload reports `collected, complete, no
+  verdict`.
 - The full no-verifier state to check, failure handling, clean stop procedure,
   quiescence condition, artifacts, and outcome rules.
 
 **Exit gate:** there are no unresolved `TBD` values that affect safe execution,
-measurement interpretation, or pass/fail. Any intentionally exploratory
-parameter is explicitly marked as pilot-only and cannot produce a pass.
+measurement interpretation, or any pass/fail the scenario chooses to supply.
+Any intentionally exploratory parameter is explicitly marked as pilot-only.
 
 ### Phase 1A — Select parameters or characterize the system
 
@@ -204,15 +256,14 @@ when selecting a suitable existing configuration:
 
 1. **Existing configuration:** inventory candidate configurations, assign each
    an ID/version, and document its scenario, topology, IO model, address family,
-   resource assumptions, workload, measurement policy, and acceptance limits.
+   resource assumptions, workload, measurement policy, and any optional acceptance limits.
    Existing test scripts are candidates to review, not automatically approved
    clean-run presets. In particular, the randomized-failure reliability script
    must not be used unchanged for the no-fault G1B scenario.
 2. **System characterization:** after the lab is provisioned and all setup
    gates pass, use bounded short workloads to measure capacity and derive
    candidate connection counts, transfer settings, longhaul duration,
-   repetitions, warm-up/cooldown policy, resource limits, and comparison
-   thresholds. Define initial safety bounds and stop conditions before the
+   repetitions, warm-up/cooldown policy, and resource limits. Define initial safety bounds and stop conditions before the
    first workload, not from its results.
 3. **Common output:** resolve either route into a versioned parameter record
    linked to the snapshot and scenario. Record whether values came from a
@@ -222,16 +273,16 @@ when selecting a suitable existing configuration:
    drift for every run. A preset is not permission to exceed device limits;
    reject incompatible presets rather than silently changing their load.
    Require both verifiers disabled and the approved pool-tag tool for G1B
-   characterization as well as acceptance runs.
+   characterization as well as any other run.
 
 Characterization outputs describe observed workload and memory behavior;
-they are not themselves a longhaul acceptance pass. Do not derive tolerances
-solely to make an observed regression pass. Retain the derivation, reference
-runs, and approval for each proposed threshold.
+they are informational and carry no verdict. No tolerance or threshold is
+derived or approved now; if a scenario later supplies one on final hardware,
+retain its derivation and reference runs.
 
 **Exit gate:** users can choose either route, inspect every resolved value,
-and reuse the resulting configuration. Missing acceptance thresholds permit
-only explicitly labeled characterization, never an acceptance pass.
+and reuse the resulting configuration. Missing thresholds are normal: the run
+reports `collected, complete, no verdict`.
 
 ### Phase 2 — Define the system snapshot contract
 
@@ -340,7 +391,7 @@ without losing evidence or duplicating resources.
 
 ### Phase 3B — Compare PowerShell Direct and WinRM
 
-On the provisioned two-VM lab, run the evaluation use cases from
+On the provisioned lab (two or three VMs), run the evaluation use cases from
 [remote control and firewall](remote-control-and-firewall.md) with each
 channel. Use short ctsTraffic workloads; this phase measures the control
 channel, not the product. RC-07 through RC-09 need network faults and the
@@ -373,8 +424,8 @@ The definition must include:
   supported OS/architecture, and expected device roles.
 - Exact workload settings and command construction, expected connection and
   work counts, duration, repetitions, verifier state, and fault model.
-- Every measurement's source, unit, interval, capture points, acceptance
-  threshold, missing-data behavior, and artifact path.
+- Every measurement's source, unit, interval, capture points, optional
+  acceptance threshold, missing-data behavior, and artifact path.
 - Resource bounds, monitor-loss behavior, stop conditions, cleanup/recovery
   operations, and allowed operator actions.
 - Required and optional artifacts, summary calculations, outcome rules, and
@@ -387,9 +438,10 @@ For G1B, require verifier-disabled configuration, no fault injection,
 user-mode memory, kernel pool, process health, and system health.
 
 **Exit gate:** a scenario file cannot be accepted if a required command,
-measurement source, unit, or safety bound is missing. Acceptance mode also
-requires every pass/fail threshold; characterization mode explicitly marks
-the thresholds it is investigating and cannot report an acceptance pass.
+measurement source, unit, or safety bound is missing. Pass/fail thresholds are
+optional: a scenario that supplies them may have them applied, and one that
+does not reports `collected, complete, no verdict`. Neither is a completion
+gate for the infrastructure.
 
 ### Phase 5 — Implement preflight and safe scenario execution
 
@@ -418,8 +470,8 @@ before any state-changing action:
    characterization and warm-up. Only a current `Ready` permits workload
    release; if launch is delayed, rerun the check with a new evidence path.
 5. **Closeout:** collect and verify artifacts, write a manifest and summary,
-   calculate criteria, classify the result as passed, failed, inconclusive, or
-   aborted, and retain deviations/incidents.
+   report any mandatory incident (see [run outcomes](goals-and-scenarios.md#run-outcomes-mandatory-incidents-versus-optional-verdicts)),
+   evaluate any scenario-supplied criteria, and retain deviations and incidents.
 
 The first runner must not enable verifiers or inject faults. Those paths need
 separate reviewed scenario definitions and safety gates.
@@ -441,7 +493,7 @@ scenario pass or a measured workload failure. Give every measurement a stable
 ID and record its scenario/run ID, device ID, source, UTC timestamp, unit,
 observed value, expected value or limit, result, and artifact reference. Map
 each scenario criterion to all required phase measurements. Missing or
-unreadable required evidence must prevent a pass. Report an observed scenario
+unreadable required evidence must prevent a pass or a `complete` report. Report an observed scenario
 failure as failed even if other evidence is missing; otherwise use inconclusive
 or aborted as appropriate. Record workload outcome, evidence completeness,
 and cleanup status separately so one cannot hide another.
@@ -458,7 +510,7 @@ and the scenario's desired state.
 | SET-02 VM configuration | VM state, generation/config version, vCPU count, static/dynamic memory settings, firmware/Secure Boot, integration services, attached disks and recovery point | Hyper-V host configuration query/export compared with approved desired VM configuration | Every owned lab VM matches the approved scenario; missing or unexplained lab resources block execution. Inventory unrelated VMs for capacity but do not modify them. |
 | SET-03 vSwitch and port configuration | Switch ID/name/type, isolation mode, physical-adapter binding, management-OS sharing, extensions, switch ports, VLAN/QoS settings, and attached vNICs | Hyper-V switch/port configuration query/export; record each switch and attachment | Each test link maps to the planned isolated switch and expected endpoints. No test mutation can reach the management path. No unexpected attachment or setting is allowed on owned test switches; unrelated switches are not modified. |
 | SET-04 Guest vNIC, IP, and firewall configuration | vNIC ID/name/MAC, connected switch, link state, VLAN/QoS, guest interface index, address/prefix, routes, neighbors, DNS, gateways, network profile per adapter, firewall profile settings, and the effective `ctsTraffic Reliability` rules | Hyper-V vNIC inventory plus guest network and firewall configuration; values/counts and before/after comparison; ICMP and short ctsTraffic reachability check per test link | Every endpoint has the exact planned test configuration, no duplicate address or unintended route exists, firewall rules match the scenario's ports and local/remote IP addresses without application, service, or interface filters, every test link is reachable, and the separate management connection is reachable. |
-| SET-05 Capacity and recovery readiness | Assigned and available CPU/RAM/storage, recovery-point identity, free artifact space, and declared resource envelope | Host/guest inventory and live capacity counters; counts, bytes, percentages | Available capacity meets the calibrated minimum and remains within the approved envelope; recovery path and artifact space are available. |
+| SET-05 Capacity and recovery readiness | Assigned and available CPU/RAM/storage, recovery-point identity, free artifact space, and declared resource envelope | Host/guest inventory and live capacity counters; counts, bytes, percentages | Available capacity meets the declared minimum and remains within the approved envelope; recovery path and artifact space are available. |
 | SET-06 Tools, remote operations, verifier state | Declared control channel and session result, ctsTraffic/support-tool versions and hashes, debugger package cache check and installed version with `cdb.exe`/`ntsd.exe`/`appverif.exe` file versions, driver versions, verifier configuration, monitor/counter availability | Remote command result, version/hash records, cache metadata and MSI install log, verifier-state capture; status and exact identifiers | Every device is controllable and has the approved tool/configuration, including the same debugger package version on all guests of an architecture; both verifiers are disabled for G1B; all required monitors can collect data. |
 | SET-07 Baseline evidence readiness | Noise-floor snapshots, event-log position, network state, counter sample timestamps, and process-sampler readiness | Counter/snapshot outputs; bytes/counts and capture timestamps | The persistent servers are running, the noise-floor snapshots defined in [leak detection](leak-detection.md) exist for every applicable device with valid timestamps/units, and sampling begins before the warm-up iteration. |
 | SET-08 Setup mutation audit | Actual changes made by setup versus the approved plan, including VM, vSwitch, vNIC, IP, route, firewall rule, WinRM/host trust, debugger package install/upgrade, host package cache refresh, and verifier changes | Before/after configuration diff and setup operation log | Every change is declared and applied successfully; no unapproved change or unexplained drift remains. |
@@ -473,13 +525,13 @@ acceptable evidence.
 
 | Measurement ID | What to verify and record | Source / unit / timing | Scenario criterion |
 | --- | --- | --- | --- |
-| EXE-01 Invocation and process state | Exact command/config hash, target, process ID, launch/readiness/exit times, exit code, per-process standard output/error files, and listener/client roles | Runner event log and per-device process status; UTC timestamps/status | Required processes start on all assigned devices, execute the approved command, and exit as expected. A nonzero exit code not fully explained by classified `-TimeLimit` cutoff errors fails G1B-07. |
-| EXE-02 Connection outcomes | Attempted, established, completed, failed, retried/replaced connections and success rate | ctsTraffic aggregate output and per-connection CSV; counts and percent, from first attempt through final completion | Every failure is counted; zero unexpected failures for this no-fault run. Retries do not erase earlier failures (G1B-01). |
-| EXE-03 Payload correctness | Data-verification successes/errors and completed transfers | ctsTraffic `-Verify:data` output; counts and bytes, over the complete run | All completed transfers verify; zero data-integrity errors (G1B-02). |
-| EXE-04 Work and elapsed time | Completed connections, transferred bytes, actual duration, and work rate per `-TimeLimit` iteration | ctsTraffic output, status file, and CSV plus coordinated timestamps; counts, bytes, seconds, rate | Each measured iteration meets the calibrated target; iteration-to-iteration and run-to-run variance is assessed only after a tolerance is approved (G1B-03). |
-| EXE-05 User-mode memory | Persistent server process private bytes, handles, and threads at each snapshot; client process time series per iteration, with peaks and missing samples | Process counters at snapshots `S0` … `S5` plus per-iteration time series; bytes/counts and UTC timestamps | Complete series with the defined sampling interval; analyzed by [leak detection](leak-detection.md) (G1B-04). |
-| EXE-06 System memory and kernel pool | Available/committed memory, paged/nonpaged pool, and system handle count: time series plus values at each snapshot | Per-device Windows performance-counter capture; bytes/counts, timestamps, sample interval | No missing required windows; transient peaks recorded; snapshot values analyzed by leak detection (G1B-05). |
-| EXE-07 Pool allocations | Pool-tag snapshots at the noise floor and `S0` … `S5` | Approved pool-tag tool output; per-tag counts/bytes and UTC time | Snapshot capability is mandatory before any workload. Every snapshot in the series is present and attributable; analyzed by leak detection (G1B-06). |
+| EXE-01 Invocation and process state | Exact command/config hash, target, process ID, launch/readiness/exit times, exit code, per-process standard output/error files, and listener/client roles | Runner event log and per-device process status; UTC timestamps/status | Required processes start on all assigned devices, execute the approved command, and exit as expected. A nonzero exit code not fully explained by classified `-TimeLimit` cutoff errors is recorded and reported; it is a failure only if the scenario supplies that criterion (G1B-07). |
+| EXE-02 Connection outcomes | Attempted, established, completed, failed, retried/replaced connections and success rate | ctsTraffic aggregate output and per-connection CSV; counts and percent, from first attempt through final completion | Every failure is counted and retries do not erase earlier failures; "zero unexpected failures" for this no-fault run is an optional scenario criterion (G1B-01), and without it the counts are returned with no verdict. |
+| EXE-03 Payload correctness | Data-verification successes/errors and completed transfers | ctsTraffic `-Verify:data` output; counts and bytes, over the complete run | Verification successes and errors are counted; "all transfers verify, zero data-integrity errors" is an optional scenario criterion (G1B-02). |
+| EXE-04 Work and elapsed time | Completed connections, transferred bytes, actual duration, and work rate per `-TimeLimit` iteration | ctsTraffic output, status file, and CSV plus coordinated timestamps; counts, bytes, seconds, rate | Complete per-iteration work data is collected and returned; a work target and variance tolerance are optional scenario-supplied inputs, with no verdict without them (G1B-03). |
+| EXE-05 User-mode memory | Persistent server process private bytes, handles, and threads at each snapshot; client process time series per iteration, with peaks and missing samples | Process counters at snapshots `S0` … `S5` plus per-iteration time series; bytes/counts and UTC timestamps | Complete series with the defined sampling interval; numbers returned per [leak detection](leak-detection.md) with no leak verdict (G1B-04). |
+| EXE-06 System memory and kernel pool | Available/committed memory, paged/nonpaged pool, and system handle count: time series plus values at each snapshot | Per-device Windows performance-counter capture; bytes/counts, timestamps, sample interval | No missing required windows; transient peaks recorded; snapshot values returned by leak detection with no verdict (G1B-05). |
+| EXE-07 Pool allocations | Pool-tag snapshots at the noise floor and `S0` … `S5` | Approved pool-tag tool output; per-tag counts/bytes and UTC time | Snapshot capability is mandatory before any workload. Every snapshot in the series is present and attributable; numbers returned by leak detection with no verdict (G1B-06). |
 | EXE-08 Device and verifier health | Process liveness, system uptime/reboot/bugcheck, relevant event-log additions, and verifier state | Per-device health monitor and event/crash logs; status/counts/timestamps | No bugcheck, unexpected reboot, unexplained process failure, monitor loss, or verifier activation (G1B-07, G1B-08). |
 | EXE-09 Monitor completeness and stop decisions | Expected/actual sample counts, gaps, monitor process status, threshold crossings, and stop trigger | Monitor-controller log; counts, timestamps, threshold values | Missing critical monitoring or a stop-condition breach triggers safe abort and cannot produce a pass. |
 
@@ -494,11 +546,11 @@ allowed, the expected final network/VM configuration is the approved baseline.
 | --- | --- | --- | --- |
 | CLN-01 Process and connection shutdown | Graceful stop request, process exit, forced terminations, residual listeners/connections, and drain duration | Runner/process/network status; statuses, counts, seconds | All helpers stop as declared; no unexplained residual process/connection remains. Forced termination is recorded and prevents a clean pass unless explicitly allowed. |
 | CLN-02 VM/vSwitch/network state | VM state/configuration, vSwitch/switch-port/vNIC mappings, VLAN and adapter binding, guest addresses/routes/neighbors, firewall rule group and adapter network profiles, management reachability | Re-query Hyper-V host and guests; diff against approved post-setup state after cleanup | Retain owned VMs/switches and firewall rules and verify they remain reusable. No unapproved configuration drift; management remains reachable. Treat dynamic neighbor/cache changes under an explicit comparison policy, not exact equality. Any unexplained mismatch is a cleanup failure. |
-| CLN-03 Quiescence and leak series | Quiescence-gate result and wait before each snapshot, residual connections, and the final post-cooldown snapshot after servers stop | Per-device counters/snapshots; bytes/counts/elapsed time | Every snapshot in the series met the quiescence gate or is marked `not quiescent`; the leak analysis outcome is recorded (G1B-04 through G1B-06). |
+| CLN-03 Quiescence and leak series | Quiescence-gate result and wait before each snapshot, residual connections, and the final post-cooldown snapshot after servers stop | Per-device counters/snapshots; bytes/counts/elapsed time | Every snapshot in the series met the quiescence gate or is marked `not quiescent`; the leak data outcome (`collected`, `complete` or `inconclusive` for data quality) is recorded (G1B-04 through G1B-06). |
 | CLN-04 User-mode memory closeout | Last live sample and exit time of each client and of the persistent servers; post-exit process memory explicitly marked not applicable | Execution time-series and process monitor; bytes/timestamps/status | Required live samples exist before exit and are linked to G1B-04; do not treat a vanished process as a zero-byte sample. |
-| CLN-05 Health and verifier closeout | Final VM/host health, uptime/boot changes, event/crash review, verifier state | Health and verifier queries after cooldown; status/counts | No new bugcheck, unexpected reboot, or verifier activation; system remains usable (G1B-07, G1B-08). |
+| CLN-05 Health and verifier closeout | Final VM/host health, uptime/boot changes, event/crash review, verifier state | Health and verifier queries after cooldown; status/counts | A new bugcheck or unexpected reboot is a mandatory incident (always reported, stops the run); verifier activation and system usability are recorded and judged only against supplied criteria (G1B-07, G1B-08). |
 | CLN-06 Artifact completeness | Expected logs, CSVs, counter files, pool snapshots, configuration diffs, and manifests | Artifact inventory with file size/hash and source device | Every required artifact exists, is readable, time-correlated, and maps to a measurement ID. Missing critical evidence prevents pass and does not erase an already observed failure. |
-| CLN-07 Outcome traceability | Each G1B criterion, its measured value, threshold, evidence reference, and final disposition | Generated run summary; criterion IDs and pass/fail/inconclusive result | The summary derives from recorded measurements; every criterion has evidence and an explicit disposition before the overall outcome is assigned. |
+| CLN-07 Outcome traceability | Each G1B criterion, its measured value, optional scenario-supplied threshold, evidence reference, and final disposition | Generated run summary; criterion IDs and collected/complete/no-verdict (or pass/fail/inconclusive when criteria are supplied) result | The summary derives from recorded measurements; every criterion has evidence and an explicit disposition before the overall outcome is assigned. |
 
 Link SET-01 through SET-08 and CLN-02 to configuration criterion G1B-00.
 Link baseline SET-07 to G1B-04 through G1B-06 where applicable, and verifier
@@ -561,15 +613,14 @@ After every earlier gate passes:
 4. Run preflight, review the no-mutation plan, and obtain operator approval.
 5. Execute setup, capture baselines, run the fixed-duration clean workload,
    monitor all participants, and perform cooldown.
-6. Verify all expected artifacts and analyze connection outcomes, payload
+6. Verify all expected artifacts and report connection outcomes, payload
    verification, work rate, user-mode memory, pool deltas, process/system
-   health, and verifier state against the declared criteria.
-7. Evaluate all criteria with their resolved thresholds. A run still
-   establishing thresholds belongs to characterization, not full acceptance;
-   missing evidence never counts as success.
+   health, and verifier state, against any criteria the scenario declares.
+7. Evaluate only the thresholds the scenario supplies; with none, report
+   `collected, complete, no verdict`. Missing evidence never counts as success.
 8. Retain the lab and repeat the full scenario (each run on a fresh boot with
-   its own leak series) enough times to assess run-to-run work-rate
-   repeatability. Preserve each run independently and summarize comparisons
+   its own leak series) as needed to show the infrastructure runs reliably
+   and repeatably. Preserve each run independently and summarize comparisons
    without overwriting raw data.
 
 ### Later work item — Declared lab constraints become scenario parameters
@@ -621,7 +672,7 @@ whether they can:
 - Recover from at least one injected workflow-level failure without losing
   first-failure evidence or leaving the lab in an unknown state.
 
-Do not expand the scenario matrix until this first user can complete the
+Do not begin scenario-matrix design until this first user can complete the
 workflow repeatably and all feedback affecting safety, correctness, or
 interpretability is resolved.
 
@@ -629,7 +680,7 @@ interpretability is resolved.
 
 A full run is **NO-GO** if any item is false:
 
-- [ ] Scenario contract, parameters, measurements, thresholds, and stop
+- [ ] Scenario contract, parameters, measurements, optional thresholds, and stop
   conditions are approved and have no execution-critical TBDs; any resource
   limits or explicit waiver are recorded with owner approval.
 - [ ] Dedicated, recoverable host and guests match a complete reviewed system
@@ -651,6 +702,10 @@ A full run is **NO-GO** if any item is false:
   unresolved attempt. Unknown outcomes inhibit new launches and preserve
   reachable evidence without requiring human intervention.
 - [ ] Operator explicitly approves the exact run plan and target devices.
+- [ ] If the run needs host enrollment (`Register-CtsPilotConnectedHost`) that
+  has not yet been done, enrollment was deferred until end-to-end runs were
+  reproducible and the owner explicitly approved after seeing the exact
+  command, store path and key name.
 
 ## Implementation deliverables and run-time inputs still to resolve
 
@@ -675,11 +730,12 @@ Resolve the relevant decisions in the [plan index](README.md) and
   set in [lab configuration](lab-configuration.md). Automated provisioning and
   retained-lab reuse are required; reimage and destructive recovery are not
   normal cleanup.
-- Exact two-VM and three-VM provisioning steps.
+- Exact two-VM and three-VM provisioning steps (one `lab.v1.json`; see the [roadmap](completion-roadmap.md#docs-to-update-when-labv1json-goes-to-3)).
 - Approved performance counters, proof that the pool-tag script works on ARM64
-  and x64, optional characterization procedure, reviewed preset inventory,
-  and the work-rate tolerance and leak-analysis thresholds (proposed from 3
-  pilot leak series, then approved).
+  and x64, an optional characterization procedure, and a reviewed preset
+  inventory. Work-rate tolerance and leak-analysis thresholds are optional
+  scenario inputs for later use on final hardware; none is proposed or approved
+  now.
 - Exact settings for each [verifier profile](verifier-profiles.md) and the
   crash-dump space policy.
 - How ctsTraffic counts connections in flight at the `-TimeLimit` cutoff

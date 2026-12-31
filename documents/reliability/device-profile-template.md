@@ -27,7 +27,7 @@ scenario-specific load limits by themselves.
 
 Use the adapter inventory to record which interfaces, addresses, and routes a
 scenario will exercise. Capture a fresh profile when the device configuration
-changes materially. For every scenario, calibrate connection counts, IO load,
+changes materially. For every scenario, size connection counts, IO load,
 duration, resource bounds, and stop conditions against the participating
 devices; do not treat this inventory snapshot as a load test.
 
@@ -35,6 +35,6 @@ devices; do not treat this inventory snapshot as a load test.
 
 - **Scenario(s) using this profile:**
 - **Selected test interfaces/addresses:**
-- **Measured baseline and source:**
+- **Observed values and source (informational):**
 - **Candidate workload/resource bounds and measurement source:**
-- **Calibration run / evidence:**
+- **Optional later sizing run / evidence** (none needed now; the lab is not final hardware):

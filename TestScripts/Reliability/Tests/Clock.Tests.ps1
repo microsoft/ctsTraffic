@@ -21,8 +21,9 @@ Post-conditions:
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
-    $script:Definition = Get-CtsLabDefinition -Path (Join-Path $PSScriptRoot '..\lab.v1.json') `
-        -LocalPath (Join-Path $TestDrive 'no-local-overrides.json')
+    . (Join-Path $PSScriptRoot 'CtsTestLab.Fixture.ps1')
+    # Pinned to an in-memory 2-VM lab: the checked-in lab.v1.json declares 3 VMs.
+    $script:Definition = New-CtsTestLab -VmCount 2
     InModuleScope CtsReliability {
         # Hyper-V-only time-source evidence as the guest reader reports it; tests change one field at a time.
         $script:ClockTestTimeSource = {

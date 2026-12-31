@@ -7,8 +7,8 @@ Purpose:
     inert bytes; no test requests native process creation or infers exit from
     a model result.
 Preconditions:
-    Windows PowerShell 5.1 or PowerShell 7+ on Windows, with Pester imported from
-    C:\Users\khorton\OneDrive - Microsoft\Documents\PowerShell\Modules\Pester\6.2.0\Pester.psd1.
+    Windows PowerShell 5.1 or PowerShell 7+ on Windows, with exact Pester 6.2.0
+    imported from a PSModulePath root (...\Pester\6.2.0\Pester.psd1).
     The sibling module must contain the frozen offline and connected guest,
     host admission/authority wrapper, and native custody APIs. The current
     account must be able to create and protect C:\cts-step2-guest-<guid> and
@@ -30,12 +30,16 @@ Post-conditions:
 Describe 'Offline guest reservation frozen contracts' -Tag 'PilotGuestReservation' {
     BeforeAll {
         $ErrorActionPreference = 'Stop'
-        $pesterManifest = 'C:\Users\khorton\OneDrive - Microsoft\Documents\PowerShell\Modules\Pester\6.2.0\Pester.psd1'
         $pester = Get-Module Pester
+        $pesterManifest = if ($null -ne $pester) { Join-Path $pester.ModuleBase 'Pester.psd1' }
+        $pesterRoot = if ($null -ne $pester) { Split-Path (Split-Path $pester.ModuleBase) }
         if ($null -eq $pester -or $pester.Version -ne [version]'6.2.0' -or
-            -not [string]::Equals($pester.ModuleBase, (Split-Path $pesterManifest),
-                [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Fixture prerequisite: import the pinned absolute Pester 6.2.0 manifest in a fresh runspace.'
+            -not [IO.Path]::IsPathRooted($pester.ModuleBase) -or
+            -not (Test-Path -LiteralPath $pesterManifest -PathType Leaf) -or
+            [string][version](Import-PowerShellDataFile -LiteralPath $pesterManifest).ModuleVersion -ne '6.2.0' -or
+            -not [string]::Equals((Split-Path $pester.ModuleBase -Leaf), '6.2.0', [StringComparison]::OrdinalIgnoreCase) -or
+            -not @($env:PSModulePath -split ';' | Where-Object { $_ -and [string]::Equals($_.TrimEnd('\'), $pesterRoot.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase) })) {
+            throw 'Fixture prerequisite: import the pinned absolute Pester 6.2.0 manifest from a trusted module path in a fresh runspace.'
         }
         if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
             throw 'Fixture prerequisite: Windows native custody is required.'
@@ -814,12 +818,16 @@ namespace CtsGuestReservationTest {
 Describe 'Connected guest reservation frozen contracts' -Tag 'PilotGuestReservation' {
     BeforeAll {
         $ErrorActionPreference = 'Stop'
-        $pesterManifest = 'C:\Users\khorton\OneDrive - Microsoft\Documents\PowerShell\Modules\Pester\6.2.0\Pester.psd1'
         $pester = Get-Module Pester
+        $pesterManifest = if ($null -ne $pester) { Join-Path $pester.ModuleBase 'Pester.psd1' }
+        $pesterRoot = if ($null -ne $pester) { Split-Path (Split-Path $pester.ModuleBase) }
         if ($null -eq $pester -or $pester.Version -ne [version]'6.2.0' -or
-            -not [string]::Equals($pester.ModuleBase, (Split-Path $pesterManifest),
-                [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Fixture prerequisite: import the pinned absolute Pester 6.2.0 manifest in a fresh runspace.'
+            -not [IO.Path]::IsPathRooted($pester.ModuleBase) -or
+            -not (Test-Path -LiteralPath $pesterManifest -PathType Leaf) -or
+            [string][version](Import-PowerShellDataFile -LiteralPath $pesterManifest).ModuleVersion -ne '6.2.0' -or
+            -not [string]::Equals((Split-Path $pester.ModuleBase -Leaf), '6.2.0', [StringComparison]::OrdinalIgnoreCase) -or
+            -not @($env:PSModulePath -split ';' | Where-Object { $_ -and [string]::Equals($_.TrimEnd('\'), $pesterRoot.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase) })) {
+            throw 'Fixture prerequisite: import the pinned absolute Pester 6.2.0 manifest from a trusted module path in a fresh runspace.'
         }
         if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
             throw 'Fixture prerequisite: Windows native custody is required.'

@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 2,
+  "scenarioId": "schema-v2-base",
+  "scenarioVersion": 1,
+  "description": "Provisional G1B-shaped schemaVersion 2 scenario used only as the mutation base of the SchemaV2 tests.",
+  "goal": "1B",
+  "participants": [
+    { "role": "server", "vm": "A" },
+    { "role": "client", "vm": "B" }
+  ],
+  "links": [
+    { "linkId": "AB", "vms": ["A", "B"] }
+  ],
+  "reachability": "diagonal",
+  "requires": { "ipv4Min": 1, "ipv6Min": 0, "linkLocal": "none" },
+  "instances": [
+    {
+      "id": "server-a", "role": "server", "mode": "server",
+      "bind": { "link": "AB", "family": "ipv4", "indices": [0] },
+      "port": "auto", "persistent": false, "listen": "bind"
+    },
+    {
+      "id": "client-b", "role": "client", "mode": "client",
+      "bind": { "link": "AB", "family": "ipv4", "indices": [0] },
+      "peer": { "instance": "server-a" }
+    }
+  ],
+  "workload": {
+    "protocol": "tcp",
+    "io": "iocp",
+    "pattern": "duplex",
+    "verify": "data",
+    "connections": 8,
+    "transferBytes": 1073741824,
+    "statusUpdateMs": 5000,
+    "timeLimitMs": 300000
+  },
+  "iterations": {
+    "warmup": 1,
+    "measured": 5,
+    "coolDown": {
+      "quiescence": {
+        "clientsExited": true,
+        "testPortConnectionsRemaining": 0,
+        "cpuBelowPercent": 5,
+        "settleSeconds": 60,
+        "timeoutSeconds": 300
+      }
+    }
+  },
+  "collect": {
+    "leak": { "enabled": true, "noiseFloor": { "count": 3, "intervalMs": 60000 } },
+    "metrics": ["process", "system", "pool"],
+    "sampleIntervalMs": 5000,
+    "requiredSnapshotFields": ["schemaVersion", "snapshotId"]
+  },
+  "instrumentation": {
+    "applicationVerifier": "disabled",
+    "driverVerifier": "disabled",
+    "faultInjection": "none"
+  },
+  "watchdog": { "watchdogMs": 6000000 }
+}

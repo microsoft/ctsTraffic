@@ -1473,3 +1473,319 @@ Describe 'CtsReliability module non-export and existing live-operation refusals'
         $res.HasComplete | Should -BeTrue
     }
 }
+
+Describe 'ConvertTo-CtsWindowsCommandLine (S15 launch boundary: the only argv join)' -Tag 'PilotSuspendedLaunch' {
+    BeforeDiscovery {
+        $bs = [string][char]92
+        $dq = [string][char]34
+        $script:RoundTripCases = @(
+            @{ Id = 'empty argv'; Argv = @() }
+            @{ Id = 'one empty argument'; Argv = @('') }
+            @{ Id = 'empty arguments around a value'; Argv = @('', '', 'a') }
+            @{ Id = 'plain'; Argv = @('a', 'b-c', '-Port:4444') }
+            @{ Id = 'space'; Argv = @('a b', 'c  d') }
+            @{ Id = 'leading and trailing space'; Argv = @(' a', 'b ', ' ') }
+            @{ Id = 'embedded quote'; Argv = @('a' + $dq + 'b') }
+            @{ Id = 'only a quote'; Argv = @($dq) }
+            @{ Id = 'two quotes'; Argv = @($dq + $dq) }
+            @{ Id = 'trailing backslash, no space'; Argv = @('a' + $bs) }
+            @{ Id = 'trailing backslash before the closing quote'; Argv = @('a b' + $bs) }
+            @{ Id = 'trailing backslashes (2) before the closing quote'; Argv = @('a b' + $bs + $bs) }
+            @{ Id = 'trailing backslashes (3) before the closing quote'; Argv = @('a b' + $bs + $bs + $bs) }
+            @{ Id = 'backslash run before an embedded quote'; Argv = @('a' + $bs + $bs + $dq + 'b') }
+            @{ Id = 'one backslash before an embedded quote'; Argv = @('a' + $bs + $dq + 'b') }
+            @{ Id = 'three backslashes before an embedded quote'; Argv = @('a' + $bs + $bs + $bs + $dq + 'b') }
+            @{ Id = 'backslashes then quote at the end'; Argv = @('a ' + $bs + $bs + $dq) }
+            @{ Id = 'backslashes not before a quote stay literal'; Argv = @('a' + $bs + $bs + 'b c' + $bs + 'd') }
+            @{ Id = 'only one backslash'; Argv = @($bs) }
+            @{ Id = 'only backslashes'; Argv = @($bs + $bs + $bs) }
+            @{ Id = 'only backslashes and a space'; Argv = @($bs + $bs + ' ' + $bs + $bs) }
+            @{ Id = 'drive path with spaces'; Argv = @('C:' + $bs + 'Program Files' + $bs + 'x y' + $bs) }
+            @{ Id = 'UNC-like'; Argv = @($bs + $bs + 'server' + $bs + 'share') }
+            @{ Id = 'registry-style option with a quoted path'; Argv = @(('-ConnectionFilename:C:' + $bs + 'a b' + $bs + 'c.csv'), '-Port:1') }
+            @{ Id = 'unicode (BMP)'; Argv = @('caf' + [char]0xE9 + ' ' + [char]0x4E2D + [char]0x6587) }
+            @{ Id = 'unicode (valid surrogate pair)'; Argv = @('a ' + [char]::ConvertFromUtf32(0x1F600) + ' b') }
+            @{ Id = 'no-break space and U+2028 are not argument separators'; Argv = @(('a' + [char]0xA0 + 'b'), ('c' + [char]0x2028 + 'd')) }
+            @{ Id = 'token of 1023 characters'; Argv = @('x' * 1023) }
+            @{ Id = 'token of 1024 characters'; Argv = @('x' * 1024) }
+            @{ Id = 'token of 1025 characters'; Argv = @('x' * 1025) }
+            @{ Id = 'spaced token of 1023 characters'; Argv = @(('x' * 1021) + ' x') }
+            @{ Id = 'spaced token of 1024 characters'; Argv = @(('x' * 1022) + ' x') }
+            @{ Id = 'spaced token of 1025 characters'; Argv = @(('x' * 1023) + ' x') }
+            @{ Id = 'backslash run of 1024 before the closing quote'; Argv = @('a ' + ($bs * 1022)) }
+            @{ Id = 'mixed'; Argv = @('a', '', 'b c', ($bs + $bs + $dq), ('d' + $dq + 'e'), ('f g' + $bs), $bs) }
+        )
+        $script:RejectCases = @(
+            @{ Id = 'NUL'; Cp = 0 }
+            @{ Id = 'TAB'; Cp = 9 }
+            @{ Id = 'LF'; Cp = 10 }
+            @{ Id = 'CR'; Cp = 13 }
+            @{ Id = 'ESC'; Cp = 27 }
+            @{ Id = 'U+001F'; Cp = 0x1F }
+            @{ Id = 'DEL'; Cp = 0x7F }
+            @{ Id = 'C1 U+0080'; Cp = 0x80 }
+            @{ Id = 'C1 U+0085 (NEL)'; Cp = 0x85 }
+            @{ Id = 'C1 U+009F'; Cp = 0x9F }
+            @{ Id = 'lone high surrogate'; Cp = 0xD800 }
+            @{ Id = 'lone high surrogate U+DBFF'; Cp = 0xDBFF }
+            @{ Id = 'lone low surrogate'; Cp = 0xDC00 }
+            @{ Id = 'lone low surrogate U+DFFF'; Cp = 0xDFFF }
+        )
+    }
+
+    BeforeAll {
+        $script:CmdlineModule = Get-Module CtsReliability
+        if (-not ('TestS15CommandLineToArgv' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class TestS15CommandLineToArgv
+{
+    [DllImport("shell32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CommandLineToArgvW(string lpCmdLine, out int pNumArgs);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    public static string[] Parse(string commandLine)
+    {
+        int count;
+        IntPtr list = CommandLineToArgvW(commandLine, out count);
+        if (list == IntPtr.Zero) { throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); }
+        try
+        {
+            string[] result = new string[count];
+            for (int i = 0; i < count; i++) { result[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(list, i * IntPtr.Size)); }
+            return result;
+        }
+        finally { LocalFree(list); }
+    }
+}
+'@
+        }
+        $script:S15Program = 'C:\app dir\prog.exe'
+        function Get-TestParsedArgv {
+            param([string]$Line)
+            # The helper's result excludes the program name (LaunchSpec.Create adds it); CommandLineToArgvW needs one.
+            $full = '"' + $script:S15Program + '"' + $(if ($Line.Length -gt 0) { ' ' + $Line } else { '' })
+            return @([TestS15CommandLineToArgv]::Parse($full))
+        }
+        function Invoke-TestJoin {
+            param($Argv, [switch]$Registry, [string]$ApplicationPath)
+            $arguments = @{ Argv = $Argv; Registry = [bool]$Registry }
+            if ($PSBoundParameters.ContainsKey('ApplicationPath')) { $arguments['App'] = $ApplicationPath }
+            & $script:CmdlineModule {
+                param($a)
+                $splat = @{ Argv = $a.Argv }
+                if ($a.Registry) { $splat['CtsTrafficRegistry'] = $true }
+                if ($a.ContainsKey('App')) { $splat['ApplicationPath'] = $a.App }
+                ConvertTo-CtsWindowsCommandLine @splat
+            } $arguments
+        }
+        function Get-TestJoinFailure {
+            # Returns the exception type name and message of a rejected join, or $null when the join succeeded.
+            param($Argv, [switch]$Registry, [string]$ApplicationPath)
+            try {
+                if ($PSBoundParameters.ContainsKey('ApplicationPath')) { $null = Invoke-TestJoin -Argv $Argv -Registry:$Registry -ApplicationPath $ApplicationPath }
+                else { $null = Invoke-TestJoin -Argv $Argv -Registry:$Registry }
+                return $null
+            }
+            catch {
+                $ex = $_.Exception
+                while ($null -ne $ex.InnerException -and $ex -isnot [System.ArgumentException]) { $ex = $ex.InnerException }
+                return [pscustomobject]@{ Type = $ex.GetType().FullName; Message = $ex.Message }
+            }
+        }
+    }
+
+    It 'round-trips <Id> through the real CommandLineToArgvW' -ForEach $script:RoundTripCases {
+        $line = Invoke-TestJoin -Argv $Argv
+        $parsed = @(Get-TestParsedArgv -Line $line)
+        $parsed[0] | Should -BeExactly $script:S15Program
+        $parsed.Count | Should -Be ($Argv.Count + 1)
+        for ($i = 0; $i -lt $Argv.Count; $i++) { $parsed[$i + 1] | Should -BeExactly $Argv[$i] -Because "argument $i" }
+    }
+
+    It 'returns the empty string for an empty argv and never touches tokens that need no quoting' {
+        (Invoke-TestJoin -Argv @()) | Should -BeExactly ''
+        (Invoke-TestJoin -Argv @('a', '-Port:4444', ('C:' + [char]92 + 'x' + [char]92))) | Should -BeExactly ('a -Port:4444 C:' + [char]92 + 'x' + [char]92)
+    }
+
+    It 'quotes exactly the empty token and a token with a space or a double quote, with the canonical spelling' {
+        $bs = [string][char]92
+        $dq = [string][char]34
+        (Invoke-TestJoin -Argv @('')) | Should -BeExactly ($dq + $dq)
+        (Invoke-TestJoin -Argv @('a b')) | Should -BeExactly ($dq + 'a b' + $dq)
+        (Invoke-TestJoin -Argv @('a b' + $bs)) | Should -BeExactly ($dq + 'a b' + $bs + $bs + $dq)
+        (Invoke-TestJoin -Argv @('a' + $dq + 'b')) | Should -BeExactly ($dq + 'a' + $bs + $dq + 'b' + $dq)
+        (Invoke-TestJoin -Argv @('a' + $bs + $dq)) | Should -BeExactly ($dq + 'a' + $bs + $bs + $bs + $dq + $dq)
+        (Invoke-TestJoin -Argv @('a' + $bs)) | Should -BeExactly ('a' + $bs)
+        (Invoke-TestJoin -Argv @('', 'b')) | Should -BeExactly ($dq + $dq + ' b')
+    }
+
+    It 'joins with exactly one space and no leading or trailing space' {
+        (Invoke-TestJoin -Argv @('a', 'b', 'c')) | Should -BeExactly 'a b c'
+        (Invoke-TestJoin -Argv @('a')) | Should -BeExactly 'a'
+    }
+
+    It 'is not a plain -join: a token with a space needs quoting that the old join did not give' {
+        $argv = @('--marker', ('C:' + [char]92 + 'a b' + [char]92 + 'm.txt'))
+        (Invoke-TestJoin -Argv $argv) | Should -Not -BeExactly ($argv -join ' ')
+    }
+
+    It 'rejects <Id> in a token with ArgumentException and never echoes the token' -ForEach $script:RejectCases {
+        $argv = @('ok', ('SECRETTOKEN' + [string][char]$Cp + 'tail'))
+        $failure = Get-TestJoinFailure -Argv $argv
+        $failure | Should -Not -BeNullOrEmpty
+        $failure.Type | Should -BeExactly 'System.ArgumentException'
+        $failure.Message | Should -Match 'argv\[1\]'
+        $failure.Message | Should -Not -Match 'SECRETTOKEN'
+        $failure.Message | Should -Not -Match 'tail'
+    }
+
+    It 'rejects the control character in the first token as well as in a later one' {
+        (Get-TestJoinFailure -Argv @([string][char]10)).Message | Should -Match 'argv\[0\]'
+        (Get-TestJoinFailure -Argv @('a', 'b', ('c' + [char]0))).Message | Should -Match 'argv\[2\]'
+    }
+
+    It 'rejects a reversed surrogate pair and a half pair, and accepts a valid pair' {
+        (Get-TestJoinFailure -Argv @(([string][char]0xDE00) + [char]0xD83D)).Type | Should -BeExactly 'System.ArgumentException'
+        (Get-TestJoinFailure -Argv @('a' + [char]0xD83D)).Type | Should -BeExactly 'System.ArgumentException'
+        (Get-TestJoinFailure -Argv @([string][char]0xDE00 + 'a')).Type | Should -BeExactly 'System.ArgumentException'
+        (Get-TestJoinFailure -Argv @([char]::ConvertFromUtf32(0x1F600))) | Should -BeNullOrEmpty
+    }
+
+    It 'accepts U+00A0, U+2028 and bidi marks in the generic join (only the registry gate demands printable ASCII)' {
+        (Get-TestJoinFailure -Argv @('a' + [char]0xA0)) | Should -BeNullOrEmpty
+        (Get-TestJoinFailure -Argv @('a' + [char]0x202E)) | Should -BeNullOrEmpty
+    }
+
+    It 'rejects a non-array argv: <Id>' -ForEach @(
+        @{ Id = 'null'; Value = $null }
+        @{ Id = 'string'; Value = 'a b' }
+        @{ Id = 'integer'; Value = 5 }
+        @{ Id = 'hashtable'; Value = @{ a = 1 } }
+    ) {
+        $failure = Get-TestJoinFailure -Argv $Value
+        $failure | Should -Not -BeNullOrEmpty
+        $failure.Type | Should -BeExactly 'System.ArgumentException'
+        $failure.Message | Should -Match 'must be an array'
+    }
+
+    It 'rejects a non-string token: <Id>' -ForEach @(
+        @{ Id = 'null'; Argv = @('a', $null) }
+        @{ Id = 'integer'; Argv = @('a', 5) }
+        @{ Id = 'char'; Argv = @([char]97) }
+        @{ Id = 'nested array'; Argv = @('a', @('b')) }
+    ) {
+        $failure = Get-TestJoinFailure -Argv $Argv
+        $failure | Should -Not -BeNullOrEmpty
+        $failure.Type | Should -BeExactly 'System.ArgumentException'
+        $failure.Message | Should -Match 'is not a string'
+    }
+
+    It 'returns the same text for the same argv and does not change the caller array' {
+        $argv = @('a b', '', ('c' + [char]34))
+        $copy = @($argv)
+        (Invoke-TestJoin -Argv $argv) | Should -BeExactly (Invoke-TestJoin -Argv $argv)
+        for ($i = 0; $i -lt $argv.Count; $i++) { $argv[$i] | Should -BeExactly $copy[$i] }
+    }
+
+    Context '-ApplicationPath length boundary (strictly less than 32767 with the quoted path and one space)' {
+        It 'accepts a total of 32766 and rejects 32767 for a path and one long token (total = 2 + path + 1 + token)' {
+            $path = 'C:\' + ('p' * 96)
+            $room = 32766 - (2 + $path.Length + 1)
+            (Get-TestJoinFailure -Argv @('x' * $room) -ApplicationPath $path) | Should -BeNullOrEmpty
+            $over = Get-TestJoinFailure -Argv @('x' * ($room + 1)) -ApplicationPath $path
+            $over | Should -Not -BeNullOrEmpty
+            $over.Type | Should -BeExactly 'System.ArgumentException'
+            $over.Message | Should -Match '32767'
+        }
+
+        It 'accepts a total of 32766 and rejects 32767 for a path alone (empty argv: total = 2 + path)' {
+            $path = 'C:\' + ('p' * (32766 - 2 - 3))
+            ($path.Length + 2) | Should -Be 32766
+            (Get-TestJoinFailure -Argv @() -ApplicationPath $path) | Should -BeNullOrEmpty
+            (Get-TestJoinFailure -Argv @() -ApplicationPath ($path + 'p')).Message | Should -Match '32767'
+        }
+
+        It 'counts the quoting the join adds: a token that needs quotes grows by two characters' {
+            $path = 'C:\' + ('p' * 96)
+            $room = 32766 - (2 + $path.Length + 1)
+            # A raw token of room-2 characters is quoted to exactly room characters.
+            (Get-TestJoinFailure -Argv @(('x' * ($room - 4)) + ' x') -ApplicationPath $path) | Should -BeNullOrEmpty
+            (Get-TestJoinFailure -Argv @(('x' * ($room - 3)) + ' x') -ApplicationPath $path) | Should -Not -BeNullOrEmpty
+        }
+
+        It 'agrees with LaunchSpec.Create on both sides of the boundary (the early check is the same limit)' {
+            $app = Join-Path $env:SystemRoot 'System32\cmd.exe'
+            $room = 32766 - (2 + $app.Length + 1)
+            $workDir = 'C:\'
+            $okLine = Invoke-TestJoin -Argv @('x' * $room) -ApplicationPath $app
+            { New-CtsPilotLaunchSpec -ApplicationPath $app -Arguments $okLine -WorkingDirectory $workDir } | Should -Not -Throw
+            (Get-TestJoinFailure -Argv @('x' * ($room + 1)) -ApplicationPath $app) | Should -Not -BeNullOrEmpty
+            { New-CtsPilotLaunchSpec -ApplicationPath $app -Arguments ('x' * ($room + 1)) -WorkingDirectory $workDir } | Should -Throw
+        }
+
+        It 'does not check the length when -ApplicationPath is not supplied, and treats an empty path as zero length' {
+            (Get-TestJoinFailure -Argv @('x' * 40000)) | Should -BeNullOrEmpty
+            # empty path: total = 2 + 0 + 1 + token
+            (Get-TestJoinFailure -Argv @('x' * 32763) -ApplicationPath '') | Should -BeNullOrEmpty
+            (Get-TestJoinFailure -Argv @('x' * 32764) -ApplicationPath '') | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    Context '-CtsTrafficRegistry gate' {
+        It 'passes an approved argv through unchanged and refuses a forbidden, unknown, duplicate or abbreviated one' {
+            (Invoke-TestJoin -Argv @('-PrePostRecvs:8', '-Threadpool:runslong') -Registry) | Should -BeExactly '-PrePostRecvs:8 -Threadpool:runslong'
+            foreach ($bad in @('-Iterations:5', '-Foo:1', '-PrePost:8', '-prepostrecvs:8', '/PrePostRecvs:8', '-PrePostRecvs', '-PrePostRecvs:x')) {
+                $failure = Get-TestJoinFailure -Argv @($bad) -Registry
+                $failure | Should -Not -BeNullOrEmpty -Because $bad
+                $failure.Type | Should -BeExactly 'System.ArgumentException'
+                $failure.Message | Should -Match 'LAUNCH-ARGV-FORBIDDEN'
+                $failure.Message | Should -Not -Match ([regex]::Escape($bad))
+            }
+            (Get-TestJoinFailure -Argv @('-PrePostRecvs:1', '-PrePostRecvs:2') -Registry).Message | Should -Match 'LAUNCH-ARGV-FORBIDDEN'
+        }
+
+        It 'applies the generic checks (control character) before the registry, and still allows the generic join without the switch' {
+            (Get-TestJoinFailure -Argv @('-PrePostRecvs:8' + [char]10) -Registry).Message | Should -Match 'control character'
+            (Get-TestJoinFailure -Argv @('-Iterations:5')) | Should -BeNullOrEmpty
+        }
+
+        It 'also enforces the length limit in registry mode' {
+            $path = 'C:\' + ('p' * 32764)
+            (Get-TestJoinFailure -Argv @('-PrePostRecvs:8') -Registry -ApplicationPath $path).Message | Should -Match '32767'
+            (Get-TestJoinFailure -Argv @('-PrePostRecvs:8') -Registry -ApplicationPath 'C:\x.exe') | Should -BeNullOrEmpty
+        }
+
+        It 'fails closed (an error, never a skip) when the registry function is not loaded' {
+            $lib = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\src\PilotSuspendedLaunch.ps1')).Path
+            $ps = [powershell]::Create()
+            try {
+                $null = $ps.AddScript({
+                        param($lib)
+                        . $lib
+                        $hasRegistry = Test-Path -LiteralPath 'function:Test-CtsTrafficLaunchArgv'
+                        $generic = ConvertTo-CtsWindowsCommandLine -Argv @('-Iterations:5')
+                        try { $null = ConvertTo-CtsWindowsCommandLine -Argv @('-PrePostRecvs:8') -CtsTrafficRegistry; $outcome = 'NO-ERROR' }
+                        catch { $outcome = $_.Exception.GetType().FullName + '|' + $_.Exception.Message }
+                        [pscustomobject]@{ HasRegistry = $hasRegistry; Generic = $generic; Outcome = $outcome }
+                    }).AddArgument($lib)
+                $result = @($ps.Invoke())
+                $result.Count | Should -Be 1
+                $result[0].HasRegistry | Should -BeFalse -Because 'the probe runspace dot-sources PilotSuspendedLaunch.ps1 only'
+                $result[0].Generic | Should -BeExactly '-Iterations:5'
+                $result[0].Outcome | Should -Match '^System\.ArgumentException\|.*registry is not loaded'
+            }
+            finally { $ps.Dispose() }
+        }
+    }
+
+    It 'stays internal to the module (no export, no legacy builder)' {
+        $script:CmdlineModule.ExportedCommands.ContainsKey('ConvertTo-CtsWindowsCommandLine') | Should -BeFalse
+        $script:CmdlineModule.ExportedCommands.ContainsKey('Test-CtsTrafficLaunchArgv') | Should -BeFalse
+        $script:CmdlineModule.ExportedCommands.ContainsKey('Test-CtsTrafficLaunchHostPath') | Should -BeFalse
+    }
+}
