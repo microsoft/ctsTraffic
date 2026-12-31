@@ -389,9 +389,13 @@ Describe 'Guest script: registry sections (HKCU test key)' {
 
 Describe 'Guest script: ProtectedDirectories (TestDrive)' {
     BeforeAll {
+        # The guest script asks a command of this name whether the caller is elevated, so a test can pin either answer.
+        function Test-CtsGuestCallerIsAdministrator {
+            ([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+        }
         $script:CurrentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         $script:ExpectedAllowedSids = @('S-1-5-18', 'S-1-5-32-544') + @(
-            if ($script:CurrentUserSid -and ($script:CurrentUserSid -notin @('S-1-5-18', 'S-1-5-32-544'))) {
+            if (-not (Test-CtsGuestCallerIsAdministrator) -and $script:CurrentUserSid -and ($script:CurrentUserSid -notin @('S-1-5-18', 'S-1-5-32-544'))) {
                 $script:CurrentUserSid
             }
         )
@@ -523,6 +527,20 @@ Describe 'Guest script: ProtectedDirectories (TestDrive)' {
         Assert-ProtectedDirectoryAcl $child
 
         (Get-Item1 (Invoke-Script $cfg $true) 'ProtectedDirectories').status | Should -Be 'Compliant'
+    }
+
+    It 'does not grant the current user SID when the caller is an administrator, so the machine-scope launcher accepts the directories (BS27)' {
+        Mock Test-CtsGuestCallerIsAdministrator { $true }
+        $dir = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('prot-bs27-admin-' + [guid]::NewGuid().ToString('n'))))
+        $dry = Get-Item1 (Invoke-Script @{ protectedDirectories = @($dir) } $true) 'ProtectedDirectories'
+        @($dry.before[0].allowedSids) | Should -Be @('S-1-5-18', 'S-1-5-32-544')
+    }
+
+    It 'still grants the current user SID when the caller is not an administrator (BS27)' {
+        Mock Test-CtsGuestCallerIsAdministrator { $false }
+        $dir = [System.IO.Path]::GetFullPath((Join-Path $TestDrive ('prot-bs27-user-' + [guid]::NewGuid().ToString('n'))))
+        $dry = Get-Item1 (Invoke-Script @{ protectedDirectories = @($dir) } $true) 'ProtectedDirectories'
+        @($dry.before[0].allowedSids) | Should -Be @('S-1-5-18', 'S-1-5-32-544', $script:CurrentUserSid)
     }
 
     It 'detects and repairs a protected directory with a Deny ACE or insufficient rights/inheritance on an allowed SID' {

@@ -1979,3 +1979,14 @@ Describe 'Resolve-CtsScenarioPlan: contradictions pinned as implemented (schema 
         $script:Base.Threw | Should -BeFalse
     }
 }
+
+Describe 'Resolve-CtsScenarioPlan: inferred mode (BS01)' -Tag 'S4', 'S4Translator' {
+    It 'plans the client instance when its mode is omitted and the role is literally client' {
+        $explicit = Invoke-TestTranslate -ScenarioBytes (New-TestScenario @())
+        $omitted = Invoke-TestTranslate -ScenarioBytes (New-TestScenario @((New-TestEdit remove '/instances/1/mode')))
+        $explicit.Threw | Should -BeFalse
+        $omitted.Threw | Should -BeFalse
+        Get-TestInstance $explicit.Tree 'client-b' | Should -Not -BeNullOrEmpty
+        Get-TestInstance $omitted.Tree 'client-b' | Should -Not -BeNullOrEmpty
+    }
+}

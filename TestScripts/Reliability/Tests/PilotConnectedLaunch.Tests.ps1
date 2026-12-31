@@ -1582,6 +1582,59 @@ Context 'Pure-CLR GuardianDeadlineMonitor and PilotConnectedDeadlineMonitor' {
         $hMonSync.LossWaitHandle.WaitOne(100) | Should -BeTrue
         $lossReasons | Should -Contain 'ManualLoss'
     }
+
+    It 'does not report ClockRegression when a concurrent CheckNow records a later sample while an earlier one is in flight (BS18)' {
+        $arb = New-CtsPilotSuspendedResumeArbitrator
+        $mon = [CtsReliability.PilotConnectedGuardian.GuardianDeadlineMonitor]::new($arb, [long]([Diagnostics.Stopwatch]::GetTimestamp() + 3600L * [Diagnostics.Stopwatch]::Frequency), 250)
+        $case.Disposables.Add($mon)
+        $state = @{ Calls = 0 }
+        # The 250 ms poll is the maximum and the deadline is an hour away. The scripted clock is passed per call, never stored on the monitor, so the monitor's timer thread cannot invoke a scriptblock (it has no runspace there).
+        # The clock returns real timestamps, so a timer tick that fires during a stall still sees a monotonic sequence.
+        # The first sample is taken, then a second caller samples later and records it before the first reads the last observation.
+        $clock = [Func[long]]{
+            $state.Calls++
+            $sample = [long][Diagnostics.Stopwatch]::GetTimestamp()
+            if ($state.Calls -eq 1) { $null = $mon.CheckNow($clock) }
+            $sample
+        }
+        $mon.CheckNow($clock) | Should -BeTrue
+        $state.Calls | Should -Be 2
+        $mon.LossReason | Should -BeNullOrEmpty
+        $mon.IsLost | Should -BeFalse
+    }
+
+    # The src monitor has no timestamp seam, so this is a stochastic stress check of the same read-before-sample ordering (BS18-G1).
+    # Concurrent CheckNow callers on a real monotonic clock must never be reported as ClockRegression.
+    # Stochastic limit: a pass does not prove the ordering is correct; it only fails when the scheduler happens to interleave a regression (the deterministic proof is the BS18 test).
+    # Uses a RunspacePool so it runs on Windows PowerShell 5.1 as well as PowerShell 7.
+    It 'does not report ClockRegression from concurrent CheckNow callers on the host PilotConnectedDeadlineMonitor (BS18-G1)' {
+        $lossReasons = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+        $onLoss = [Action[string]]{ param($r) $lossReasons.Enqueue($r) }
+        $deadline = [long]([Diagnostics.Stopwatch]::GetTimestamp() + 3600L * [Diagnostics.Stopwatch]::Frequency)
+        $mon = New-CtsPilotConnectedDeadlineMonitor -DeadlineTicks $deadline -PollMilliseconds 10 -OnLossAction $onLoss
+        $case.Disposables.Add($mon)
+        $pool = [runspacefactory]::CreateRunspacePool(8, 8)
+        $pool.Open()
+        $workers = [Collections.Generic.List[object]]::new()
+        try {
+            1..8 | ForEach-Object {
+                $ps = [powershell]::Create()
+                $ps.RunspacePool = $pool
+                $null = $ps.AddScript({
+                    param($m)
+                    for ($n = 0; $n -lt 200000 -and -not $m.IsLost; $n++) { $null = $m.CheckNow() }
+                }).AddArgument($mon)
+                $workers.Add([pscustomobject]@{ Ps = $ps; Async = $ps.BeginInvoke() })
+            }
+            foreach ($w in $workers) { $null = $w.Ps.EndInvoke($w.Async) }
+        }
+        finally {
+            foreach ($w in $workers) { $w.Ps.Dispose() }
+            $pool.Dispose()
+        }
+        $mon.IsLost | Should -BeFalse -Because ($lossReasons.ToArray() -join ',')
+        $lossReasons.Count | Should -Be 0
+    }
 }
 
 Context 'Real local connected guardian and host supervisor (NamedPipe & Stdio)' {

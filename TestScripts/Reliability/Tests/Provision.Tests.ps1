@@ -468,6 +468,29 @@ Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
         Should -Invoke -ModuleName CtsReliability New-VHD -Times 0
     }
 
+    It 'does not replan a disk as Keep after its unattend injection failed, and removes the partial VHD (BS15)' {
+        $diskPath = Join-Path $script:PDef.labRoot 'vhdx\vms\ctsRel-A.vhdx'
+        Mock -ModuleName CtsReliability New-VHD { $null = New-Item -ItemType File -Path $Path -Force }
+        Mock -ModuleName CtsReliability Set-CtsVhdUnattend { throw 'simulated injection failure' }
+        { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipGuestConfiguration } | Should -Throw '*CreateDisk:ctsRel-A*simulated injection failure*'
+        Test-Path -LiteralPath $diskPath | Should -BeFalse
+        $journal = Get-CtsOwnershipJournal -Definition $script:PDef
+        $state = New-State -Journal @($journal.resources) -Files @($diskPath)
+        $topology = Get-CtsLabTopology -Definition $script:PDef -VmCount 2
+        $plan = Get-Plan $state $topology $script:PDef
+        (Get-PlanItem $plan 'Disk' $diskPath).Action | Should -Not -Be 'Keep'
+    }
+
+    It 'warns, and still fails with the injection error, when the partial VHD cannot be removed (BS15)' {
+        $diskPath = Join-Path $script:PDef.labRoot 'vhdx\vms\ctsRel-A.vhdx'
+        Mock -ModuleName CtsReliability New-VHD { $null = New-Item -ItemType File -Path $Path -Force }
+        Mock -ModuleName CtsReliability Set-CtsVhdUnattend { throw 'simulated injection failure' }
+        Mock -ModuleName CtsReliability Remove-Item { throw 'simulated locked vhd' } -ParameterFilter { $LiteralPath -eq $diskPath }
+        Mock -ModuleName CtsReliability Write-Warning { }
+        { Invoke-CtsLabProvision -Definition $script:PDef -Apply -SkipGuestConfiguration } | Should -Throw '*CreateDisk:ctsRel-A*simulated injection failure*'
+        Should -Invoke -ModuleName CtsReliability Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -like "*$diskPath*could not be removed*simulated locked vhd*" }
+    }
+
     It 'does not alter existing VmDisks directory ACL when existing disks are Keep' {
         $vmDisks = Join-Path $script:PDef.labRoot 'vhdx\vms'
         $null = New-Item -ItemType Directory -Path $vmDisks -Force

@@ -135,7 +135,7 @@ namespace CtsReliability.PilotSuspended
         public SuspendedLaunchException(SuspendedLaunchErrorCode code, string message, int nativeError)
             : this(code, message, nativeError, null, false) { }
 
-        internal SuspendedLaunchException(SuspendedLaunchErrorCode code, string message,
+        public SuspendedLaunchException(SuspendedLaunchErrorCode code, string message,
             int nativeError, uint? waitStatus, bool executionUnknown)
             : base(message)
         {

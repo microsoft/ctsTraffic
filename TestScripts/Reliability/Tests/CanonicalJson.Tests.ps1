@@ -713,3 +713,9 @@ Describe 'Compare-CtsUtf8Ordinal' {
         $mismatches | Should -BeNullOrEmpty
     }
 }
+Describe 'Object members named like dictionary properties (BS05)' {
+    It 'serializes a Hashtable whose members are named Keys and Count with every member present' {
+        $d = @{ Keys = @(); Count = 3; Other = 1 }
+        Get-Canonical $d | Should -BeExactly '{"Count":3,"Keys":[],"Other":1}'
+    }
+}

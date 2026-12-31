@@ -439,9 +439,23 @@ function Invoke-CtsLabProvision {
                         }
                     }
                     $null = New-VHD -Path $d.Path -ParentPath $golden.Vhdx -Differencing -ErrorAction Stop
+                    # Record ownership only after the unattend injection succeeds, so a half-prepared disk is never replanned as Keep.
+                    try {
+                        $unattend = New-CtsUnattendXml -ComputerName $d.ComputerName -Credential $credential -Architecture $arch
+                        Set-CtsVhdUnattend -VhdPath $d.Path -UnattendXml $unattend -SetupCompleteCmd (New-CtsSetupCompleteCmd -GuestRootPath $Definition.guest.rootPath)
+                    }
+                    catch {
+                        $injectionFailure = $_
+                        try {
+                            Remove-Item -LiteralPath $d.Path -Force -ErrorAction Stop
+                        }
+                        catch {
+                            # A still-mounted VHD cannot be deleted; tell the operator, since no ownership record exists for it.
+                            Write-Warning "The partial disk '$($d.Path)' could not be removed after its unattend injection failed ($($_.Exception.Message)); remove it manually before rerunning."
+                        }
+                        throw $injectionFailure
+                    }
                     Add-CtsOwnershipRecord -Definition $Definition -Kind Disk -Name $d.Path -Id $d.Path -Detail "parent $($golden.Vhdx)"
-                    $unattend = New-CtsUnattendXml -ComputerName $d.ComputerName -Credential $credential -Architecture $arch
-                    Set-CtsVhdUnattend -VhdPath $d.Path -UnattendXml $unattend -SetupCompleteCmd (New-CtsSetupCompleteCmd -GuestRootPath $Definition.guest.rootPath)
                 }
             }
             'VM' {

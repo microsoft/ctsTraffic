@@ -377,10 +377,10 @@ function ConvertTo-CtsScnTree {
     if ($Value -is [datetime]) { return $Value.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture) }
     if ($Value -is [System.Collections.IDictionary] -or $Value -is [System.Management.Automation.PSCustomObject]) {
         if ($Depth + 1 -gt $script:CtsScnMaxDepth) { Stop-CtsScnParse 'SCN-JSON-TOO-DEEP' $Pointer "nesting is deeper than $($script:CtsScnMaxDepth) levels." }
-        $memberCount = if ($Value -is [System.Collections.IDictionary]) { $Value.Count } else { @($Value.PSObject.Properties).Count }
+        $memberCount = if ($Value -is [System.Collections.IDictionary]) { @($Value.GetEnumerator()).Count } else { @($Value.PSObject.Properties).Count }
         if ($memberCount -gt $script:CtsScnMaxContainer) { Stop-CtsScnParse 'SCN-JSON-TOO-LARGE' $Pointer "an object has more than $($script:CtsScnMaxContainer) members." }
         $pairs = if ($Value -is [System.Collections.IDictionary]) {
-            foreach ($key in $Value.Keys) { [pscustomobject]@{ Name = [string]$key; Value = $Value[$key] } }
+            foreach ($entry in $Value.GetEnumerator()) { [pscustomobject]@{ Name = [string]$entry.Key; Value = $entry.Value } }
         }
         else { foreach ($p in $Value.PSObject.Properties) { [pscustomobject]@{ Name = $p.Name; Value = $p.Value } } }
         $object = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
@@ -421,7 +421,7 @@ function Test-CtsScnMembers {
         Add-CtsScnError $Ctx 'SCN-TYPE' $Path 'must be a JSON object.'
         return $false
     }
-    foreach ($key in @($Node.Keys)) {
+    foreach ($key in @($Node.GetEnumerator() | ForEach-Object { $_.Key })) {
         if (-not (Test-CtsScnOrdinalIn $key $Allowed)) { Add-CtsScnError $Ctx 'SCN-UNKNOWN-MEMBER' (Join-CtsScnPointer $Path $key) "unknown member '$(Format-CtsMessageValue $key)'." }
     }
     foreach ($name in $Required) {
@@ -622,7 +622,7 @@ function Test-CtsScnThresholdValue {
     if ($Ctx.Suppressed) { return }
     $kind = Get-CtsScnKind $Value
     if ($kind -eq 'number') { Add-CtsScnError $Ctx 'SCN-THRESH-NONCANON' $Path 'thresholds numbers must be integers within +-2^53; write decimals as strings.' }
-    elseif ($kind -eq 'object') { foreach ($key in @($Value.Keys)) { Test-CtsScnThresholdValue $Ctx $Value[$key] (Join-CtsScnPointer $Path $key) } }
+    elseif ($kind -eq 'object') { foreach ($key in @($Value.GetEnumerator() | ForEach-Object { $_.Key })) { Test-CtsScnThresholdValue $Ctx $Value[$key] (Join-CtsScnPointer $Path $key) } }
     elseif ($kind -eq 'array') { for ($i = 0; $i -lt $Value.Count -and -not $Ctx.Suppressed; $i++) { Test-CtsScnThresholdValue $Ctx $Value[$i] (Join-CtsScnPointer $Path $i) } }
 }
 

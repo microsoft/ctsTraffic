@@ -1789,3 +1789,20 @@ public static class TestS15CommandLineToArgv
         $script:CmdlineModule.ExportedCommands.ContainsKey('Test-CtsTrafficLaunchHostPath') | Should -BeFalse
     }
 }
+
+Describe 'SuspendedLaunchException as raised for an unconfirmed termination (BS21)' -Tag 'PilotSuspendedLaunch' {
+    # Limit: this proves the five-argument constructor is callable from PowerShell and maps to the expected error record.
+    # It does not drive Complete-CtsPilotSuspendedLaunch to the TerminationUnconfirmed branch, which needs a live suspended process.
+    It 'can be constructed from PowerShell with the five arguments Complete-CtsPilotSuspendedLaunch passes' {
+        $code = [CtsReliability.PilotSuspended.SuspendedLaunchErrorCode]::TerminationUnconfirmed
+        $created = $null
+        { $script:created = [CtsReliability.PilotSuspended.SuspendedLaunchException]::new($code, 'unconfirmed', 0, $null, $true) } | Should -Not -Throw
+        $script:created.Code | Should -Be $code
+        $script:created.ExecutionUnknown | Should -BeTrue
+        $target = [pscustomobject]@{ TerminationUnconfirmed = $true; RetainedOriginalHandle = $null }
+        $record = ConvertTo-CtsPilotSuspendedErrorRecord -Exception $script:created -TargetObject $target
+        $record.Exception | Should -BeExactly $script:created
+        $record.FullyQualifiedErrorId | Should -BeExactly 'PilotSuspendedLaunchTerminationUnconfirmed'
+        $record.TargetObject.TerminationUnconfirmed | Should -BeTrue
+    }
+}

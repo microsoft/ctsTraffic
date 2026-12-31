@@ -234,8 +234,8 @@ namespace CtsReliability.PilotConnected
         public bool CheckNow()
         {
             if (Volatile.Read(ref fired) != 0) return false;
-            long now = Stopwatch.GetTimestamp();
             long prev = Interlocked.Read(ref lastObservedTicks);
+            long now = Stopwatch.GetTimestamp();
             if (now < 0 || now < prev)
             {
                 TriggerLoss("ClockRegression");

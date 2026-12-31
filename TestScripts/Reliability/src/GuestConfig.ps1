@@ -794,7 +794,15 @@ function New-CtsProtectedDirectorySecurity([string[]]$AllowedSids, [System.Secur
 if ($Config.protectedDirectories) {
     $currentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $allowedDirSids = @('S-1-5-18', 'S-1-5-32-544')
-    if ($currentUserSid -and ($allowedDirSids -notcontains $currentUserSid)) {
+    # An elevated caller already reaches these directories through BUILTIN\Administrators; granting its own SID too would make the
+    # machine-scope launcher reject the ancestors as having an untrusted writer. A command of this name, when one exists, is the test seam.
+    $callerIsAdmin = if (Get-Command -Name Test-CtsGuestCallerIsAdministrator -CommandType Function, Cmdlet -ErrorAction SilentlyContinue) {
+        [bool](Test-CtsGuestCallerIsAdministrator)
+    }
+    else {
+        ([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    if ($currentUserSid -and -not $callerIsAdmin -and ($allowedDirSids -notcontains $currentUserSid)) {
         $allowedDirSids += $currentUserSid
     }
     $seenDirs = @{}
@@ -885,8 +893,7 @@ if ($Config.protectedDirectories) {
             $checked = Assert-CtsNonReparseDirectoryPath $entry.path
             $targetOwner = $null
             if ($checked.exists -and -not $entry.ownerTrusted) {
-                $principal = [System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()
-                $targetOwner = if ($principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
+                $targetOwner = if ($callerIsAdmin) {
                     [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
                 }
                 else {

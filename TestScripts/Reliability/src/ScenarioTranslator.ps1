@@ -341,6 +341,16 @@ function Get-CtsPlanWorkloadTokens {
     return , $tokens
 }
 
+function Get-CtsPlanNodeMode {
+    # The instance mode as the schema infers it: an explicit mode, else a role literally named server or client.
+    param($Node)
+    $mode = $Node['mode']
+    if ($null -ne $mode) { return $mode }
+    $role = $Node['role']
+    if ((Test-CtsScnOrdinalEq $role 'server') -or (Test-CtsScnOrdinalEq $role 'client')) { return $role }
+    return $null
+}
+
 function Resolve-CtsPlanPeers {
     # Resolves every client to its listener and expands diagonal pairs (or one mesh instance). Returns the run
     # instances (declaration order) and records which listeners and NICs use link-local.
@@ -352,7 +362,7 @@ function Resolve-CtsPlanPeers {
     $position = -1
     foreach ($node in $Tree['instances']) {
         $position++
-        if (-not (Test-CtsScnOrdinalEq $node['mode'] 'client')) { continue }
+        if (-not (Test-CtsScnOrdinalEq (Get-CtsPlanNodeMode $node) 'client')) { continue }
         $path = "/instances/$position"
         $vm = $roleVm[[string]$node['role']]
         $bind = ConvertTo-CtsPlanBind $node['bind'] $vm $Index
@@ -440,7 +450,7 @@ function Resolve-CtsPlanServers {
     $position = -1
     foreach ($node in $Tree['instances']) {
         $position++
-        if (-not (Test-CtsScnOrdinalEq $node['mode'] 'server')) { continue }
+        if (-not (Test-CtsScnOrdinalEq (Get-CtsPlanNodeMode $node) 'server')) { continue }
         $vm = $roleVm[[string]$node['role']]
         $listen = [string]$node['listen']
         $server = @{
@@ -635,7 +645,7 @@ function Resolve-CtsScenarioPlan {
     foreach ($node in $tree['instances']) {
         $position++
         $path = "/instances/$position/id"
-        if (Test-CtsScnOrdinalEq $node['mode'] 'server') {
+        if (Test-CtsScnOrdinalEq (Get-CtsPlanNodeMode $node) 'server') {
             $server = $serversById[[string]$node['id']]
             if ($server.Port -le 0) { continue }
             $argv = [System.Collections.Generic.List[string]]::new()

@@ -123,7 +123,7 @@ function ConvertTo-CtsCanonicalJsonCore {
         $escapedKeys = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
         $folded = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         $source = if ($Value -is [System.Collections.IDictionary]) {
-            foreach ($key in $Value.Keys) { [pscustomobject]@{ Name = [string]$key; Value = $Value[$key] } }
+            foreach ($entry in $Value.GetEnumerator()) { [pscustomobject]@{ Name = [string]$entry.Key; Value = $entry.Value } }
         }
         else { foreach ($p in $Value.PSObject.Properties) { [pscustomobject]@{ Name = $p.Name; Value = $p.Value } } }
         foreach ($member in $source) {
@@ -135,7 +135,7 @@ function ConvertTo-CtsCanonicalJsonCore {
             catch { throw (New-CtsCanonicalJsonException $_.Exception.Message $childPointer) }
             $pairs[$member.Name] = $member.Value
         }
-        $keys = [System.Collections.Generic.List[string]]::new([string[]]@($pairs.Keys))
+        $keys = [System.Collections.Generic.List[string]]::new([string[]]@($pairs.GetEnumerator() | ForEach-Object { $_.Key }))
         $keys.Sort([System.Comparison[string]] { param($x, $y) Compare-CtsUtf8Ordinal -Left $x -Right $y })
         $members = foreach ($key in $keys) {
             $escapedKeys[$key] + ':' + (ConvertTo-CtsCanonicalJsonCore -Value $pairs[$key] -Pointer ($Pointer + '/' + (ConvertTo-CtsCanonicalJsonPointerToken $key)) -Depth ($Depth + 1))

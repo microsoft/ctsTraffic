@@ -207,9 +207,18 @@ namespace CtsReliability.PilotConnectedGuardian
 
         public bool CheckNow()
         {
+            return CheckNow(null);
+        }
+
+        // Test seam: a per-call clock replaces Stopwatch.GetTimestamp() so a concurrent sample can be interleaved deterministically.
+        // It is never stored, so the monitor's timer thread can only ever use the real clock.
+        public bool CheckNow(Func<long> timestampSource)
+        {
             if (Volatile.Read(ref fired) != 0) return false;
-            long now = Stopwatch.GetTimestamp();
+            // Read the last observation before sampling the clock: a concurrent caller can only record a later sample
+            // after this point, so a sample taken now is never compared with one taken after it.
             long prev = Interlocked.Read(ref lastObservedTicks);
+            long now = timestampSource != null ? timestampSource() : Stopwatch.GetTimestamp();
             if (now < 0 || now < prev)
             {
                 TriggerLoss("ClockRegression");
