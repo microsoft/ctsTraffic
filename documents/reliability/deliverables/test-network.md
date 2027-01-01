@@ -262,7 +262,7 @@ non-`Completed` outcome is `Unknown`. The final status is `Ready`,
 `Blocked` or `Unknown`.
 
 The guest is not trusted for step results. `Set-CtsTestNetwork` accepts only
-the case-sensitive outcomes `Completed`, `Refused` and `Unknown`; any other
+the outcomes `Completed`, `Refused` and `Unknown`, compared ordinally; any other
 value becomes `Unknown` with the fixed detail "The guest returned an
 unrecognized outcome." The returned step `Detail` is escaped and cut to 200
 characters (the raw `result` record is still journaled).

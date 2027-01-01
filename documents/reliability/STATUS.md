@@ -74,7 +74,26 @@ They have not been reverted or reviewed; treat the host as modified.
 The dual-edition columns below are historical. The runner now runs the host
 suite under PowerShell 7.5+ with Pester 6 only, plus an optional 5.1 guest parse
 step (decision G; implemented in `55df84b` and reviewed by Vault, security-sdl
-and bug-hunter; not yet run on the lab host).
+and bug-hunter; run on the lab host as recorded below).
+
+**Latest full run: lows batch on the lab host** (`DESKTOP-3QI97NR`, AMD64, **not
+elevated**; `Invoke-CtsReliabilityTests.ps1 -IncludeGuestSmoke`, `Share` excluded;
+pwsh 7.7.1, Pester 6.2.0, Windows PowerShell 5.1.29728.1003):
+
+| Run ID (UTC) | Code | pwsh pass/fail/skip/NotRun | 5.1 guest smoke |
+| --- | --- | --- | --- |
+| `20270101T185927Z` | before the test fix | 9070 / 1 / 176 / 2 | 45 / 45 |
+| `20270101T192834Z` | before the test fix | 9070 / 1 / 176 / 2 | 45 / 45 |
+| `20270101T203907Z` | final | 9071 / 0 / 176 / 2, exit 0 | 45 / 45 |
+
+The one failure was intermittent: the `G1bSeriesOrchestrator` test "pins runDir
+... unlocks directory on completion". In repeats it also failed on base `c70dbd9`
+(28 of 150; 40 of 150 on the batch code). The cause is a brief access-denied hold
+on files, inferred to be an on-access scanner (not proved). The fix is test-only:
+the final `Move` is retried for up to 2 s on access denied
+([PIN-1](completion-roadmap.md#open-work-register-branch-head-8d24e26-2026-12-31)
+stays open). Not covered: an elevated run, an ARM64 host, `Share` tests, VM or
+live traffic.
 
 2026-12-31 offline pass on `55df84b` (pwsh 7.7.1, Pester 6.2.0, 98 containers,
 same exclusions): 8822 passed, 5 failed (the same 5 listed below), 172 skipped.
@@ -85,7 +104,7 @@ covers it. The host suite is not run under Windows PowerShell 5.1 by design.
 
 Follow-up on `97670ce` (offline, pwsh 7.7.1, Pester 6.2.0, Windows PowerShell
 5.1.29728.1003; figures below are tester-reported runs, not re-verified by a
-second run; the lab host is still not exercised):
+second run; the lab host was not exercised by them):
 
 - `PilotOfflineAdmission.Tests.ps1`, run through its launcher under both
   Windows PowerShell 5.1 and pwsh 7.7.1: 6 passed, 0 failed, 0 skipped each.
@@ -98,8 +117,8 @@ second run; the lab host is still not exercised):
   parses 45 files under 5.1.29728.1003 and pwsh 7.7.1. `powershell.exe -File`
   and `-Command` both fail early with the 'requires PowerShell 7.5' message.
   This 45/0 run predates the runner's file-count check (a report whose file
-  count differs from the guest set now fails the step) and has not been re-run
-  with it.
+  count differs from the guest set now fails the step); the latest full run
+  above ran with the check.
 - In that run the host suite had 8 failures: the tester's scratch copy lacked
   `documents\reliability` (root-caused; see E3 in the
   [register](completion-roadmap.md#open-work-register-branch-head-8d24e26-2026-12-31)).

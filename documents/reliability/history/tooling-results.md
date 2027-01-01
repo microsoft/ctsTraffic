@@ -4,6 +4,17 @@ Status: **Historical record**. Moved unchanged from
 [reliability tooling tests](../tooling-tests.md), which explains how to run
 the tests. Record new results here.
 
+## 2027-01-01 - Lows batch full run on the AMD64 lab host (`DESKTOP-3QI97NR`)
+
+- **Full run (not elevated; `Invoke-CtsReliabilityTests.ps1 -IncludeGuestSmoke`,
+  `Share` excluded; pwsh 7.7.1 / Pester 6.2.0; final run `20270101T203907Z`):**
+  `9071` passed, `0` failed, `176` skipped, `2` not run. **Windows PowerShell 5.1
+  guest smoke:** `45/45`.
+- **Earlier runs (`20270101T185927Z`, `20270101T192834Z`):** each `9070` passed,
+  `1` failed, with an intermittent access-denied on the final directory `Move`
+  in `G1bSeriesOrchestrator`; it also fails on `c70dbd9`. A test-only retry fix
+  was applied before the final run.
+
 ## 2026-12-27 - ARM64 host pickup (`DESKTOP-BCUQIHL`), new 3-VM lab, offline suite
 
 Base `4bd3a8c` (`docs/windows-networking-reliability-plan`, even with origin);

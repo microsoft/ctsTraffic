@@ -60,7 +60,12 @@ from the declared topology, not a fixed A/B pair.
 
 The one list of work that is deferred, open, unrun or environmental on this
 branch. The register describes branch HEAD `355c330` plus the change in the commit that follows it (440b715); the heading keeps its older HEAD so existing links stay valid. Other sections and [STATUS](STATUS.md) summarise these items and link here;
-this is the full list. Finding IDs (`BS`, `BH-T`, `BH`, `NB`, `V`) come from review reports that
+this is the full list. A later batch (the lows batch after `c70dbd9`) fixes
+further items, marked "fixed" below; "fixed" means the change is in the tree, and
+that batch's test results are in
+[STATUS](STATUS.md#tests-offline-arm64-unless-noted). Finding IDs (`BS`, `BH`,
+`BH-T`, `BH-R`, `BH-O`, `BHA`, `BHB`, `BHC`, `BHD`, `BHF`, `NB`, `V`, `INFO-R2`, `R`,
+`L`, `I`, `P`, `U`, `E`) come from review and validation reports that
 are not in the repository; each entry carries its own description. Paths are
 under `TestScripts\Reliability`. Severities are the validated (capped) ones.
 Line numbers for the validated findings come from the validation tree `b330a2d`
@@ -78,7 +83,7 @@ Pester 6.2.0, each in its own process:
   slot window and cap check, fails closed on missing timing, and empty provenance
   rows are no longer rejected. `G1bLiveSeriesAdapter` 103/0/0 (11 of 17 new
   cases fail without the fix). Residual risk: BS24-R1.
-- **BS05-R1** (translator site): `$byName.get_Keys()`; the test fails without it. The other `.Keys` uses in `src` (about 90) were not swept.
+- **BS05-R1** (translator site): `$byName.get_Keys()`; the test fails without it. The other `.Keys` uses in `src` (about 80) were not swept.
   The other two sites (`ScenarioSchema.ps1:991`, `ScenarioTranslator.ps1:689`)
   are untestable: link ids are restricted to `[A-E][A-E]` at `ScenarioSchema.ps1:962`,
   so the change there is behavior-neutral. `ScenarioTranslator` 437/0/0.
@@ -105,105 +110,122 @@ Pester 6.2.0, each in its own process:
   discarded scope, so `PilotGuestReservation` run after it in the same process
   failed (18/46 failed). Fixed by a module reimport in the G1b AfterAll and a
   `TestStateIsolation.Tests.ps1` regression test (fails without the fix; the
-  one-process pair now gives 167/0/1). Remaining exposure: R4.
+  one-process pair now gives 167/0/1). The remaining exposure (R4) is since fixed.
 
-Open IDs added by these changes: R1 to R4, BH-R1, L2, I1, I2, V5, BS24-R1 (R3 = BH-R2,
-R4 = BH-R4, R1 = BH-R3).
+IDs added by these changes: R1 to R4, BH-R1, L2, I1, I2, V5, BS24-R1 (R3 = BH-R2,
+R4 = BH-R4, R1 = BH-R3). Still open: R2, L2, I1, V5, BS24-R1; R1, R3, R4, BH-R1
+and I2 are fixed.
 
 | ID | Severity | Status | Description | Location | Reason deferred |
 | --- | --- | --- | --- | --- | --- |
 | BS24-R1 | Info | open | The new pure-10054 timing check (window `[start + timeLimit - 3 s, end + 22 s]`, cap `MaxSlotConnections` per slot) is validated only on synthetic fixtures, not against real lab server CSVs; a genuine reset outside the window or above the cap is now rejected. `EvidenceDir` is now required for a pure-10054 run (a caller that omits it fails closed). | `src\G1bLiveSeriesAdapter.ps1` (`Test-CtsG1bServerResetProvenance`) | Runtime evidence needed. |
-| R1 | Low | open | `-IncludeShare` on a host with no `debugger.sources.arm64` now reports Skipped instead of failing loudly; the `BeforeAll` throw is unreachable, and the `BeforeDiscovery` catch turns any lab-definition or import error into a silent skip (= BH-R3, security I2). | `Tests\DebuggerCache.Tests.ps1:8-16,317,321` | Fix: skip only when `-IncludeShare` is not requested, or record the error. |
+| R1 | Low | fixed | (fixed; was: `-IncludeShare` on a host with no `debugger.sources.arm64` reported Skipped instead of failing, and the `BeforeDiscovery` catch hid lab-definition and import errors (= BH-R3, security I2).) The discovery-time skip is removed; requested `Share` tests now fail on such a host, and a direct `Invoke-Pester` there needs `-ExcludeTagFilter Share`. | `Tests\DebuggerCache.Tests.ps1` | n/a |
 | R2 | Low | open | The allow-list validator `Test-CtsGuestAllowList` runs only in the gate test; neither `Test-CtsGuestParse`, the runner nor the 5.1 child report calls it. Stale or renamed entries are not detected. | `Tests\GuestScriptParse.ps1`; `Tests\GuestScriptParseGate.Tests.ps1` | Surfacing it in the runner was declined. |
-| R3 | Low | open | In the `G1bLiveSeriesAdapter` AfterAll the `Import-Module ... -ErrorAction Stop` is first in the `finally`; if it throws (also when `$script:ModulePath` is unset because BeforeAll failed early), the `SuiteRoot` and `ScratchBase` cleanup after it is skipped (= BH-R2). Not triggered in any run. | `Tests\G1bLiveSeriesAdapter.Tests.ps1:719-722` | Fix: move it last or give it its own try. |
-| R4 | Medium-Low | open | Other files that dot-source `src` or reuse the module without `-Force` keep the stale-class hazard fixed only for G1b (= BH-R4, pre-existing). `PilotConnectedLaunch` (dot-sources 9 `src` files, no reimport in AfterAll) then `PilotGuestReservation` (one test each) failed 0/1; then `PilotProductionStopBoundary` 28 passed and 23 failed (51/0/0 alone). `PilotProductionStopBoundary.Tests.ps1:42-45` and `PilotGuestReservation.Tests.ps1:55-58` reuse the module without `-Force`; `PilotOriginalProcessHandle` also dot-sources class files (not run; `PilotFiniteFence` re-imports with `-Force`). The default full run is masked by `-Force` importers in between; subset, filter and reordered runs are exposed. `TestStateIsolation` covers only the G1b to `PilotGuestReservation` pair. | `Tests\PilotConnectedLaunch.Tests.ps1:88,1043-1073` | Fix: `-Force` in the reuse-only files or the leak-fix AfterAll reimport in `PilotConnectedLaunch`. |
-| BH-R1 | Low | open | The allow-list key check `^[^\|]+\|[^\|]+$` rejects a valid key for the `\|\|` token (`src\X.ps1\|\|\|`), so a legitimate entry would fail 'has no problem in the real allow-list'. The list is empty today. | `Tests\GuestScriptParse.ps1:95` | Fix: split on the first `\|` only. |
+| R3 | Low | fixed | (fixed; was: in the `G1bLiveSeriesAdapter` AfterAll a throwing `Import-Module` skipped the `SuiteRoot` and `ScratchBase` cleanup (= BH-R2).) The reimport is now last, in its own `finally`. | `Tests\G1bLiveSeriesAdapter.Tests.ps1` (AfterAll) | n/a |
+| R4 | Medium-Low | fixed | (fixed; was: `PilotConnectedLaunch` dot-sourced `src` with no reimport and `PilotGuestReservation` and `PilotProductionStopBoundary` reused the module without `-Force`, so later files failed on stale classes (= BH-R4).) `PilotConnectedLaunch` now reimports in AfterAll, the two consumers import with `-Force`, and `TestStateIsolation` covers five pairs. `PilotOriginalProcessHandle`, which also dot-sources class files, is unchanged and no failure from it was reproduced. | `Tests\` | n/a |
+| BH-R1 | Low | fixed | (fixed; was: the allow-list key check rejected a valid key for the `\|\|` token.) It now splits on the first `\|` only. | `Tests\GuestScriptParse.ps1` | n/a |
 | L2 | Low | open | The offline-root delete in `PilotGuestReservation.Tests.ps1` checks the name grammar and reparse point but has no owner marker (the connected root has one); a junction planted inside the root is handled by .NET recursive delete on PowerShell 7, not verified on 5.1. Pre-existing, not worsened. | `Tests\PilotGuestReservation.Tests.ps1:385-389` | Pre-existing, not worsened. |
 | I1 | Info | open | The PilotGuestReservation AfterAll removes a non-preexisting empty shared anchor parent key, and the preexisting flags are sampled in BeforeAll, so a concurrent run's keys can be removed or mis-attributed (test-infra flake). | `Tests\PilotGuestReservation.Tests.ps1:886-888,1314-1331` | Acceptable for an opt-in suite. |
-| I2 | Info | open | The `DebuggerCache` `BeforeDiscovery` swallows any exception and skips the whole 'Share' Describe (same cause as R1). | `Tests\DebuggerCache.Tests.ps1:8-15` | Optional `Write-Warning` in the catch. |
-| BH-O1/O4/O5/O8 | Low | open (residual) | Scan residuals: `Some-Module\Join-String` (qualifier regex excludes hyphens) is missed; an allow-list entry for a renamed or removed file is never reported stale; abbreviated `-Par` on a dynamic `& $c` is now a false negative (by design). Separately, greedy first-match slot assignment could mis-assign only if slot windows overlap (time limit under about 25 s; not realistic at 300 s). | `Tests\GuestScriptParse.ps1`; `src\G1bLiveSeriesAdapter.ps1` | Declined or accepted in review. |
+| I2 | Info | fixed | (fixed; was: the `DebuggerCache` `BeforeDiscovery` swallowed any exception and skipped the 'Share' Describe, same cause as R1.) The block is removed. | `Tests\DebuggerCache.Tests.ps1` | n/a |
+| BH-O1/O4/O5/O8 | Low | open (residual; O1 fixed) | Scan residuals (O1, fixed; was: a hyphenated module qualifier such as `Some-Module\Join-String` was missed): an allow-list entry for a renamed or removed file is never reported stale; abbreviated `-Par` on a dynamic `& $c` is now a false negative (by design). Separately, greedy first-match slot assignment could mis-assign only if slot windows overlap (time limit under about 25 s; not realistic at 300 s). | `Tests\GuestScriptParse.ps1`; `src\G1bLiveSeriesAdapter.ps1` | Declined or accepted in review. |
 | V5 | Info | open (Not run) | The `PilotHarnessContracts` gated cases (NB-1) were not run by Vault: its scratch path was not an accepted owned fixed-drive root (2 passed, 17 failed); the hygiene tester's 19/19 is tester-reported and unreproduced. | `Tests\PilotHarnessContracts.Tests.ps1` | Not run by Vault. |
 | NB-5 | Low | open | The offline-admission launcher floor is `>= 7.6.0` with no upper bound (7.7.1 accepted, exact `7.6.*` pin dropped); the child check is `7.*`. The suite is skipped without `CTS_ADMISSION_SCRATCH`. | `Tests\PilotOfflineAdmission.Tests.ps1:405,423,511` | Intended by decision F; the rejection path is unrun (see below). |
 | BH10 | Low | accepted limitation | The `PilotConnectedLaunch.ps1` monitor has only stochastic stress coverage; the deterministic BS18 test is the guard. | `src\PilotConnectedLaunch.ps1:237-238` | Pre-existing; the test comment states the limit. |
 | BH-4 | Info | accepted by design | A 7.5.x preview above 7.5.0 is not vetted for `-DateKind` (7.5.0 previews and release candidates are rejected). | `src\HostRequirements.ps1:42-44` | Accepted by design in the host-version check. |
 | BS15-R1 | Info | accepted trade-off | A failure in `Add-CtsOwnershipRecord` after a prepared disk leaves an unrecorded valid disk; the next plan treats it as a collision. | `src\Provision.ps1:442-458` | Stated trade-off of the BS15 fix; not a defect. |
-| U1 | n/a | unrun-validation | The new runner (decision G) has not been run on the lab host. | `Tests\Invoke-CtsReliabilityTests.ps1` | Lab host not exercised. |
+| BHC-1 | Low | open | The guardian forced-stop loop marks the stop delivered on any observed exit, including after a failed `TerminateProcess`. | `support\PilotConnectedGuardian.ps1` (`Invoke-GracefulAndForcedStop`) | Found in review of the lows batch. |
+| BHC-2 | Medium | open | A `Shutdown` after a watchdog or lease stop can report `Reason=Exited`, `StopRequested=false` and guardian exit 0, which hides the watchdog kill. | `support\PilotConnectedGuardian.ps1` (`Shutdown`) | Found in review of the lows batch. |
+| BHC-3 | Low | open | The deadline monitor sets `fired` before it calls the arbitrator, so a concurrent `PollStatus` can report `lost=true`, `stopRequested=false`. | `support\PilotConnectedGuardian.ps1` (monitor loss trigger) | Found in review of the lows batch. |
+| BHA-2 | Low | open | When `PollClient` sees an exit without an exit code it closes the slot but leaves `activeClient` set, and the next poll reports crashed. | `src\G1bLiveSeriesAdapter.ps1` (`Invoke-CtsG1bLivePollClient`) | Found in review of the lows batch. |
+| BHA-3 | Low | open | `CloseoutClientSlot` does not wrap host auxiliary directory creation, so a failure there loses evidence. | `src\G1bLiveSeriesAdapter.ps1` (`Invoke-CtsG1bLiveCloseoutClientSlot`) | Found in review of the lows batch. |
+| BHB-1 | Low | open | Pilot preflight throws, instead of returning Blocked, on a malformed `snapshot.json`. | `src\PilotPreflight.ps1` (`Test-CtsPilotPreflight`) | Found in review of the lows batch. |
+| BHB-2 | Low | open | The decoded guardian secret is not cleared if creating the protected file throws. | `src\PilotConnectedLaunch.ps1` (bundle staging) | Found in review of the lows batch. |
+| P-01 | Low | open | `management.hostAddress` may equal a derived VM address; validation does not reject it. | `src\Lab.ps1` (lab definition checks) | Found in review of the lows batch. |
+| BHD-4 | Low | open | A relative snapshot `OutputRoot` resolves differently for `New-Item` and for the .NET writes. | `src\Snapshot.ps1` (`New-CtsSnapshot`) | Found in review of the lows batch. |
+| BHF-1 (V-06) | Low | open | The stop helper sets `stopDelivered = $false` when its first check sees the child already exited, which can overwrite a proven `true` from an earlier stop. Narrow window: only when the exit is first seen at that check. Pre-existing. | `support\PilotConnectedGuardian.ps1:641-644` (`Invoke-GracefulAndForcedStop`) | Found in review; not fixed. |
+| PS51-banners | Low | open | Preconditions banners still claim Windows PowerShell 5.1 support for host code, although `CtsReliability.psm1` requires PowerShell 7.5 or later (Core). Host-only files: `ApprovalEnvelope`, `CanonicalJson`, `G1bSeriesOrchestrator`, `G1bSnapshotQuiescence` (also its header comment), `Lab`, `PilotHostAdmissionStore`, `PilotHostAdmissionWrapper`, `PilotProductionStopBoundary`, `Scenario`, `ScenarioLegacyPreset`, `ScenarioSchema`, `ScenarioTranslator`, `TrafficOutput`. Host preconditions of mixed files: `Clock`, `G1bLiveSeriesAdapter`, `GuestConfig`, `PilotConnectedLaunch`, `Provision`, `TestNetwork`. Claims about dual, guest-only and guest script block code are correct. | `src\*.ps1` | Comment-only; pre-existing. |
+| PIN-1 | Low | open | In the `G1bSeriesOrchestrator` test "pins runDir ... unlocks directory on completion", the earlier probe (the move must fail while pinned) accepts any exception, so a transient access-denied hold can also satisfy it without proving the pin. | `Tests\G1bSeriesOrchestrator.Tests.ps1:451-466` | The test fix retries only the final `Move`. |
+| U1 | n/a | closed (run) | The new runner (decision G) ran on the lab host (AMD64, not elevated, `-IncludeGuestSmoke`, `Share` excluded). Final run `20270101T203907Z`: 9071 passed, 0 failed, 176 skipped, 2 NotRun; guest smoke 45/45; exit 0. Two earlier runs each had 1 intermittent failure, addressed by a test-only fix ([STATUS](STATUS.md#tests-offline-arm64-unless-noted)). Not covered: elevated, ARM64 host, `Share` tests, VM or live traffic. | `Tests\Invoke-CtsReliabilityTests.ps1` | Done. |
 | U2 | n/a | unrun-validation | The offline-admission launcher's rejection of pwsh 7.5 and a 7.6 prerelease was never exercised. | `Tests\PilotOfflineAdmission.Tests.ps1:405` | Only pwsh 7.7.1 is installed. |
-| U3 | n/a | unrun-validation | The Windows PowerShell 5.1 guest smoke (45 passed, 0 failed) ran on `97670ce`, before the file-count check; it has not been re-run with it. | `Tests\Invoke-CtsReliabilityTests.ps1:198-200` | About 34 minutes; not re-run. |
+| U3 | n/a | closed (run) | The Windows PowerShell 5.1 guest smoke was re-run with the file-count check in the U1 runs; final run `20270101T203907Z`: 45 passed, 0 failed over 45 files. | `Tests\Invoke-CtsReliabilityTests.ps1:198-200` | Done. |
 | U4 | n/a | partly run (offline full pass done; elevated, ARM64 and 5.1 runs unrun) | Full offline pass on the change (`total.patch` applied to `355c330`, pwsh 7.7.1, Pester 6.2.0, non-elevated, all 100 `*.Tests.ps1` containers including `PilotGuestReservation` and `TestStateIsolation` in one `Invoke-Pester` run; run by the coordinator, log line `RESULT Passed=8988 Failed=0 Skipped=178 Containers=100`, no separate worker report): Passed=8988 Failed=0 Skipped=178; no `C:\cts-*` or `HKCU:\Software\ctsReliability-Test` leftovers (coordinator-reported). The previous pass on `55df84b` was 8822 passed, 5 failed, 172 skipped (the 5 failures were the E1 environmental ones, now skips). The skip count rose by 6 (5 E1 guards and 1 `PilotGuestReservation` skip); not itemized per test. The counts in E2 are for the `55df84b` pass. Still not run: elevated, ARM64-configured and Windows PowerShell 5.1 runs. | `Tests\` | About 34 minutes. |
-| U5 | n/a | closed (run) | `PilotGuestReservation.Tests.ps1` ran 64 passed, 0 failed, 1 skipped (the intentional clock-equality skip) in a fresh process in several scratch runs; it is included in the full offline pass in U4 (Passed=8988 Failed=0 Skipped=178). In one process after `G1bLiveSeriesAdapter` it failed before the test-state leak fix (see the closed list; R4 for the remaining exposure). | `Tests\PilotGuestReservation.Tests.ps1` | Done in the full pass. |
-| E1 | n/a | root-caused (environmental; skip guards added) | Five failures in the full offline pass (the same five on `e2eee82`), reproduced at `355c330`; no product defect found. (1, 2) Real debugger share 'reads the ARM64 MSI version from the share' and 'fills a fresh cache from the share with a valid Authenticode signature': `lab.local.json` has no `debugger.sources.arm64`, so the `BeforeAll` throws (`DebuggerCache.Tests.ps1:321`); the ad hoc pass runs `Share` tests, the official runner excludes them by default. (3) Guest script live dry run 'reads every section of a real VM configuration and changes nothing': needs elevation (`TimeSync` Blocked, HKLM `ctsReliability` key unreadable). (4, 5) `Get-CtsDeviceInventory` verifier tests: needs elevation (one unreadable IFEO subkey, `DefenderAgentScan.exe`, makes the whole section throw, `Inventory.ps1:189`). Fixed in the commit that follows `355c330` as test skip guards (`-Skip` on the ARM64 source or elevation; assertions unchanged): DebuggerCache 32/0/2, Inventory 20/0/3, GuestConfig 610/0/1. Elevated and ARM64-configured runs (skips lifted) were NOT run. An optional product change (tolerate a per-subkey `SecurityException` in the IFEO scan) is not made. | `Tests\DebuggerCache.Tests.ps1`; `Tests\Inventory.Tests.ps1`; `Tests\GuestConfig.Tests.ps1` | Correction to earlier wording: `-ExcludeLive` excludes only `Live`, and tests 1-2 are absent from runner runs because of the default `Share` exclusion; the cause is not a live-test problem. The inventory test 'marks verifier evidence unavailable...' is now a coverage gap when not elevated. |
+| U5 | n/a | closed (run) | `PilotGuestReservation.Tests.ps1` ran 64 passed, 0 failed, 1 skipped (the intentional clock-equality skip) in a fresh process in several scratch runs; it is included in the full offline pass in U4 (Passed=8988 Failed=0 Skipped=178). In one process after `G1bLiveSeriesAdapter` it failed before the test-state leak fix (see the closed list; the remaining exposure, R4, is fixed). | `Tests\PilotGuestReservation.Tests.ps1` | Done in the full pass. |
+| E1 | n/a | root-caused (environmental; skip guards added) | Five failures in the full offline pass (the same five on `e2eee82`), reproduced at `355c330`; no product defect found. (1, 2) Real debugger share 'reads the ARM64 MSI version from the share' and 'fills a fresh cache from the share with a valid Authenticode signature': `lab.local.json` has no `debugger.sources.arm64`, so the `BeforeAll` throws (`DebuggerCache.Tests.ps1:321`); the ad hoc pass runs `Share` tests, the official runner excludes them by default. (3) Guest script live dry run 'reads every section of a real VM configuration and changes nothing': needs elevation (`TimeSync` Blocked, HKLM `ctsReliability` key unreadable). (4, 5) `Get-CtsDeviceInventory` verifier tests: needs elevation (one unreadable IFEO subkey, `DefenderAgentScan.exe`, makes the whole section throw, `Inventory.ps1:189`). Fixed in the commit that follows `355c330` as test skip guards (`-Skip` on the ARM64 source or elevation; assertions unchanged): DebuggerCache 32/0/2, Inventory 20/0/3, GuestConfig 610/0/1. Elevated and ARM64-configured runs (skips lifted) were NOT run. An optional product change (tolerate a per-subkey `SecurityException` in the IFEO scan) is not made. | `Tests\DebuggerCache.Tests.ps1`; `Tests\Inventory.Tests.ps1`; `Tests\GuestConfig.Tests.ps1` | Correction to earlier wording: `-ExcludeLive` excludes only `Live`, and tests 1-2 are absent from runner runs because of the default `Share` exclusion; The cause is not a live-test problem. The later lows batch removed the ARM64-source `-Skip` on the `Share` tests (R1), so a requested `Share` run now fails on such a host. The inventory test 'marks verifier evidence unavailable...' is now a coverage gap when not elevated. |
 | E2 | n/a | open | 172 skipped tests in the `55df84b` pass (176 on `ce00463`), itemized by the investigator (container: skipped, gate; counts are for that pass and may shift with the new E1 skips): `PilotOfflineIntegrated` 43 (`CTS_PILOT_INTEGRATED_SCRATCH`); `PilotOfflineStore` 24 (`CTS_PILOT_OFFLINE_SCRATCH`); `PilotOfflineHost` 19 (`CTS_PILOT_OFFLINE_EVIDENCE`, `CTS_PILOT_OFFLINE_SCRATCH`); `PilotHarnessContracts` 17 (`PilotHarnessScratchOptIn`); `PilotOfflineCustody` 11 (`CTS_PILOT_CUSTODY_SCRATCH`); `PilotOfflineExecutableCustody` 9 (`CTS_PILOT_CUSTODY_TEST_SCRATCH_BASE` or `CTS_PILOT_INTEGRATED_CUSTODY_BLOCK`); `PilotOfflineActivationAnchor` 7 (`CTS_PILOT_ANCHOR_TEST_SCRATCH`); `PilotGuardian` 10 (`PilotHarnessScratchOptIn`); `PilotCustodyNative` 6 (elevation or ACL fixtures, dynamic skips); `PilotOfflineAdmission` 6 (`CTS_ADMISSION_SCRATCH`); `SafePath` 6 (no symlink privilege, unelevated); `PilotSupervisorRehearsal` 4 (`PilotHarnessScratchOptIn`); `PilotJob` 2 and `PilotGuardianStop` 1 (`PilotHarnessScratchOptIn`); `PilotOfflinePipe` 2 (non-admin-group token fixture; Windows PowerShell 5.1 only); `ApprovalEnvelope` 2 (intentional, 'no plan entry'); `BugcheckTest` 1 (symlink, unelevated); `Inventory` 1 and `PoolTag` 1 (elevation). Total 172. | `Tests\` | Opt-in scratch gates, elevation and symlink privilege; runs with the `CTS_*` opt-ins or elevation were not done. |
 | E3 | n/a | root-caused (environmental) | The older `e2eee82` run had 13 failures: the 5 in E1 plus 8 (`capture_device_profile` x4, `populate_template` x4 in `Prototypes.Tests.ps1`). They fail when `documents\reliability` is absent (the scripts read `device-profile-template.md` and `scenario-template.md` relative to `TestScripts\..\documents\reliability\`): a full tree of `e2eee82` and of `355c330` passes 10/0, a tree of `TestScripts\` alone gives 2 passed and 8 failed at both. The original `e2eee82` working directory was not seen; that it lacked `documents` is inferred. Optional hardening (not made): fail fast in `Prototypes.Tests.ps1` with one clear message. | `Tests\Prototypes.Tests.ps1` | Root cause found by investigation. |
 
 ### Validated findings left open (all Low, pre-existing unless noted)
 
 No demonstrated wrong result; each is theoretical, fail-closed or a
-test-oracle gap. Status: open; none is scheduled. Source files (`src\`) for BS,
-`Tests\` for BH-T.
+test-oracle gap. Status: open unless marked fixed; none of the open ones is
+scheduled. Source files (`src\`) for BS, `Tests\` for BH-T.
 
-- **BS, Low:** BS02 generic pilot launch sets no `argumentPolicy`, so the exe
-  fails closed (documented split); BS04 any `Get-NetIPAddress` error reads as
-  "not assigned" (`TestNetwork.ps1:458-464`); BS06 schema misses case-colliding
-  threshold keys and Int64 above 2^53 (translator fails closed later); BS07
-  `-cnotin`/`-cin` not ordinal (`Lab.ps1:395,458,462`); BS08 wrong prefix length
-  in a hand-edited topology accepted (`GuestConfig.ps1:424-428`); BS09
-  contrived shapes escape the snapshot filter (`Snapshot.ps1:295-297`); BS10
-  uppercase `AMD64` fails late, closed (`BugcheckTest.ps1:898,914`); BS11
-  `ScenarioId` always null (`PilotPreflight.ps1:150`); BS12 signer skips the
-  8192-byte size check (`ApprovalEnvelope.ps1:82,87`); BS13 double failure can
-  mask consumed-unknown (`ApprovalEnvelope.ps1:561-570`); BS14 VHD stays mounted
-  if `Get-Disk` fails (`Provision.ps1:656-670`); BS16 `diskMode` Copy ignored
-  (`Lab.ps1:209`); BS17 management IP by last-octet replacement
-  (`Lab.ps1:233,664,678`); BS19 Direct session leaks if its probe fails
-  (`PilotConnectedLaunch.ps1:3498-3525`); BS20 streams and process leak on
-  early failure (`PilotConnectedLaunch.ps1:3076-3219`); BS22 empty enrollment
-  leaf after a native failure (`PilotConnectedLaunch.ps1:954-1026`); BS23
-  `DeadlineMs` unchecked for the client start (`G1bLiveSeriesAdapter.ps1:2300-2307`);
-  BS25 signer and secret undisposed on a mid-run failure
-  (`G1bLiveSeriesAdapter.ps1:1646-1857`); BS26 `AdaptersOverride` drops the
-  offline disqualifier (`G1bLiveSeriesAdapter.ps1:3863-3867,4147`); BS28 plan
-  hard-codes `C:\ctsReliability` (`ScenarioPlan.ps1:341,415-428`); BS29 empty
-  catch after `CleanCompletionObserved` (`PilotConnectedLaunch.ps1:4309-4340`);
-  BS30 unconfirmed stop still terminal (`BugcheckTest.ps1:157-166`); BS31 second
-  Crash fails at `CreateNew` (`BugcheckTest.ps1:866-876`); BS32 same-second
-  snapshot ids overwrite (`Snapshot.ps1:54-56,119-139`); BS33 debugger kill
-  unconfirmed at lock release (`BugcheckTest.ps1:725-728`); BS34 `8:*,13:*`
-  passes `StartsWith("8:")` (`GuestConfig.ps1:1082,1099`); BS35 `-ceq` ignores
-  U+200B (`TestNetwork.ps1:1946-1950`); BS36 `IssueStopLocked` ignores the
-  `RequestStop` result (`PilotSuspendedLaunch.ps1:1139-1162`). BS03 (Overstated)
+- **BS, Low, open:** BS02 generic pilot launch sets no `argumentPolicy`, so the
+  exe fails closed (documented split); BS06 schema misses case-colliding
+  threshold keys and Int64 above 2^53 (translator fails closed later); BS09
+  contrived shapes escape the snapshot filter (`Snapshot.ps1:295-297`); BS22
+  empty enrollment leaf after a native failure
+  (`PilotConnectedLaunch.ps1:954-1026`); BS26 `AdaptersOverride` drops the
+  offline disqualifier (`G1bLiveSeriesAdapter.ps1:3863-3867,4147`); BS31 second
+  Crash fails at `CreateNew` (`BugcheckTest.ps1:866-876`). BS03 (Overstated)
   is a comment tension only (`TestNetwork.ps1:1903-1960`).
-- **BH-T, Low, test gaps** (suite `*.Tests.ps1`, lines in parentheses):
-  ScenarioSchemaV2 T2 missing digest passes (167-170,587-598), T3 flip test
-  never applies the change (375-381), T4 case-only key rename missed
-  (519-535); ScenarioSchema T5 exception leaves Errors empty, shared with
-  ScenarioTranslator (83-99), T6 IPv4/IPv6 limit mix-up passes (430-436);
-  ScenarioTranslator T7 title broader than assertion (966-970); ScenarioEquivalence
-  T8 unchecked `$out[0]` (104-105); SafePath T9 handle leak (515-522), T10 `subst /d`
-  unchecked (671,680); DebuggerCache T11 COM release success-path only (23-34);
-  Snapshot T13 `$global:LASTEXITCODE` (540,545); PilotCommand T14 fixed host path
-  (60-69); GuestConfig T16 5.1 `` `e `` oracle (2312-2316), T17 `OpenSubKey`
-  handles (2985,3212,3220); PilotGuestReservation T20 `WaitForExit` ignored
-  (1176-1185); PilotSuspendedLaunch T22 untracked session (869-884);
-  PilotConnectedLaunch T25 weak `--marker` oracle (2465-2486), T26 sentinel
-  port (2287-2323), T27 `ReadLine` without timeout (720-725), T28 marker/exit
-  event race (358-384); G1bLiveSeriesAdapter T29 `$global:S15Cap` (2859,2983-3006),
-  T30 unresolved whether `clientStopped` comes from the mock (1951-2040);
-  ApprovalEnvelope T31 `Start-Process` before `try` (1172-1176), T32 `BaseApply`
-  in another Describe (1502-1612), T33 weak winner oracle (1196-1198), T34
-  date window expires about 2030-03 (150-152,1789-1793), T35 singleton arrays
-  flattened (783-796); BugcheckTest T37 `catch { $null }` (2142-2143), T38 null
-  plan passes Ready (1966-1979); Clock T39 key before `try` (792-795), T40
-  `if ($sample)` skips assertions (169-184); TestNetwork T42 journal path never
-  checked (757-762,1812-1824), T43 `-Mesh` on IPv4 (2161-2164), T44 only `Skipped`
-  flipped (3031-3038), T45 both sides upper-cased (3045-3055), T46 culture
-  dependence (3517-3541), T47 global state and `CimCalls` reset (3123-3556).
-  Overstated (Low): T1 fabricated `Outputs=0`/`Plan=$null` in catch blocks, T12
-  read-only real inventory, T15 mocks in one `BeforeAll`, T18 hypothetical
-  apply-side regression (`GuestConfig.Tests.ps1:633-643`, the only one from the
-  merge), T21 late callback on a disposed event, T23 PID reuse, T24 fixed
-  `C:\cts-step3b2-connected-scratch`, T36 mock deletes `$FilePath`, T41 pattern
-  leak only in a filtered single-file run.
+- **BS, fixed** (each "was" describes the old behavior): BS04 any
+  `Get-NetIPAddress` error read as "not assigned"; BS07 `-cnotin`/`-cin` not
+  ordinal; BS08 wrong prefix length in a hand-edited topology accepted; BS10
+  uppercase `AMD64` failed late; BS11 `ScenarioId` always null; BS12 the signer
+  and serializer skipped the 8192 size check, so `machineScope` entries whose
+  escaping pushed the text past 8192 produced an envelope the reader refuses;
+  BS13 a dispose failure could mask consumed-unknown (covered by a structural
+  test only); BS14 VHD stayed mounted if `Get-Disk` failed; BS16 `diskMode` Copy
+  ignored; BS17 management IP built by last-octet replacement; BS19 Direct
+  session leaked if its probe failed; BS20 streams and process leaked on early
+  failure; BS23 `DeadlineMs` unchecked for the client start; BS25 signer, secret
+  and host auth undisposed when client closeout threw; BS28 plan hard-coded
+  `C:\ctsReliability`; BS29 empty catch after `CleanCompletionObserved`; BS30
+  unconfirmed stop still terminal; BS32 same-second snapshot ids overwrote;
+  BS33 debugger kill unconfirmed at lock release (now awaited and reported);
+  BS34 `8:*,13:*` passed `StartsWith("8:")`; BS35 `-ceq` ignored U+200B in guest
+  step outcomes; BS36 `IssueStopLocked` ignored the `RequestStop` result.
+- **BHA, fixed:** BHA-1 and BHA-1b (pre-existing): the failure-cleanup
+  rehearsal passed `StartClient` (60000) and `StartServer` (30000) an absolute
+  deadline instead of the current time plus that allowance.
+- **Known limitations of these fixes:** the BS23 check does not mirror the
+  server's post-launch deadline check; the host-side guardian stop (BS20) can
+  add about 15 s under a hung Direct session; the guardian `StopOutcome` and
+  stop error are not written to events or results; with a management subnet
+  written with host bits, VM addresses now derive from the network address
+  (intended by BS17); BS30 treats only an explicit `StoppedAfterTimeout=$false`
+  as unconfirmed, so a failed or timed-out tool-call job keeps the timeout
+  outcome.
+- **BH-T, Low, test gaps, fixed** (suite `*.Tests.ps1`): ScenarioSchemaV2 T2
+  missing digest passed, T3 flip test never applied the change, T4 case-only key
+  rename missed; ScenarioSchema T5 exception left Errors empty (shared with
+  ScenarioTranslator), T6 IPv4/IPv6 limit mix-up passed; ScenarioTranslator T7
+  title broader than assertion (title narrowed to port rules); ScenarioEquivalence
+  T8 unchecked `$out[0]`; Snapshot T13 `$global:LASTEXITCODE`; GuestConfig T16
+  5.1 `` `e `` oracle, T17 `OpenSubKey` handles; PilotGuestReservation T20
+  `WaitForExit` ignored; PilotSuspendedLaunch T22 untracked session;
+  PilotConnectedLaunch T25 weak `--marker` oracle, T26 sentinel port, T27
+  `ReadLine` without timeout, T28 marker/exit event race; G1bLiveSeriesAdapter
+  T29 `$global:S15Cap`, T30 whether `clientStopped` came from the mock;
+  ApprovalEnvelope T31 `Start-Process` before `try`, T32 `BaseApply` in another
+  Describe, T33 weak winner oracle, T34 date window expiring about 2030-03, T35
+  singleton arrays flattened; BugcheckTest T37 `catch { $null }`, T38 null plan
+  passed Ready; Clock T39 key before `try`, T40 `if ($sample)` skipped
+  assertions (a throwing call is still accepted if the message says
+  "inconsistent"); TestNetwork T42 journal path never checked, T43 `-Mesh` on
+  IPv4, T44 only `Skipped` flipped, T45 both sides upper-cased, T46 culture
+  dependence, T47 global state and `CimCalls` reset. T16, T17 and T25 to T28 are
+  hardening with no fail-before evidence.
+- **BH-T, changed but review-only** (not behavior-verified): SafePath T9 handle
+  leak, T10 `subst /d` unchecked; DebuggerCache T11 COM release success-path
+  only; PilotCommand T14 fixed host path.
+- **BH-T, open (Overstated, Low):** T1 fabricated `Outputs=0`/`Plan=$null` in
+  catch blocks, T12 read-only real inventory, T15 mocks in one `BeforeAll`, T18
+  hypothetical apply-side regression (`GuestConfig.Tests.ps1:633-643`, the only
+  one from the merge), T21 late callback on a disposed event, T23 PID reuse, T24
+  fixed `C:\cts-step3b2-connected-scratch`, T36 mock deletes `$FilePath`, T41
+  pattern leak only in a filtered single-file run.
 
 ## Where the project stands (2026-12-27)
 

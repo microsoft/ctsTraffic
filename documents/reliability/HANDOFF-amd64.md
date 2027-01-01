@@ -106,9 +106,9 @@ Remaining to close S14:
    - Run each Windows PowerShell 5.1 guest-smoke run alone (it only parses). Do not run several 5.1 processes
      in parallel (a TypeData load artifact was seen once).
    - A known flaky `Clock` test in `GuestConfig.Tests.ps1` reports `NotRun`.
-   - Never run `PilotProductionStopBoundary.Tests.ps1` and
-     `PilotConnectedLaunch.Tests.ps1` in one process: 23 failures, a pre-existing
-     cross-file state leak reproduced on clean HEAD.
+   - The earlier cross-file state leak between `PilotProductionStopBoundary.Tests.ps1`
+     and `PilotConnectedLaunch.Tests.ps1` is fixed (R4); the full run
+     `20270101T203907Z` ran both in one process with no failures.
    - A stray probe script in `TestScripts\Reliability` breaks
      `EntryScripts.Tests.ps1`, which requires `Tests\<BaseName>.Tests.ps1` for
      every `src\*.ps1`.
@@ -225,7 +225,9 @@ advisories are in the review logs, not preserved in the repository.
   before commit, push or PR (squad rule C20).
 - Phase 3B (PowerShell Direct versus WinRM) and second-operator runbook
   reproduction.
-- AMD64 revalidation of everything. The AMD64 lab (2-VM IPv4, Steps 1-4) was
+- AMD64 revalidation of everything (the non-elevated offline suite has run on
+  AMD64, see [STATUS](STATUS.md#tests-offline-arm64-unless-noted); elevated and
+  live validation have not). The AMD64 lab (2-VM IPv4, Steps 1-4) was
   done earlier on `2.0.4.0\x64`. The shakedown lab VMs `ctsRel-A/B/C` on the
   laptop are ARM64 guests and do not exist on the workstation: re-provision per
   [lab configuration](lab-configuration.md) with `lab.v1.json`. Live runs on

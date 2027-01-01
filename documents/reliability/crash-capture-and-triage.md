@@ -51,6 +51,11 @@ Detection and collection:
   preserved and host copies match by hash, the host `cdb` reading of the dump
   agrees with at least one bugcheck event (41 or 1001), and Defender reports no
   new or changed detection. An unresolved attempt blocks the next one until it is reviewed.
+  If a `Prepare` tool call does not exit and its stop is not confirmed, the
+  outcome is `Unknown` with a reason (not `AcceptanceTimedOut` or
+  `ProbeTimedOut`), so the attempt stays unresolved. A `cdb` that times out
+  is reported as `DumpReaderTimedOut`, plus `DumpReaderKillUnconfirmed` when
+  its exit was not seen within 10 s of the kill.
 - The dump is complete only when `cdb` reports the full address space. The
   format was taken from the first lab crash (2026-12-08, `ctsRel-A`, cdb
   10.0.26100.6584), whose dump the earlier parser wrongly rejected; the

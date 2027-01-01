@@ -99,7 +99,9 @@ the [README](README.md#planning-guardrails).
 
 - One Internal switch, `ctsRel-Mgmt`, with a host vNIC.
 - IPv4 only: `192.168.250.0/24`. Host is `.254`; VM-A is `.1`, VM-B `.2`,
-  and so on. No gateway or DNS on guest management adapters.
+  and so on. No gateway or DNS on guest management adapters. A changed
+  `management.subnet` gives each VM the network address plus its number (VM-A
+  1), and its prefix length must be 29 or less.
 - Used for WinRM evaluation only; never for test traffic. Test addressing is
   in [topologies](topologies.md#address-and-adapter-inventory).
 - The Internal switch provides host-to-guest management only, not external
