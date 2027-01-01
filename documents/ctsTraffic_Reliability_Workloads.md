@@ -12,12 +12,15 @@ Give every network deployment the same baseline workloads, so results can be com
 
 Within each profile there will be 2 roles: server roles which accept connections, and client roles which establish outbound connections. A single device (physical machine, VM) can be scheduled to run a single role, or a single device can be scheduled to run multiple roles.
 
-We have 2 different **Reliability Profiles** - each deliberately focused on measuring specific scenario-scoped behaviors of the networking stack.
+We have 3 different **Reliability Profiles** - each deliberately focused on measuring specific scenario-scoped behaviors of the networking stack.
 
 | Profile | Traffic description | What it looks to measure |
 | --- | --- | --- |
 | **Connection Scale** | Large numbers of short-lived connections, alongside long-lived connections with deliberately different gaps between sends | Servers should reliably accept large numbers of connections, maintaining data transfers across every connection without failures, and teardown all connections cleanly. Different send-gaps in client workloads will more deeply exercise the networking stack by affecting timers that trigger off of data being sent and received (e.g., TCP algorithms). |
 | **Input / Output Endurance** | Maximizing IO throughput across fewer stable connections | Heavy I/O surviving a long period of time and maintaining consistent throughput. |
+| **UDP Streaming** | UDP media streams, run alone | Streams starting, continuing and delivering uncorrupted data, with loss compared against the baseline. |
+
+UDP runs alone because TCP load on the same path would cause drops that make UDP results noise. Mixing TCP and UDP belongs in the resiliency tests, which aren't planned yet.
 
 Connection targets are set **per server role as defined by the Profile.** Multiple client roles (and/or multiple client machines) connecting to that server share the connection target.
 
@@ -61,11 +64,35 @@ A paired baseline uses the same hardware, topology, `ctsTraffic` binary, profile
 - **`-Iterations`:** every machine running a client role uses the same `-Iterations` value; don't divide it between the clients. It sets how many rounds of connections run, so each machine makes `-Connections` × `-Iterations` connections in total and then stops.
 - **`-TimeLimit`:** only a backstop for a run that doesn't end on its own.
 
-Both profiles use `-MsgWaitAll:random`. This option still needs to be added to `ctsTraffic`:
+Both TCP profiles use `-MsgWaitAll:random`. This option still needs to be added to `ctsTraffic`:
 
 - Each side chooses independently for each connection.
 - Split connections about evenly, so baseline and new builds get the same mix.
 - Record each connection's choice, so failures can be traced to it.
+
+### I/O APIs
+
+These apply to TCP. For now, both TCP profiles split connections:
+
+| API | `ctsTraffic` option today | Share of connections |
+|---|---|---|
+| Overlapped I/O | `-io:iocp` (default) | 90% |
+| Registered I/O (RIO) | `-io:rioiocp` | 10% |
+
+How a run selects the split is TBD. `-io` currently applies to a whole `ctsTraffic` process.
+
+**To add later**, each with non-blocking `send()` and `recv()`:
+
+- `select`
+- `WSAEventSelect`
+- `ProcessSocketNotifications`
+
+Their options and shares are also TBD. Expect limitations:
+
+- `-PrePostRecvs` and `-MsgWaitAll` may not apply. For example, `MSG_WAITALL` isn't supported on non-blocking sockets.
+- Some APIs need a minimum OS version. `ProcessSocketNotifications` needs build 20348 or later.
+
+Record the API each connection used, so failures can be traced to it.
 
 ### Connection Scale
 
@@ -193,6 +220,28 @@ ctsTraffic.exe -Target:<server> -Pattern:duplex -Buffer:1048576 -Transfer:562500
 - Overdue: more than 10% over the expected time.
 - `push` and `pull` aren't baseline runs. Use them to narrow down a `duplex` failure.
 
+### UDP Streaming
+
+Run this profile alone, with no TCP traffic. Set the total stream rate well below what the link and hosts can carry, so baseline loss is near zero.
+
+The first version uses only the `ctsTraffic` media stream (`-Protocol:udp`). The client sends `START`, and the server streams frames to it at a fixed rate. Use `-Verify:data`. Nothing is retransmitted. The `-io` option doesn't apply.
+
+| Event | Treatment |
+|---|---|
+| Stream never starts | Failure |
+| Stream stops partway | Failure |
+| Corrupted data | Failure |
+| Lost or duplicate frames | Record the rate and compare with the baseline; not a failure by itself |
+
+Stream counts, rates and durations are TBD.
+
+**Not exercised by the media stream (later work):**
+
+- Request and response traffic; traffic that is streaming client to server (today it's just server to client)
+- Long quiet gaps, such as those that hit NAT timeouts.
+- UDP send and receive offloads.
+- Multicast. `ctsTraffic` needs to add multicast support.
+
 ### Shutdown
 
 | `-Shutdown` | What the client does | `TIME_WAIT` |
@@ -298,4 +347,8 @@ Each pattern or group has only part of the connections, so its own number is sma
 - Add `[low,high]` support to `-BurstDelay` in `ctsTraffic`, and log the values per connection.
 - Test that pacing gives the planned lifetimes and send rate, especially at 50ms, where timer resolution matters.
 - Add stall detection in `ctsTraffic`; no per-connection I/O timeout was found.
+- Decide how a run selects the overlapped and RIO split, and log the API per connection.
+- Add `select`, `WSAEventSelect` and `ProcessSocketNotifications` I/O to `ctsTraffic`, and set their shares.
+- Define UDP stream counts, rates and durations.
+- Add multicast support to `ctsTraffic`.
 - Validate all parameters on real hardware.
