@@ -311,7 +311,7 @@ namespace ctsTraffic
         enum WorkaroundType : std::uint32_t
         {
             NoWorkaroundSet = 0x00000000,
-            AfdRioCloseHang = 0x00000001
+            RioAbortiveClose = 0x00000001
             // next enum    = 0x00000002
         };
 

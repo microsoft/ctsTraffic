@@ -429,7 +429,7 @@ namespace ctsTraffic
         const uint32_t shutdownCloseError =
             (ctsConfig::ProtocolType::TCP == g_configSettings->Protocol &&
              WI_IsFlagSet(ctsConfig::g_configSettings->SocketFlags, WSA_FLAG_REGISTERED_IO) &&
-             WI_IsFlagSet(ctsConfig::g_configSettings->Workarounds, ctsConfig::WorkaroundType::AfdRioCloseHang))
+             WI_IsFlagSet(ctsConfig::g_configSettings->Workarounds, ctsConfig::WorkaroundType::RioAbortiveClose))
             ? WSAECONNABORTED
             : NO_ERROR;
         CloseSocketUnderLock(shutdownCloseError);

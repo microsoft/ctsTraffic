@@ -198,7 +198,7 @@ async engine.
   callers is forbidden (would desync container state). During `Shutdown()` /
   `ShutdownAsync()`, sockets close with `NO_ERROR` by default, or with
   `WSAECONNABORTED` (`SO_LINGER {1,0}` / TCP RST) on RIO TCP sockets when the
-  opt-in `-Workaround:AfdRioCloseHang` flag is enabled.
+  opt-in `-Workaround:RioAbortiveClose` flag is enabled.
 
 ### 3.6 The IO pattern engine — `ctsIOPatternInterface.h` & `ctsIOPattern*.{h,cpp}` (+ policies)
 `ctsIoPatternInterface` (`ctsIOPatternInterface.h`) is the pure-virtual (`= 0`)

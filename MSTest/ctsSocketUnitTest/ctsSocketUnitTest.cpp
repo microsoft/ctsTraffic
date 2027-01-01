@@ -1416,7 +1416,7 @@ public:
         }
     }
 
-    TEST_METHOD(Shutdown_AfdRioCloseHangResetsOnlyRioTcpSockets)
+    TEST_METHOD(Shutdown_RioAbortiveCloseResetsOnlyRioTcpSockets)
     {
         auto& cfg = *ctsConfig::g_configSettings;
         const auto savedProtocol = cfg.Protocol;
@@ -1447,10 +1447,10 @@ public:
             uint32_t expectedLingerResetCalls;
         } cases[] = {
             {
-                .label = L"TCP + RIO + AfdRioCloseHang triggers SO_LINGER reset on Shutdown",
+                .label = L"TCP + RIO + RioAbortiveClose triggers SO_LINGER reset on Shutdown",
                 .protocol = ctsConfig::ProtocolType::TCP,
                 .socketFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
-                .workarounds = ctsConfig::WorkaroundType::AfdRioCloseHang,
+                .workarounds = ctsConfig::WorkaroundType::RioAbortiveClose,
                 .winsockType = SOCK_STREAM,
                 .winsockProto = IPPROTO_TCP,
                 .winsockFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
@@ -1467,20 +1467,20 @@ public:
                 .expectedLingerResetCalls = 0u
             },
             {
-                .label = L"TCP + non-RIO + AfdRioCloseHang does not reset non-RIO sockets",
+                .label = L"TCP + non-RIO + RioAbortiveClose does not reset non-RIO sockets",
                 .protocol = ctsConfig::ProtocolType::TCP,
                 .socketFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
-                .workarounds = ctsConfig::WorkaroundType::AfdRioCloseHang,
+                .workarounds = ctsConfig::WorkaroundType::RioAbortiveClose,
                 .winsockType = SOCK_STREAM,
                 .winsockProto = IPPROTO_TCP,
                 .winsockFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
                 .expectedLingerResetCalls = 0u
             },
             {
-                .label = L"UDP + RIO flag + AfdRioCloseHang does not reset UDP sockets",
+                .label = L"UDP + RIO flag + RioAbortiveClose does not reset UDP sockets",
                 .protocol = ctsConfig::ProtocolType::UDP,
                 .socketFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO,
-                .workarounds = ctsConfig::WorkaroundType::AfdRioCloseHang,
+                .workarounds = ctsConfig::WorkaroundType::RioAbortiveClose,
                 .winsockType = SOCK_DGRAM,
                 .winsockProto = IPPROTO_UDP,
                 .winsockFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,

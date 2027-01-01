@@ -973,11 +973,11 @@ namespace ctsTraffic { namespace Rioiocp
         constexpr DWORD c_stuckContextHintMs = 30000;
         if (!Rioiocp::g_activeContexts.WaitUntilZeroFor(c_stuckContextHintMs))
         {
-            if (!WI_IsFlagSet(ctsConfig::g_configSettings->Workarounds, ctsConfig::WorkaroundType::AfdRioCloseHang))
+            if (!WI_IsFlagSet(ctsConfig::g_configSettings->Workarounds, ctsConfig::WorkaroundType::RioAbortiveClose))
             {
                 ctsConfig::PrintSummary(
                     L"Still waiting for outstanding RIO requests to complete after closing their sockets. "
-                    L"If this does not finish, rerun with -Workaround:AfdRioCloseHang\n");
+                    L"If this does not finish, rerun with -Workaround:RioAbortiveClose\n");
             }
             Rioiocp::g_activeContexts.WaitUntilZero();
         }

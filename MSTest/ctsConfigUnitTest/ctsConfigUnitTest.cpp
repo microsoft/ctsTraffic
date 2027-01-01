@@ -4100,33 +4100,33 @@ public:
 
         // Valid forms: exact case, case-insensitive, comma-separated, repeatable
         const std::vector<std::vector<std::wstring>> validCases = {
-            {L"-Target:127.0.0.1", L"-Workaround:AfdRioCloseHang"},
-            {L"-Target:127.0.0.1", L"-workaround:afdrioclosehang"},
-            {L"-Target:127.0.0.1", L"-Workaround:AFDRIOCLOSEHANG"},
-            {L"-Target:127.0.0.1", L"-Workaround:AfdRioCloseHang,AfdRioCloseHang"},
-            {L"-Target:127.0.0.1", L"-Workaround:afdrioclosehang,AfdRioCloseHang"},
-            {L"-Target:127.0.0.1", L"-Workaround:AfdRioCloseHang", L"-Workaround:AfdRioCloseHang"},
-            {L"-Target:127.0.0.1", L"-Workaround:AfdRioCloseHang", L"-workaround:afdrioclosehang"},
+            {L"-Target:127.0.0.1", L"-Workaround:RioAbortiveClose"},
+            {L"-Target:127.0.0.1", L"-workaround:rioabortiveclose"},
+            {L"-Target:127.0.0.1", L"-Workaround:RIOABORTIVECLOSE"},
+            {L"-Target:127.0.0.1", L"-Workaround:RioAbortiveClose,RioAbortiveClose"},
+            {L"-Target:127.0.0.1", L"-Workaround:rioabortiveclose,RioAbortiveClose"},
+            {L"-Target:127.0.0.1", L"-Workaround:RioAbortiveClose", L"-Workaround:RioAbortiveClose"},
+            {L"-Target:127.0.0.1", L"-Workaround:RioAbortiveClose", L"-workaround:rioabortiveclose"},
         };
         for (const auto& args : validCases)
         {
             Assert::IsTrue(MustStart(args));
             Assert::AreEqual(
-                static_cast<uint32_t>(ctsConfig::WorkaroundType::AfdRioCloseHang),
+                static_cast<uint32_t>(ctsConfig::WorkaroundType::RioAbortiveClose),
                 static_cast<uint32_t>(ctsConfig::g_configSettings->Workarounds));
         }
 
         const auto banner = CaptureBanner();
-        Assert::IsTrue(banner.find("Workarounds: AfdRioCloseHang\n") != std::string::npos,
-            L"banner must print 'Workarounds: AfdRioCloseHang'");
+        Assert::IsTrue(banner.find("Workarounds: RioAbortiveClose\n") != std::string::npos,
+            L"banner must print 'Workarounds: RioAbortiveClose'");
 
-        // All 4 role/protocol combinations accept -Workaround:AfdRioCloseHang
+        // All 4 role/protocol combinations accept -Workaround:RioAbortiveClose
         for (const bool isServer : {false, true})
         {
             for (const bool isUdp : {false, true})
             {
                 auto args = RoleProtocolArgs(isServer, isUdp);
-                args.push_back(L"-Workaround:AfdRioCloseHang");
+                args.push_back(L"-Workaround:RioAbortiveClose");
                 Assert::IsTrue(MustStart(args));
                 if (isUdp)
                 {
@@ -4134,7 +4134,7 @@ public:
                     ResetMediaStreamFrameSize();
                 }
                 Assert::AreEqual(
-                    static_cast<uint32_t>(ctsConfig::WorkaroundType::AfdRioCloseHang),
+                    static_cast<uint32_t>(ctsConfig::WorkaroundType::RioAbortiveClose),
                     static_cast<uint32_t>(ctsConfig::g_configSettings->Workarounds));
             }
         }
@@ -4148,13 +4148,13 @@ public:
         // Discriminating invalid cases (TS-2): every rejection names -Workaround
         const wchar_t* const invalidSingleFlags[] = {
             L"-Workaround:",
-            L"-Workaround:AfdRioCloseHang,",
-            L"-Workaround:,AfdRioCloseHang",
-            L"-Workaround:AfdRioCloseHang,,AfdRioCloseHang",
+            L"-Workaround:RioAbortiveClose,",
+            L"-Workaround:,RioAbortiveClose",
+            L"-Workaround:RioAbortiveClose,,RioAbortiveClose",
             L"-Workaround:,",
             L"-Workaround:none",
             L"-Workaround:NotARealWorkaround",
-            L"-Workaround:AfdRioCloseHang,NotARealWorkaround",
+            L"-Workaround:RioAbortiveClose,NotARealWorkaround",
         };
         for (const auto* badFlag : invalidSingleFlags)
         {
@@ -4162,7 +4162,7 @@ public:
         }
 
         AssertInvalidArgument(
-            {L"-Target:127.0.0.1", L"-Workaround:AfdRioCloseHang", L"-Workaround:NotARealWorkaround"},
+            {L"-Target:127.0.0.1", L"-Workaround:RioAbortiveClose", L"-Workaround:NotARealWorkaround"},
             L"valid then invalid repeated -Workaround",
             "-Workaround");
     }

@@ -1053,13 +1053,13 @@ namespace ctsTraffic::ctsConfig
 	}
 
 	//
-	// Parses for opt-in OS bug workarounds
+	// Parses for opt-in workarounds
 	// - allows comma-separated lists and repeated flags
 	// -Workaround:<name>[,<name>...] [-Workaround:<...>]
 	//
 	static void ParseForWorkarounds(vector<const wchar_t*>& args)
 	{
-		constexpr auto* invalidWorkaroundMessage = "-Workaround (valid values: AfdRioCloseHang)";
+		constexpr auto* invalidWorkaroundMessage = "-Workaround (valid values: RioAbortiveClose)";
 		auto parsedWorkarounds = NoWorkaroundSet;
 
 		for (;;)
@@ -1093,9 +1093,9 @@ namespace ctsTraffic::ctsConfig
 				}
 
 				const wstring token(valueView.substr(tokenStart, tokenEnd - tokenStart));
-				if (ctString::iordinal_equals(L"AfdRioCloseHang", token))
+				if (ctString::iordinal_equals(L"RioAbortiveClose", token))
 				{
-					parsedWorkarounds |= AfdRioCloseHang;
+					parsedWorkarounds |= RioAbortiveClose;
 				}
 				else
 				{
@@ -3539,10 +3539,10 @@ namespace ctsTraffic::ctsConfig
 				L"   - cannot be combined with -RudeExit: -TimeLimit bounds a run by graceful shutdown,\n"
 				L"     -RudeExit by abrupt termination; specify only one\n"
 				L"-Workaround:<name>[,<name>...]  [-Workaround:<...>]\n"
-				L"   - opt-in workarounds for filed Windows OS bugs that can block stress runs\n"
-				L"     <default> == <none> (disabled so OS bugs remain reproducible and OS fixes remain testable)\n"
-				L"   - AfdRioCloseHang : on RIO TCP sockets, sets SO_LINGER {1,0} (TCP RST) before closing during\n"
-				L"                       ctsSocket::Shutdown() to avoid the afd.sys RIO graceful-close deadlock\n"
+				L"   - opt-in workarounds\n"
+				L"     <default> == <none>\n"
+				L"   - RioAbortiveClose : on RIO TCP sockets, sets SO_LINGER {1,0} (abortive close, TCP RST)\n"
+				L"                        in ctsSocket::Shutdown()\n"
 			);
 			break;
 		}
@@ -5916,13 +5916,13 @@ namespace ctsTraffic::ctsConfig
 		if (g_configSettings->Workarounds != NoWorkaroundSet)
 		{
 			wstring workarounds;
-			if (WI_IsFlagSet(g_configSettings->Workarounds, AfdRioCloseHang))
+			if (WI_IsFlagSet(g_configSettings->Workarounds, RioAbortiveClose))
 			{
 				if (!workarounds.empty())
 				{
 					workarounds.append(L", ");
 				}
-				workarounds.append(L"AfdRioCloseHang");
+				workarounds.append(L"RioAbortiveClose");
 			}
 			settingString.append(L"\tWorkarounds: ");
 			settingString.append(workarounds);

@@ -291,15 +291,13 @@ Servers can also exit based on accepted connection count:
         and after completing those 10 connections the server would
         gracefully exit.
 
-### Opt-in OS bug workarounds ###
+### Opt-in workarounds ###
 
 -   **-Workaround:\<name\>\[,\<name\>...\]** (repeatable, disabled by default)
-    -   Enables opt-in workarounds for filed Windows OS bugs that can
-        block stress runs, while leaving default behavior unmodified so
-        OS bugs remain reproducible and OS fixes remain testable.
-    -   `AfdRioCloseHang`: on RIO TCP sockets, sets `SO_LINGER {1,0}`
-        (TCP RST) before closing during `ctsSocket::Shutdown()` to avoid
-        the `afd.sys` RIO graceful-close deadlock.
+    -   Enables opt-in workarounds. Default behavior is unchanged when
+        none is specified.
+    -   `RioAbortiveClose`: on RIO TCP sockets, sets `SO_LINGER {1,0}`
+        (abortive close, TCP RST) in `ctsSocket::Shutdown()`.
 
 
 ### Explaining the generate log files ###

@@ -304,10 +304,9 @@ loss/dupes/jitter. UDP counters live in `g_configSettings->UdpStatusDetails`.
   workers never block; synchronous `ctsSocket::Shutdown()` is used on
   non-callback teardown paths (`~ctsSocketState` / `broker->Shutdown()`),
   closing the socket and draining TP callbacks before canceling `ctsSocketState`'s
-  own TP work. When `-Workaround:AfdRioCloseHang` is enabled, `ctsSocket::Shutdown()`
+  own TP work. When `-Workaround:RioAbortiveClose` is enabled, `ctsSocket::Shutdown()`
   / `ShutdownAsync()` closes open RIO TCP sockets with `WSAECONNABORTED`
-  (`SO_LINGER {1,0}`) instead of `NO_ERROR` to avoid the `afd.sys` RIO
-  graceful-close deadlock.
+  (`SO_LINGER {1,0}`, abortive close) instead of `NO_ERROR`.
 
 ## 9. End-to-end summary (TCP client, happy path)
 
