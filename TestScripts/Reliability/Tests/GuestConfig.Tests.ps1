@@ -1126,6 +1126,24 @@ Describe 'Guest script: firewall rules (mocked)' {
         $script:NewFirewallParameters.ContainsKey('InterfaceAlias') | Should -BeFalse
     }
 
+    It 'treats a rule as <Expected> when Windows reports the ICMP types <Reported> for a rule with icmpType 8' -ForEach @(
+        @{ Reported = @('8'); Expected = 'Compliant' }
+        @{ Reported = @('8:*'); Expected = 'Compliant' }
+        @{ Reported = @('8:*', '13:*'); Expected = 'drifted' }
+        @{ Reported = @('13:*'); Expected = 'drifted' }
+    ) {
+        $icmpRule = [pscustomobject]@{ name = 'ctsRel-ICMPv4-Echo-AB'; displayName = 'ICMPv4 echo'; group = 'ctsTraffic Reliability'; direction = 'Inbound'; action = 'Allow'; profile = 'Any'
+            protocol = 'ICMPv4'; localPort = $null; icmpType = '8'; localAddress = @('192.168.1.1'); remoteAddress = @('192.168.1.0/24') }
+        $script:IcmpReported = $Reported
+        $script:LocalFilter = @('192.168.1.1')
+        $script:RemoteFilter = @('192.168.1.0/255.255.255.0')
+        $script:Fw = [pscustomobject]@{ Enabled = 'True'; Group = 'ctsTraffic Reliability'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any' }
+        Mock Get-NetFirewallPortFilter { [pscustomobject]@{ Protocol = 'ICMPv4'; LocalPort = 'Any'; IcmpType = $script:IcmpReported } } -RemoveParameterType AssociatedNetFirewallRule
+        $r = Get-Item1 (Invoke-Script @{ firewall = @{ rules = @($icmpRule); disableBuiltinWinRMRules = $false } } $true) 'Firewall:ctsRel-ICMPv4-Echo-AB'
+        if ($Expected -eq 'Compliant') { $r.status | Should -Be 'Compliant' }
+        else { $r.status | Should -Not -Be 'Compliant' -Because 'the reported set is not exactly the rule icmpType' }
+    }
+
     It 'disables enabled built-in WinRM rules' {
         Mock Get-NetFirewallRule { [pscustomobject]@{ Name = 'WINRM-HTTP-In-TCP'; Enabled = 'True' } } -ParameterFilter { $Group -eq '@FirewallAPI.dll,-30267' }
         Mock Disable-NetFirewallRule { }
@@ -1360,6 +1378,7 @@ Describe 'Firewall rule generation per link (S5)' {
         It 'throws when a NIC address differs from the plan (<Case>)' -ForEach @(
             @{ Case = 'changed address'; Mutate = { param($nic) $nic.Addresses[0].Address = '192.168.1.99' } }
             @{ Case = 'address of another link'; Mutate = { param($nic) $nic.Addresses[0].Address = '192.168.2.1' } }
+            @{ Case = 'changed prefix length'; Mutate = { param($nic) $nic.Addresses[0].PrefixLength = [int]$nic.Addresses[0].PrefixLength - 1 } }
             @{ Case = 'address removed'; Mutate = { param($nic) $nic.Addresses = @($nic.Addresses[0]) } }
             @{ Case = 'extra address'; Mutate = { param($nic) $extra = Copy-Deep $nic.Addresses[0]; $extra.Address = '192.168.1.77'; $extra.Index = 5; $nic.Addresses = @($nic.Addresses) + $extra } }
         ) {
@@ -1806,7 +1825,7 @@ Describe 'Test-CtsGuestFirewallPortSpec and ConvertTo-CtsGuestFirewallPortSpec' 
     }
 
     It 'keeps control characters of a bad value out of the problem text' {
-        $problems = @(Test-CtsGuestFirewallPortSpec -Ports @(@{ Protocol = "TC`e[31mP`r`nforged"; Port = "4`t4" }))
+        $problems = @(Test-CtsGuestFirewallPortSpec -Ports @(@{ Protocol = "TC$([char]27)[31mP`r`nforged"; Port = "4`t4" }))
         $problems.Count | Should -BeGreaterThan 0
         foreach ($problem in $problems) { $problem | Should -Not -Match '[\x00-\x1F\x7F]' }
     }
@@ -2321,7 +2340,7 @@ Describe 'Guest script: stale and unplanned firewall rules (mocked NetSecurity)'
 
         It 'shows at most ten names, then says there are more, and strips control characters' {
             1..12 | ForEach-Object { Add-Fake ('Extra-{0:d2}' -f $_) }
-            Add-Fake "Bad`e[31m-Name"
+            Add-Fake "Bad$([char]27)[31m-Name"
             $r = Get-Item1 (Invoke-Script @{ firewall = @{ group = $script:Lab; rules = @() } } $true) 'Firewall:UnplannedRules'
             $r.status | Should -Be 'Blocked'
             $r.error | Should -BeLike '*Extra-10*'
@@ -2331,7 +2350,7 @@ Describe 'Guest script: stale and unplanned firewall rules (mocked NetSecurity)'
         }
 
         It 'replaces control characters in a listed name with a question mark' {
-            Add-Fake "Bad`e[31m-Name"
+            Add-Fake "Bad$([char]27)[31m-Name"
             $r = Get-Item1 (Invoke-Script @{ firewall = @{ group = $script:Lab; rules = @() } } $true) 'Firewall:UnplannedRules'
             $r.status | Should -Be 'Blocked'
             $r.error | Should -Not -Match '[\x00-\x1F\x7F]'
@@ -2947,6 +2966,17 @@ Describe 'Guest script: TimeSync, Hyper-V time provider only (HKCU test key, moc
             if (-not $k) { return $null }
             try { $k.GetValue($Name) } finally { $k.Close() }
         }
+        function Get-TsKind([string]$Sub, [string]$Name) {
+            $k = $script:TsHive.OpenSubKey("$script:TsRel\$Sub")
+            if (-not $k) { return $null }
+            try { $k.GetValueKind($Name) } finally { $k.Close() }
+        }
+        function Test-TsKey([string]$Sub) {
+            $k = $script:TsHive.OpenSubKey("$script:TsRel\$Sub")
+            if (-not $k) { return $false }
+            $k.Close()
+            return $true
+        }
         function Get-TsMarker([string]$Sub = 'Activation') {
             InModuleScope CtsReliability -Parameters @{ P = "HKCU:\$script:TsRel\$Sub" } { param($P) (Get-CtsTimeSyncActivationState $P).state }
         }
@@ -3004,7 +3034,7 @@ Describe 'Guest script: TimeSync, Hyper-V time provider only (HKCU test key, moc
         $script:TsNoteChange = {
             param([string]$Entry)
             if ($null -eq $script:Ts.MarkerAtFirstChange) {
-                $script:Ts.MarkerAtFirstChange = [bool]($script:TsHive.OpenSubKey("$script:TsRel\Activation\CurrentBoot")) -and
+                $script:Ts.MarkerAtFirstChange = (Test-TsKey 'Activation\CurrentBoot') -and
                     (Get-TsValue 'Activation' 'Pending') -eq 1
             }
             $script:Ts.Log.Add($Entry)
@@ -3231,7 +3261,7 @@ Describe 'Guest script: TimeSync, Hyper-V time provider only (HKCU test key, moc
         $r = Invoke-TimeSync $false
         $r.status | Should -Be 'Changed' -Because "error: $($r.error)"
         Get-TsValue 'W32Time\Config' 'UtilizeSslTimeData' | Should -Be 0
-        $script:TsHive.OpenSubKey("$script:TsRel\W32Time\Config").GetValueKind('UtilizeSslTimeData') | Should -Be 'DWord'
+        Get-TsKind 'W32Time\Config' 'UtilizeSslTimeData' | Should -Be 'DWord'
     }
 
     It 'repairs a string local NtpClient Enabled to DWORD 0' {
@@ -3239,7 +3269,7 @@ Describe 'Guest script: TimeSync, Hyper-V time provider only (HKCU test key, moc
         Set-TsValues 'W32Time\TimeProviders\NtpClient' @{ Enabled = '1' }
         (Invoke-TimeSync $true).status | Should -Be 'WouldChange'
         (Invoke-TimeSync $false).status | Should -Be 'Changed'
-        $script:TsHive.OpenSubKey("$script:TsRel\W32Time\TimeProviders\NtpClient").GetValueKind('Enabled') | Should -Be 'DWord'
+        Get-TsKind 'W32Time\TimeProviders\NtpClient' 'Enabled' | Should -Be 'DWord'
     }
 
     It 'ends Failed, never Changed, when <Case>' -ForEach @(

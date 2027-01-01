@@ -51,11 +51,9 @@ Describe 'Offline guest reservation frozen contracts' -Tag 'PilotGuestReservatio
         if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) {
             throw 'Earlier custody is uncertain; no guest fixture may start.'
         }
-        # Reuse the module, not a second set of dot-sourced PowerShell classes.
-        $product = Get-Module CtsReliability
-        if ($null -eq $product) {
-            $product = Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -PassThru
-        }
+        # Use the module's classes, not dot-sourced ones. -Force, because an earlier file in this
+        # process may have dot-sourced src and left the loaded module's classes bound to its scope.
+        $product = Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force -PassThru
         $required = @('New-CtsPilotGuestReservationOffline', 'New-CtsPilotGuestReservationGuard',
             'Use-CtsPilotGuestReservationHostDispatchFence', 'New-CtsPilotHostAdmissionStoreOffline',
             'Start-CtsPilotHostAdmissionAttempt', 'New-CtsPilotHostLaunchReservation',
@@ -847,10 +845,8 @@ Describe 'Connected guest reservation frozen contracts' -Tag 'PilotGuestReservat
         }
 
         $modulePath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\CtsReliability.psm1')).Path
-        $product = Get-Module CtsReliability
-        if ($null -eq $product) {
-            $product = Import-Module $modulePath -PassThru
-        }
+        # -Force for the same reason as in the offline Describe.
+        $product = Import-Module $modulePath -Force -PassThru
         $required = @(
             'New-CtsPilotGuestReservationConnected',
             'New-CtsPilotGuestReservationGuardConnected',
@@ -1242,7 +1238,9 @@ namespace CtsGuestConnectedTest {
                 try {
                     if ($started -and -not $proc.HasExited) {
                         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-                        $null = $proc.WaitForExit(5000)
+                        if (-not $proc.WaitForExit(5000)) {
+                            throw "Child process $($proc.Id) is still running after Stop-Process."
+                        }
                     }
                 }
                 finally {

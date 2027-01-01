@@ -52,19 +52,17 @@ BeforeAll {
     $script:TimeBoundSeconds = 30
 
     function Invoke-Schema {
-        # Never throws; returns @{ Threw; Exception; Errors; Seconds }.
+        # Returns @{ Threw; Exception; Errors; Seconds }. A throw propagates and fails the test, because an empty
+        # Errors from a failed call would satisfy "no errors" assertions.
         param([string]$Text, $Object, $Definition, [switch]$UseObject)
         $result = @{ Threw = $false; Exception = $null; Errors = @(); Seconds = 0.0 }
         $clock = [System.Diagnostics.Stopwatch]::StartNew()
-        try {
-            $result.Errors = @(& $script:Module {
-                    param($Bytes, $Object, $Definition, $UseObject, $HasDefinition)
-                    $splat = @{}
-                    if ($HasDefinition) { $splat['Definition'] = $Definition }
-                    if ($UseObject) { Test-CtsScenarioSchema -Scenario $Object @splat } else { Test-CtsScenarioSchema -ScenarioBytes $Bytes @splat }
-                } $(if ($UseObject) { $null } else { , $script:Utf8.GetBytes($Text) }) $Object $Definition $UseObject.IsPresent ($null -ne $Definition))
-        }
-        catch { $result.Threw = $true; $result.Exception = $_ }
+        $result.Errors = @(& $script:Module {
+                param($Bytes, $Object, $Definition, $UseObject, $HasDefinition)
+                $splat = @{}
+                if ($HasDefinition) { $splat['Definition'] = $Definition }
+                if ($UseObject) { Test-CtsScenarioSchema -Scenario $Object @splat } else { Test-CtsScenarioSchema -ScenarioBytes $Bytes @splat }
+            } $(if ($UseObject) { $null } else { , $script:Utf8.GetBytes($Text) }) $Object $Definition $UseObject.IsPresent ($null -ne $Definition))
         $result.Seconds = $clock.Elapsed.TotalSeconds
         return $result
     }

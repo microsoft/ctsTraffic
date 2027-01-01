@@ -167,15 +167,19 @@ Describe 'Clock offset and tolerance' {
             $guestSend = $t0.AddMilliseconds(1090)
 
             $sample = $null
+            $threw = $false
             try {
                 $sample = Get-CtsClockOffsetMeasurement -HostSendUtc $t0 -GuestReceiveUtc $guestReceive `
                     -GuestSendUtc $guestSend -HostReceiveUtc $hostReceive `
                     -MonotonicHostMilliseconds 1032 -MonotonicGuestMilliseconds 868
             } catch {
+                $threw = $true
                 $_.Exception.Message | Should -Match 'inconsistent'
             }
 
-            if ($sample) {
+            # Either a rejection or a bounded sample; returning nothing is neither.
+            if (-not $threw) {
+                $sample | Should -Not -BeNullOrEmpty
                 $sample.OffsetMilliseconds | Should -Be 140
                 $sample.UncertaintyMilliseconds | Should -BeGreaterOrEqual 114
                 (Test-CtsClockWithinTolerance -OffsetMilliseconds $sample.OffsetMilliseconds `
@@ -789,10 +793,12 @@ Describe 'Guest time-source evidence' {
         } {
             param($Line, $Exit, $Value, $Kind, $Deny, $Ssl, $SslSource, $Expected)
             $relative = "Software\ctsReliabilityPester-$([guid]::NewGuid().ToString('n'))"
-            $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("$relative\W32Time\Config")
-            if ($null -ne $Value) { $key.SetValue('UtilizeSslTimeData', $Value, [Microsoft.Win32.RegistryValueKind]$Kind) }
-            $key.Close()
             try {
+                $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("$relative\W32Time\Config")
+                try {
+                    if ($null -ne $Value) { $key.SetValue('UtilizeSslTimeData', $Value, [Microsoft.Win32.RegistryValueKind]$Kind) }
+                }
+                finally { $key.Close() }
                 $script:ClockSslW32tm = @{ Line = $Line; Exit = $Exit }
                 Mock w32tm.exe {
                     if ($args -contains '/source') { $global:LASTEXITCODE = 0; return 'VM IC Time Synchronization Provider' }

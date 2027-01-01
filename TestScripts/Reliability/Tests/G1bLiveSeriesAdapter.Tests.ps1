@@ -605,6 +605,8 @@ BeforeEach {
 }
 
 AfterEach {
+    # S15 tests capture into a global; remove it here so a failing test does not leak it.
+    Remove-Variable -Name S15Cap -Scope Global -ErrorAction Ignore
     if ($null -eq $case) { return }
     try {
         foreach ($p in $case.Procs) {
@@ -716,19 +718,24 @@ AfterAll {
         }
     }
     finally {
-        # BeforeAll dot-sources src\*.ps1, which redefines the module's PowerShell classes with methods
-        # bound to this Pester scope; that scope is discarded, so later files that reuse the loaded
-        # module would fail to resolve module functions from those classes. Reimport restores them.
-        Import-Module $script:ModulePath -Force -ErrorAction Stop
-        [GC]::Collect()
-        [GC]::WaitForPendingFinalizers()
-        if ($null -ne $script:SuiteRoot -and [IO.Directory]::Exists($script:SuiteRoot)) {
-            [IO.Directory]::Delete($script:SuiteRoot, $true)
-        }
-        if ($script:CreatedScratchBase -and [IO.Directory]::Exists($script:ScratchBase)) {
-            if (@([IO.Directory]::GetFileSystemEntries($script:ScratchBase)).Count -eq 0) {
-                [IO.Directory]::Delete($script:ScratchBase, $false)
+        # Nested so that a failing cleanup or reimport cannot skip the other.
+        try {
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+            if ($null -ne $script:SuiteRoot -and [IO.Directory]::Exists($script:SuiteRoot)) {
+                [IO.Directory]::Delete($script:SuiteRoot, $true)
             }
+            if ($script:CreatedScratchBase -and [IO.Directory]::Exists($script:ScratchBase)) {
+                if (@([IO.Directory]::GetFileSystemEntries($script:ScratchBase)).Count -eq 0) {
+                    [IO.Directory]::Delete($script:ScratchBase, $false)
+                }
+            }
+        }
+        finally {
+            # BeforeAll dot-sources src\*.ps1, which redefines the module's PowerShell classes with methods
+            # bound to this Pester scope; that scope is discarded, so later files that reuse the loaded
+            # module would fail to resolve module functions from those classes. Reimport restores them.
+            Import-Module $script:ModulePath -Force -ErrorAction Stop
         }
     }
 }
@@ -1921,7 +1928,60 @@ Context 'Collectors & Provenance / Fail-Closed Contracts' {
         }
     }
 
-    It 'executes Invoke-CtsG1bLiveFailureCleanupRehearsal (abort -> cleanup -> Blocked restart denial -> signed reconciliation -> Idle)' {
+    It 'Invoke-CtsG1bLiveFailureCleanupRehearsal gives the client about 60 s from its own start after a slow server start' {
+        InModuleScope CtsReliability -Parameters @{ Case = $case } {
+            param($Case)
+
+            # The clock is already running when the server start is requested.
+            $seen = @{ nowMs = 5000L; serverAllowedMs = $null; clientStartAtMs = $null; clientDeadlineMs = $null }
+            $mockClock = [pscustomobject]@{
+                Stopwatch    = $null
+                GetElapsedMs = { $seen.nowMs }.GetNewClosure()
+                WaitMs       = { param([long]$d) }
+            }
+            # The client start reports failure so the rehearsal ends right after the call under test.
+            $mockBundle = [pscustomobject]@{
+                Adapters = @{
+                    StartServer = {
+                        param($nowMs, $dl)
+                        $seen.serverAllowedMs = [long]$dl - $seen.nowMs
+                        $seen.nowMs += 25000L
+                        @{ started = $true; pid = 5150 }
+                    }.GetNewClosure()
+                    StartClient = {
+                        param($idx, $slotName, $nowMs, $dl)
+                        $seen.clientStartAtMs = $seen.nowMs
+                        $seen.clientDeadlineMs = [long]$dl
+                        @{ started = $false; detail = 'CTS-TEST-STOP-AFTER-CLIENT-START' }
+                    }.GetNewClosure()
+                }
+                Cleanup  = { }
+                State    = @{}
+            }
+            Mock New-CtsG1bLiveClock { $mockClock }.GetNewClosure()
+            Mock New-CtsG1bLiveAdapters { $mockBundle }.GetNewClosure()
+
+            $res = Invoke-CtsG1bLiveFailureCleanupRehearsal `
+                -Approval @{ runId = [guid]::NewGuid(); attemptId = [guid]::NewGuid() } `
+                -Credential ([pscredential]::new('offline', (ConvertTo-SecureString 'offline' -AsPlainText -Force))) `
+                -Definition ([pscustomobject]@{ labRoot = $Case.Work }) `
+                -ReconcileSigner ([object]::new()) `
+                -OutputDirectory (Join-Path $Case.Work 'runs-rehearsal-deadline') `
+                -RequireMachineScope $false `
+                -Mode 'WarmupAndAbort'
+
+            ($res.errors -join '; ') | Should -Match 'CTS-TEST-STOP-AFTER-CLIENT-START'
+            $seen.serverAllowedMs | Should -Be 30000
+            $seen.clientStartAtMs | Should -Be 30000
+            ($seen.clientDeadlineMs - $seen.clientStartAtMs) | Should -BeGreaterOrEqual 59000
+            ($seen.clientDeadlineMs - $seen.clientStartAtMs) | Should -BeLessOrEqual 60000
+        }
+    }
+
+    It 'executes Invoke-CtsG1bLiveFailureCleanupRehearsal (abort -> cleanup -> Blocked restart denial -> signed reconciliation -> Idle) (client exitProven=<clientExitProven>)' -ForEach @(
+        @{ clientExitProven = $true }
+        @{ clientExitProven = $false }
+    ) {
         $fx = New-Step4V2SnapshotFixture -LabRoot $case.Work
         $runsOut = Join-Path $case.Work 'runs-rehearsal'
         $null = [IO.Directory]::CreateDirectory($runsOut)
@@ -1932,8 +1992,9 @@ Context 'Collectors & Provenance / Fail-Closed Contracts' {
             Fx           = $fx
             RunsOut      = $runsOut
             WorkerSha256 = $script:WorkerSha256
+            ExitProven   = $clientExitProven
         } {
-            param($Case, $Fx, $RunsOut, $WorkerSha256)
+            param($Case, $Fx, $RunsOut, $WorkerSha256, $ExitProven)
 
             $invokeAnchored = ${function:Invoke-CtsPilotAnchoredAdmission}
             $storeDir = Join-Path $Case.Work 'host-store-rehearsal'
@@ -2004,7 +2065,7 @@ Context 'Collectors & Provenance / Fail-Closed Contracts' {
                     @{ started = $true; pid = 5150 }
                 }.GetNewClosure()
                 StartClient = { param($idx, $slotName, $nowMs, $dl) @{ started = $true; pid = 6160 } }.GetNewClosure()
-                StopClient  = { param($idx, $slotName, $nowMs, $reason) $rehearsalState.clientStopped = $true; @{ exitProven = $true } }.GetNewClosure()
+                StopClient  = { param($idx, $slotName, $nowMs, $reason) $rehearsalState.clientStopped = $true; @{ exitProven = $ExitProven } }.GetNewClosure()
                 DispatchStop = { param($intent, $nowMs) $rehearsalState.serverStopped = $true; @{ acknowledged = $true; exitProven = $true; exitCode = 1 } }.GetNewClosure()
             }
             $mockBundle = [pscustomobject]@{
@@ -2039,8 +2100,9 @@ Context 'Collectors & Provenance / Fail-Closed Contracts' {
                 -EnrollmentRegistryPath $Case.Singleton `
                 -Mode 'WarmupAndAbort'
 
-            $res.rehearsalPassed | Should -BeTrue -Because "errors=$($res.errors -join '; ')"
-            $res.clientStopped | Should -BeTrue
+            $res.rehearsalPassed | Should -Be $ExitProven -Because "errors=$($res.errors -join '; ')"
+            $res.clientStopped | Should -Be $ExitProven
+            $rehearsalState.clientStopped | Should -BeTrue
             $res.serverStopped | Should -BeTrue
             $res.survivingProcessCount | Should -Be 0
             $res.port4444ListenerCount | Should -Be 0
@@ -2632,6 +2694,48 @@ Context 'Step 4 R5 Regression Fixes (#1-#6)' {
         $crashCheck.healthProbeFailed | Should -BeFalse
         $crashCheck.detail | Should -Match 'new\.dmp'
     }
+
+    # BS28: the health probe must read dumps under the definition's guest.rootPath, at both call sites.
+    It 'BS28: <Site> probes the dump directory under a non-default guest.rootPath' -ForEach @(
+        @{ Site = 'the StartServer baseline health check' }
+        @{ Site = 'CheckRebootOrCrash' }
+    ) {
+        $script:DumpProbes = [System.Collections.Generic.List[string]]::new()
+        Mock Invoke-CtsG1bDirectJob {
+            param($GuestSession, $ScriptBlock, $ArgumentList, $TimeoutSeconds, $Operation)
+            $script:DumpProbes.Add("$Operation=$($ArgumentList[0])")
+            return $null   # fail the probe so neither path goes further
+        }
+        $definition = [pscustomobject]@{ guest = [pscustomobject]@{ rootPath = 'C:\ctsAltRoot' } }
+        $state = @{
+            definition = $definition; serverExited = $true; serverGuardian = $null; baselineHealth = $null
+            sessions = @{ Server = [pscustomobject]@{ Channel = 'Direct' }; Client = [pscustomobject]@{ Channel = 'Direct' } }
+            vmIds = @{ Server = [guid]::NewGuid(); Client = [guid]::NewGuid() }
+        }
+
+        if ($Site -ceq 'CheckRebootOrCrash') {
+            $null = Invoke-CtsG1bLiveCheckRebootOrCrash -State $state -AtMs 1000L
+        }
+        else {
+            Mock Invoke-CtsG1bLiveEnsureHostAuxDirs { }
+            Mock Invoke-CtsG1bLiveCloseoutServerForAbort { }
+            Mock Get-VM { [pscustomobject]@{ Name = 'vm'; Id = [guid]::NewGuid() } }
+            Mock New-CtsGuestSession { [pscustomobject]@{ Channel = 'Direct'; Session = $null } }
+            $state.sessions = @{}
+            $state.vmIds = @{}
+            $state.serverVmName = 'ctsRel-A'
+            $state.clientVmName = 'ctsRel-B'
+            $state.credential = [pscredential]::new('offline', (ConvertTo-SecureString 'offline' -AsPlainText -Force))
+            $state.evidenceDir = Join-Path $TestDrive 'bs28-evidence'
+            $res = Invoke-CtsG1bLiveStartServer -State $state -NowMs 1000L -DeadlineMs 31000L
+            $res.started | Should -BeFalse
+        }
+
+        @($script:DumpProbes) | Should -BeExactly @(
+            'HealthProbe:server=C:\ctsAltRoot\dumps'
+            'HealthProbe:client=C:\ctsAltRoot\dumps'
+        )
+    }
 }
 
 Context 'Series 1 calibration-readiness fixes' {
@@ -2798,6 +2902,7 @@ Context 'Series 1 calibration-readiness fixes' {
                     Client = [pscustomobject]@{ Channel = 'Direct'; Target = 'ctsRel-B'; Session = [pscustomobject]@{ Id = 2 }; LogPath = '' }
                 }
                 activeClient         = $null
+                clock                = [pscustomobject]@{ GetElapsedMs = { 1000L } }
                 slotResults          = @{}
                 clientWorkCumulative = @{ completedConnections = 0L; bytesSent = 0L; bytesRecv = 0L }
                 errors               = [Collections.Generic.List[string]]::new()
@@ -2820,7 +2925,11 @@ Context 'Series 1 calibration-readiness fixes' {
         }
     }
 
-    It 'S15: Invoke-CtsG1bLiveStartClient joins argv with the canonical helper under the registry gate, tells the guardian argumentPolicy ctsTraffic, and refuses a forbidden argv before any admission or stage' {
+    It 'S15: Invoke-CtsG1bLiveStartClient joins argv with the canonical helper under the registry gate, tells the guardian argumentPolicy ctsTraffic, and refuses a forbidden argv before any admission or stage; it never launches at or past DeadlineMs (<scenario>)' -ForEach @(
+        @{ scenario = 'within deadline' }
+        @{ scenario = 'expired at entry' }
+        @{ scenario = 'expires during Claim' }
+    ) {
         $fx = New-Step4V2SnapshotFixture -LabRoot $case.Work
         $runsOut = Join-Path $case.Work 'runs-startclient-s15'
         $null = [IO.Directory]::CreateDirectory($runsOut)
@@ -2832,8 +2941,9 @@ Context 'Series 1 calibration-readiness fixes' {
             RunsOut      = $runsOut
             WorkerSha256 = $script:WorkerSha256
             WorkerPath   = $script:WorkerExePath
+            Scenario     = $scenario
         } {
-            param($Case, $Fx, $RunsOut, $WorkerSha256, $WorkerPath)
+            param($Case, $Fx, $RunsOut, $WorkerSha256, $WorkerPath, $Scenario)
 
             $signer = New-CtsPilotAuthoritySigner
             $Case.Disposables.Add($signer)
@@ -2860,7 +2970,9 @@ Context 'Series 1 calibration-readiness fixes' {
                 Start = [guid]::NewGuid().ToString('D'); ChildPin = [guid]::NewGuid().ToString('D'); Created = 1000L
             }
 
-            $global:S15Cap = @{ Stage = @(); Admission = @(); Rpc = @(); Closeout = 0 }
+            $global:S15Cap = @{ Stage = @(); Admission = @(); Rpc = @(); Closeout = 0; Now = 1000L; ExpireOnClaim = $false }
+            if ($Scenario -ceq 'expired at entry') { $global:S15Cap.Now = 31000L }
+            if ($Scenario -ceq 'expires during Claim') { $global:S15Cap.ExpireOnClaim = $true }
             $newMockDisposable = {
                 $obj = [pscustomobject]@{}
                 Add-Member -InputObject $obj -MemberType ScriptMethod -Name Dispose -Value { }
@@ -2912,6 +3024,7 @@ Context 'Series 1 calibration-readiness fixes' {
             Mock Send-CtsPilotConnectedAuthFrameRpc {
                 param($HostAuthSession, $FrameType, $Body, $Token, $TimeoutSeconds, $GuestSession)
                 $global:S15Cap.Rpc += , [string]$FrameType
+                if ($FrameType -ceq 'Claim' -and $global:S15Cap.ExpireOnClaim) { $global:S15Cap.Now = 31000L }
                 if ($FrameType -ceq 'SpendAndLaunch') {
                     return @{ Body = @{ startedBinding = @{ Created = 2000L; Binding = @{ SpecHash = ('B' * 64) } }; childProcessId = 7100 } }
                 }
@@ -2923,6 +3036,7 @@ Context 'Series 1 calibration-readiness fixes' {
             $guestRunDir = [string]$app['guestRunDirectory']
             $newState = {
                 @{
+                    clock                = [pscustomobject]@{ GetElapsedMs = { [long]$global:S15Cap.Now } }
                     approval             = $app
                     requireMachineScope  = $false
                     authorityBinding     = @{ StoreEnrollment = @{ HostInstallation = $hostInstallId; SupervisorPin = [guid]::NewGuid() } }
@@ -2981,6 +3095,18 @@ Context 'Series 1 calibration-readiness fixes' {
 
             $state = & $newState
             $res = Invoke-CtsG1bLiveStartClient -State $state -SlotIndex 0 -SlotName 'warmup' -NowMs 1000L -DeadlineMs 31000L
+            if ($Scenario -cne 'within deadline') {
+                if ($null -ne $state.activeClient -and $null -ne $state.activeClient.secret) { $Case.Disposables.Add($state.activeClient.secret) }
+                @($global:S15Cap.Rpc) | Should -Not -Contain 'SpendAndLaunch'
+                if ($Scenario -ceq 'expired at entry') {
+                    @($global:S15Cap.Admission | Where-Object { $_.Operation -ceq 'Use' }).Count | Should -Be 0
+                }
+                $res.started | Should -BeFalse
+                $res.detail | Should -Match 'deadline'
+                $global:S15Cap.Closeout | Should -Be 1
+                $state.activeClient | Should -BeNullOrEmpty
+                return
+            }
             $res.started | Should -BeTrue -Because "detail=$($res['detail'])"
             if ($null -ne $state.activeClient.secret) { $Case.Disposables.Add($state.activeClient.secret) }
 
@@ -3007,7 +3133,6 @@ Context 'Series 1 calibration-readiness fixes' {
             $global:S15Cap.Admission.Count | Should -Be 0
             $global:S15Cap.Rpc.Count | Should -Be 0
             $global:S15Cap.Closeout | Should -Be 1
-            Remove-Variable -Name S15Cap -Scope Global
         }
     }
 
@@ -3198,7 +3323,6 @@ Context 'Series 1 calibration-readiness fixes' {
             $global:S15Cap.Stage.Count | Should -Be 0
             $global:S15Cap.Admission.Count | Should -Be 0
             $global:S15Cap.Rpc.Count | Should -Be 0
-            Remove-Variable -Name S15Cap -Scope Global
         }
     }
 
@@ -3363,6 +3487,56 @@ Context 'Series 1 calibration-readiness fixes' {
             }
             $null = Invoke-CtsG1bLiveCloseoutClientSlot -State $stateCopyErr -Ac (& $newSlotAc 4 'iter4')
             (@($stateCopyErr.errors | Where-Object { $_ -like '*client-4-connection.csv*SimulatedGuestFileMissing*' })).Count | Should -Be 1
+        }
+    }
+
+    It 'Series 1 Fix 2c: Invoke-CtsG1bLiveCloseoutClientSlot disposes hostAuth, secret and slotSigner once, after the guardian-result fallback, when closeout <outcome>' -ForEach @(
+        @{ outcome = 'completes'; failDirs = $false }
+        @{ outcome = 'throws'; failDirs = $true }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ EvDir = $case.Work; FailDirs = $failDirs } {
+            param($EvDir, $FailDirs)
+
+            $disposed = @{ hostAuth = 0; secret = 0; slotSigner = 0; secretAtFallback = -1 }
+            $newDisposable = {
+                param([string]$Name)
+                $obj = [pscustomobject]@{ Authenticated = $false; Name = $Name; Counts = $disposed }
+                Add-Member -InputObject $obj -MemberType ScriptMethod -Name Dispose -Value { $this.Counts[$this.Name]++ }
+                $obj
+            }
+            Mock Get-CtsG1bVerifiedGuardianResult { $disposed.secretAtFallback = $disposed.secret }
+            Mock Invoke-CtsG1bLiveEnsureHostAuxDirs { if ($FailDirs) { throw 'SimulatedAuxDirFailure' } }
+            Mock Copy-CtsG1bGuestFileVerified { @{ copied = $false; reason = 'NotUnderTest' } }
+
+            $ac = @{
+                slotIndex = 0; slotName = 'iter1'; closed = $false; guardian = $null; exited = $false; loss = $true
+                attemptStarted = $false; useObserved = $false; childBound = $false; startedBinding = $null; launched = $null
+                startId = [guid]::NewGuid(); childPin = [guid]::NewGuid()
+                bundle = @{ BundleDirectory = 'C:\ctsReliability\runs\baseline-test\bundle' }
+                hostAuth = & $newDisposable 'hostAuth'
+                secret = & $newDisposable 'secret'
+                slotSigner = & $newDisposable 'slotSigner'
+                stdoutGuest = 'o.txt'; stderrGuest = 'e.txt'; connCsvGuest = 'c.csv'; statusCsvGuest = 's.csv'
+                exitCode = $null; summary = $null
+            }
+            $state = @{
+                attemptId = [guid]::NewGuid(); runId = [guid]::NewGuid(); epoch = 1L
+                evidenceDir = $EvDir
+                sessions = @{ Client = [pscustomobject]@{ Channel = 'Direct'; Target = 'ctsRel-B'; Session = [pscustomobject]@{ Id = 2 }; LogPath = '' } }
+                slotResults = @{}
+                clientWorkCumulative = @{ completedConnections = 0L; bytesSent = 0L; bytesRecv = 0L }
+                errors = [Collections.Generic.List[string]]::new()
+            }
+
+            $thrown = $null
+            try { $null = Invoke-CtsG1bLiveCloseoutClientSlot -State $state -Ac $ac }
+            catch { $thrown = $_.Exception.Message }
+
+            if ($FailDirs) { $thrown | Should -Match 'SimulatedAuxDirFailure' } else { $thrown | Should -BeNullOrEmpty }
+            $disposed.secretAtFallback | Should -Be 0 -Because 'the fallback still needs the secret'
+            $disposed.hostAuth | Should -Be 1
+            $disposed.secret | Should -Be 1
+            $disposed.slotSigner | Should -Be 1
         }
     }
 

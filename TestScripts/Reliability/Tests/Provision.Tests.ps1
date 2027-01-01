@@ -1399,6 +1399,37 @@ Describe 'Invoke-CtsLabProvision' -Skip:(-not $script:HasHyperV) {
     }
 }
 
+Describe 'Set-CtsVhdUnattend mount cleanup (BS14)' -Skip:(-not $script:HasHyperV) {
+    BeforeEach {
+        Mock -ModuleName CtsReliability Mount-VHD { [pscustomobject]@{ Path = 'X:\not-a-real.vhdx' } }
+        Mock -ModuleName CtsReliability Get-Disk -RemoveParameterType VirtualHardDisk { throw 'simulated Get-Disk failure' }
+        Mock -ModuleName CtsReliability Dismount-VHD { }
+    }
+
+    It 'dismounts the disk when Get-Disk fails after a successful mount' {
+        $vhd = Join-Path $TestDrive 'golden-copy.vhdx'
+        {
+            InModuleScope CtsReliability -Parameters @{ Vhd = $vhd } {
+                param($Vhd) Set-CtsVhdUnattend -VhdPath $Vhd -UnattendXml '<x/>' -SetupCompleteCmd 'rem'
+            }
+        } | Should -Throw '*simulated Get-Disk failure*'
+        Should -Invoke -ModuleName CtsReliability Mount-VHD -Times 1 -Exactly
+        Should -Invoke -ModuleName CtsReliability Get-Disk -Times 1 -Exactly
+        Should -Invoke -ModuleName CtsReliability Dismount-VHD -Times 1 -Exactly -ParameterFilter { "$Path" -eq $vhd }
+    }
+
+    It 'does not dismount a disk it failed to mount' {
+        Mock -ModuleName CtsReliability Mount-VHD { throw 'simulated mount failure' }
+        $vhd = Join-Path $TestDrive 'golden-copy.vhdx'
+        {
+            InModuleScope CtsReliability -Parameters @{ Vhd = $vhd } {
+                param($Vhd) Set-CtsVhdUnattend -VhdPath $Vhd -UnattendXml '<x/>' -SetupCompleteCmd 'rem'
+            }
+        } | Should -Throw '*simulated mount failure*'
+        Should -Invoke -ModuleName CtsReliability Dismount-VHD -Times 0 -Exactly
+    }
+}
+
 Describe 'Get-CtsProvisionPlan for the checked-in three-VM lab' {
     BeforeAll {
         # The one lab file declares three VMs; every other Describe above is pinned to an in-memory 2-VM lab.

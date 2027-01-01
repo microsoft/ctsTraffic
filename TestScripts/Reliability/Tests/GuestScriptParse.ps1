@@ -81,7 +81,7 @@ function Resolve-CtsCommandName {
     param([string]$Name)
     if ([string]::IsNullOrEmpty($Name)) { return $null }
     # 'Microsoft.PowerShell.Utility\Join-String' is the same command as 'Join-String'.
-    $qualified = [regex]::Match($Name, '^[\w.]+\\([^\\]+)$')
+    $qualified = [regex]::Match($Name, '^[\w.-]+\\([^\\]+)$')
     if ($qualified.Success) { $Name = $qualified.Groups[1].Value }
     if ($script:CtsCommandAlias.ContainsKey($Name)) { return $script:CtsCommandAlias[$Name] }
     $Name
@@ -92,7 +92,7 @@ function Test-CtsGuestAllowList {
     [CmdletBinding()]
     param([hashtable]$Allow = $script:CtsGuestSevenOnlyAllow)
     foreach ($key in @($Allow.get_Keys())) {
-        if ($key -isnot [string] -or $key -notmatch '^[^|]+\|[^|]+$') {
+        if ($key -isnot [string] -or $key -notmatch '^[^|]+\|.+$') {
             ("allow-list key '{0}' is not '<relative path>|<construct>'" -f $key)
             continue
         }

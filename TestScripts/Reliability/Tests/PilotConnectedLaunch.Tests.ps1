@@ -352,11 +352,6 @@ public static class PilotTestBenignWorker
             File.WriteAllLines(echoArgvPath, args, new UTF8Encoding(false));
         }
 
-        if (!string.IsNullOrEmpty(markerPath))
-        {
-            File.WriteAllText(markerPath, "started:" + System.Diagnostics.Process.GetCurrentProcess().Id.ToString(), Encoding.UTF8);
-        }
-
         Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e)
         {
             if (ignoreCtrlBreak)
@@ -378,6 +373,11 @@ public static class PilotTestBenignWorker
             {
                 bool createdNew;
                 exitEv = new EventWaitHandle(false, EventResetMode.ManualReset, exitEventName, out createdNew);
+            }
+            // Written after the exit event exists, so a waiter on the marker can signal the event.
+            if (!string.IsNullOrEmpty(markerPath))
+            {
+                File.WriteAllText(markerPath, "started:" + System.Diagnostics.Process.GetCurrentProcess().Id.ToString(), Encoding.UTF8);
             }
             if (!string.IsNullOrEmpty(listenIp) && listenPort > 0)
             {
@@ -715,7 +715,12 @@ exit `$LASTEXITCODE
 
         $stderrTask = $proc.StandardError.ReadToEndAsync()
         if ($Bundle.PipeMode -ceq 'Stdio') {
-            $readyLine = $proc.StandardOutput.ReadLine()
+            $readyTask = $proc.StandardOutput.ReadLineAsync()
+            if (-not $readyTask.Wait(60000)) {
+                try { $proc.Kill() } catch {}
+                throw 'Stdio guardian did not send its Ready banner within 60 s.'
+            }
+            $readyLine = $readyTask.Result
             if ([string]::IsNullOrWhiteSpace($readyLine)) {
                 $errTxt = if ($stderrTask.Wait(2000)) { $stderrTask.Result } else { '' }
                 throw "Stdio guardian exited before Ready banner (exit=$($proc.HasExited)): $errTxt"
@@ -763,10 +768,17 @@ exit `$LASTEXITCODE
         [IO.File]::WriteAllText($Bundle.Staged.SpecPath, ($m | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
     }
 
+    # Guardian shim that records any entry into process creation; the marker alone misses a child that never resumed.
+    function Get-TestSpawnTripwireShim {
+        param([Parameter(Mandatory)][string]$Path)
+        return "`$null = Set-PSBreakpoint -Command Start-CtsPilotSuspendedSession -Action { [IO.File]::WriteAllText('$($Path.Replace("'", "''"))', 'entered') }"
+    }
+
     # Drives Claim + SpendAndLaunch against a staged bundle that is expected to be refused. Returns what the guardian recorded.
     function Invoke-TestGuardianRefusedLaunch {
         param([Parameter(Mandatory)]$Bundle)
-        $t = Start-LocalGuardianTransport -Bundle $Bundle
+        $tripwire = Join-Path $case.Work ('spawn-' + [guid]::NewGuid().ToString('N'))
+        $t = Start-LocalGuardianTransport -Bundle $Bundle -PreShimScript (Get-TestSpawnTripwireShim -Path $tripwire)
         $null = Invoke-CtsPilotConnectedAuthHandshake -HostAuthSession $Bundle.HostAuth -Token 'pipe' -TimeoutSeconds 15 -LocalConnection $t.LocalConnection
         $null = Send-CtsPilotConnectedAuthFrameRpc -HostAuthSession $Bundle.HostAuth -FrameType 'Claim' `
             -Body @{ hostUseReceipt = $Bundle.HostUseReceipt; leaseDurationMs = 15000 } `
@@ -783,6 +795,7 @@ exit `$LASTEXITCODE
         return [pscustomobject]@{
             Threw = $threw; Exited = $exited; ExitCode = $(if ($exited) { $t.Process.ExitCode } else { $null })
             Reason = [string]$res.Reason; Detail = [string]$res.Detail; ChildProcessId = $res.ChildProcessId
+            SpawnTripwire = $tripwire
         }
     }
 
@@ -796,12 +809,13 @@ exit `$LASTEXITCODE
         $Outcome.ChildProcessId | Should -BeNullOrEmpty
         # Tripwire: the fake worker writes this file the moment a process is created from the image.
         [IO.File]::Exists($Marker) | Should -BeFalse
+        [IO.File]::Exists($Outcome.SpawnTripwire) | Should -BeFalse -Because 'the guardian must refuse before it creates any process'
     }
 
     # Drives a staged bundle to a clean exit over the NamedPipe transport (Claim, SpendAndLaunch, PollStatus, Shutdown).
     function Invoke-TestGuardianCleanLaunch {
-        param([Parameter(Mandatory)]$Bundle)
-        $t = Start-LocalGuardianTransport -Bundle $Bundle
+        param([Parameter(Mandatory)]$Bundle, [string]$PreShimScript = '')
+        $t = Start-LocalGuardianTransport -Bundle $Bundle -PreShimScript $PreShimScript
         $null = Invoke-CtsPilotConnectedAuthHandshake -HostAuthSession $Bundle.HostAuth -Token 'pipe' -TimeoutSeconds 15 -LocalConnection $t.LocalConnection
         $null = Send-CtsPilotConnectedAuthFrameRpc -HostAuthSession $Bundle.HostAuth -FrameType 'Claim' `
             -Body @{ hostUseReceipt = $Bundle.HostUseReceipt; leaseDurationMs = 15000 } `
@@ -830,6 +844,119 @@ exit `$LASTEXITCODE
             -Token 'pipe' -TimeoutSeconds 15 -LocalConnection $t.LocalConnection
         $exited = $t.Process.WaitForExit(10000)
         return [pscustomobject]@{ Launch = $launch; Status = $status; Final = $final; GuardianExited = $exited; GuardianExitCode = $(if ($exited) { $t.Process.ExitCode } else { $null }) }
+    }
+
+    # Registers an offline host and mocks VM/remoting so Invoke-CtsPilotConnectedLaunch runs locally. Returns its parameters.
+    function Initialize-TestOfflineConnectedLaunch {
+        $storeDir = Join-Path $case.Work 'host-store'
+        $hostRunDir = Join-Path $case.Work 'host-run'
+        $guestRunDir = Join-Path $case.Work 'guest-run'
+        $null = [IO.Directory]::CreateDirectory($guestRunDir)
+        Set-TestProtectedDirAcl -Path $guestRunDir
+
+        $kn = 'ctsPilotAuth-' + [guid]::NewGuid().ToString('N')
+        $case.KeyNames.Add($kn)
+        $case.Singletons.Add($case.Singleton)
+        $reg = Register-CtsPilotConnectedHost -HostStoreDirectory $storeDir -RequireMachineScope $false `
+            -EnrollmentRegistryPath $case.Singleton -AuthorityKeyName $kn
+        $case.AnchorPaths.Add($reg.RegistryAnchorPath)
+        $case.Disposables.Add($reg.Signer)
+
+        $port = Get-FreeLoopbackPort
+        $approval = New-CtsPilotConnectedExecutionApproval `
+            -Signer $reg.Signer -Stage 'Benign' -Channel 'Direct' `
+            -RunId ([guid]::NewGuid()) -AttemptId ([guid]::NewGuid()) -Epoch 1L `
+            -ServerVMName 'ctsRel-LocalS' -ClientVMName 'ctsRel-LocalC' `
+            -ServerAddress '127.0.0.1' -ClientAddress '127.0.0.2' `
+            -Executable $script:WorkerExePath -ExpectedSha256 $script:WorkerSha256 `
+            -ServerArguments @('--listen', '127.0.0.1', "$port", '--sleep-ms', '2200', '--exit0') `
+            -ClientArguments @('--sleep-ms', '250', '--exit0') `
+            -HostRunDirectory $hostRunDir -GuestRunDirectory $guestRunDir
+
+        $global:CtsTestConnectedMockState.VmIds = @{
+            'ctsRel-LocalS' = [guid]::NewGuid()
+            'ctsRel-LocalC' = [guid]::NewGuid()
+        }
+        $global:CtsTestConnectedMockState.MachineIds = @{
+            'ctsRel-LocalS' = [guid]::NewGuid().ToString('D')
+            'ctsRel-LocalC' = [guid]::NewGuid().ToString('D')
+        }
+        $global:CtsTestConnectedMockState.RoleRunspaces = @{}
+        foreach ($roleName in @('Server', 'Client')) {
+            $rs = [runspacefactory]::CreateRunspace()
+            $rs.Open()
+            $global:CtsTestConnectedMockState.RoleRunspaces[$roleName] = $rs
+            $case.Runspaces.Add($rs)
+        }
+
+        Mock Get-VM {
+            param($Name)
+            $vmKey = [string]@($Name)[0]
+            [pscustomobject]@{ Name = $vmKey; Id = $global:CtsTestConnectedMockState.VmIds[$vmKey] }
+        }
+        Mock New-CtsGuestSession {
+            param($VMName, $Channel, $Credential, $LogPath)
+            $role = if ($VMName -ceq 'ctsRel-LocalS') { 'Server' } else { 'Client' }
+            [pscustomobject]@{
+                Channel = $Channel; VMName = $VMName; Target = $VMName; LogPath = $LogPath
+                Session = [pscustomobject]@{
+                    Role = $role; VMName = $VMName; Runspace = $global:CtsTestConnectedMockState.RoleRunspaces[$role]
+                }
+            }
+        }
+        Mock Invoke-CtsGuestCommand {
+            param($GuestSession, $ScriptBlock, $ArgumentList, $Operation)
+            if ($Operation -cne 'ProbeBootIdentity') { throw "Unexpected Invoke-CtsGuestCommand operation: $Operation" }
+            return [pscustomobject]@{
+                ComputerName = $GuestSession.VMName
+                MachineGuid  = $global:CtsTestConnectedMockState.MachineIds[$GuestSession.VMName]
+                BootUtc      = '2026-12-23T00:00:00.0000000Z'
+            }
+        }
+        Mock Invoke-Command -RemoveParameterType Session {
+            param($Session, $ScriptBlock, $ArgumentList, [switch]$AsJob)
+            $argsCopy = @($ArgumentList)
+            if ($argsCopy.Count -eq 11 -and $argsCopy[2] -is [hashtable] -and $argsCopy[2].ContainsKey('PilotConnectedGuardian.ps1')) {
+                $argsCopy[0] = Join-Path ([string]$argsCopy[0]) $Session.Role
+            }
+            $ps = [powershell]::Create()
+            $ps.Runspace = $Session.Runspace
+            $null = $ps.AddScript($ScriptBlock.ToString())
+            foreach ($a in $argsCopy) { $null = $ps.AddArgument($a) }
+            return [TestPilotConnectedJob]::new($ps, 'MockInvokeCommand')
+        }
+        Mock Remove-PSSession -RemoveParameterType Session {
+            $global:CtsTestConnectedMockState.RemovedRoles += @($Session | ForEach-Object { $_.Role })
+        }
+        $global:CtsTestConnectedMockState.RemovedRoles = @()
+
+        return @{
+            Approval = $approval
+            Credential = [pscredential]::new('offline', (ConvertTo-SecureString 'offline' -AsPlainText -Force))
+            RequireMachineScope = $false
+            EnrollmentRegistryPath = $case.Singleton
+            ServerPort = $port
+            ClientProbePort = $port
+            LeaseDurationMs = 12000
+            MaxLeaseMs = 30000
+            MaxListenerAgeMs = 6000
+            MonitorTimeoutMs = 45000
+            PollIntervalMs = 150
+            GracefulStopTimeoutMs = 500
+            PowerShellPath = $script:CurrentEditionExe
+            ReconcileSigner = $reg.Signer
+        }
+    }
+
+    # Closes streams that a script run with AddScript left open in a runspace, so AfterEach can delete them.
+    function Close-TestRunspaceStream {
+        param([Parameter(Mandatory)][System.Management.Automation.Runspaces.Runspace]$Runspace)
+        $ps = [powershell]::Create()
+        try {
+            $ps.Runspace = $Runspace
+            $null = $ps.AddScript('Get-Variable | ForEach-Object { if ($_.Value -is [IO.Stream]) { $_.Value.Dispose() } }').Invoke()
+        }
+        finally { $ps.Dispose() }
     }
 
     function Assert-TestProcessNotRunning {
@@ -1070,6 +1197,8 @@ AfterAll {
                 [IO.Directory]::Delete($script:ScratchBase, $false)
             }
         }
+        # Rebind module classes: the src files dot-sourced above bind them to this discarded Pester scope.
+        Import-Module $script:ModulePath -Force -ErrorAction Stop
     }
 }
 
@@ -1765,6 +1894,393 @@ Context 'Real local connected guardian and host supervisor (NamedPipe & Stdio)' 
         (Get-CtsPilotConnectedHostState -RequireMachineScope $false -EnrollmentRegistryPath $case.Singleton).Disposition | Should -BeExactly 'Idle'
     }
 
+    It 'BS19: removes the Direct session whose boot-identity probe failed' {
+        $launch = Initialize-TestOfflineConnectedLaunch
+        Mock Invoke-CtsGuestCommand {
+            param($GuestSession, $ScriptBlock, $ArgumentList, $Operation)
+            if ($GuestSession.VMName -ceq 'ctsRel-LocalC') { throw 'CTS-TEST-PROBE-FAILURE' }
+            return [pscustomobject]@{
+                ComputerName = $GuestSession.VMName
+                MachineGuid  = $global:CtsTestConnectedMockState.MachineIds[$GuestSession.VMName]
+                BootUtc      = '2026-12-23T00:00:00.0000000Z'
+            }
+        }
+
+        $text = try { ConvertTo-Json -InputObject (Invoke-CtsPilotConnectedLaunch @launch) -Depth 15 } catch { "$_" }
+
+        $text | Should -Match 'CTS-TEST-PROBE-FAILURE'
+        $global:CtsTestConnectedMockState.RemovedRoles | Should -Contain 'Client'
+    }
+
+    It 'BS20: releases the guardian stdout stream when <Name> fails' -ForEach @(
+        @{ Name = 'opening the stderr stream'; BlockStderr = $true }
+        @{ Name = 'Process.Start'; BlockStderr = $false }
+    ) {
+        $bundleDir = Join-Path $case.Work 'bs20'
+        $null = [IO.Directory]::CreateDirectory($bundleDir)
+        if ($BlockStderr) { [IO.File]::WriteAllText((Join-Path $bundleDir 'guardian-stderr.txt'), 'existing') }
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.Open()
+        $case.Runspaces.Add($rs)
+        Mock Invoke-Command -RemoveParameterType Session {
+            param($Session, $ScriptBlock, $ArgumentList, [switch]$AsJob)
+            $ps = [powershell]::Create()
+            $ps.Runspace = $Session.Runspace
+            $null = $ps.AddScript($ScriptBlock.ToString())
+            foreach ($a in @($ArgumentList)) { $null = $ps.AddArgument($a) }
+            $case.Disposables.Add($ps)
+            return [TestPilotConnectedJob]::new($ps, 'MockInvokeCommand')
+        }
+        $exe = if ($BlockStderr) { $script:CurrentEditionExe } else { Join-Path $bundleDir 'missing.exe' }
+
+        {
+            Start-CtsPilotConnectedGuestGuardian -GuestSession @{ Session = [pscustomobject]@{ Runspace = $rs } } `
+                -GuardianScriptPath (Join-Path $bundleDir 'guardian.ps1') -SpecPath (Join-Path $bundleDir 'guardian-spec.json') `
+                -PipeName ('cts-bs20-' + [guid]::NewGuid().ToString('N')) -PowerShellPath $exe -TimeoutSeconds 30
+        } | Should -Throw
+
+        # No garbage collection before this: a leaked stream still holds the file open here.
+        try {
+            {
+                [IO.File]::Open((Join-Path $bundleDir 'guardian-stdout.txt'), [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None).Dispose()
+            } | Should -Not -Throw
+        }
+        finally {
+            Close-TestRunspaceStream -Runspace $rs
+        }
+    }
+
+    It 'BS20: stops the guardian process when setup after Process.Start fails' {
+        $bundleDir = Join-Path $case.Work 'bs20-proc'
+        $null = [IO.Directory]::CreateDirectory($bundleDir)
+        $leaf = 'guardian-' + [guid]::NewGuid().ToString('N') + '.ps1'
+        [IO.File]::WriteAllText((Join-Path $bundleDir $leaf), 'Start-Sleep -Seconds 30')
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.Open()
+        $case.Runspaces.Add($rs)
+        Mock Invoke-Command -RemoveParameterType Session {
+            param($Session, $ScriptBlock, $ArgumentList, [switch]$AsJob)
+            $ps = [powershell]::Create()
+            $ps.Runspace = $Session.Runspace
+            $null = $ps.AddScript($ScriptBlock.ToString())
+            foreach ($a in @($ArgumentList)) { $null = $ps.AddArgument($a) }
+            $case.Disposables.Add($ps)
+            return [TestPilotConnectedJob]::new($ps, 'MockInvokeCommand')
+        }
+        $findGuardians = { @(Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%$leaf%'") }
+
+        try {
+            # The pipe name 'anonymous' is reserved, so the client pipe constructor throws after the process has started.
+            {
+                Start-CtsPilotConnectedGuestGuardian -GuestSession @{ Session = [pscustomobject]@{ Runspace = $rs } } `
+                    -GuardianScriptPath (Join-Path $bundleDir $leaf) -SpecPath (Join-Path $bundleDir 'guardian-spec.json') `
+                    -PipeName 'anonymous' -PowerShellPath $script:CurrentEditionExe -TimeoutSeconds 30
+            } | Should -Throw
+            [IO.File]::Exists((Join-Path $bundleDir 'guardian-stdout.txt')) | Should -BeTrue -Because 'the failure must come after the streams and process are created'
+
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while (@(& $findGuardians).Count -gt 0 -and $sw.ElapsedMilliseconds -lt 5000) { Start-Sleep -Milliseconds 100 }
+            @(& $findGuardians).Count | Should -Be 0
+        }
+        finally {
+            foreach ($p in @(& $findGuardians)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+            Close-TestRunspaceStream -Runspace $rs
+        }
+    }
+
+    It 'BS20: the host stops a guest-registered guardian when <Name>' -ForEach @(
+        @{ Name = 'the start job fails'; Mode = 'JobFailed'; Expected = '*did not complete: Job state Failed*' }
+        @{ Name = 'the start job times out'; Mode = 'Timeout'; Expected = '*timed out after*' }
+        @{ Name = 'the host watchdog fires'; Mode = 'Watchdog'; Expected = '*CTS-TEST-HOST-LOSS*' }
+    ) {
+        $bundleDir = Join-Path $case.Work 'bs20-host'
+        $null = [IO.Directory]::CreateDirectory($bundleDir)
+        $leaf = 'guardian-' + [guid]::NewGuid().ToString('N') + '.ps1'
+        $pipeName = 'cts-bs20-host-' + [guid]::NewGuid().ToString('N')
+        # Stands in for the guardian: serves the pipe and exits when the guest side closes it.
+        [IO.File]::WriteAllText((Join-Path $bundleDir $leaf), @"
+param([string]`$SpecPath)
+`$pipe = [IO.Pipes.NamedPipeServerStream]::new('$pipeName', [IO.Pipes.PipeDirection]::InOut)
+if (`$pipe.WaitForConnectionAsync().Wait(30000)) { `$null = `$pipe.ReadByteAsync().Wait(60000) }
+"@)
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.Open()
+        $case.Runspaces.Add($rs)
+        $state = @{ Mode = $Mode; Registered = $null }
+        $countGuestGuardians = {
+            $ps = [powershell]::Create()
+            $ps.Runspace = $rs
+            try { @($ps.AddScript('if ($global:CtsConnectedGuardians) { @($global:CtsConnectedGuardians.Keys) }').Invoke()).Count }
+            finally { $ps.Dispose() }
+        }
+        Mock Invoke-Command -RemoveParameterType Session {
+            param($Session, $ScriptBlock, $ArgumentList, [switch]$AsJob)
+            $ps = [powershell]::Create()
+            $ps.Runspace = $Session.Runspace
+            $null = $ps.AddScript($ScriptBlock.ToString())
+            foreach ($a in @($ArgumentList)) { $null = $ps.AddArgument($a) }
+            $case.Disposables.Add($ps)
+            if (@($ArgumentList).Count -eq 1) { return [TestPilotConnectedJob]::new($ps, 'MockInvokeCommand') }
+
+            # Start script: let the guest finish registering, then make the host's view of the job fail.
+            $null = $ps.Invoke()
+            $state.Registered = & $countGuestGuardians
+            $hostView = [powershell]::Create()
+            $case.Disposables.Add($hostView)
+            $null = $hostView.AddScript($(if ($state.Mode -ceq 'JobFailed') { "throw 'CTS-TEST-START-JOB-FAILED'" } else { 'Start-Sleep -Seconds 20' }))
+            return [TestPilotConnectedJob]::new($hostView, 'MockInvokeCommand')
+        }
+        $monitor = if ($Mode -ceq 'Watchdog') { [pscustomobject]@{ IsLost = $true; LossReason = 'CTS-TEST-HOST-LOSS' } } else { $null }
+        $timeout = if ($Mode -ceq 'Timeout') { 2 } else { 30 }
+        $findGuardians = { @(Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%$leaf%'") }
+
+        try {
+            {
+                Start-CtsPilotConnectedGuestGuardian -GuestSession @{ Session = [pscustomobject]@{ Runspace = $rs } } `
+                    -GuardianScriptPath (Join-Path $bundleDir $leaf) -SpecPath (Join-Path $bundleDir 'guardian-spec.json') `
+                    -PipeName $pipeName -PowerShellPath $script:CurrentEditionExe -TimeoutSeconds $timeout -HostMonitor $monitor
+            } | Should -Throw -ExpectedMessage $Expected
+
+            $state.Registered | Should -Be 1 -Because 'the guest must have registered the guardian before the host saw the failure'
+            & $countGuestGuardians | Should -Be 0
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while (@(& $findGuardians).Count -gt 0 -and $sw.ElapsedMilliseconds -lt 5000) { Start-Sleep -Milliseconds 100 }
+            @(& $findGuardians).Count | Should -Be 0
+        }
+        finally {
+            foreach ($p in @(& $findGuardians)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+            Close-TestRunspaceStream -Runspace $rs
+        }
+    }
+
+    It 'BS36: the guardian reports StopDelivered=<Delivered> when the arbitrator stop attempt <Name>, on every path' -ForEach @(
+        # Each entry is the first RequestStop call: 'Throws' or '<Outcome>:<StopDelivery>'.
+        @{ Name = 'did not deliver'; Delivered = $false
+            Attempts = 'Throws', 'StopUnknown:Unknown', 'Disposed:NotRequested', 'IdentityMismatch:NotRequested', 'AlreadyReserved:Unknown' }
+        @{ Name = 'delivered or found the child exited'; Delivered = $true
+            Attempts = 'StopDelivered:Delivered', 'AlreadyExited:NotRequested', 'AlreadyReserved:Delivered' }
+    ) {
+        # A child process runs the guardian's own stop code against a real ResumeArbitrator. The fake handle types
+        # carry the names PublishRetainedHandle requires. Only the arbitrator's attempt (the first call) can deliver;
+        # later calls answer as PilotOriginalProcessHandle.RequestStop would after that first result.
+        $child = @'
+$ErrorActionPreference = 'Stop'
+foreach ($f in 'PilotCustodyNative', 'PilotFiniteFence', 'PilotSuspendedLaunch') {
+    . (Join-Path '__SRC__' "$f.ps1")
+}
+$null = New-CtsPilotSuspendedResumeArbitrator
+Add-Type -TypeDefinition @"
+public enum PilotGuestReservationOutcome { LeaseValid, Expired }
+namespace CtsReliability
+{
+    public enum PilotOriginalProcessDelivery { NotRequested, Unknown, Delivered }
+    public enum PilotOriginalProcessOutcome { StopDelivered, StopUnknown, AlreadyReserved, AlreadyExited, IdentityMismatch, Disposed }
+    public sealed class PilotOriginalProcessIdentity { }
+    public sealed class FakeResult
+    {
+        public PilotOriginalProcessDelivery StopDelivery { get; set; }
+        public PilotOriginalProcessOutcome Outcome { get; set; }
+        public bool OriginalExitObserved { get; set; }
+        public uint ExitCode { get; set; }
+    }
+    public sealed class PilotOriginalProcessHandle
+    {
+        public string Attempt;
+        public bool ExitsAfterFirstObserve;
+        private int stops;
+        private int observes;
+        private readonly PilotOriginalProcessIdentity identity = new PilotOriginalProcessIdentity();
+        public PilotOriginalProcessIdentity Identity { get { return identity; } }
+        public FakeResult Observe(PilotOriginalProcessIdentity expected)
+        {
+            // Ends the forced fallback's 10 s exit wait once it has decided.
+            if (!ExitsAfterFirstObserve && stops > 1) { throw new System.InvalidOperationException("CTS-TEST-NEVER-EXITS"); }
+            return new FakeResult { OriginalExitObserved = ExitsAfterFirstObserve && observes++ > 0 };
+        }
+        public FakeResult RequestStop(PilotOriginalProcessIdentity expected, uint exitCode)
+        {
+            bool first = stops++ == 0;
+            if (Attempt == "Throws")
+            {
+                if (first) { throw new System.InvalidOperationException("CTS-TEST-STOP-THROWS"); }
+                return Result(PilotOriginalProcessOutcome.AlreadyReserved, PilotOriginalProcessDelivery.Unknown);
+            }
+            string[] parts = Attempt.Split(':');
+            var outcome = (PilotOriginalProcessOutcome)System.Enum.Parse(typeof(PilotOriginalProcessOutcome), parts[0]);
+            var delivery = (PilotOriginalProcessDelivery)System.Enum.Parse(typeof(PilotOriginalProcessDelivery), parts[1]);
+            if (!first && (outcome == PilotOriginalProcessOutcome.StopDelivered || outcome == PilotOriginalProcessOutcome.StopUnknown))
+            {
+                outcome = PilotOriginalProcessOutcome.AlreadyReserved;
+            }
+            return Result(outcome, delivery);
+        }
+        private static FakeResult Result(PilotOriginalProcessOutcome outcome, PilotOriginalProcessDelivery delivery)
+        {
+            return new FakeResult { Outcome = outcome, StopDelivery = delivery };
+        }
+    }
+}
+"@
+
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('__GUARDIAN__', [ref]$null, [ref]$null)
+$functions = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $n.Name -in 'Test-CtsGuardianStopIssued', 'Invoke-GracefulAndForcedStop', 'ConvertTo-SignedInt32' }, $false)
+foreach ($fn in $functions) { . ([scriptblock]::Create($fn.Extent.Text)) }
+
+$switch = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.SwitchStatementAst] -and
+        @($n.Clauses | ForEach-Object { $_.Item1.Extent.Text }) -contains "'PollStatus'" }, $true)
+$clause = @{}
+foreach ($c in $switch.Clauses) {
+    $text = $c.Item2.Extent.Text
+    $clause[$c.Item1.Value] = [scriptblock]::Create($text.Substring(1, $text.Length - 2))
+}
+$outerTry = $ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.TryStatementAst] } | Select-Object -Last 1
+$cleanup = [scriptblock]::Create(($outerTry.Finally.Statements |
+        Where-Object { $_.Extent.Text -like 'if ($null -ne $originalHandle)*' }).Extent.Text)
+
+function Send-GuardianMessage { param($Writer, $Message) $script:sent = $Message }
+function New-AuthEnvelope { param($FrameType, $Body) $Body }
+
+function New-Fixture([bool]$ExitsAfterFirstObserve) {
+    $h = [CtsReliability.PilotOriginalProcessHandle]::new()
+    $h.Attempt = $attempt
+    $h.ExitsAfterFirstObserve = $ExitsAfterFirstObserve
+    $a = New-CtsPilotSuspendedResumeArbitrator
+    $a.PublishRetainedHandle($h)
+    [pscustomobject]@{ Handle = $h; Arbitrator = $a }
+}
+
+$all = [ordered]@{}
+foreach ($attempt in '__ATTEMPTS__' -split ',') {
+$result = [ordered]@{}
+
+# Graceful stop falling back to the forced stop; the child never exits, so the function throws after it decides.
+$f = New-Fixture $false
+$script:originalHandle = $f.Handle
+$script:arbitrator = $f.Arbitrator
+$script:stopDelivered = $false
+$spec = @{ gracefulStopTimeoutMs = 100 }
+try { Invoke-GracefulAndForcedStop -StopReason 'test' } catch { if ("$_" -notlike '*CTS-TEST-NEVER-EXITS*') { throw } }
+$result.ForcedFallback = $script:stopDelivered
+
+$f = New-Fixture $true
+$result.ForceStopChild = & {
+    $originalHandle = $f.Handle; $arbitrator = $f.Arbitrator
+    $stopDelivered = $false; $reason = 'GuardianError'; $body = @{ mode = 'Force'; reason = 'test' }
+    . $clause['StopChild']
+    $script:sent.stopDelivered
+}
+
+# PollStatus: loss seen by the deadline monitor (which has already triggered the arbitrator).
+$f = New-Fixture $false
+$null = $f.Arbitrator.TryTriggerWatchdogLoss('test')
+$result.PollDeadline = & {
+    $originalHandle = $null; $guard = $null; $arbitrator = $f.Arbitrator
+    $stopDelivered = $false; $stopRequested = $false
+    $deadlineMonitor = [pscustomobject]@{ LossReason = 'LeaseExpired' }
+    $deadlineMonitor | Add-Member -MemberType ScriptMethod -Name CheckNow -Value { $false }
+    . $clause['PollStatus']
+    $script:sent.stopDelivered
+}
+
+# PollStatus: loss seen by the reservation guard tick.
+$f = New-Fixture $false
+$result.PollGuard = & {
+    $originalHandle = $null; $deadlineMonitor = $null; $arbitrator = $f.Arbitrator
+    $stopDelivered = $false; $stopRequested = $false
+    $guard = [pscustomobject]@{}
+    $guard | Add-Member -MemberType ScriptMethod -Name Tick -Value { [pscustomobject]@{ Outcome = [PilotGuestReservationOutcome]::Expired; Reason = 'test' } }
+    . $clause['PollStatus']
+    $script:sent.stopDelivered
+}
+
+$f = New-Fixture $true
+$result.FinalCleanup = & {
+    $originalHandle = $f.Handle; $arbitrator = $f.Arbitrator
+    $stopDelivered = $false; $reason = 'test'
+    . $cleanup
+    $stopDelivered
+}
+$all[$attempt] = $result
+}
+$all | ConvertTo-Json -Compress
+'@
+        $src = $script:SrcRoot.Replace("'", "''")
+        $guardian = $script:GuardianScriptPath.Replace("'", "''")
+        $childPath = Join-Path $case.Work 'bs36-guardian.ps1'
+        [IO.File]::WriteAllText($childPath, $child.Replace('__SRC__', $src).Replace('__GUARDIAN__', $guardian).Replace('__ATTEMPTS__', $Attempts -join ','))
+
+        $output = & $script:CurrentEditionExe -NoLogo -NoProfile -NonInteractive -File $childPath
+        $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
+
+        $expected = [ordered]@{}
+        foreach ($attempt in $Attempts) {
+            $expected[$attempt] = [ordered]@{}
+            foreach ($path in 'ForcedFallback', 'ForceStopChild', 'PollDeadline', 'PollGuard', 'FinalCleanup') {
+                $expected[$attempt][$path] = $Delivered
+            }
+        }
+        # Keyed by the arbitrator attempt; a mismatch shows every path.
+        @($output)[-1] | Should -BeExactly ($expected | ConvertTo-Json -Compress)
+    }
+
+    It 'V-02: PollStatus keeps StopDelivered true when loss is seen by the <Loss>' -ForEach @(
+        @{ Loss = 'deadline monitor' }
+        @{ Loss = 'reservation guard tick' }
+    ) {
+        # Runs the guardian's own PollStatus clause after an earlier stop already proved delivery, while the
+        # arbitrator has no delivery outcome of its own.
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:GuardianScriptPath, [ref]$null, [ref]$null)
+        $helper = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $n.Name -eq 'Test-CtsGuardianStopIssued' }, $false)
+        . ([scriptblock]::Create($helper.Extent.Text))
+        $switch = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.SwitchStatementAst] -and
+                @($n.Clauses | ForEach-Object { $_.Item1.Extent.Text }) -contains "'PollStatus'" }, $true)
+        $text = ($switch.Clauses | Where-Object { $_.Item1.Value -eq 'PollStatus' }).Item2.Extent.Text
+        $pollStatus = [scriptblock]::Create($text.Substring(1, $text.Length - 2))
+        function Send-GuardianMessage { param($Writer, $Message) $script:PollSent = $Message }
+        function New-AuthEnvelope { param($FrameType, $Body) $Body }
+
+        $arbitrator = [pscustomobject]@{ PostResumeStopIssued = $true; StopOutcome = $null }
+        $arbitrator | Add-Member -MemberType ScriptMethod -Name TryTriggerWatchdogLoss -Value { $false }
+        $originalHandle = $null; $deadlineMonitor = $null; $guard = $null
+        if ($Loss -eq 'deadline monitor') {
+            $deadlineMonitor = [pscustomobject]@{ LossReason = 'LeaseExpired' }
+            $deadlineMonitor | Add-Member -MemberType ScriptMethod -Name CheckNow -Value { $false }
+        }
+        else {
+            $guard = [pscustomobject]@{}
+            $guard | Add-Member -MemberType ScriptMethod -Name Tick -Value {
+                [pscustomobject]@{ Outcome = [PilotGuestReservationOutcome]::Lost; Reason = 'test' }
+            }
+        }
+        $stopDelivered = $true; $stopRequested = $true
+        $script:PollSent = $null
+
+        . $pollStatus
+
+        $script:PollSent.lost | Should -BeTrue
+        $script:PollSent.stopDelivered | Should -BeTrue
+    }
+
+    It 'BS29: records a failed CleanCompletionObserved observation without changing the run outcome' {
+        $launch = Initialize-TestOfflineConnectedLaunch
+        $script:OriginalAdmission = (Get-Command Invoke-CtsPilotAnchoredAdmission -CommandType Function).ScriptBlock
+        Mock Invoke-CtsPilotAnchoredAdmission { & $script:OriginalAdmission @PesterBoundParameters }
+        Mock Invoke-CtsPilotAnchoredAdmission { throw 'CTS-TEST-CLEAN-OBSERVE-FAILURE' } -ParameterFilter {
+            $Operation -ceq 'Observe' -and $Data.Kind -ceq 'CleanCompletionObserved'
+        }
+
+        $result = Invoke-CtsPilotConnectedLaunch @launch
+
+        Should -Invoke Invoke-CtsPilotAnchoredAdmission -Times 1 -Exactly -ParameterFilter {
+            $Operation -ceq 'Observe' -and $Data.Kind -ceq 'CleanCompletionObserved'
+        }
+        $result.Outcome | Should -BeExactly 'Completed' -Because "LossReason=$($result.LossReason)"
+        $result.LossLatched | Should -BeFalse
+        (ConvertTo-Json -InputObject $result -Depth 15) | Should -Match 'CTS-TEST-CLEAN-OBSERVE-FAILURE'
+    }
+
     It 'host supervisor joins argv with ConvertTo-CtsWindowsCommandLine: the spaced and quoted client argv reaches the child exactly and the signed spec hash matches the guardian rebuild' {
         $storeDir = Join-Path $case.Work 'host-store'
         $hostRunDir = Join-Path $case.Work 'host-run'
@@ -2365,7 +2881,8 @@ function Get-NetNeighbor {
         $cliProbe0.Ready | Should -BeTrue
         $cliProbe0.ProbeMode | Should -BeExactly 'RouteIcmpNeighbor'
         $cliProbe0.ClientObservedTicks | Should -BeGreaterThan 0
-        $sentinelListener.Pending() | Should -BeFalse
+        # Poll waits for a connection still in flight, which an immediate Pending() check can miss.
+        $sentinelListener.Server.Poll(1000000, [System.Net.Sockets.SelectMode]::SelectRead) | Should -BeFalse
 
         $null = Send-CtsPilotConnectedAuthFrameRpc -HostAuthSession $cliBundle0.HostAuth -FrameType 'Shutdown' -Body @{} `
             -Token 'cli0' -TimeoutSeconds 15 -LocalConnection $trC0.LocalConnection
@@ -2587,7 +3104,9 @@ function Get-NetNeighbor {
     It 'launches the ctsTraffic.exe image only with argumentPolicy ctsTraffic and a registry-approved argv (a fake worker copy, never the real binary)' {
         $bundle = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'NamedPipe' -CanonicalJoin `
             -Arguments @('-PrePostRecvs:8', '-Listen:127.0.0.1') -ArgumentPolicy 'ctsTraffic' -ImageLeaf 'ctsTraffic.exe'
-        $r = Invoke-TestGuardianCleanLaunch -Bundle $bundle
+        $r = Invoke-TestGuardianCleanLaunch -Bundle $bundle -PreShimScript (Get-TestSpawnTripwireShim -Path (Join-Path $case.Work 'spawn-control'))
+        # Positive control: the refusal tests rely on this tripwire firing when a process is created.
+        [IO.File]::Exists((Join-Path $case.Work 'spawn-control')) | Should -BeTrue
         $r.Launch.FrameType | Should -BeExactly 'ChildStarted'
         $r.Final.Body.Reason | Should -BeExactly 'Exited'
         $r.GuardianExitCode | Should -Be 0

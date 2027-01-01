@@ -1,4 +1,23 @@
-# System snapshot: capture, validation, drift comparison, and readable report.
+<#
+Purpose:
+    Dot-sourced library (loaded by CtsReliability.psm1) for system snapshots:
+    capture, validation, drift comparison, and readable report.
+
+Preconditions:
+    - PowerShell 7.5 or later (Core) on the Windows host; CtsReliability.psm1
+      enforces this. Script blocks sent to guests run on their Windows
+      PowerShell 5.1.
+    - Sibling module functions loaded (Lab.ps1, Inventory.ps1, Transport.ps1).
+    - Capture needs the Hyper-V module and rights; guest capture also needs a
+      guest credential and reachable guests.
+
+Post-conditions:
+    - Dot-sourcing defines functions and script constants only.
+    - New-CtsSnapshot writes snapshot.json, report.md and manifest.json under
+      <OutputRoot>\<snapshotId>, removes the guest sessions it opened, and
+      throws rather than overwrite an existing snapshot directory.
+#>
+
 
 # Schema 2 adds interfaceIndex to every ipAddresses item. Schema 1 snapshots stay valid and comparable;
 # Compare-CtsSnapshot warns and leaves the schema 2 only property out when the two sides differ.
@@ -38,6 +57,7 @@ function New-CtsSnapshot {
     .DESCRIPTION
     Writes snapshot.json (authoritative), report.md, and manifest.json (SHA-256 of each file) into
     <OutputRoot>\<snapshotId>. Returns an object with the path, snapshot, and validation errors.
+    Throws instead of overwriting when that directory already exists (same second and computer).
     .PARAMETER HostOnly
     Capture the host and Hyper-V configuration only; guests are recorded as notCaptured.
     #>
@@ -117,9 +137,18 @@ function New-CtsSnapshot {
     $snapshotObject = $json | ConvertFrom-Json
 
     $directory = Join-Path $OutputRoot $snapshotId
+    if (Test-Path -LiteralPath $directory) {
+        throw "Snapshot directory already exists: '$directory'. Earlier evidence is not overwritten; capture again."
+    }
     $null = New-Item -ItemType Directory -Path $directory -Force
     $utf8 = [System.Text.UTF8Encoding]::new($false)
-    [System.IO.File]::WriteAllText((Join-Path $directory 'snapshot.json'), $json, $utf8)
+    # CreateNew also refuses a concurrent capture that created the same directory after the check above.
+    $stream = [System.IO.File]::Open((Join-Path $directory 'snapshot.json'), [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+    try {
+        $bytes = $utf8.GetBytes($json)
+        $stream.Write($bytes, 0, $bytes.Length)
+    }
+    finally { $stream.Dispose() }
     [System.IO.File]::WriteAllText((Join-Path $directory 'report.md'), (ConvertTo-CtsSnapshotReport -Snapshot $snapshotObject), $utf8)
     Write-CtsManifest -Directory $directory
 

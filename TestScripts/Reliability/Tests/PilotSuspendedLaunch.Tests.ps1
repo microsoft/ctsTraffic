@@ -836,9 +836,11 @@ Describe 'Suspended session state, fail-closed aborts, custody locking, and bind
         $case.Pids.Add($session1.ProcessId)
 
         {
-            Start-CtsPilotSuspendedSession `
+            $unexpected = Start-CtsPilotSuspendedSession `
                 -Custody $custody -LaunchSpec $spec -RoleBinding $binding2 `
                 -StartId ([guid]::NewGuid()) -ChildPin ([guid]::NewGuid())
+            $case.Sessions.Add($unexpected)
+            $case.Pids.Add($unexpected.ProcessId)
         } | Should -Throw -ErrorId 'PilotSuspendedLaunchCustodyLocked*'
 
         $session1.Dispose()
@@ -866,21 +868,28 @@ Describe 'Suspended session state, fail-closed aborts, custody locking, and bind
         $spec32 = New-CtsPilotLaunchSpec -ApplicationPath $script:Exe32.Path -Arguments '/c "exit 0"' -WorkingDirectory $case.Work
 
         $badExeHash = New-TestRoleBinding -SpecSha256 $spec64.SpecSha256 -ExecutableSha256 ('0' * 64)
+        # An unexpected success is tracked so AfterEach can dispose the suspended process.
         {
-            Start-CtsPilotSuspendedSession -Custody $custody -LaunchSpec $spec64 -RoleBinding $badExeHash `
+            $unexpected = Start-CtsPilotSuspendedSession -Custody $custody -LaunchSpec $spec64 -RoleBinding $badExeHash `
                 -StartId ([guid]::NewGuid()) -ChildPin ([guid]::NewGuid())
+            $case.Sessions.Add($unexpected)
+            $case.Pids.Add($unexpected.ProcessId)
         } | Should -Throw -ErrorId 'PilotSuspendedLaunchSpecMismatch*'
 
         $badSpecHash = New-TestRoleBinding -SpecSha256 ('F' * 64) -ExecutableSha256 $custody.ContentReceipt.Sha256
         {
-            Start-CtsPilotSuspendedSession -Custody $custody -LaunchSpec $spec64 -RoleBinding $badSpecHash `
+            $unexpected = Start-CtsPilotSuspendedSession -Custody $custody -LaunchSpec $spec64 -RoleBinding $badSpecHash `
                 -StartId ([guid]::NewGuid()) -ChildPin ([guid]::NewGuid())
+            $case.Sessions.Add($unexpected)
+            $case.Pids.Add($unexpected.ProcessId)
         } | Should -Throw -ErrorId 'PilotSuspendedLaunchSpecMismatch*'
 
         $pathMismatchBinding = New-TestRoleBinding -SpecSha256 $spec32.SpecSha256 -ExecutableSha256 $custody.ContentReceipt.Sha256
         {
-            Start-CtsPilotSuspendedSession -Custody $custody -LaunchSpec $spec32 -RoleBinding $pathMismatchBinding `
+            $unexpected = Start-CtsPilotSuspendedSession -Custody $custody -LaunchSpec $spec32 -RoleBinding $pathMismatchBinding `
                 -StartId ([guid]::NewGuid()) -ChildPin ([guid]::NewGuid())
+            $case.Sessions.Add($unexpected)
+            $case.Pids.Add($unexpected.ProcessId)
         } | Should -Throw -ErrorId 'PilotSuspendedLaunchSpecMismatch*'
     }
 
@@ -1414,6 +1423,128 @@ Describe 'ResumeArbitrator pre-resume gating, watchdog loss, and post-resume own
                 Assert-TestProcessNotRunning -ProcessId $procId
             }
         }
+    }
+
+    It 'BS36: records the RequestStop <Mode> in StopOutcome without escaping the watchdog callback or retrying' -ForEach @(
+        @{ Mode = 'outcome'; Marker = 'FAKE-STOP-OUTCOME-MARKER' }
+        @{ Mode = 'exception'; Marker = 'FAKE-STOP-EXCEPTION-MARKER' }
+    ) {
+        # A child process holds fake handle types that carry the names PublishRetainedHandle requires.
+        $child = @'
+$ErrorActionPreference = 'Stop'
+# PilotOriginalProcessHandle.ps1 is left out so the fake names below do not collide with the real types.
+foreach ($f in 'PilotCustodyNative', 'PilotFiniteFence', 'PilotSuspendedLaunch') {
+    . (Join-Path '__SRC__' "$f.ps1")
+}
+$arbitrator = New-CtsPilotSuspendedResumeArbitrator
+Add-Type -TypeDefinition @"
+namespace CtsReliability
+{
+    public sealed class PilotOriginalProcessIdentity { }
+    public sealed class PilotOriginalProcessHandle
+    {
+        public string Mode;
+        public int Calls;
+        public PilotOriginalProcessIdentity Identity { get { return identity; } }
+        private readonly PilotOriginalProcessIdentity identity = new PilotOriginalProcessIdentity();
+        public object RequestStop(PilotOriginalProcessIdentity expected, uint exitCode)
+        {
+            Calls++;
+            if (Mode == "exception") { throw new System.InvalidOperationException("__MARKER__"); }
+            return "__MARKER__";
+        }
+    }
+}
+"@
+$handle = [CtsReliability.PilotOriginalProcessHandle]::new()
+$handle.Mode = '__MODE__'
+$arbitrator.PublishRetainedHandle($handle)
+$escaped = ''
+try { $arbitrator.OnWatchdogTimer('lost') } catch { $escaped = $_.Exception.ToString() }
+try { $null = $arbitrator.TryTriggerWatchdogLoss('again') } catch { $escaped += $_.Exception.ToString() }
+$stop = $arbitrator.PSObject.Properties['StopOutcome']
+[pscustomobject]@{
+    Escaped     = $escaped
+    Issued      = $arbitrator.PostResumeStopIssued
+    Lost        = $arbitrator.IsWatchdogLost
+    Calls       = $handle.Calls
+    HasProperty = $null -ne $stop
+    Settable    = $null -ne $stop -and $stop.IsSettable
+    StopOutcome = $(if ($null -ne $stop) { "$($stop.Value)" } else { '' })
+} | ConvertTo-Json -Compress
+'@
+        $src = (Resolve-Path (Join-Path $PSScriptRoot '..\src')).Path.Replace("'", "''")
+        $child = $child.Replace('__SRC__', $src).Replace('__MODE__', $Mode).Replace('__MARKER__', $Marker)
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child))
+        $output = & (Join-Path $PSHOME 'pwsh.exe') -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded
+        $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
+        $r = @($output)[-1] | ConvertFrom-Json
+
+        $r.Escaped | Should -BeNullOrEmpty
+        $r.Issued | Should -BeTrue
+        $r.Lost | Should -BeTrue
+        $r.Calls | Should -Be 1
+        $r.HasProperty | Should -BeTrue
+        $r.Settable | Should -BeFalse
+        $r.StopOutcome | Should -Match $Marker
+    }
+
+    It 'BS36: PublishRetainedHandle rethrows a throwing stop, records it and does not retry' {
+        $child = @'
+$ErrorActionPreference = 'Stop'
+foreach ($f in 'PilotCustodyNative', 'PilotFiniteFence', 'PilotSuspendedLaunch') {
+    . (Join-Path '__SRC__' "$f.ps1")
+}
+$arbitrator = New-CtsPilotSuspendedResumeArbitrator
+Add-Type -TypeDefinition @"
+namespace CtsReliability
+{
+    public sealed class PilotOriginalProcessIdentity { }
+    public sealed class PilotOriginalProcessHandle
+    {
+        public int Calls;
+        private readonly PilotOriginalProcessIdentity identity = new PilotOriginalProcessIdentity();
+        public PilotOriginalProcessIdentity Identity { get { return identity; } }
+        public object RequestStop(PilotOriginalProcessIdentity expected, uint exitCode)
+        {
+            Calls++;
+            throw new System.InvalidOperationException("FAKE-STOP-PUBLISH-MARKER");
+        }
+    }
+}
+"@
+$handle = [CtsReliability.PilotOriginalProcessHandle]::new()
+# Loss before publish makes PublishRetainedHandle issue the stop itself.
+$null = $arbitrator.TryTriggerWatchdogLoss('lost-before-publish')
+$thrown = ''
+try { $arbitrator.PublishRetainedHandle($handle) } catch { $thrown = $_.Exception.GetBaseException().Message }
+$issued = $arbitrator.PostResumeStopIssued
+$outcome = $arbitrator.StopOutcome
+$escaped = ''
+try { $arbitrator.OnWatchdogTimer('again') } catch { $escaped = $_.Exception.ToString() }
+[pscustomobject]@{
+    Thrown      = $thrown
+    Issued      = $issued
+    OutcomeType = $(if ($null -ne $outcome) { $outcome.GetType().FullName } else { '' })
+    Outcome     = $(if ($null -ne $outcome) { "$($outcome.Message)" } else { '' })
+    Retained    = [object]::ReferenceEquals($arbitrator.RetainedOriginalHandle, $handle)
+    Escaped     = $escaped
+    Calls       = $handle.Calls
+} | ConvertTo-Json -Compress
+'@
+        $src = (Resolve-Path (Join-Path $PSScriptRoot '..\src')).Path.Replace("'", "''")
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child.Replace('__SRC__', $src)))
+        $output = & (Join-Path $PSHOME 'pwsh.exe') -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded
+        $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
+        $r = @($output)[-1] | ConvertFrom-Json
+
+        $r.Thrown | Should -BeExactly 'FAKE-STOP-PUBLISH-MARKER'
+        $r.Issued | Should -BeTrue
+        $r.OutcomeType | Should -BeExactly 'System.InvalidOperationException'
+        $r.Outcome | Should -BeExactly 'FAKE-STOP-PUBLISH-MARKER'
+        $r.Retained | Should -BeTrue
+        $r.Escaped | Should -BeNullOrEmpty
+        $r.Calls | Should -Be 1
     }
 }
 

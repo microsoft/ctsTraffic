@@ -455,11 +455,18 @@ $script:CtsTestNetworkGuestScript = {
     $result.Probes = @(foreach ($probe in $Probes) { Get-RouteRecord $probe })
     # Source-pinned lookups run only for a source that is assigned on this guest: nothing can egress from an address
     # that does not exist, so an unassigned source (before the apply) is recorded as Skipped, not as a failed lookup.
+    # Only ObjectNotFound proves that. Any other error is a failed lookup, which the I6-Route gate must see.
     $result.PinnedProbes = @(foreach ($pair in $PinnedProbes) {
             $parts = ([string]$pair).Split('|')
             $assigned = $false
-            try { $assigned = @(Get-NetIPAddress -IPAddress $parts[0] -ErrorAction Stop).Count -gt 0 } catch { $assigned = $false }
+            $failure = $null
+            try { $assigned = @(Get-NetIPAddress -IPAddress $parts[0] -ErrorAction Stop).Count -gt 0 }
+            catch { if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { $failure = $_ } }
             if ($parts.Count -ne 2) { [pscustomobject]@{ Destination = ''; Source = ''; Skipped = $true; Completed = $false; Routes = @() } }
+            elseif ($failure) {
+                # No MessageId, so this record can never match a reviewed NoRoute pattern.
+                [pscustomobject]@{ Destination = $parts[1]; Source = $parts[0]; Skipped = $false; Completed = $false; Routes = @(); ErrorType = $failure.Exception.GetType().FullName; HResult = $failure.Exception.HResult; CategoryReason = [string]$failure.CategoryInfo.Reason }
+            }
             elseif (-not $assigned) { [pscustomobject]@{ Destination = $parts[1]; Source = $parts[0]; Skipped = $true; Completed = $false; Routes = @() } }
             else { $record = Get-RouteRecord $parts[1] $parts[0]; $record | Add-Member -NotePropertyName Skipped -NotePropertyValue $false -PassThru }
         })
@@ -1943,11 +1950,12 @@ function Set-CtsTestNetwork {
                 catch { $localFailure = $true; $result = [pscustomobject]@{ Outcome = 'Unknown'; Detail = (Format-CtsMessageValue $_.Exception.Message 200) } }
                 Add-CtsTestNetworkJournalRecord -Stream $journal.Stream -Record ([ordered]@{ type = 'result'; vmName = $vm.vmName; kind = $step.kind; result = $result })
                 # The guest is untrusted: only the closed outcome set is believed (ordinal), and its detail is escaped and bounded.
-                $outcome = if ($null -ne $result -and @('Completed', 'Refused', 'Unknown') -ccontains [string](Get-CtsProp $result 'Outcome')) { [string]$result.Outcome } else { 'Unknown' }
-                $detail = if ($outcome -cne [string](Get-CtsProp $result 'Outcome')) { 'The guest returned an unrecognized outcome.' } elseif ($null -eq (Get-CtsProp $result 'Detail')) { $null } elseif ($localFailure) { [string]$result.Detail } else { Format-CtsMessageValue (Get-CtsProp $result 'Detail') 200 }
+                $reported = [string](Get-CtsProp $result 'Outcome')
+                $outcome = if (Test-CtsScnOrdinalIn $reported @('Completed', 'Refused', 'Unknown')) { $reported } else { 'Unknown' }
+                $detail = if (-not (Test-CtsScnOrdinalEq $outcome $reported)) { 'The guest returned an unrecognized outcome.' } elseif ($null -eq (Get-CtsProp $result 'Detail')) { $null } elseif ($localFailure) { [string]$result.Detail } else { Format-CtsMessageValue (Get-CtsProp $result 'Detail') 200 }
                 $steps.Add([pscustomobject]@{ VmName = $vm.vmName; Kind = $step.kind; Outcome = $outcome; Detail = $detail })
-                if ($outcome -ceq 'Completed') { $completedAny = $true; continue }
-                if ($outcome -cne 'Refused' -or $completedAny) { $stepFailure = 'Unknown' }
+                if (Test-CtsScnOrdinalEq $outcome 'Completed') { $completedAny = $true; continue }
+                if (-not (Test-CtsScnOrdinalEq $outcome 'Refused') -or $completedAny) { $stepFailure = 'Unknown' }
                 else { $stepFailure = 'Blocked' }
                 break applyLoop
             }

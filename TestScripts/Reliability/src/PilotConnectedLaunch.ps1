@@ -27,7 +27,8 @@ Purpose:
       anchored admission, mutual PeerAuthSession authentication, bridged lease
       renewals, bounded PowerShell Direct RPCs decoupled from an independent
       host watchdog, durable Loss/PositiveExit/CleanCompletion observations, and
-      bounded local closeout.
+      bounded local closeout. A failed CleanCompletion observation is listed in
+      the result's Notes and does not change Outcome.
 
 Preconditions:
     - Windows PowerShell 5.1 (.NET Framework 4.8) or PowerShell 7+ on Windows.
@@ -3073,41 +3074,52 @@ function Start-CtsPilotConnectedGuestGuardian {
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
 
-        $stdoutStream = [IO.File]::Open($stdoutPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-        $stderrStream = [IO.File]::Open($stderrPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-        $proc = [System.Diagnostics.Process]::Start($psi)
-        $stdoutTask = $proc.StandardOutput.BaseStream.CopyToAsync($stdoutStream)
-        $stderrTask = $proc.StandardError.BaseStream.CopyToAsync($stderrStream)
-
-        $client = [System.IO.Pipes.NamedPipeClientStream]::new('.', $PipeName, [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None)
+        $stdoutStream = $null
+        $stderrStream = $null
+        $proc = $null
+        $client = $null
+        $registered = $false
         try {
+            $stdoutStream = [IO.File]::Open($stdoutPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+            $stderrStream = [IO.File]::Open($stderrPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $stdoutTask = $proc.StandardOutput.BaseStream.CopyToAsync($stdoutStream)
+            $stderrTask = $proc.StandardError.BaseStream.CopyToAsync($stderrStream)
+
+            $client = [System.IO.Pipes.NamedPipeClientStream]::new('.', $PipeName, [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None)
             $client.Connect(15000)
-        }
-        catch {
-            try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-            $client.Dispose()
-            $stdoutStream.Dispose()
-            $stderrStream.Dispose()
-            throw
-        }
 
-        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-        $writer = [System.IO.StreamWriter]::new($client, $utf8NoBom, 65536, $true)
-        $reader = [System.IO.StreamReader]::new($client, $utf8NoBom, $false, 65536, $true)
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            $writer = [System.IO.StreamWriter]::new($client, $utf8NoBom, 65536, $true)
+            $reader = [System.IO.StreamReader]::new($client, $utf8NoBom, $false, 65536, $true)
 
-        if (-not (Get-Variable -Name CtsConnectedGuardians -Scope Global -ErrorAction SilentlyContinue)) {
-            Set-Variable -Name CtsConnectedGuardians -Scope Global -Value @{}
+            if (-not (Get-Variable -Name CtsConnectedGuardians -Scope Global -ErrorAction SilentlyContinue)) {
+                Set-Variable -Name CtsConnectedGuardians -Scope Global -Value @{}
+            }
+            $global:CtsConnectedGuardians[$Token] = @{
+                Process = $proc
+                Client = $client
+                Reader = $reader
+                Writer = $writer
+                StdoutStream = $stdoutStream
+                StderrStream = $stderrStream
+                StdoutTask = $stdoutTask
+                StderrTask = $stderrTask
+                BundleDir = $bundleDir
+            }
+            $registered = $true
         }
-        $global:CtsConnectedGuardians[$Token] = @{
-            Process = $proc
-            Client = $client
-            Reader = $reader
-            Writer = $writer
-            StdoutStream = $stdoutStream
-            StderrStream = $stderrStream
-            StdoutTask = $stdoutTask
-            StderrTask = $stderrTask
-            BundleDir = $bundleDir
+        finally {
+            # Until registration nothing else can reach the process or streams.
+            if (-not $registered) {
+                if ($null -ne $proc) {
+                    try { if (-not $proc.HasExited) { $proc.Kill(); $null = $proc.WaitForExit(5000) } } catch {}
+                    try { $proc.Dispose() } catch {}
+                }
+                foreach ($resource in @($client, $stderrStream, $stdoutStream)) {
+                    if ($null -ne $resource) { try { $resource.Dispose() } catch {} }
+                }
+            }
         }
         return [pscustomobject]@{
             Token = $Token
@@ -3118,16 +3130,22 @@ function Start-CtsPilotConnectedGuestGuardian {
 
     $token = [guid]::NewGuid().ToString('N')
     $job = $null
+    $started = $false
     try {
         $job = Invoke-Command -Session $GuestSession.Session -ScriptBlock $startScript `
             -ArgumentList @($GuardianScriptPath, $SpecPath, $PipeName, $PowerShellPath, $token) -AsJob -ErrorAction Stop
         $res = Invoke-CtsPilotConnectedHostWaitJob -Job $job -TimeoutSeconds $TimeoutSeconds -HostMonitor $HostMonitor
         if ($null -eq $res) { $res = @() } elseif ($res -isnot [array]) { $res = @($res) }
         if ($res.Count -ne 1) { throw 'Failed to start connected guest guardian.' }
+        $started = $true
         return $res[0]
     }
     finally {
         if ($null -ne $job) { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
+        # The guest may have registered the guardian although the host saw a failure; the caller has no token.
+        if ($null -ne $job -and -not $started) {
+            try { $null = Stop-CtsPilotConnectedGuestGuardian -GuestSession $GuestSession -Token $token } catch {}
+        }
     }
 }
 
@@ -3483,6 +3501,7 @@ function Invoke-CtsPilotConnectedLaunch {
         $hostMonitor = $null
         $lossLatched = $false
         $lossReason = $null
+        $notes = @()
         $attemptStarted = $false
 
         try {
@@ -3497,31 +3516,39 @@ function Invoke-CtsPilotConnectedLaunch {
             }
             $gs = New-CtsGuestSession -VMName $pair.Name -Channel Direct -Credential $Credential `
                 -LogPath (Join-Path $hostRunDir "transport-$($pair.Role.ToLowerInvariant()).jsonl")
-            $bootSample = Invoke-CtsGuestCommand -GuestSession $gs -Operation 'ProbeBootIdentity' -ScriptBlock {
-                $machineGuid = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name 'MachineGuid' -ErrorAction Stop).MachineGuid
-                $bootTime = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().ToString('o')
-                [pscustomobject]@{
-                    ComputerName = $env:COMPUTERNAME
-                    MachineGuid = [string]$machineGuid
-                    BootUtc = $bootTime
+            try {
+                $bootSample = Invoke-CtsGuestCommand -GuestSession $gs -Operation 'ProbeBootIdentity' -ScriptBlock {
+                    $machineGuid = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name 'MachineGuid' -ErrorAction Stop).MachineGuid
+                    $bootTime = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().ToString('o')
+                    [pscustomobject]@{
+                        ComputerName = $env:COMPUTERNAME
+                        MachineGuid = [string]$machineGuid
+                        BootUtc = $bootTime
+                    }
+                }
+                $bootSeed = [System.Text.Encoding]::UTF8.GetBytes("$($vm.Id.ToString('D'))|$($bootSample.MachineGuid)|$($bootSample.BootUtc)")
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                try { $bootHash = $sha.ComputeHash($bootSeed) } finally { $sha.Dispose() }
+                $b16 = New-Object byte[] 16
+                [Array]::Copy($bootHash, 0, $b16, 0, 16)
+                $bootGuid = [guid]::new($b16)
+
+                $sessions[$pair.Role] = @{
+                    Session = $gs
+                    VmId = $vm.Id
+                    BootId = $bootGuid
+                    GuestInstallId = [guid]$bootSample.MachineGuid
+                    GuardianPin = [guid]::NewGuid()
+                    ReservationId = [guid]::NewGuid()
+                    StartId = [guid]::NewGuid()
+                    ChildPin = [guid]::NewGuid()
                 }
             }
-            $bootSeed = [System.Text.Encoding]::UTF8.GetBytes("$($vm.Id.ToString('D'))|$($bootSample.MachineGuid)|$($bootSample.BootUtc)")
-            $sha = [System.Security.Cryptography.SHA256]::Create()
-            try { $bootHash = $sha.ComputeHash($bootSeed) } finally { $sha.Dispose() }
-            $b16 = New-Object byte[] 16
-            [Array]::Copy($bootHash, 0, $b16, 0, 16)
-            $bootGuid = [guid]::new($b16)
-
-            $sessions[$pair.Role] = @{
-                Session = $gs
-                VmId = $vm.Id
-                BootId = $bootGuid
-                GuestInstallId = [guid]$bootSample.MachineGuid
-                GuardianPin = [guid]::NewGuid()
-                ReservationId = [guid]::NewGuid()
-                StartId = [guid]::NewGuid()
-                ChildPin = [guid]::NewGuid()
+            finally {
+                # The outer cleanup only removes sessions recorded in $sessions.
+                if (-not $sessions.ContainsKey($pair.Role)) {
+                    try { Remove-PSSession -Session $gs.Session -ErrorAction SilentlyContinue } catch {}
+                }
             }
         }
         if ($sessions.Server.VmId -eq $sessions.Client.VmId) {
@@ -4314,7 +4341,9 @@ function Invoke-CtsPilotConnectedLaunch {
                         Created = 0L; ExitCode = $null; PositiveExitProof = $false; EvidenceDigest = $exeSha256
                     }
                 }
-                catch {}
+                catch {
+                    $notes += "CleanCompletionObserved observation was not recorded: $($_.Exception.Message)"
+                }
             }
         }
 
@@ -4347,6 +4376,7 @@ function Invoke-CtsPilotConnectedLaunch {
         Server = $exitEvidence.Server
         Client = $exitEvidence.Client
         Reconciliation = $reconcileResult
+        Notes = [string[]]$notes
     }
     try {
         $outPath = Join-Path $hostRunDir 'connected-run-result.json'

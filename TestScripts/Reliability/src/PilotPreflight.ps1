@@ -1,4 +1,21 @@
-# Read-only input, snapshot, live update-service, binary, and guest-continuity checks.
+<#
+Purpose:
+    Dot-sourced library (loaded by CtsReliability.psm1) for read-only input,
+    snapshot, live update-service, binary, and guest-continuity checks.
+
+Preconditions:
+    - PowerShell 7.5 or later (Core) on the Windows host; CtsReliability.psm1
+      enforces this.
+    - Sibling module functions loaded (Scenario.ps1, Snapshot.ps1 and the
+      Pilot libraries).
+    - Live checks need the caller's PowerShell Direct guest sessions.
+
+Post-conditions:
+    - Dot-sourcing defines functions only.
+    - The checks report blockers; they change no guest or input file and never
+      authorize or start a workload.
+#>
+
 
 function Get-CtsPilotCaptureBaselines {
     param(
@@ -172,6 +189,15 @@ function Test-CtsPilotPreflightCore {
             foreach ($errorMessage in @(Test-CtsScenario -Path $ScenarioPath)) {
                 $blockers.Add("Scenario: $errorMessage")
             }
+            # Same bounded local-file read as Test-CtsScenario, which already reported any schema fault.
+            $scenarioBytes = Read-CtsScenarioFileBytes -Cmdlet $PSCmdlet -Path $ScenarioPath
+            if ($scenarioBytes.Length -le $script:CtsScnMaxBytes) {
+                try {
+                    $scenario = [Text.Encoding]::UTF8.GetString($scenarioBytes).TrimStart([char]0xFEFF) |
+                        ConvertFrom-Json -ErrorAction Stop
+                }
+                catch { $scenario = $null }
+            }
         }
     }
 
@@ -304,8 +330,9 @@ function Test-CtsPilotPreflightCore {
     if ([string]::IsNullOrWhiteSpace($SystemClass)) {
         $blockers.Add('System class must not be empty')
     }
-    if ($null -ne $scenario) {
-        $scope = Get-CtsProp $scenario 'scope'
+    # schemaVersion 2 scenarios declare no scope, so there is no system class to compare.
+    $scope = Get-CtsProp $scenario 'scope'
+    if ($null -ne $scope) {
         if ((Get-CtsProp $scope 'systemClass') -cne $SystemClass) {
             $blockers.Add('Requested system class does not match the scenario')
         }

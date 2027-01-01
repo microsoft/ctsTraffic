@@ -417,8 +417,8 @@ function Get-CtsGuestFirewallRules {
         $linkInfo = @($AddressPlan.Links | Where-Object { Test-CtsOrdinalEqual $_.Pair $link })
         if ($linkInfo.Count -ne 1) { throw "Test NIC '$(Format-CtsMessageValue $nic.Name)' is on link '$(Format-CtsMessageValue $link)', which is not in the address plan." }
         $addresses = @(Get-CtsGuestNicAddresses -Nic $nic)
-        $nicSet = (Get-CtsOrdinalSortedStrings @($addresses | ForEach-Object { $_.Address })) -join ','
-        $planSet = (Get-CtsOrdinalSortedStrings @($AddressPlan.Entries | Where-Object { (Test-CtsOrdinalEqual $_.Vm $letter) -and (Test-CtsOrdinalEqual $_.Link $link) } | ForEach-Object { $_.Address })) -join ','
+        $nicSet = (Get-CtsOrdinalSortedStrings @($addresses | ForEach-Object { "$($_.Address)/$($_.PrefixLength)" })) -join ','
+        $planSet = (Get-CtsOrdinalSortedStrings @($AddressPlan.Entries | Where-Object { (Test-CtsOrdinalEqual $_.Vm $letter) -and (Test-CtsOrdinalEqual $_.Link $link) } | ForEach-Object { "$($_.Address)/$($_.PrefixLength)" })) -join ','
         if (-not (Test-CtsOrdinalEqual $nicSet $planSet)) { throw "Test NIC '$(Format-CtsMessageValue $nic.Name)' addresses differ from the address plan; refusing to generate firewall rules." }
         $v4 = @($addresses | Where-Object { Test-CtsOrdinalEqual $_.Family 'IPv4' } | ForEach-Object { $_.Address })
         $v6 = @($addresses | Where-Object { Test-CtsOrdinalEqual $_.Family 'IPv6' } | ForEach-Object { $_.Address })
@@ -1103,7 +1103,7 @@ foreach ($rule in $Config.firewall.rules) {
         $s.exists -and (Test-OrdEq $s.enabled 'True') -and [string]::Equals([string]$s.group, [string]$rule.group, [System.StringComparison]::Ordinal) -and (Test-OrdEq $s.direction $rule.direction) -and (Test-OrdEq $s.action $rule.action) -and
         (Test-OrdEq $s.profile $rule.profile) -and (Test-OrdEq $s.protocol $rule.protocol) -and
         ($null -eq $rule.localPort -or (Test-OrdEq $s.localPort $rule.localPort)) -and
-        ($null -eq $rule.icmpType -or (Test-OrdEq $s.icmpType $rule.icmpType) -or ([string]$s.icmpType).StartsWith("$($rule.icmpType):", [System.StringComparison]::OrdinalIgnoreCase)) -and
+        ($null -eq $rule.icmpType -or (Test-OrdEq $s.icmpType $rule.icmpType) -or (Test-OrdEq $s.icmpType "$($rule.icmpType):*")) -and
         ((Test-OrdEq $s.program 'Any') -or [string]::IsNullOrWhiteSpace($s.program)) -and
         [string]::IsNullOrWhiteSpace($s.package) -and
         ((Test-OrdEq $s.service 'Any') -or [string]::IsNullOrWhiteSpace($s.service)) -and

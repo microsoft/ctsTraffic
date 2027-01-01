@@ -206,7 +206,7 @@ function Get-CtsLabDefinition {
                 }
             }
         }
-        if ($definition.vm.diskMode -notin 'Differencing', 'Copy') { $errors.Add("vm.diskMode must be Differencing or Copy") }
+        if (-not [string]::Equals([string]$definition.vm.diskMode, 'Differencing', [System.StringComparison]::OrdinalIgnoreCase)) { $errors.Add('vm.diskMode must be Differencing') }
         if ($definition.namePrefix -notmatch '^[A-Za-z][A-Za-z0-9-]{0,9}$') { $errors.Add('namePrefix must be 1-10 letters, digits, or hyphens, starting with a letter') }
         $rootPath = $definition.guest.PSObject.Properties['rootPath']
         try { $definition.guest.rootPath = ConvertTo-CtsGuestRootPath $(if ($rootPath) { $rootPath.Value }) }
@@ -228,7 +228,11 @@ function Get-CtsLabDefinition {
             }
         }
         $subnetValid = $true
-        try { $null = ConvertTo-CtsIPv4Network $definition.management.subnet } catch { $subnetValid = $false; $errors.Add("management.subnet: $($_.Exception.Message)") }
+        try {
+            # VM addresses are network + VM number (up to 5), so the subnet needs at least a /29.
+            if ((ConvertTo-CtsIPv4Network $definition.management.subnet).Prefix -gt 29) { $errors.Add('management.subnet prefix length must be 29 or less') }
+        }
+        catch { $subnetValid = $false; $errors.Add("management.subnet: $($_.Exception.Message)") }
         try {
             if ($subnetValid -and -not (Test-CtsIPv4InSubnet -Address $definition.management.hostAddress -Cidr $definition.management.subnet)) {
                 $errors.Add('management.hostAddress is not inside management.subnet')
@@ -392,7 +396,7 @@ function Resolve-CtsLabAddressPlan {
         }
         else {
             foreach ($member in $block.Keys) {
-                if ($member -cnotin $script:CtsAddressesMembers) {
+                if ([Array]::IndexOf($script:CtsAddressesMembers, $member) -lt 0) {
                     $errors.Add((New-CtsLabAddressError 'LAB-ADDR-UNKNOWN-MEMBER' "test.addresses.$(Format-CtsMessageValue $member)" "Unknown member '$(Format-CtsMessageValue $member)'."))
                 }
             }
@@ -440,7 +444,7 @@ function Resolve-CtsLabAddressPlan {
             continue
         }
         foreach ($member in $itemMembers.Keys) {
-            if ($member -cnotin $script:CtsAddressOverrideMembers) {
+            if ([Array]::IndexOf($script:CtsAddressOverrideMembers, $member) -lt 0) {
                 $errors.Add((New-CtsLabAddressError 'LAB-ADDR-UNKNOWN-MEMBER' "$path.$(Format-CtsMessageValue $member)" "Unknown member '$(Format-CtsMessageValue $member)'."))
             }
         }
@@ -454,12 +458,12 @@ function Resolve-CtsLabAddressPlan {
             else { $listValue = $itemMembers[$member] }
         }
         if ($null -eq $vmValue -or $null -eq $linkValue) { continue }
-        $linkEntry = $links | Where-Object { $_.Pair -ceq $linkValue } | Select-Object -First 1
-        $vmKnown = $vmValue -cin $letters
+        $linkEntry = $links | Where-Object { [string]::Equals($_.Pair, $linkValue, [System.StringComparison]::Ordinal) } | Select-Object -First 1
+        $vmKnown = [Array]::IndexOf($letters, $vmValue) -ge 0
         if (-not $vmKnown) { $errors.Add((New-CtsLabAddressError 'LAB-ADDR-OVERRIDE-VM' "$path.vm" "vm '$(Format-CtsMessageValue $vmValue)' is not one of $($letters -join ', ').")) }
         if (-not $linkEntry) { $errors.Add((New-CtsLabAddressError 'LAB-ADDR-OVERRIDE-LINK' "$path.link" "link '$(Format-CtsMessageValue $linkValue)' is not a lab link.")) }
         if (-not $vmKnown -or -not $linkEntry) { continue }
-        if ($vmValue -cnotin $linkEntry.Members) {
+        if ([Array]::IndexOf($linkEntry.Members, $vmValue) -lt 0) {
             $errors.Add((New-CtsLabAddressError 'LAB-ADDR-OVERRIDE-NOT-ATTACHED' $path "vm '$(Format-CtsMessageValue $vmValue)' has no NIC on link $(Format-CtsMessageValue $linkValue)."))
             continue
         }
@@ -649,7 +653,8 @@ function Get-CtsLabTopology {
     Link numbers follow topologies.md: AB=1, AC=2, BC=3, AD=4, BD=5, CD=6, AE=7, BE=8, CE=9, DE=10.
     The scalar test NIC addresses (IPv4Address, IPv6Address, PeerIPv4, PeerIPv6) are address index 0 of the
     address plan: 192.168.L.V and fd00:L::V unless test.addresses overrides them. Addresses lists every
-    planned address of the NIC; AddressPlanSha256 identifies the whole plan. Management is <management subnet>.V.
+    planned address of the NIC; AddressPlanSha256 identifies the whole plan. Management is the management subnet's
+    network address + V.
     An invalid in-memory definition throws LAB-ADDR-* errors.
     #>
     [CmdletBinding()]
@@ -661,11 +666,11 @@ function Get-CtsLabTopology {
     $letters = 'A', 'B', 'C', 'D', 'E'
     $prefix = $Definition.namePrefix
     $mgmtNet = ConvertTo-CtsIPv4Network $Definition.management.subnet
-    $mgmtBase = $Definition.management.subnet.Split('/')[0].Split('.')
 
     $vms = [ordered]@{}
     for ($v = 1; $v -le $VmCount; $v++) {
         $letter = $letters[$v - 1]
+        $mgmtValue = [uint32]($mgmtNet.Network + $v)
         $vms[$letter] = [pscustomobject]@{
             Letter       = $letter
             Number       = $v
@@ -675,7 +680,7 @@ function Get-CtsLabTopology {
                 Name         = 'NIC-Mgmt'
                 SwitchName   = $Definition.management.switchName
                 MacAddress   = ('00155DCE{0:X2}FE' -f $v)
-                IPv4Address  = ('{0}.{1}.{2}.{3}' -f $mgmtBase[0], $mgmtBase[1], $mgmtBase[2], $v)
+                IPv4Address  = ('{0}.{1}.{2}.{3}' -f ($mgmtValue -shr 24), (($mgmtValue -shr 16) -band 255), (($mgmtValue -shr 8) -band 255), ($mgmtValue -band 255))
                 IPv4Prefix   = $mgmtNet.Prefix
             }
             TestNics     = [System.Collections.Generic.List[object]]::new()

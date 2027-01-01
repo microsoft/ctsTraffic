@@ -102,11 +102,12 @@ BeforeAll {
         }
         try {
             $out = @(& $script:Module { param($p) Resolve-CtsScenarioPlan @p } $splat)
-            return @{ Threw = $false; Plan = $out[0]; Tree = (ConvertTo-TestPlanTree $out[0]); Errors = @(); LabBytes = $labBytes; SnapshotBytes = $snapshotBytes }
         }
         catch {
             return @{ Threw = $true; Plan = $null; Tree = $null; Errors = @(Get-TestScenarioErrors -ErrorRecord $_); LabBytes = $labBytes; SnapshotBytes = $snapshotBytes; ErrorRecord = $_ }
         }
+        if ($out.Count -ne 1) { throw "Resolve-CtsScenarioPlan returned $($out.Count) outputs, not exactly one plan." }
+        return @{ Threw = $false; Plan = $out[0]; Tree = (ConvertTo-TestPlanTree $out[0]); Errors = @(); LabBytes = $labBytes; SnapshotBytes = $snapshotBytes }
     }
 
     function Get-S9LegacyPlan {

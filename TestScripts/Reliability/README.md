@@ -151,7 +151,8 @@ evidence is rejected; recapture the snapshot if the evidence is missing.
 
 The plan reports the bound participants, one persistent server, six client
 slots, their argument vectors and proposed evidence paths, and execution
-blockers. V2 keeps guest paths under `C:\ctsReliability` and puts host
+blockers. Guest paths are under `-GuestRootPath` (default
+`C:\ctsReliability`; pass the definition's `guest.rootPath`). V2 puts host
 evidence under `<HostLabRoot>\runs\baseline-<id>\evidence`. It validates the
 host root syntax without resolving it or checking physical containment.
 The v2 server vector has a 100-minute `-TimeLimit`; the watchdog and stop

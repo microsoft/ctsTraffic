@@ -1351,3 +1351,37 @@ Describe 'malformed prefix lengths in plan-time rules (R5)' {
         $outcome.Message | Should -Match 'overlaps management\.subnet 192\.168\.2\.0/24'
     }
 }
+
+Describe 'Address validation compares names ordinally (U+200B is ignorable under culture comparison)' {
+    BeforeAll { $script:Zwsp = [string][char]0x200B }
+
+    It 'rejects a test.addresses member that differs from a known name only by U+200B' {
+        $raw = @{ "ipv4Count$script:Zwsp" = 1 }
+        $outcome = Get-PlanOutcome (New-AddressLab -VmCount 3 -Raw $raw)
+        $outcome.Thrown | Should -BeTrue
+        (Get-ErrorCodes $outcome.Message) | Should -Contain 'LAB-ADDR-UNKNOWN-MEMBER'
+    }
+
+    It 'rejects an override member that differs from a known name only by U+200B' {
+        $override = @{ vm = 'A'; link = 'AB'; addresses = @('192.168.1.5/24'); "note$script:Zwsp" = 1 }
+        $outcome = Get-PlanOutcome (New-AddressLab -VmCount 3 -Raw @{ overrides = @($override) })
+        (Get-ErrorCodes $outcome.Message) | Should -Contain 'LAB-ADDR-UNKNOWN-MEMBER'
+        $dup = @{ vm = 'A'; link = 'AB'; addresses = @('192.168.1.5/24'); "vm$script:Zwsp" = 'B' }
+        $outcome = Get-PlanOutcome (New-AddressLab -VmCount 3 -Raw @{ overrides = @($dup) })
+        (Get-ErrorCodes $outcome.Message) | Should -Contain 'LAB-ADDR-UNKNOWN-MEMBER'
+    }
+
+    It 'rejects an override vm that differs from a declared letter only by U+200B' {
+        $d = New-AddressLab -VmCount 3 -Overrides @(@{ vm = "A$script:Zwsp"; link = 'AB'; addresses = @('192.168.1.5/24') })
+        $outcome = Get-PlanOutcome $d
+        $outcome.Thrown | Should -BeTrue
+        (Get-ErrorCodes $outcome.Message) | Should -Contain 'LAB-ADDR-OVERRIDE-VM'
+    }
+
+    It 'rejects an override link that differs from a lab link only by U+200B' {
+        $d = New-AddressLab -VmCount 3 -Overrides @(@{ vm = 'A'; link = "AB$script:Zwsp"; addresses = @('192.168.1.5/24') })
+        $outcome = Get-PlanOutcome $d
+        $outcome.Thrown | Should -BeTrue
+        (Get-ErrorCodes $outcome.Message) | Should -Contain 'LAB-ADDR-OVERRIDE-LINK'
+    }
+}

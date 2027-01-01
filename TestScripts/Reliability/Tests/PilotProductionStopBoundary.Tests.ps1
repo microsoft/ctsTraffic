@@ -39,10 +39,9 @@ Describe 'Production stop boundary offline contract' -Tag 'PilotProductionStopBo
         if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
             throw 'Frozen E API is absent; no runtime baseline or fixture success is claimed.'
         }
-        $product = Get-Module CtsReliability
-        if ($null -eq $product) {
-            $product = Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -PassThru
-        }
+        # -Force, because an earlier file in this process may have dot-sourced src and left the
+        # loaded module's classes bound to its scope.
+        $product = Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force -PassThru
         $tokens = $null; $parseErrors = $null
         $testAst = [Management.Automation.Language.Parser]::ParseFile(
             $PSCommandPath, [ref]$tokens, [ref]$parseErrors)

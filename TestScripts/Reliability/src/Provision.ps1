@@ -667,8 +667,9 @@ function Set-CtsVhdUnattend {
     )
     $mounted = $false
     try {
-        $disk = Mount-VHD -Path $VhdPath -Passthru -ErrorAction Stop | Get-Disk
+        $vhd = Mount-VHD -Path $VhdPath -Passthru -ErrorAction Stop
         $mounted = $true
+        $disk = $vhd | Get-Disk -ErrorAction Stop
         $data = @(Get-Partition -DiskNumber $disk.Number | Where-Object { $_.GptType -eq '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' })
         foreach ($p in $data) { if (-not $p.DriveLetter) { Add-PartitionAccessPath -DiskNumber $disk.Number -PartitionNumber $p.PartitionNumber -AssignDriveLetter -ErrorAction Stop } }
         $windows = @(Get-Partition -DiskNumber $disk.Number | Where-Object { $_.DriveLetter -and (Test-Path -LiteralPath "$($_.DriveLetter):\Windows\System32") })

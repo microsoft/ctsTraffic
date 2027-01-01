@@ -424,6 +424,60 @@ Describe 'Debugger output parser (real cdb 10.0.26100.6584 output, 2026-12-08 la
             @($ArgumentList).Count -eq 1 -and $ArgumentList[0] -like '-z "C:\x y\MEMORY.DMP" -y * -c ".bugcheck; .dumpdebug; q"'
         }
     }
+    # BS33: after Kill() the exit must be awaited, and the no-write handle must stay held until then.
+    It 'waits for the debugger to exit after Kill and keeps the file handle held during that wait' {
+        Use-DebuggerSeams 'amd64'
+        Mock -ModuleName CtsReliability Get-AuthenticodeSignature {
+            [pscustomobject]@{ Status = 'Valid'; SignerCertificate = [pscustomobject]@{ Subject = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US' } }
+        }
+        $cdb = Join-Path $TestDrive 'kill-wait-dbg\cdb.exe'
+        New-SyntheticPe -Path $cdb -Machine 0x8664
+        $script:KillWaitState = [pscustomobject]@{ Calls = [Collections.Generic.List[long]]::new(); KillSeen = $false; WritableAfterKill = $null; Kills = 0 }
+        Mock -ModuleName CtsReliability Start-Process {
+            $p = [pscustomobject]@{ Id = 5151; ExitCode = 0; State = $script:KillWaitState; Path = $script:KillWaitPath }
+            $p | Add-Member -MemberType ScriptMethod -Name Kill -Value { $this.State.Kills++; $this.State.KillSeen = $true }
+            $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+                param($Ms)
+                $this.State.Calls.Add([long]$Ms)
+                if ($this.State.KillSeen) {
+                    try { $h = [IO.File]::Open($this.Path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); $h.Dispose(); $this.State.WritableAfterKill = $true }
+                    catch [System.IO.IOException] { $this.State.WritableAfterKill = $false }
+                }
+                $false
+            }
+            $p
+        }
+        $script:KillWaitPath = $cdb
+        InModuleScope CtsReliability -Parameters @{ E = $TestDrive; D = $cdb } {
+            param($E, $D)
+            Invoke-CtsBugcheckDebugger -DebuggerPath $D -DumpPath 'C:\x\MEMORY.DMP' -EvidenceDirectory $E -TimeoutSeconds 5 | Out-Null
+        }
+        $script:KillWaitState.Kills | Should -Be 1
+        $script:KillWaitState.Calls.Count | Should -Be 2
+        $script:KillWaitState.WritableAfterKill | Should -BeFalse
+    }
+
+    It 'returns KillUnconfirmed=<Expected> when the wait after Kill returns <Exited>' -ForEach @(
+        @{ Exited = $false; Expected = $true }
+        @{ Exited = $true; Expected = $false }
+    ) {
+        Use-DebuggerSeams 'amd64'
+        Mock -ModuleName CtsReliability Get-AuthenticodeSignature {
+            [pscustomobject]@{ Status = 'Valid'; SignerCertificate = [pscustomobject]@{ Subject = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US' } }
+        }
+        $cdb = Join-Path $TestDrive "kill-result-$Exited\cdb.exe"
+        New-SyntheticPe -Path $cdb -Machine 0x8664
+        # The first wait is the debugger timeout; the second is the wait after Kill.
+        $script:KillResultExits = @($false, $Exited)
+        Mock -ModuleName CtsReliability Start-Process { New-FakeProcess -Exits $script:KillResultExits -Id 5152 }
+        $r = InModuleScope CtsReliability -Parameters @{ E = $TestDrive; D = $cdb } {
+            param($E, $D)
+            Invoke-CtsBugcheckDebugger -DebuggerPath $D -DumpPath 'C:\x\MEMORY.DMP' -EvidenceDirectory $E -TimeoutSeconds 5
+        }
+        $r.TimedOut | Should -BeTrue
+        $r.KillUnconfirmed | Should -BeOfType [bool]
+        $r.KillUnconfirmed | Should -Be $Expected
+    }
 }
 
 Describe 'Command-line quoting and evidence-path containment' {
@@ -746,6 +800,29 @@ Describe 'Guest scripts (run locally with mocks)' {
         $script:ToolProcess.KillCalls | Should -Be 1
         Should -Invoke Stop-Process -Times 0
         Should -Invoke Start-Process -Times 1 -Exactly -ParameterFilter { $RedirectStandardInput -like '*stdin-empty.txt' -and ($ArgumentList -join ' ') -eq '-accepteula' }
+    }
+
+    It 'reports StoppedAfterTimeout=$false when the tool survives Kill and still holds its output files open' {
+        $sb = [scriptblock]::Create((InModuleScope CtsReliability { $script:CtsBugcheckToolCallScript.ToString() }))
+        $script:Writers = [Collections.Generic.List[IDisposable]]::new()
+        Mock Start-Process {
+            # A live child keeps its redirected files open for write.
+            foreach ($path in $RedirectStandardOutput, $RedirectStandardError) {
+                $script:Writers.Add([IO.File]::Open($path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read))
+            }
+            $script:ToolProcess = New-FakeProcess -Exits @($false, $false) -Id 778; $script:ToolProcess
+        }
+        $exe = Join-Path $TestDrive 'notmyfaultc64.exe'
+        try {
+            $r = & $sb $exe @('-accepteula') 'survivor' 30
+        }
+        finally {
+            foreach ($writer in $script:Writers) { $writer.Dispose() }
+        }
+        $script:ToolProcess.KillCalls | Should -Be 1
+        $r.Exited | Should -BeFalse
+        $r.StoppedAfterTimeout | Should -BeOfType [bool]
+        $r.StoppedAfterTimeout | Should -BeFalse
     }
 
     It 'cleanup after no reboot kills only processes still running the staged exe, through a reopened handle (<Case>)' -ForEach @(
@@ -1111,6 +1188,26 @@ Describe 'Prepare stage' {
         @(Get-Attempt | Where-Object Unresolved) | Should -BeNullOrEmpty
     }
 
+    # BS30: a call whose stop after the timeout was not confirmed is Unknown, not a terminal timeout outcome.
+    It 'records Unknown with a reason, not <Terminal>, when the <Case> call did not exit and its stop was not confirmed' -ForEach @(
+        @{ Case = 'acceptance'; Terminal = 'AcceptanceTimedOut' }
+        @{ Case = 'probe'; Terminal = 'ProbeTimedOut' }
+    ) {
+        $unconfirmed = [pscustomobject]@{ Completed = $true; Value = [pscustomobject]@{ Exited = $false; StoppedAfterTimeout = $false; ExitCode = $null; StdOut = ''; StdErr = '' }; Error = $null }
+        $script:Calls[$Case] = $unconfirmed
+        $r = Invoke-Prepare
+        $r.outcome | Should -Be 'Unknown'
+        $r.reason | Should -Not -BeNullOrEmpty
+    }
+
+    It 'still records <Terminal> when the <Case> call did not exit and the stop was confirmed' -ForEach @(
+        @{ Case = 'acceptance'; Terminal = 'AcceptanceTimedOut' }
+        @{ Case = 'probe'; Terminal = 'ProbeTimedOut' }
+    ) {
+        $script:Calls[$Case] = [pscustomobject]@{ Completed = $true; Value = [pscustomobject]@{ Exited = $false; StoppedAfterTimeout = $true; ExitCode = $null; StdOut = ''; StdErr = '' }; Error = $null }
+        (Invoke-Prepare).outcome | Should -Be $Terminal
+    }
+
     It 'reads probe output <Text> as <Outcome>' -ForEach @(
         @{ Text = 'Usage: notmyfault [-accepteula] [crash <0x01|...>] [hang <0x01|0x02>]'; Outcome = 'EulaVerified' }
         @{ Text = 'Usage: notmyfault [/AcceptEula] crash <0x01> | hang <0x01>'; Outcome = 'EulaVerified' }
@@ -1272,6 +1369,21 @@ Describe 'Crash stage' {
         # The manifest is read back with ConvertFrom-Json; the dump time must stay UTC in both editions.
         $r = Invoke-Crash
         $r.timings.GuestTriggerToDumpModifiedSeconds | Should -Be 60
+    }
+
+    It 'adds DumpReaderKillUnconfirmed only when the timed-out dump reader was not seen to exit' {
+        $script:DebuggerRun = [pscustomobject]@{ TimedOut = $true; Parsed = $null; OutputPath = 'x'; KillUnconfirmed = $false }
+        $confirmed = Invoke-Crash
+        @($confirmed.unknown) | Should -Be @('DumpReaderTimedOut')
+
+        # A second lab directory, so the first attempt does not affect the second.
+        $script:Lab = Join-Path $TestDrive ([guid]::NewGuid().ToString('n'))
+        $null = New-Item -ItemType Directory -Path $script:Lab
+        $script:Plan.Context.LabDirectory = $script:Lab
+        $script:DebuggerRun.KillUnconfirmed = $true
+        $unconfirmed = Invoke-Crash
+        @($unconfirmed.unknown) | Should -Be @('DumpReaderTimedOut', 'DumpReaderKillUnconfirmed')
+        $unconfirmed.outcome | Should -Be 'Unknown'
     }
 
     It 'reports <Outcome> <Finding> after the reboot when <Case>' -ForEach @(
@@ -1968,7 +2080,10 @@ Describe 'Guest architecture check in the plan' {
                 param($D, $C, $N, $Dbg, $A)
                 $splat = @{ Definition = $D; Credential = $C; VMName = 'ctsRel-A'; NotMyFaultPath = $N; Stage = 'Prepare'; DebuggerPath = $Dbg }
                 if ($null -ne $A) { $splat.Architecture = $A }
-                @((Test-CtsBugcheckPlan @splat).Findings)
+                $plan = Test-CtsBugcheckPlan @splat
+                # A null plan must fail here, not read as "no findings".
+                if ($null -eq $plan) { throw 'Test-CtsBugcheckPlan returned no plan.' }
+                @($plan.Findings)
             }
         }
     }
@@ -1976,6 +2091,24 @@ Describe 'Guest architecture check in the plan' {
     It 'is Ready for -Architecture arm64 on an ARM64 host when the guest reports arm64 (AMD64 host debugger)' {
         $script:GuestState | Add-Member -NotePropertyName ProcessorArchitecture -NotePropertyValue 'arm64'
         Get-Findings 'arm64' | Should -BeNullOrEmpty
+    }
+
+    # BS10: the ValidateSet is case-insensitive, so an uppercase value binds and must not fail late at the case-sensitive guest check.
+    It 'is Ready for -Architecture <Arch> when the guest reports <Guest>' -ForEach @(
+        @{ Arch = 'ARM64'; Guest = 'arm64'; HostArch = 'arm64' }
+        @{ Arch = 'AMD64'; Guest = 'amd64'; HostArch = 'amd64' }
+        @{ Arch = 'Amd64'; Guest = 'amd64'; HostArch = 'amd64' }
+    ) {
+        Use-DebuggerSeams $HostArch
+        $script:GuestState | Add-Member -NotePropertyName ProcessorArchitecture -NotePropertyValue $Guest
+        if ($Arch -ne 'ARM64') {
+            $bytes = [IO.File]::ReadAllBytes($script:Exe)
+            [BitConverter]::GetBytes([uint16]0x8664).CopyTo($bytes, 0x84)
+            [IO.File]::WriteAllBytes($script:Exe, $bytes)
+            @{ exeName = Split-Path -Leaf $script:Exe; exeSha256 = (Get-FileHash -LiteralPath $script:Exe -Algorithm SHA256).Hash; peMachine = '0x8664' } |
+                ConvertTo-Json | Set-Content -LiteralPath (Join-Path (Split-Path -Parent (Split-Path -Parent $script:Exe)) 'metadata.json')
+        }
+        Get-Findings $Arch | Should -BeNullOrEmpty
     }
 
     It 'blocks -Architecture <Arch> when the guest reports <Guest>' -ForEach @(
@@ -2139,8 +2272,8 @@ Describe 'Debugger path trust (ACL, owner, reparse point)' {
         @{ Kind = 'directory'; Right = 'GenericWrite'; Bits = 0x40000000 }, @{ Kind = 'file'; Right = 'GenericWrite'; Bits = 0x40000000 }
     ) {
         $script:AclMap[$(if ($Kind -eq 'directory') { $script:Dir } else { $script:File })] = New-AclWith @(New-AclRule $script:Sids.Users $Bits)
-        $accepted = try { (Get-Verdict $script:Cdb).Found } catch { $null }
-        $accepted | Should -BeNullOrEmpty
+        { $script:Accepted = (Get-Verdict $script:Cdb).Found } | Should -Not -Throw
+        $script:Accepted | Should -BeNullOrEmpty
     }
 
     It 'reports both the directory and the file when each is writable by non-administrators' {

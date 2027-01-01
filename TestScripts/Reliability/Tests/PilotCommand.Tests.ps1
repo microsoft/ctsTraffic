@@ -53,12 +53,14 @@ Describe 'finite pilot process specifications' {
 
     It 'checks the separate pilot commands without requiring acceptance thresholds or authorizing execution' {
         InModuleScope CtsReliability {
+            # Unique per run, so a directory left by anything else cannot fail the "not created" check.
+            $runDirectory = 'C:\ctsReliability\runs\pilot-test-' + [guid]::NewGuid().ToString('N')
             $options = @{
                 Executable = 'C:\ctsReliability\tools\ctsTraffic.exe'
                 ExpectedSha256 = 'a' * 64
                 ServerAddress = '192.168.1.1'
-                ServerRunDirectory = 'C:\ctsReliability\runs\pilot-test'
-                ClientRunDirectory = 'C:\ctsReliability\runs\pilot-test'
+                ServerRunDirectory = $runDirectory
+                ClientRunDirectory = $runDirectory
             }
             $server = New-CtsPilotProcessSpec -Role Server -Executable $options.Executable `
                 -RunDirectory $options.ServerRunDirectory -ServerAddress $options.ServerAddress

@@ -375,9 +375,17 @@ Describe 'SchemaV2 approval vectors (data)' -Tag 'SchemaV2', 'SchemaV2Data' {
     It 'flipping <Field> changes the digest (every bound field is bound)' -ForEach $script:Flips {
         $flippedDigest = [string]$Flip.sha256
         $flippedDigest | Should -Not -BeExactly ([string]$script:Vectors.baseline.sha256)
-        (Get-TestSha256Hex -Bytes (ConvertTo-TestUtf8 ([string]$Flip.canonical))) | Should -BeExactly $flippedDigest
-        # The canonical text of the flip must differ from the baseline text only in the flipped member.
-        ([string]$Flip.canonical) | Should -Not -BeExactly ([string]$script:Vectors.baseline.canonical)
+        # Apply the flip to the baseline preimage, so a vector that changes a different (or an extra) member fails.
+        $pre = $script:Vectors.baseline.preimage | ConvertTo-Json -Depth 5 | ConvertFrom-Json
+        $path = ([string]$Field).Split('.')
+        $target = $pre
+        for ($i = 0; $i -lt $path.Count - 1; $i++) { $target = $target.($path[$i]) }
+        $target.PSObject.Properties[$path[-1]] | Should -Not -BeNullOrEmpty -Because "'$Field' must be a bound member"
+        $target.($path[-1]) = $Flip.value
+        $canon = ConvertTo-TestCanonJson $pre
+        $canon | Should -BeExactly ([string]$Flip.canonical)
+        (Get-TestSha256Hex -Bytes (ConvertTo-TestUtf8 $canon)) | Should -BeExactly $flippedDigest
+        $canon | Should -Not -BeExactly ([string]$script:Vectors.baseline.canonical)
     }
 
     It 'covers all 14 bound members with a flip (approvalSchemaVersion included)' {
@@ -542,6 +550,15 @@ Describe 'Resolve-CtsScenarioPlan: determinism, parity and 3-VM subset' -Tag 'Sc
         $pointers | Should -Contain '/identity/binary/sha256'
     }
 
+    It 'the plan comparison is ordinal: a member renamed only by case is reported as removed and added' {
+        $before = '{"identity":{"runId":"r"}}' | ConvertFrom-Json
+        $after = '{"identity":{"RunId":"r"}}' | ConvertFrom-Json
+        $pointers = @(Compare-TestPlan -Before $before -After $after | ForEach-Object { $_.Pointer })
+        $pointers.Count | Should -Be 2
+        $pointers -ccontains '/identity/runId' | Should -BeTrue
+        $pointers -ccontains '/identity/RunId' | Should -BeTrue
+    }
+
     It '3-VM lab: the same G1B scenario plans C as a non-participant and leaves run and collect equal to the 2-VM plan' {
         if (-not $script:HasTranslator) { Set-ItResult -Skipped -Because $script:SkipReason; return }
         $two = Invoke-TestTranslate -VmCount 2
@@ -592,7 +609,9 @@ Describe 'Resolve-CtsScenarioPlan: approvals and hash binding' -Tag 'SchemaV2', 
         $r = Invoke-TestTranslate -ScenarioBytes $scenario -Override $override
         $r.Threw | Should -BeFalse -Because (($r.Errors | ForEach-Object { "$($_.code) $($_.path)" }) -join '; ')
         $digests = Get-TestSubjectDigests (ConvertTo-TestPlanTree $r.Plan)
+        @($script:ApprDigests.Keys).Count | Should -Be 4
         foreach ($subject in $script:ApprDigests.Keys) {
+            $digests[$subject] | Should -Match '^[0-9a-fA-F]{64}$' -Because "the '$subject' digest must exist after changing $Name"
             $digests[$subject] | Should -Not -BeExactly $script:ApprDigests[$subject] -Because "$Name is bound by the '$subject' approval"
         }
     }

@@ -1,3 +1,20 @@
+<#
+Purpose:
+    Dot-sourced library (loaded by CtsReliability.psm1) that resolves the draft
+    G1B baseline presets into an in-memory plan for offline inspection.
+
+Preconditions:
+    - PowerShell 7.5 or later (Core) on the Windows host; CtsReliability.psm1
+      enforces this.
+    - Sibling module functions loaded (Lab.ps1, Snapshot.ps1 and the scenario
+      and watchdog helpers).
+
+Post-conditions:
+    - Dot-sourcing defines functions only.
+    - Planning returns objects or throws; it writes no file and contacts no
+      host or guest.
+#>
+
 function Assert-CtsG1bPresetFields($Object, [System.Collections.IDictionary]$Expected, [string]$Path, [int]$Version = 1) {
     if ($Version -eq 2 -and -not (Test-CtsEvidenceMap $Object)) {
         throw "$Path must be an object in the G1B v2 draft preset."
@@ -319,6 +336,7 @@ function Get-CtsG1bBaselinePlan {
     .DESCRIPTION
     Returns an in-memory plan, not execution readiness. SnapshotBytes is the
     exact UTF-8 snapshot.json input. The binary hash and architecture are declarations.
+    GuestRootPath is the lab definition's guest.rootPath; v1 also uses it for the host run directory.
     #>
     [CmdletBinding()]
     param(
@@ -328,7 +346,8 @@ function Get-CtsG1bBaselinePlan {
         [Parameter(Mandatory)][ValidateSet('Characterization', 'Acceptance')][string]$Mode,
         [Parameter(Mandatory)][ValidatePattern('(?-i:\A[0-9a-fA-F]{64}\z)')][string]$BinarySha256,
         [Parameter(Mandatory)][ValidateSet('arm64', 'amd64')][string]$BinaryArchitecture,
-        $HostLabRoot
+        $HostLabRoot,
+        [string]$GuestRootPath = 'C:\ctsReliability'
     )
 
     $version = Get-CtsPropValue $Scenario 'scenarioVersion'
@@ -338,7 +357,7 @@ function Get-CtsG1bBaselinePlan {
     $architecture = if ($version -eq 1) { 'arm64' } else { 'amd64' }
     if ($BinaryArchitecture -ne $architecture) { throw "G1B v$version requires a $architecture binary declaration." }
     $budget = $null
-    $guestRunDirectory = "C:\ctsReliability\runs\baseline-$RunId"
+    $guestRunDirectory = "$(ConvertTo-CtsGuestRootPath $GuestRootPath)\runs\baseline-$RunId"
     $hostRunDirectory = $guestRunDirectory
     Assert-CtsG1bPresetFields $Scenario ([ordered]@{
         schemaVersion = 1; scenarioId = 'G1B-CLEAN-BASELINE'; scenarioVersion = $version; status = 'draft'

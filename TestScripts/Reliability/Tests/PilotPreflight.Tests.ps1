@@ -259,6 +259,34 @@ Describe 'Test-CtsPilotPreflight' {
         @($script:Malformed.Blockers | Where-Object { $_ -like 'Scenario: SCN-JSON-INVALID *' }).Count | Should -Be 1 -Because ($script:Malformed.Blockers -join '; ')
         $script:Malformed.Blockers | Should -Contain 'Scenario: scenario execution validation is incomplete; execution is not supported'
         $script:Malformed.WorkloadAuthorized | Should -BeFalse
+        $script:Malformed.ScenarioId | Should -BeNullOrEmpty
+    }
+
+    It 'reports the scenarioId of the supplied scenario file without changing the output shape (BS11)' {
+        $original = $script:ScenarioPath
+        $copy = Join-Path $TestDrive 'renamed-scenario.json'
+        $json = (Get-Content -LiteralPath $original -Raw).Replace('"G1B-CLEAN-BASELINE"', '"G1B-RENAMED-COPY"')
+        [IO.File]::WriteAllText($copy, $json, [Text.UTF8Encoding]::new($false))
+        try {
+            $script:ScenarioPath = $copy
+            $result = Invoke-Preflight $script:Reference $script:Current
+        }
+        finally { $script:ScenarioPath = $original }
+        $result.ScenarioId | Should -BeExactly 'G1B-RENAMED-COPY'
+        $result.Blockers | Should -Not -Contain 'Requested system class does not match the scenario'
+        ($result.PSObject.Properties.Name -join ',') | Should -BeExactly (
+            'Outcome,Stage,Mode,ScenarioId,ReferenceSnapshotId,CurrentSnapshotId,TargetAllowlist,OutputDirectory,' +
+            'NoMutation,ApprovalRequired,WorkloadAuthorized,Blockers,NonBlockingDrift,LiveBinaryObservations,' +
+            'LiveGuestObservations,LiveUpdateObservations,LiveCrashCaptures,HostCrashCapacity')
+    }
+
+    It 'blocks a system class that does not match the scenario (BS11)' {
+        $result = Test-CtsPilotPreflight -ScenarioPath $script:ScenarioPath `
+            -ReferenceSnapshotPath $script:Reference -CurrentSnapshotPath $script:Current `
+            -SnapshotId 'snap-20260101T000000Z-HOST1' -SystemClass 'server' `
+            -TargetAllowlist 'ctsRel-A', 'ctsRel-B' -OutputDirectory $TestDrive -Mode characterization `
+            -ExecutablePath 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64)
+        $result.Blockers | Should -Contain 'Requested system class does not match the scenario'
     }
 
     It 'checks each approved guest live and retains the observations without authorizing traffic' {

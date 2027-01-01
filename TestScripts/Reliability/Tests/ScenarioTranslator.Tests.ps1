@@ -963,11 +963,16 @@ Describe 'Resolve-CtsScenarioPlan: explicit wildcard listen (finding 6)' -Tag 'S
         $r.Threw | Should -BeTrue -Because 'the plan must not carry a link-local binding for a wildcard listener'
     }
 
-    It 'a wildcard server with link-local requested through requires adds no link-local rules to the wildcard server' {
+    It 'a wildcard server with link-local requested through requires adds no link-local port rules to the wildcard server' {
         $edits = @(Get-TestWildcardEdits 'any' 5000) + @((New-TestEdit replace '/requires/linkLocal' 'verify'))
         $r = Invoke-TestTranslate -ScenarioBytes (New-TestScenario $edits)
         $r.Threw | Should -BeFalse -Because (Get-TestErrorKeys $r)
         @((Get-TestInstance $r.Tree 'client-b').argv | Where-Object { $_ -like '*{ll:*' }).Count | Should -Be 0
+        @((Get-TestInstance $r.Tree 'server-a').argv | Where-Object { $_ -like '*{ll:*' }).Count | Should -Be 0
+        # requires.linkLocal verify still adds the per-VM ICMPv6-Echo-LL rule; only port rules must stay routable.
+        $portRules = @($r.Tree.setup.firewall.rules | Where-Object { $_.name -like 'ctsRel-ctsTraffic-*' })
+        $portRules.Count | Should -BeGreaterThan 0
+        @($portRules | Where-Object { $_.name -like '*-LL' -or (@($_.localAddress) + @($_.remoteAddress)) -like 'fe80*' }) | Should -BeNullOrEmpty
     }
 
     It 'two wildcard listeners on the same VM and port conflict; wildcard scopes overlap as the contract states' -ForEach @(

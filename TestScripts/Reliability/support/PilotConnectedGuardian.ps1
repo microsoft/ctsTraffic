@@ -42,6 +42,9 @@ Post-conditions:
       directory and exits 0 only when the child exited naturally (Reason='Exited')
       or cleanly after shutdown; exits 1 on watchdog loss, auth failure, probe
       failure, stop, or guardian error.
+    - An arbitrator stop attempt (ResumeArbitrator.StopOutcome) is by itself
+      reported as StopDelivered only when its StopDelivery is Delivered or its
+      Outcome is AlreadyExited; not when it threw or was otherwise undelivered.
 #>
 [CmdletBinding()]
 param(
@@ -613,6 +616,16 @@ function ConvertTo-FiniteStartedBindingFromHashtable {
     return $sb
 }
 
+function Test-CtsGuardianStopIssued {
+    # True only when the arbitrator's RequestStop delivered the stop or found the child already exited.
+    param([AllowNull()][object]$Arbitrator)
+    if ($null -eq $Arbitrator -or -not $Arbitrator.PostResumeStopIssued) { return $false }
+    $outcome = $Arbitrator.StopOutcome
+    if ($null -eq $outcome -or $outcome -is [Exception]) { return $false }
+    return $outcome.StopDelivery -eq [CtsReliability.PilotOriginalProcessDelivery]::Delivered -or
+        $outcome.Outcome -eq [CtsReliability.PilotOriginalProcessOutcome]::AlreadyExited
+}
+
 function Invoke-GracefulAndForcedStop {
     param([Parameter(Mandatory)][string]$StopReason)
     $script:stopRequested = $true
@@ -665,7 +678,7 @@ function Invoke-GracefulAndForcedStop {
     $req = $script:originalHandle.RequestStop($id, [uint32]1)
     if ($req.StopDelivery -eq [CtsReliability.PilotOriginalProcessDelivery]::Delivered -or
         $req.Outcome -eq [CtsReliability.PilotOriginalProcessOutcome]::AlreadyExited -or
-        ($null -ne $script:arbitrator -and $script:arbitrator.PostResumeStopIssued)) {
+        (Test-CtsGuardianStopIssued $script:arbitrator)) {
         $script:stopDelivered = $true
     }
 
@@ -998,7 +1011,7 @@ try {
                             $req = $originalHandle.RequestStop($originalHandle.Identity, [uint32]1)
                             if ($req.StopDelivery -eq [CtsReliability.PilotOriginalProcessDelivery]::Delivered -or
                                 $req.Outcome -eq [CtsReliability.PilotOriginalProcessOutcome]::AlreadyExited -or
-                                ($null -ne $arbitrator -and $arbitrator.PostResumeStopIssued)) {
+                                (Test-CtsGuardianStopIssued $arbitrator)) {
                                 $stopDelivered = $true
                             }
                             $fw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -1359,7 +1372,7 @@ try {
                     $reason = $deadlineMonitor.LossReason
                     if ($arbitrator.PostResumeStopIssued) {
                         $stopRequested = $true
-                        $stopDelivered = $true
+                        if (Test-CtsGuardianStopIssued $arbitrator) { $stopDelivered = $true }
                     }
                 }
                 if ($null -ne $guard) {
@@ -1371,7 +1384,7 @@ try {
                             $null = $arbitrator.TryTriggerWatchdogLoss($reason)
                             if ($arbitrator.PostResumeStopIssued) {
                                 $stopRequested = $true
-                                $stopDelivered = $true
+                                if (Test-CtsGuardianStopIssued $arbitrator) { $stopDelivered = $true }
                             }
                         }
                     }
@@ -1459,7 +1472,7 @@ finally {
                 $req = $originalHandle.RequestStop($originalHandle.Identity, [uint32]1)
                 if ($req.StopDelivery -eq [CtsReliability.PilotOriginalProcessDelivery]::Delivered -or
                     $req.Outcome -eq [CtsReliability.PilotOriginalProcessOutcome]::AlreadyExited -or
-                    ($null -ne $arbitrator -and $arbitrator.PostResumeStopIssued)) {
+                    (Test-CtsGuardianStopIssued $arbitrator)) {
                     $stopDelivered = $true
                 }
                 $fw = [System.Diagnostics.Stopwatch]::StartNew()

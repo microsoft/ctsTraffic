@@ -1821,6 +1821,7 @@ Describe 'test network with mocked Hyper-V and guests' {
             $script:JournalPath = $journal
             { & $Act $saved } | Should -Throw $Message
             $script:Applied.Count | Should -Be 0
+            Test-Path -LiteralPath $script:JournalPath | Should -BeFalse -Because 'a refused apply creates no journal'
         }
 
         It 'refuses a <Status> plan' -ForEach @(
@@ -1906,6 +1907,20 @@ Describe 'test network with mocked Hyper-V and guests' {
             $result = Invoke-Apply (New-PlanFile)
             $result.Status | Should -Be 'Unknown'
             (Get-Journal $script:JournalPath)[-1].status | Should -Be 'Unknown'
+        }
+
+        It 'does not believe a guest outcome that only differs by a zero-width character (BS35): <Case>' -ForEach @(
+            @{ Case = 'Completed plus U+200B'; Outcome = ('Completed' + [char]0x200B) }
+            @{ Case = 'Refused plus U+200B'; Outcome = ('Refused' + [char]0x200B) }
+            @{ Case = 'wrong case'; Outcome = 'completed' }
+        ) {
+            Remove-GuestAddress $script:Net 'ctsRel-A' 'fd00:1::1'
+            $script:Forged = $Outcome
+            $script:OnApply = { param($VmName, $Step) [pscustomobject]@{ Outcome = $script:Forged; Detail = 'x' } }
+            $result = Invoke-Apply (New-PlanFile)
+            $result.Status | Should -Be 'Unknown'
+            @($result.Steps)[0].Outcome | Should -BeExactly 'Unknown'
+            @($result.Steps)[0].Detail | Should -BeLike '*unrecognized*'
         }
 
         It 'gives Blocked when the first step is refused' {
@@ -2158,7 +2173,14 @@ Describe 'test network with mocked Hyper-V and guests' {
             Assert-NothingTouched
         }
 
-        It 'does not apply the limit to the default diagonal pairing of the same lab' {
+        It 'keeps the default diagonal pairing of the same lab (no -Mesh)' {
+            $script:Net = New-Fixture -Definition $script:BigIpv6Lab
+            $result = Test-CtsTestNetwork -Definition $script:BigIpv6Lab -AddressFamily IPv4 -EvidencePath $script:Evidence -Credential $script:Credential -TimeoutSeconds 5
+            @($result.reachability.Results).Count | Should -BeGreaterThan 0
+            Test-Path -LiteralPath $script:Evidence | Should -BeTrue
+        }
+
+        It 'does not apply the limit to the IPv4 mesh of the same lab' {
             $script:Net = New-Fixture -Definition $script:BigIpv6Lab
             $result = Test-CtsTestNetwork -Definition $script:BigIpv6Lab -AddressFamily IPv4 -EvidencePath $script:Evidence -Credential $script:Credential -TimeoutSeconds 5 -Mesh
             @($result.reachability.Results).Count | Should -Be 8 -Because 'the IPv4 mesh (2 x 2 x 2) is far under the limit even though the IPv6 mesh is not'
@@ -3042,13 +3064,47 @@ Describe 'three-VM cross-link gates (I6)' {
         @(Get-Rules $result) | Should -Be @('I6-Route')
     }
 
-    It 'compares probe destinations and sources ordinally' {
+    It 'honours Skipped=$true whatever the other record fields say: <Case>' -ForEach @(
+        @{ Case = 'not completed, no routes'; Completed = $false; Routes = @() }
+        @{ Case = 'completed with no routes'; Completed = $true; Routes = @() }
+        @{ Case = 'not completed with an outside route'; Completed = $false; Routes = $null }
+    ) {
+        $fixture = New-Fixture -VmCount 3
+        $d = Get-GuestData $fixture 'ctsRel-A'
+        $e = @(Get-Entries $fixture 'ctsRel-A' 'Pinned')[0]
+        $record = New-FoundProbe $e.Destination 10 'NIC-Mgmt' '0.0.0.0' $e.Source
+        $record.Skipped = $true
+        $record.Completed = $Completed
+        if ($null -ne $Routes) { $record.Routes = $Routes }
+        Set-Probe $d $e.Destination $record $e.Source
+        (Get-Isolation $fixture).Status | Should -Be 'Isolated'
+    }
+
+    It 'does not treat Skipped=<Case> as a skip' -ForEach @(
+        @{ Case = '$false'; Value = $false }
+        @{ Case = '$null'; Value = $null }
+        @{ Case = '0'; Value = 0 }
+    ) {
+        $fixture = New-Fixture -VmCount 3
+        $d = Get-GuestData $fixture 'ctsRel-A'
+        $e = @(Get-Entries $fixture 'ctsRel-A' 'Pinned')[0]
+        $record = New-FoundProbe $e.Destination 10 'NIC-Mgmt' '0.0.0.0' $e.Source
+        $record.Skipped = $Value
+        Set-Probe $d $e.Destination $record $e.Source
+        (Get-Isolation $fixture).Status | Should -Be 'Blocked'
+    }
+
+    It 'compares probe <Side> ordinally on its own' -ForEach @(
+        @{ Side = 'sources'; UpperSource = $true; UpperDestination = $false }
+        @{ Side = 'destinations'; UpperSource = $false; UpperDestination = $true }
+        @{ Side = 'destinations and sources together'; UpperSource = $true; UpperDestination = $true }
+    ) {
         $fixture = New-Fixture -VmCount 3
         $d = Get-GuestData $fixture 'ctsRel-A'
         $e = @(Get-Entries $fixture 'ctsRel-A' 'Pinned' 'IPv6')[0]
         $record = @($d.PinnedProbes | Where-Object { $_.Destination -eq $e.Destination -and $_.Source -eq $e.Source })[0]
-        $record.Source = $e.Source.ToUpperInvariant()
-        $record.Destination = $e.Destination.ToUpperInvariant()
+        if ($UpperSource) { $record.Source = $e.Source.ToUpperInvariant() }
+        if ($UpperDestination) { $record.Destination = $e.Destination.ToUpperInvariant() }
         $result = Get-Isolation $fixture
         $result.Status | Should -Be 'InsufficientEvidence'
         @($result.Insufficient | ForEach-Object Rule | Sort-Object -Unique) | Should -Be @('I6-Route')
@@ -3329,8 +3385,9 @@ Describe 'guest echo helpers and reachability evidence (SEC-S6)' {
         function Reset-FakeState {
             $global:PingCalls = @(); $global:PingLines = @(); $global:PingExit = 0
             $global:ApiCalls = @(); $global:ApiThrow = $false; $global:ApiNull = $false; $global:ApiStatus = 'Success'
+            $global:CimCalls = 0
         }
-        function Remove-FakeState { foreach ($n in 'PingCalls', 'PingLines', 'PingExit', 'ApiCalls', 'ApiThrow', 'ApiNull', 'ApiStatus', 'CimCalls') { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue } }
+        function Remove-FakeState { foreach ($n in 'PingCalls', 'PingLines', 'PingExit', 'ApiCalls', 'ApiThrow', 'ApiNull', 'ApiStatus', 'CimCalls', 'EchoExit', 'EchoOutput') { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue } }
         function Use-UICulture([string]$Name, [scriptblock]$Body) {
             $saved = [Globalization.CultureInfo]::CurrentUICulture
             try { [Globalization.CultureInfo]::CurrentUICulture = [Globalization.CultureInfo]::GetCultureInfo($Name); & $Body }
@@ -3360,6 +3417,26 @@ Describe 'guest echo helpers and reachability evidence (SEC-S6)' {
             $guest = New-PatchedGuest @{ 'Invoke-PingExe' = $script:FakePing }
             & $guest -Mode Reach -NicMac '00155D000001' -PeerAddress $Peer -TimeoutMs 1500 -SourceAddress $Source
         }
+        # Observe mode with one source-pinned pair; Get-NetIPAddress is a stand-in that fails as the test chooses.
+        function Invoke-GuestObservePinned([string]$Pair, [string]$AddressFailure) {
+            $script:AddressFailure = $AddressFailure
+            function Get-NetAdapter { }
+            function Get-NetIPInterface { }
+            function Get-NetIPAddress {
+                [CmdletBinding()] param($IPAddress)
+                if ($script:AddressFailure -eq 'NotFound') { Write-Error -Message 'No matching MSFT_NetIPAddress objects found.' -Category ObjectNotFound -ErrorId 'CmdletizationQuery_NotFound' }
+                else { throw [UnauthorizedAccessException]::new('Access is denied.') }
+            }
+            function Get-NetRoute { }
+            function Get-DnsClientServerAddress { }
+            function Get-NetAdapterBinding { }
+            function Get-NetFirewallRule { }
+            function Get-NetFirewallPortFilter { }
+            function Get-NetFirewallAddressFilter { }
+            function Find-NetRoute { throw 'stand-in' }
+            $guest = New-PatchedGuest @{}
+            & $guest -Mode Observe -FirewallScript '' -FirewallConfig $null -Probes @() -NicMac '' -PeerAddress '' -TimeoutMs 0 -SourceAddress '' -PinnedProbes @($Pair) -ActiveProbes @()
+        }
         function New-ReachFixture($Reply) {
             $route = [pscustomobject]@{ Destination = '192.168.1.2'; Completed = $true; ErrorType = $null; HResult = $null; NativeErrorCode = $null; CategoryReason = $null
                 Routes = @([pscustomobject]@{ InterfaceIndex = 11; InterfaceAlias = 'NIC-AB'; DestinationPrefix = '192.168.1.0/24'; NextHop = '0.0.0.0'; SourceAddress = '192.168.1.1' }) }
@@ -3373,6 +3450,19 @@ Describe 'guest echo helpers and reachability evidence (SEC-S6)' {
     }
     BeforeEach { Reset-FakeState }
     AfterAll { Remove-FakeState }
+
+    Context 'the source-assigned check before a pinned lookup (BS04)' {
+        It 'records a pinned pair as Skipped when Get-NetIPAddress reports the source is not found' {
+            $record = @((Invoke-GuestObservePinned '192.168.1.1|192.168.1.2' 'NotFound').PinnedProbes)[0]
+            $record.Skipped | Should -BeTrue
+        }
+
+        It 'does not record a pinned pair as Skipped (unassigned) when Get-NetIPAddress fails for another reason' {
+            $record = @((Invoke-GuestObservePinned '192.168.1.1|192.168.1.2' 'AccessDenied').PinnedProbes)[0]
+            $record.Skipped | Should -Not -BeTrue -Because 'an access failure does not prove the source is unassigned; Skipped would hide the pair from the I6-Route gate'
+            $record.Completed | Should -BeFalse
+        }
+    }
 
     Context 'the API echo behind the I6-Active probe' {
         It 'maps the API status <Status> to Ok=<Ok> Replied=<Replied>, with no exit code and no ping.exe' -ForEach @(
@@ -3519,13 +3609,13 @@ Describe 'guest echo helpers and reachability evidence (SEC-S6)' {
             @{ Case = 'a timeout'; Lines = @('Request timed out.'); Exit = 1; Status = -1; Address = '' }
         ) {
             $global:PingLines = $Lines; $global:PingExit = $Exit
-            $reach = Invoke-GuestReach '192.168.1.1' '192.168.1.2'
+            $reach = Use-UICulture 'en-US' { Invoke-GuestReach '192.168.1.1' '192.168.1.2' }
             $item = @($reach.Ping.Data)[0]
             $item.StatusCode | Should -Be $Status
             $item.ProtocolAddress | Should -BeExactly $Address
             $item.ExitCode | Should -Be $Exit
             $item.TextParsed | Should -BeTrue
-            $item.Culture | Should -BeExactly ([Globalization.CultureInfo]::CurrentUICulture.Name)
+            $item.Culture | Should -BeExactly 'en-US'
         }
 
         It 'reports TextParsed=<Parsed> for the UI culture <Culture>' -ForEach @(

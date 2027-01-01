@@ -122,7 +122,8 @@ function Get-TestLeafPointers {
 function Get-TestPointerMap {
     # pointer -> canonical JSON text of the leaf value, for diffing two trees.
     param($Node)
-    $map = [ordered]@{}
+    # Ordinal keys: [ordered]@{} folds case, which would hide a case-only member rename.
+    $map = [System.Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
     foreach ($pointer in @(Get-TestLeafPointers $Node)) {
         $value = $Node
         foreach ($segment in (Get-TestPointerSegments $pointer)) {

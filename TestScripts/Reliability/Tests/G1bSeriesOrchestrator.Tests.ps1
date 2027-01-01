@@ -479,7 +479,18 @@ Describe 'Invoke-CtsG1bOfflineSeries' {
                 }
 
                 # After completion, pinned handles are released so directory can be moved/cleaned up.
-                [IO.Directory]::Move($res.runDirectory, $swappedDir)
+                # An on-access scanner can briefly hold a just-read child file (access denied).
+                # A retained runDir pin is a sharing violation instead and fails at once.
+                $retry = [Diagnostics.Stopwatch]::StartNew()
+                while ($true) {
+                    try {
+                        [IO.Directory]::Move($res.runDirectory, $swappedDir)
+                        break
+                    } catch {
+                        if ($_.Exception.GetBaseException().HResult -ne 0x80070005 -or $retry.ElapsedMilliseconds -ge 2000) { throw }
+                        Start-Sleep -Milliseconds 20
+                    }
+                }
                 [IO.Directory]::Exists($swappedDir) | Should -BeTrue
                 [IO.Directory]::Exists($res.runDirectory) | Should -BeFalse
             } finally {

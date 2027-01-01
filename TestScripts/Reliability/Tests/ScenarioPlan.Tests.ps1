@@ -90,6 +90,93 @@ BeforeAll {
     }
 }
 
+Describe 'G1B plan guest root (BS28)' {
+    BeforeAll {
+        # Dot-source the live adapter and its dependencies as G1bLiveSeriesAdapter.Tests.ps1 does.
+        foreach ($dep in @(
+            'Transport.ps1', 'Snapshot.ps1', 'PilotRunner.ps1', 'PilotCustodyNative.ps1',
+            'PilotOriginalProcessHandle.ps1', 'PilotFiniteFence.ps1', 'PilotHostAdmissionStore.ps1',
+            'PilotHostAdmissionWrapper.ps1', 'PilotGuestReservation.ps1', 'PilotSuspendedLaunch.ps1',
+            'PilotTransportAuth.ps1', 'PilotConnectedLaunch.ps1', 'G1bLiveSeriesAdapter.ps1'
+        )) {
+            . (Join-Path $PSScriptRoot "..\src\$dep")
+        }
+        Initialize-CtsPilotCustodyNative
+        Initialize-CtsPilotOriginalProcessHandleType
+        Initialize-CtsPilotHostAdmissionAuthority
+
+        function Get-G1bTextHash([string]$Text) {
+            Get-G1bFixtureHash ([Text.Encoding]::UTF8.GetBytes($Text))
+        }
+
+        function New-G1bApprovalRequest([string]$GuestRoot) {
+            @{
+                Definition = [pscustomobject]@{
+                    labId = 'offline-fixture'; labRoot = 'C:\ctsReliability'
+                    guest = [pscustomobject]@{ rootPath = $GuestRoot }
+                }
+                SnapshotBytes = Get-G1bFixtureBytes (New-G1bSnapshotFixture 'AMD64')
+                RunId = [guid]'30000000-0000-4000-8000-000000000001'
+                AttemptId = [guid]'30000000-0000-4000-8000-000000000002'
+                BinarySha256 = 'A' * 64
+                ScenarioPath = Join-Path $PSScriptRoot '..\scenarios\g1b-clean-baseline.v2.json'
+            }
+        }
+    }
+
+    # Golden vectors captured at c70dbd9. snapshotSha256 is masked because the fixture's
+    # snapshot JSON key order is not stable across processes.
+    It 'keeps the default-root <Version> plan byte-identical' -ForEach @(
+        @{ Version = 'v1'; Expected = 'AF649B7DA6D6596CA5D790EA03ABAC100760515BE736C2D84C921BBAEE6F361F' }
+        @{ Version = 'v2'; Expected = '955BF88E2CD701A306C93C2D3AEF9F6C7FA7D701C80B583391A5B4BA6E22AB4A' }
+    ) {
+        $arch = if ($Version -eq 'v1') { 'arm64' } else { 'amd64' }
+        $request = @{
+            Scenario = if ($Version -eq 'v1') { $script:G1bScenarioJson | ConvertFrom-Json } else { New-G1bV2ScenarioFixture }
+            SnapshotBytes = Get-G1bFixtureBytes (New-G1bSnapshotFixture $arch.ToUpperInvariant())
+            RunId = 'offline-fixture-01'; Mode = 'Characterization'
+            BinarySha256 = '0123456789abcdef' * 4; BinaryArchitecture = $arch
+        }
+        if ($Version -eq 'v2') { $request.HostLabRoot = 'C:\ctsReliability' }
+        $plan = Get-CtsG1bBaselinePlan @request
+        $plan.snapshotSha256 = '0' * 64
+        Get-G1bTextHash ($plan | ConvertTo-Json -Depth 12 -Compress) | Should -BeExactly $Expected
+    }
+
+    It 'keeps the default-root signed approval content byte-identical' {
+        $request = New-G1bApprovalRequest 'C:\ctsReliability'
+        $signer = New-CtsPilotAuthoritySigner
+        try {
+            $approval = New-CtsG1bLiveApproval -Signer $signer @request
+            $approval['snapshotSha256'] = '0' * 64
+            $canonical = ConvertTo-CtsG1bLiveCanonicalApproval -Approval $approval
+            Get-G1bTextHash $canonical | Should -BeExactly 'CDA55AFB89F9B7E421A3D0D3D663006501C93EC02145C6B5988C1128364BBDF7'
+        }
+        finally { $signer.Dispose() }
+    }
+
+    It 'places every guest path under a non-default Definition.guest.rootPath' {
+        $request = New-G1bApprovalRequest 'C:\ctsAltRoot'
+        $signer = New-CtsPilotAuthoritySigner
+        try {
+            $approval = New-CtsG1bLiveApproval -Signer $signer @request
+            $guestRun = "C:\ctsAltRoot\runs\baseline-$($request.RunId.ToString('D'))"
+            $approval['guestRunDirectory'] | Should -BeExactly $guestRun
+            $approval['executable'] | Should -BeExactly 'C:\ctsAltRoot\tools\ctsTraffic.exe'
+            $arguments = @($approval['serverArguments']) + @($approval['clientSlots'] | ForEach-Object { $_ })
+            $fileArguments = @($arguments | Where-Object { $_ -like '-*Filename:*' })
+            $fileArguments.Count | Should -Be 14
+            foreach ($argument in $fileArguments) {
+                $argument.Substring($argument.IndexOf(':') + 1) | Should -BeLike "$guestRun\*"
+            }
+            Test-CtsG1bLiveApproval -Approval $approval -ExpectedPublicKeySha256 $signer.PublicKeySha256 `
+                -ExpectedRunId $request.RunId -ExpectedAttemptId $request.AttemptId -Definition $request.Definition `
+                -SnapshotBytes $request.SnapshotBytes -ScenarioPath $request.ScenarioPath | Should -BeTrue
+        }
+        finally { $signer.Dispose() }
+    }
+}
+
 Describe 'Get-CtsG1bBaselinePlan' {
     BeforeEach {
         $snapshot = New-G1bSnapshotFixture

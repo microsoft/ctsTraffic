@@ -162,11 +162,13 @@ $script:CtsBugcheckToolCallScript = {
         $stopped = $process.WaitForExit(10000)
     }
     $read = { param($p) if (Test-Path -LiteralPath $p) { $t = [IO.File]::ReadAllText($p); if ($t.Length -gt 65536) { $t.Substring(0, 65536) } else { $t } } else { '' } }
+    # A process whose stop was not confirmed still holds the redirected files open, so reading them would throw.
+    $live = $false -eq $stopped
     [pscustomobject]@{
         Name = $Name; Pid = $process.Id; Exited = $exited; StoppedAfterTimeout = $stopped
         ExitCode = if ($exited) { $process.ExitCode } else { $null }
-        StdOut = & $read $out; StdErr = & $read $err
-        StdOutSha256 = if (Test-Path -LiteralPath $out) { (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash } else { $null }
+        StdOut = if ($live) { '' } else { & $read $out }; StdErr = if ($live) { '' } else { & $read $err }
+        StdOutSha256 = if (-not $live -and (Test-Path -LiteralPath $out)) { (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash } else { $null }
     }
 }
 
@@ -708,6 +710,9 @@ function Invoke-CtsBugcheckDebugger {
     # Re-validates the debugger (signature, PE machine, ACLs, and with -Expected the plan-time length and SHA-256) while
     # holding a no-write/no-delete handle on the exe, then starts it; the handle is held until the process ends so the
     # file cannot be replaced in between. A rejected debugger is returned as Rejected with Findings and is never started.
+    # On timeout the process is killed and awaited for up to 10 s, and the result is TimedOut=$true, Parsed=$null,
+    # OutputPath and KillUnconfirmed. KillUnconfirmed=$true means the exit was not seen: the debugger may still be
+    # running, and the handle is released on return anyway.
     param([Parameter(Mandatory)][string]$DebuggerPath, [Parameter(Mandatory)][string]$DumpPath, [Parameter(Mandatory)][string]$EvidenceDirectory,
         [ValidateRange(1, 3600)][int]$TimeoutSeconds = 600, $Expected)
     $symbols = [IO.Path]::Combine($EvidenceDirectory, 'empty-symbols')
@@ -724,7 +729,8 @@ function Invoke-CtsBugcheckDebugger {
             -RedirectStandardOutput $output -RedirectStandardError ([IO.Path]::Combine($EvidenceDirectory, 'cdb-error.txt')) -NoNewWindow -PassThru
         if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
             try { $process.Kill() } catch { }
-            return [pscustomobject]@{ TimedOut = $true; Parsed = $null; OutputPath = $output }
+            $exited = $process.WaitForExit(10000)
+            return [pscustomobject]@{ TimedOut = $true; Parsed = $null; OutputPath = $output; KillUnconfirmed = -not $exited }
         }
         [pscustomobject]@{ TimedOut = $false; Parsed = ConvertFrom-CtsBugcheckDebuggerOutput -Text ([IO.File]::ReadAllText($output)); OutputPath = $output }
     }
@@ -951,7 +957,7 @@ function Test-CtsBugcheckPlan {
             # Guest architecture is checked on its own, independent of the host that selects the debugger.
             $guestArchitecture = [string](Get-CtsProp $state 'ProcessorArchitecture')
             if (-not $guestArchitecture) { $findings.Add('Guest architecture was not reported') }
-            elseif ($guestArchitecture -cne $Architecture) {
+            elseif ($guestArchitecture -cne $Architecture.ToLowerInvariant()) {
                 $findings.Add("Guest architecture '$(Format-CtsMessageValue $guestArchitecture)' does not match -Architecture $Architecture")
             }
             $tokens = @(([string]$state.SystemStartOptions).Trim() -split '\s+' | Where-Object { $_ })
@@ -1155,6 +1161,16 @@ function Invoke-CtsBugcheckPrepare {
                 $outcome = if ($usage -and -not $prompt) { 'EulaVerified' } else { 'EulaNotAccepted' }
             }
         }
+        # An explicit StoppedAfterTimeout=$false means the tool may still be running in the guest, so the timeout is not
+        # final: Unknown leaves the attempt unresolved until it is reviewed.
+        $call = if ($outcome -ceq 'AcceptanceTimedOut') { 'acceptance' } elseif ($outcome -ceq 'ProbeTimedOut') { 'probe' }
+        if ($call -and $calls[$call].Completed) {
+            $stopped = Get-CtsProp $calls[$call].Value 'StoppedAfterTimeout'
+            if ($stopped -is [bool] -and -not $stopped) {
+                $outcome = $result.outcome = 'Unknown'
+                $result.reason = "The $call call did not exit and its stop was not confirmed; the tool may still be running in the guest."
+            }
+        }
         $firstDrivers = ConvertTo-CtsBugcheckDriverText (Get-CtsProp $samples[0] 'Drivers')
         $result.driverChanged = @($samples | Where-Object { (ConvertTo-CtsBugcheckDriverText (Get-CtsProp $_ 'Drivers')) -cne $firstDrivers }).Count -gt 0
         if ($outcome -eq 'UnexpectedReboot') {
@@ -1310,7 +1326,10 @@ function Invoke-CtsBugcheckCrash {
                     $run = Invoke-CtsBugcheckDebugger -DebuggerPath $ctx.Debugger.Path -DumpPath $hostDump -EvidenceDirectory $evidence -Expected $ctx.Debugger
                     $result.debugger = $run
                     if (Get-CtsProp $run 'Rejected') { foreach ($f in @($run.Findings)) { $failed.Add("Failed: debugger rejected: $f") } }
-                    elseif ($run.TimedOut) { $unknown.Add('DumpReaderTimedOut') }
+                    elseif ($run.TimedOut) {
+                        $unknown.Add('DumpReaderTimedOut')
+                        if (Get-CtsProp $run 'KillUnconfirmed') { $unknown.Add('DumpReaderKillUnconfirmed') }
+                    }
                     else {
                         $debugger = $run.Parsed
                         foreach ($f in $debugger.Findings) { $failed.Add($f) }

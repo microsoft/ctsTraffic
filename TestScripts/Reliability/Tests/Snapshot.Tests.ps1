@@ -529,6 +529,7 @@ Describe 'BCD debug state capture (simulated bcdedit)' {
             }
             $calls = [System.Collections.Generic.List[string]]::new()
             $threw = $null
+            $savedExitCode = $global:LASTEXITCODE
             $output = try {
                 & (Get-Module CtsReliability) {
                     param($Rendered, $Calls)
@@ -548,6 +549,7 @@ Describe 'BCD debug state capture (simulated bcdedit)' {
                 } $rendered $calls *>&1
             }
             catch { $threw = $_ }
+            finally { $global:LASTEXITCODE = $savedExitCode }
             $result = @($output | Where-Object { $_ -is [pscustomobject] -and $_.PSObject.Properties['status'] })
             $other = @($output | Where-Object { -not ($_ -is [pscustomobject] -and $_.PSObject.Properties['status']) })
             [pscustomobject]@{
@@ -569,6 +571,17 @@ Describe 'BCD debug state capture (simulated bcdedit)' {
         }
 
         function Get-Field($Capture, $Name) { $Capture.Result.fields[$Name] }
+    }
+
+    It 'leaves the caller''s LASTEXITCODE unchanged after a simulated capture (T13)' {
+        $saved = $global:LASTEXITCODE
+        try {
+            $global:LASTEXITCODE = 12345
+            $capture = Invoke-BcdCapture @{}
+            $capture.Calls.Count | Should -BeGreaterThan 0
+            $global:LASTEXITCODE | Should -Be 12345
+        }
+        finally { $global:LASTEXITCODE = $saved }
     }
 
     # D1
@@ -739,6 +752,49 @@ Describe 'BCD debug state capture (simulated bcdedit)' {
         @($c.Result.objects[0].elementNames) | Should -Contain 'loadoptions'
         (Get-Field $c 'debug').state | Should -Be 'notSet'
         Assert-NoLeak $c @($script:Sentinel3)
+    }
+}
+
+Describe 'New-CtsSnapshot evidence preservation (BS32)' {
+    BeforeEach {
+        Mock -ModuleName CtsReliability Get-CtsDeviceInventory {
+            @{ schema = 'ctsReliability.deviceInventory/1'; sections = [ordered]@{ identity = [ordered]@{ status = 'ok'; source = 'test'; capturedUtc = '2026-01-01T00:00:00Z'; data = @{ computerName = 'HOST1' } } } }
+        }
+        Mock -ModuleName CtsReliability Get-CtsHyperVInventory {
+            [ordered]@{ status = 'ok'; source = 'test'; capturedUtc = '2026-01-01T00:00:00Z'; data = [ordered]@{ missingVms = @() } }
+        }
+    }
+
+    It 'never overwrites an existing snapshot that has the same second and computer name' {
+        $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $computer = $env:COMPUTERNAME -replace '[^\w-]', ''
+        # Seed every id the capture could choose during the next two minutes.
+        $now = [DateTime]::UtcNow
+        $seeded = foreach ($offset in -2..120) {
+            $directory = Join-Path $root ('snap-{0}-{1}' -f $now.AddSeconds($offset).ToString('yyyyMMddTHHmmssZ'), $computer)
+            $null = New-Item -ItemType Directory -Path $directory -Force
+            foreach ($name in 'snapshot.json', 'report.md', 'manifest.json') {
+                [IO.File]::WriteAllText((Join-Path $directory $name), "earlier evidence $name")
+            }
+            $directory
+        }
+
+        $result = $null
+        # Refusing the capture is also an acceptable way to preserve the earlier one.
+        try { $result = New-CtsSnapshot -Definition $script:Definition -VmCount 2 -HostOnly -OutputRoot $root } catch { Write-Verbose "$_" }
+
+        $overwritten = @(foreach ($directory in $seeded) {
+                foreach ($name in 'snapshot.json', 'report.md', 'manifest.json') {
+                    $path = Join-Path $directory $name
+                    if ([IO.File]::ReadAllText($path) -cne "earlier evidence $name") { $path }
+                }
+            })
+        $overwritten | Should -BeNullOrEmpty
+        if ($result) {
+            $result.Path | Should -Not -BeIn $seeded
+            Split-Path -Leaf $result.Path | Should -BeExactly $result.Snapshot.snapshotId
+            @($result.ValidationErrors | Where-Object { $_ -match 'snapshotId' }) | Should -BeNullOrEmpty
+        }
     }
 }
 

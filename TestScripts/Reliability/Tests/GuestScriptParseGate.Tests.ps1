@@ -187,6 +187,7 @@ Describe 'Guest script 7-only construct scan (mutation proof)' {
         @{ Name = 'Microsoft.PowerShell.Utility\Join-String'; Body = '1,2 | Microsoft.PowerShell.Utility\Join-String'; Needle = 'Join-String' }
         @{ Name = 'Microsoft.PowerShell.Utility\ConvertFrom-Json -AsHashtable'; Body = '''{}'' | Microsoft.PowerShell.Utility\ConvertFrom-Json -AsHashtable'; Needle = 'AsHashtable' }
         @{ Name = 'Microsoft.PowerShell.Management\gc -AsByteStream'; Body = 'Microsoft.PowerShell.Management\Get-Content $p -AsByteStream'; Needle = 'AsByteStream' }
+        @{ Name = 'Some-Module\Join-String (hyphenated module)'; Body = '1,2 | Some-Module\Join-String'; Needle = 'Join-String' }
     ) {
         $errors = Invoke-MutantScan $Body
         @($errors | Where-Object { $_ -match 'SevenOnly' -and $_ -match $Needle }).Count | Should -BeGreaterThan 0 -Because ($errors -join '; ')
@@ -263,6 +264,10 @@ Describe 'Guest script allow-list validation (BH-O4)' {
 
     It 'accepts a well-formed entry with a reason' {
         @(Test-CtsGuestAllowList -Allow @{ 'src\X.ps1|Join-String' = 'host-only block' }) | Should -BeNullOrEmpty
+    }
+
+    It 'accepts the key of a construct that contains a pipe (the || token)' {
+        @(Test-CtsGuestAllowList -Allow @{ 'src\X.ps1|||' = 'host-only block' }) | Should -BeNullOrEmpty
     }
 
     It 'does not throw in the per-file scan on a non-string key' {

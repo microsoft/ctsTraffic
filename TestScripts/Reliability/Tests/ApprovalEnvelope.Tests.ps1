@@ -312,6 +312,8 @@ BeforeAll {
         Get-InLabOutcome { param($s, $a, $f) Get-CtsNetworkApplyApprovalSha256 -ScenarioPlan $s -ApplyPlan $a -PlanFileSha256 $f } @($ScenarioPlan, $Apply, $FileSha)
     }
     $script:FileSha = Get-TestSha256Hex (ConvertTo-TestUtf8 'the exact plan file bytes')
+    $script:BaseApply = New-ApplyPlan
+    $script:BaseDigest = Get-BindingDigest $script:Plan $script:BaseApply $script:FileSha
 
     $script:Ctx = @{
         OtherHash = $script:Signer2.PublicKeySha256; PublicKeyHex = $script:Signer.PublicKeyHex; PublicKeySha256 = $script:Signer.PublicKeySha256
@@ -784,7 +786,7 @@ Describe 'approval envelope: strict canonical JSON' -Tag 'S14', 'S14Approval' {
                 $parsed = $script:ValidText | ConvertFrom-Json
                 $names = @($parsed.PSObject.Properties.Name)
                 [array]::Reverse($names)
-                '{' + ((@($names | ForEach-Object { '"' + $_ + '":' + ($parsed.$_ | ConvertTo-Json -Compress -Depth 5) })) -join ',') + '}'
+                '{' + ((@($names | ForEach-Object { '"' + $_ + '":' + (ConvertTo-Json -InputObject $parsed.$_ -Compress -Depth 5) })) -join ',') + '}'
             }
         }
         @{ Name = 'a duplicate member'; Make = { Edit-Text '"epoch":7' '"epoch":7,"epoch":7' } }
@@ -1169,11 +1171,12 @@ catch {
         $digests = @(('1' * 64), ('2' * 64), ('3' * 64))
         $exe = (Get-Process -Id $PID).Path
         $module = Join-Path $script:Root 'CtsReliability.psm1'
-        $processes = @(1..5 | ForEach-Object {
-                $argumentList = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', "`"$childScript`"", "`"$module`"", "`"$root`"", "`"$out`"", "$_", ($digests -join ','))
-                Start-Process -FilePath $exe -ArgumentList $argumentList -PassThru -WindowStyle Hidden
-            })
+        $processes = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
         try {
+            foreach ($index in 1..5) {
+                $argumentList = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', "`"$childScript`"", "`"$module`"", "`"$root`"", "`"$out`"", "$index", ($digests -join ','))
+                $processes.Add((Start-Process -FilePath $exe -ArgumentList $argumentList -PassThru -WindowStyle Hidden))
+            }
             $deadline = [DateTime]::UtcNow.AddSeconds(180)
             while (@(Get-ChildItem -LiteralPath $out -Filter 'ready-*').Count -lt 5) {
                 if ([DateTime]::UtcNow -gt $deadline) { throw 'The child processes did not become ready in time.' }
@@ -1192,9 +1195,12 @@ catch {
             @($outcomes).Count | Should -Be 5
             @($outcomes | Where-Object { $_ -ceq 'WIN' }).Count | Should -Be 1 -Because "digest $digest outcomes: $($outcomes -join ', ')"
             @($outcomes | Where-Object { $_ -ceq 'AlreadyConsumed' }).Count | Should -Be 4 -Because "digest $digest outcomes: $($outcomes -join ', ')"
-            $winner = @(1..5 | Where-Object { @($results[$_] | Where-Object { $_ -ceq "$digest WIN" }).Count -eq 1 })[0]
+            $winners = @(1..5 | Where-Object { @($results[$_] | Where-Object { $_ -ceq "$digest WIN" }).Count -eq 1 })
+            $winners.Count | Should -Be 1
             $content = [System.IO.File]::ReadAllText((Get-LedgerFile $root $digest))
-            $content | Should -Match ('"consumerId":"consumer-' + $winner + '"') -Because 'the record is the winner''s own, complete and not interleaved'
+            $record = $content | ConvertFrom-Json
+            $record.consumerId | Should -BeExactly ('consumer-' + $winners[0]) -Because 'the record is the winner''s own, complete and not interleaved'
+            $record.approvalSha256 | Should -BeExactly $digest
             $content | Should -Match '^\{.*\}\n$'
         }
         @(Get-ChildItem -LiteralPath (Join-Path $root 'approvals\consumed') -File).Count | Should -Be 3
@@ -1500,11 +1506,6 @@ Describe 'expected approval digest' -Tag 'S14', 'S14Approval' {
 }
 
 Describe 'network apply approval digest binds every input' -Tag 'S14', 'S14Approval' {
-    BeforeAll {
-        $script:BaseApply = New-ApplyPlan
-        $script:BaseDigest = Get-BindingDigest $script:Plan $script:BaseApply $script:FileSha
-    }
-
     It 'equals an independently computed golden digest (hand-written preimage, independent apply-plan hash)' {
         $script:BaseApply['applyPlanSha256'] | Should -MatchExactly '^[0-9a-f]{64}$'
         $script:BaseDigest | Should -BeExactly (Get-GoldenBinding $script:Plan $script:BaseApply $script:FileSha)
@@ -1786,11 +1787,12 @@ Describe 'network apply approval end to end (function level)' -Tag 'S14', 'S14Ap
         }
         finally { & $script:Module { $script:CtsApprovalTestNowUtcEpoch = $null } }
         $root2 = New-HostRoot
+        $futureStart = [long]([System.DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 31536000)
         $thrown = Get-Thrown { param($a) Use-CtsNetworkApplyApproval @a } @(, @{
-                Envelope = (New-ApplyEnvelope); ApprovedPlan = $script:ApplyApproved; CurrentPlan = (Copy-TestDeep $script:BaseApply); ScenarioPlan = $script:Plan; EnrolledAuthorities = $script:Enrolled
+                Envelope = (New-ApplyEnvelope -Over @{ NotBeforeUtc = $futureStart; NotAfterUtc = ($futureStart + 500) }); ApprovedPlan = $script:ApplyApproved; CurrentPlan = (Copy-TestDeep $script:BaseApply); ScenarioPlan = $script:Plan; EnrolledAuthorities = $script:Enrolled
                 ExpectedEndpoint = $script:Endpoint; MachineId = 'HOST-1'; HostLabRoot = $root2; ConsumerId = 'consumer-1'
             })
-        Get-Outcome $thrown | Should -BeExactly 'NotYetValid' -Because 'the window is around 2030, the real clock is earlier'
+        Get-Outcome $thrown | Should -BeExactly 'NotYetValid' -Because 'the window opens a year after the real clock'
         [System.IO.Directory]::Exists((Join-Path $root2 'approvals')) | Should -BeFalse
     }
 
@@ -2532,6 +2534,58 @@ Describe 'approval envelope: the text size gate runs before any parsing' -Tag 'S
         $text = ConvertTo-EnvelopeText (New-Env)
         $text.Length | Should -BeLessThan 2048
         Get-ReadOutcome $text | Should -BeExactly 'None'
+    }
+}
+
+Describe 'approval envelope: the signer and serializer enforce the text size limit (BS12)' -Tag 'S14', 'S14Approval' {
+    BeforeAll {
+        # Sixteen distinct 256-character backslash entries: each escapes to 512 characters, so the text is over 8192 while every member is valid.
+        $script:HugeScope = [string[]]@(0..15 | ForEach-Object { ('\' * 255) + '0123456789abcdef'[$_] })
+        $script:BigScope = [string[]]@(0..15 | ForEach-Object { ('s' * 255) + '0123456789abcdef'[$_] })
+        function Get-EnvelopeParams([string[]]$Scope) {
+            @{
+                Signer = $script:Signer; EnrolledAuthorityId = 'authority-1'; Subject = 'run'; ApprovalSha256 = $script:Sha; AttemptId = [guid]::NewGuid().ToString('D'); Epoch = [long]7
+                Endpoint = $script:Endpoint; MachineScope = $Scope; NotBeforeUtc = $script:NotBefore; NotAfterUtc = $script:NotAfter
+            }
+        }
+    }
+
+    It 'New-CtsApprovalEnvelope refuses to sign an envelope whose canonical text exceeds the reader limit' {
+        $thrown = Get-Thrown { param($o) New-CtsApprovalEnvelope @o } @(, (Get-EnvelopeParams $script:HugeScope))
+        Get-Outcome $thrown | Should -BeIn 'Shape', 'ArgumentException' -Because 'an envelope over 8192 characters could never be read back'
+    }
+
+    It 'the serializer refuses an envelope whose text exceeds the limit' {
+        $envelope = Copy-TestDeep (New-Env)
+        $envelope['machineScope'] = $script:HugeScope
+        $thrown = Get-Thrown { param($e) ConvertTo-CtsApprovalEnvelopeJson -Envelope $e } @(, $envelope)
+        Get-Outcome $thrown | Should -BeIn 'Shape', 'ArgumentException'
+    }
+
+    It 'a large but in-limit envelope still builds, serializes and reads back' {
+        $envelope = Invoke-InLab { param($o) New-CtsApprovalEnvelope @o } @(, (Get-EnvelopeParams $script:BigScope))
+        $text = ConvertTo-EnvelopeText $envelope
+        $text.Length | Should -BeGreaterThan 4096
+        $text.Length | Should -BeLessThan 8192
+        Get-ReadOutcome $text | Should -BeExactly 'None'
+    }
+}
+
+Describe 'approval ledger: the stream dispose cannot mask the consumed-unknown refusal (BS13)' -Tag 'S14', 'S14Approval' {
+    It 'Use-CtsApprovalLedgerEntry disposes its stream inside a try with a catch so a dispose failure cannot replace the primary exception' {
+        $tokens = $null; $parseErrors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:Root 'src\ApprovalEnvelope.ps1'), [ref]$tokens, [ref]$parseErrors)
+        $parseErrors.Count | Should -Be 0
+        $function = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Use-CtsApprovalLedgerEntry' }, $true)
+        $dispose = @($function.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Value -ceq 'Dispose' -and $n.Expression.ToString() -ceq '$stream' }, $true))
+        $dispose.Count | Should -Be 1
+        $node = $dispose[0].Parent
+        $guarded = $false
+        while ($null -ne $node -and $node -ne $function) {
+            if ($node -is [System.Management.Automation.Language.TryStatementAst] -and $node.CatchClauses.Count -gt 0 -and $node.Body.Extent.StartOffset -le $dispose[0].Extent.StartOffset -and $dispose[0].Extent.EndOffset -le $node.Body.Extent.EndOffset) { $guarded = $true; break }
+            $node = $node.Parent
+        }
+        $guarded | Should -BeTrue -Because 'the finally block must not let $stream.Dispose() throw over the ConsumedUnknown exception'
     }
 }
 

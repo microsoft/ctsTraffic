@@ -23,7 +23,8 @@ Purpose:
     plan schema, host and addressPlanSha256 into one digest (Get-CtsNetworkApplyApprovalSha256); drift between the
     approved plan and a fresh observation refuses BEFORE anything is consumed or changed.
     The signed 'domain' member is fixed and required (SEC-S14-07), so the signed canonical text can never be mistaken for a
-    message of another protocol. An envelope text over 8192 characters or bytes is refused before parsing (SEC-S14-02).
+    message of another protocol. An envelope text over 8192 characters or bytes is refused before parsing (SEC-S14-02),
+    and New-CtsApprovalEnvelope (before signing) and ConvertTo-CtsApprovalEnvelopeJson refuse to produce one (BS12).
     TRUST INPUTS: -HostLabRoot (the ledger root) and -EnrolledAuthorities (the key records) decide what is trusted and where
     consumption is recorded. They MUST come from fixed host configuration and the ACL-verified key store, NEVER from operator,
     scenario, plan or envelope input; slice S16 wires that. Nothing in this file reads the real key store or the real lab root.
@@ -58,12 +59,14 @@ Post-conditions:
     - Use-CtsApprovalLedgerEntry creates the directories approvals and approvals\consumed under -HostLabRoot when
       missing and exactly one new ledger file per call, never modifies or deletes an existing one, and leaves the
       file in place on a failed write (the approval is then consumed). The only removal is a best-effort delete of
-      a file it just created when the handle proves the path was diverted by a reparse point.
+      a file it just created when the handle proves the path was diverted by a reparse point. A failure to dispose
+      the ledger stream is ignored, so it never replaces the refusal being thrown or a completed (flushed) consumption.
     - Invalid arguments throw System.ArgumentException; a refusal throws System.InvalidOperationException whose
       Data['Code'] is the refusal code (Shape, Schema, Subject, Digest, Authority, Key, Signature, Epoch, Endpoint,
       Machine, NotYetValid, Expired, Window, AlreadyConsumed, LedgerFailure, LedgerPath, LedgerWriteFailed,
       PlanBlocked, PlanNoApprovals, PlanMismatch, ApplyPlan, Drift). Nothing is consumed unless
-      Use-CtsApprovalLedgerEntry returns.
+      Use-CtsApprovalLedgerEntry returns or throws LedgerWriteFailed. New-CtsApprovalEnvelope reports a shape or
+      size refusal of its own input as System.ArgumentException.
 #>
 
 $script:CtsApprovalEnvelopeSchemaVersion = 1
@@ -266,6 +269,7 @@ function New-CtsApprovalEnvelope {
     -Endpoint is a dictionary or object with vmId, guestName and hostMachineId. -ApprovalSha256 comes from
     Get-CtsExpectedApprovalSha256, which refuses a plan with blockers or without approvals. The result is an ordered
     dictionary with the signed members and signatureBase64; it carries no key, key hash beyond authority.publicKeySha256, or algorithm.
+    An envelope whose canonical text would exceed the reader's size limit is refused before anything is signed.
     #>
     [CmdletBinding()]
     param(
@@ -300,7 +304,11 @@ function New-CtsApprovalEnvelope {
     $probe = [ordered]@{}
     foreach ($key in $unsigned.Keys) { $probe[$key] = $unsigned[$key] }
     $probe['signatureBase64'] = ('A' * 86) + '=='
-    try { $checked = Read-CtsApprovalEnvelopeCore -Envelope $probe }
+    try {
+        $checked = Read-CtsApprovalEnvelopeCore -Envelope $probe
+        # The placeholder has the length of a real signature, so this is the final text length.
+        $null = ConvertTo-CtsApprovalWholeText -Core $checked.Core -Signature $checked.Signature
+    }
     catch { throw [System.ArgumentException]::new($_.Exception.Message, $_.Exception) }
     $signature = [string]$Signer.SignCanonicalAscii((Get-CtsApprovalSigningText -Core $checked.Core))
     $envelope = [ordered]@{}
@@ -309,15 +317,25 @@ function New-CtsApprovalEnvelope {
     return $envelope
 }
 
+function ConvertTo-CtsApprovalWholeText {
+    # Canonical text of the signed core plus signature. A text the reader would refuse for its size is never produced.
+    param($Core, [string]$Signature)
+    $whole = [ordered]@{}
+    foreach ($key in $Core.Keys) { $whole[$key] = $Core[$key] }
+    $whole['signatureBase64'] = $Signature
+    $text = ConvertTo-CtsCanonicalJson -Value $whole
+    if ($text.Length -gt $script:CtsApprovalMaxEnvelopeTextLength -or [System.Text.Encoding]::UTF8.GetByteCount($text) -gt $script:CtsApprovalMaxEnvelopeTextLength) {
+        throw (New-CtsApprovalFailure 'Shape' "The envelope text is longer than $($script:CtsApprovalMaxEnvelopeTextLength) characters or bytes.")
+    }
+    return $text
+}
+
 function ConvertTo-CtsApprovalEnvelopeJson {
     # Canonical (S13) text of a signed envelope, unterminated; a file form may append one LF.
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Envelope)
     $checked = Read-CtsApprovalEnvelopeCore -Envelope $Envelope
-    $whole = [ordered]@{}
-    foreach ($key in $checked.Core.Keys) { $whole[$key] = $checked.Core[$key] }
-    $whole['signatureBase64'] = $checked.Signature
-    return (ConvertTo-CtsCanonicalJson -Value $whole)
+    return (ConvertTo-CtsApprovalWholeText -Core $checked.Core -Signature $checked.Signature)
 }
 
 function ConvertFrom-CtsApprovalEnvelopeJson {
@@ -565,7 +583,9 @@ function Use-CtsApprovalLedgerEntry {
         catch { throw (New-CtsApprovalConsumedUnknown "The ledger entry exists but could not be written; the approval is consumed and its outcome is Unknown: $(Format-CtsMessageValue $_.Exception.Message 160)" $ApprovalSha256 $AttemptId) }
     }
     finally {
-        if ($null -ne $stream) { $stream.Dispose() }
+        # A Dispose failure must not replace the refusal in flight (LedgerWriteFailed means consumed) or skip the delete
+        # below; on success the record is already flushed to disk.
+        if ($null -ne $stream) { try { $stream.Dispose() } catch { Write-Verbose 'The ledger stream could not be disposed.' } }
         if ($null -ne $diverted) { try { [System.IO.File]::Delete($diverted) } catch { Write-Verbose 'The diverted ledger file could not be removed.' } }
     }
     return [pscustomobject]@{

@@ -512,10 +512,11 @@ Describe 'Open-CtsPinnedFile: result' {
     It 'gives the same Identity for two opens of one file and a different Identity for another file' {
         $other = Join-Path $script:Case.Root 'sub\other.txt'
         New-TestFile $other ([byte[]](1, 2, 3))
-        $a = Open-Pinned @{ Path = $script:FilePath }
-        $b = Open-Pinned @{ Path = $script:FilePath }
-        $c = Open-Pinned @{ Path = $other }
+        $a = $b = $c = $null
         try {
+            $a = Open-Pinned @{ Path = $script:FilePath }
+            $b = Open-Pinned @{ Path = $script:FilePath }
+            $c = Open-Pinned @{ Path = $other }
             $a.Identity | Should -BeExactly $b.Identity
             $a.Identity | Should -Not -BeExactly $c.Identity
         }
@@ -677,7 +678,12 @@ Describe 'Open-CtsPinnedFile: approval digest, size limit and release on failure
             $ex.Message | Should -Match 'resolves to'
             Assert-Released $file
         }
-        finally { $null = & subst.exe "${letter}:" /d 2>&1 }
+        finally {
+            $null = & subst.exe "${letter}:" /d 2>&1
+            $removeExit = $LASTEXITCODE
+            if ($removeExit -ne 0) { Write-Warning "subst ${letter}: /d failed with exit code $removeExit; remove the drive mapping by hand." }
+        }
+        $removeExit | Should -Be 0 -Because "the test must not leave the ${letter}: mapping behind"
     }
 }
 

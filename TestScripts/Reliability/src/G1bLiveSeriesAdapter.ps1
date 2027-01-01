@@ -33,7 +33,7 @@ Preconditions:
       PilotSuspendedLaunch, PilotTransportAuth, PilotConnectedLaunch) loaded.
     - Machine-scoped live runs require elevation, enrolled singleton host store
       at HKLM:\SOFTWARE\ctsReliability\HostEnrollment, Hyper-V VMs, and
-      C:\ctsReliability\tools\ctsTraffic.exe matching BinarySha256.
+      <guest.rootPath>\tools\ctsTraffic.exe matching BinarySha256.
     - User-scoped offline tests may set RequireMachineScope=$false with an
       HKCU:\Software\ctsReliability-Test\... singleton path.
 
@@ -229,7 +229,8 @@ function New-CtsG1bLiveApproval {
         -Mode 'Characterization' `
         -BinarySha256 $BinarySha256 `
         -BinaryArchitecture 'amd64' `
-        -HostLabRoot $defLabRoot
+        -HostLabRoot $defLabRoot `
+        -GuestRootPath $defGuestRoot
 
     if ([int]$plan.scenarioVersion -ne 2 -or [long]$plan.watchdog.watchdogMs -ne 6000000L) {
         throw 'G1B live approval requires v2 baseline plan with watchdogMs 6000000.'
@@ -1115,6 +1116,12 @@ function ConvertTo-CtsG1bStringList {
     return , ([string[]]$items.ToArray())
 }
 
+function Get-CtsG1bLiveDumpDirectory([hashtable]$State) {
+    $root = Get-CtsPropValue (Get-CtsPropValue (Get-CtsPropValue $State 'definition') 'guest') 'rootPath'
+    if (-not $root) { $root = 'C:\ctsReliability' }
+    "$root\dumps"
+}
+
 function Test-CtsG1bLiveHealth {
     [CmdletBinding()]
     param(
@@ -1649,212 +1656,217 @@ function Invoke-CtsG1bLiveCloseoutClientSlot {
     $summaryOut = $null
     $evPipe = $null
 
+    # closed is already set, so no later call retries: dispose on every exit path, and only
+    # after the guardian-result fallback has used the secret.
     try {
-        if ($null -ne $Ac.guardian -and $null -ne $Ac.hostAuth -and $Ac.hostAuth.Authenticated) {
-            if (-not $Ac.exited -and -not [string]::IsNullOrEmpty($StopMode)) {
+        try {
+            if ($null -ne $Ac.guardian -and $null -ne $Ac.hostAuth -and $Ac.hostAuth.Authenticated) {
+                if (-not $Ac.exited -and -not [string]::IsNullOrEmpty($StopMode)) {
+                    try {
+                        $stopResp = Send-CtsPilotConnectedAuthFrameRpc `
+                            -HostAuthSession $Ac.hostAuth `
+                            -FrameType 'StopChild' `
+                            -Body @{ mode = $StopMode; reason = $Reason } `
+                            -Token $Ac.guardian.Token `
+                            -TimeoutSeconds 45 `
+                            -GuestSession $State.sessions.Client
+                        $evPipe = $stopResp.Body
+                    }
+                    catch {}
+                }
                 try {
-                    $stopResp = Send-CtsPilotConnectedAuthFrameRpc `
+                    $finalResp = Send-CtsPilotConnectedAuthFrameRpc `
                         -HostAuthSession $Ac.hostAuth `
-                        -FrameType 'StopChild' `
-                        -Body @{ mode = $StopMode; reason = $Reason } `
+                        -FrameType 'Shutdown' `
+                        -Body @{} `
                         -Token $Ac.guardian.Token `
-                        -TimeoutSeconds 45 `
+                        -TimeoutSeconds 20 `
                         -GuestSession $State.sessions.Client
-                    $evPipe = $stopResp.Body
+                    if ($null -eq $evPipe) { $evPipe = $finalResp.Body }
                 }
                 catch {}
             }
+        }
+        finally {
+            if ($null -ne $Ac.guardian) {
+                try { $null = Stop-CtsPilotConnectedGuestGuardian -GuestSession $State.sessions.Client -Token $Ac.guardian.Token } catch {}
+            }
+        }
+
+        if ($null -eq $evPipe -and $null -ne $Ac.bundle -and $null -ne $Ac.secret) {
             try {
-                $finalResp = Send-CtsPilotConnectedAuthFrameRpc `
-                    -HostAuthSession $Ac.hostAuth `
-                    -FrameType 'Shutdown' `
-                    -Body @{} `
-                    -Token $Ac.guardian.Token `
-                    -TimeoutSeconds 20 `
-                    -GuestSession $State.sessions.Client
-                if ($null -eq $evPipe) { $evPipe = $finalResp.Body }
+                $fb = Get-CtsG1bVerifiedGuardianResult `
+                    -GuestSession $State.sessions.Client `
+                    -BundleDirGuest ([string]$Ac.bundle.BundleDirectory) `
+                    -SecretObj $Ac.secret `
+                    -RunId $State.runId `
+                    -AttemptId $State.attemptId `
+                    -Epoch $State.epoch `
+                    -Role 'Client' `
+                    -ExpectedStartId $Ac.startId `
+                    -ExpectedChildPin $Ac.childPin `
+                    -ExpectedLaunched $Ac.launched
+                if ($null -ne $fb) { $evPipe = $fb.Result }
             }
             catch {}
         }
+
+        if ($evPipe -is [System.Collections.IDictionary]) {
+            $ecRaw = if ($evPipe.Contains('ChildExitCode')) { $evPipe['ChildExitCode'] }
+                elseif ($evPipe.Contains('childExitCode')) { $evPipe['childExitCode'] }
+                else { $null }
+            if ($ecRaw -is [int] -or $ecRaw -is [long]) {
+                $exitCodeOut = [int]$ecRaw
+                $Ac.exited = $true
+            }
+        }
+
+        if ($Ac.attemptStarted -and $Ac.childBound -and $null -ne $exitCodeOut -and $null -ne $Ac.startedBinding) {
+            try {
+                $null = Invoke-CtsPilotAnchoredAdmission -Binding $Ac.slotAuthorityBinding -Operation Observe -Data @{
+                    Kind              = 'PositiveExit'
+                    ObservationId     = [guid]::NewGuid()
+                    Run               = $State.runId
+                    Attempt           = $State.attemptId
+                    Epoch             = $State.epoch
+                    Reservation       = $Ac.reservationId
+                    Start             = $Ac.startId
+                    ChildPin          = $Ac.childPin
+                    Created           = [long]$Ac.startedBinding.Created
+                    ExitCode          = $exitCodeOut
+                    PositiveExitProof = $true
+                    EvidenceDigest    = [string]$Ac.startedBinding.Binding.SpecHash
+                }
+                $kindFin = if ($exitCodeOut -eq 0 -and -not $Ac.loss) { 'CleanCompletionObserved' } else { 'Loss' }
+                $null = Invoke-CtsPilotAnchoredAdmission -Binding $Ac.slotAuthorityBinding -Operation Observe -Data @{
+                    Kind              = $kindFin
+                    ObservationId     = [guid]::NewGuid()
+                    Run               = $State.runId
+                    Attempt           = $State.attemptId
+                    Epoch             = $State.epoch
+                    Reservation       = [guid]::Empty
+                    Start             = [guid]::Empty
+                    ChildPin          = [guid]::Empty
+                    Created           = 0L
+                    ExitCode          = $null
+                    PositiveExitProof = $false
+                    EvidenceDigest    = $State.binarySha256
+                }
+            }
+            catch {}
+        } elseif ($Ac.attemptStarted -and $Ac.useObserved -and -not $Ac.childBound) {
+            try {
+                $null = Invoke-CtsPilotAnchoredAdmission -Binding $Ac.slotAuthorityBinding -Operation Observe -Data @{
+                    Kind              = 'Loss'
+                    ObservationId     = [guid]::NewGuid()
+                    Run               = $State.runId
+                    Attempt           = $State.attemptId
+                    Epoch             = $State.epoch
+                    Reservation       = [guid]::Empty
+                    Start             = [guid]::Empty
+                    ChildPin          = [guid]::Empty
+                    Created           = 0L
+                    ExitCode          = $null
+                    PositiveExitProof = $false
+                    EvidenceDigest    = $State.binarySha256
+                }
+            }
+            catch {}
+        }
+
+        Invoke-CtsG1bLiveEnsureHostAuxDirs -State $State
+        $slotName = $Ac.slotName
+        $connHost = Join-Path $State.evidenceDir "$slotName-connection.csv"
+        $statusHost = Join-Path $State.evidenceDir "$slotName-status.csv"
+        $stdoutHost = Join-Path $State.evidenceDir "$slotName-stdout.txt"
+        $stderrHost = Join-Path $State.evidenceDir "$slotName-stderr.txt"
+        $addSlotError = {
+            param([string]$Msg)
+            if (-not $State.ContainsKey('errors') -or $null -eq $State['errors']) {
+                $State['errors'] = [System.Collections.Generic.List[string]]::new()
+            }
+            $State['errors'].Add($Msg)
+        }
+
+        try {
+            $cpOut = Copy-CtsG1bGuestFileVerified -GuestSession $State.sessions.Client -GuestPath $Ac.stdoutGuest -HostDestinationPath $stdoutHost
+            if ($cpOut.copied) {
+                $sumObj = Get-CtsTrafficTcpSummary -Path $stdoutHost
+                if ($sumObj.Complete -and -not [string]::IsNullOrWhiteSpace($sumObj.Summary)) {
+                    $summaryOut = $sumObj.Summary
+                } else {
+                    & $addSlotError "Client $slotName stdout summary incomplete ($($Ac.stdoutGuest)): $($sumObj.Issue)"
+                }
+            } else {
+                & $addSlotError "Client $slotName stdout file was not copied ($($Ac.stdoutGuest)): $($cpOut.reason)"
+            }
+        }
+        catch {
+            & $addSlotError "Client $slotName stdout copy/parse failed ($($Ac.stdoutGuest)): $($_.Exception.Message)"
+        }
+        try {
+            $cpErr = Copy-CtsG1bGuestFileVerified -GuestSession $State.sessions.Client -GuestPath $Ac.stderrGuest -HostDestinationPath $stderrHost
+            if (-not $cpErr.copied) {
+                & $addSlotError "Client $slotName stderr file was not copied ($($Ac.stderrGuest)): $($cpErr.reason)"
+            }
+        }
+        catch {
+            & $addSlotError "Client $slotName stderr copy failed ($($Ac.stderrGuest)): $($_.Exception.Message)"
+        }
+        try {
+            $cpConn = Copy-CtsG1bGuestFileVerified -GuestSession $State.sessions.Client -GuestPath $Ac.connCsvGuest -HostDestinationPath $connHost
+            if ($cpConn.copied) {
+                $connRes = Get-CtsTrafficTcpConnectionResults -Path $connHost
+                $sr = [System.IO.StreamReader]::new($connHost, [System.Text.Encoding]::UTF8, $true)
+                try {
+                    $hdr = $sr.ReadLine()
+                    if ($null -eq $hdr) {
+                        throw "Connection CSV '$connHost' is empty."
+                    }
+                    $lineNo = 1
+                    while ($null -ne ($line = $sr.ReadLine())) {
+                        $lineNo++
+                        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                        $f = $line.Split(',')
+                        if ($f.Count -ne 10) {
+                            throw "Connection CSV '$connHost' line $lineNo has $($f.Count) fields (expected 10)."
+                        }
+                        $State.clientWorkCumulative.completedConnections += 1L
+                        $State.clientWorkCumulative.bytesSent += [int64]$f[3]
+                        $State.clientWorkCumulative.bytesRecv += [int64]$f[5]
+                    }
+                }
+                finally { $sr.Dispose() }
+                $Ac.connectionSummary = $connRes
+            } else {
+                & $addSlotError "Client $slotName connection CSV was not copied ($($Ac.connCsvGuest)): $($cpConn.reason)"
+            }
+        }
+        catch {
+            & $addSlotError "Client $slotName connection CSV copy/parse failed ($($Ac.connCsvGuest)): $($_.Exception.Message)"
+        }
+        try {
+            $cpSt = Copy-CtsG1bGuestFileVerified -GuestSession $State.sessions.Client -GuestPath $Ac.statusCsvGuest -HostDestinationPath $statusHost
+            if ($cpSt.copied) {
+                $Ac.statusSummary = Get-CtsTrafficTcpStatus -Path $statusHost
+            } else {
+                & $addSlotError "Client $slotName status CSV was not copied ($($Ac.statusCsvGuest)): $($cpSt.reason)"
+            }
+        }
+        catch {
+            & $addSlotError "Client $slotName status CSV copy/parse failed ($($Ac.statusCsvGuest)): $($_.Exception.Message)"
+        }
+
+        $Ac.exitCode = $exitCodeOut
+        $Ac.summary = $summaryOut
+        $State.slotResults[$Ac.slotIndex] = $Ac
+        return $Ac
     }
     finally {
-        if ($null -ne $Ac.guardian) {
-            try { $null = Stop-CtsPilotConnectedGuestGuardian -GuestSession $State.sessions.Client -Token $Ac.guardian.Token } catch {}
-        }
+        if ($null -ne $Ac.hostAuth) { try { $Ac.hostAuth.Dispose() } catch {} }
+        if ($null -ne $Ac.secret) { try { $Ac.secret.Dispose() } catch {} }
+        if ($null -ne $Ac.slotSigner) { try { $Ac.slotSigner.Dispose() } catch {} }
     }
-
-    if ($null -eq $evPipe -and $null -ne $Ac.bundle -and $null -ne $Ac.secret) {
-        try {
-            $fb = Get-CtsG1bVerifiedGuardianResult `
-                -GuestSession $State.sessions.Client `
-                -BundleDirGuest ([string]$Ac.bundle.BundleDirectory) `
-                -SecretObj $Ac.secret `
-                -RunId $State.runId `
-                -AttemptId $State.attemptId `
-                -Epoch $State.epoch `
-                -Role 'Client' `
-                -ExpectedStartId $Ac.startId `
-                -ExpectedChildPin $Ac.childPin `
-                -ExpectedLaunched $Ac.launched
-            if ($null -ne $fb) { $evPipe = $fb.Result }
-        }
-        catch {}
-    }
-
-    if ($evPipe -is [System.Collections.IDictionary]) {
-        $ecRaw = if ($evPipe.Contains('ChildExitCode')) { $evPipe['ChildExitCode'] }
-            elseif ($evPipe.Contains('childExitCode')) { $evPipe['childExitCode'] }
-            else { $null }
-        if ($ecRaw -is [int] -or $ecRaw -is [long]) {
-            $exitCodeOut = [int]$ecRaw
-            $Ac.exited = $true
-        }
-    }
-
-    if ($Ac.attemptStarted -and $Ac.childBound -and $null -ne $exitCodeOut -and $null -ne $Ac.startedBinding) {
-        try {
-            $null = Invoke-CtsPilotAnchoredAdmission -Binding $Ac.slotAuthorityBinding -Operation Observe -Data @{
-                Kind              = 'PositiveExit'
-                ObservationId     = [guid]::NewGuid()
-                Run               = $State.runId
-                Attempt           = $State.attemptId
-                Epoch             = $State.epoch
-                Reservation       = $Ac.reservationId
-                Start             = $Ac.startId
-                ChildPin          = $Ac.childPin
-                Created           = [long]$Ac.startedBinding.Created
-                ExitCode          = $exitCodeOut
-                PositiveExitProof = $true
-                EvidenceDigest    = [string]$Ac.startedBinding.Binding.SpecHash
-            }
-            $kindFin = if ($exitCodeOut -eq 0 -and -not $Ac.loss) { 'CleanCompletionObserved' } else { 'Loss' }
-            $null = Invoke-CtsPilotAnchoredAdmission -Binding $Ac.slotAuthorityBinding -Operation Observe -Data @{
-                Kind              = $kindFin
-                ObservationId     = [guid]::NewGuid()
-                Run               = $State.runId
-                Attempt           = $State.attemptId
-                Epoch             = $State.epoch
-                Reservation       = [guid]::Empty
-                Start             = [guid]::Empty
-                ChildPin          = [guid]::Empty
-                Created           = 0L
-                ExitCode          = $null
-                PositiveExitProof = $false
-                EvidenceDigest    = $State.binarySha256
-            }
-        }
-        catch {}
-    } elseif ($Ac.attemptStarted -and $Ac.useObserved -and -not $Ac.childBound) {
-        try {
-            $null = Invoke-CtsPilotAnchoredAdmission -Binding $Ac.slotAuthorityBinding -Operation Observe -Data @{
-                Kind              = 'Loss'
-                ObservationId     = [guid]::NewGuid()
-                Run               = $State.runId
-                Attempt           = $State.attemptId
-                Epoch             = $State.epoch
-                Reservation       = [guid]::Empty
-                Start             = [guid]::Empty
-                ChildPin          = [guid]::Empty
-                Created           = 0L
-                ExitCode          = $null
-                PositiveExitProof = $false
-                EvidenceDigest    = $State.binarySha256
-            }
-        }
-        catch {}
-    }
-
-    Invoke-CtsG1bLiveEnsureHostAuxDirs -State $State
-    $slotName = $Ac.slotName
-    $connHost = Join-Path $State.evidenceDir "$slotName-connection.csv"
-    $statusHost = Join-Path $State.evidenceDir "$slotName-status.csv"
-    $stdoutHost = Join-Path $State.evidenceDir "$slotName-stdout.txt"
-    $stderrHost = Join-Path $State.evidenceDir "$slotName-stderr.txt"
-    $addSlotError = {
-        param([string]$Msg)
-        if (-not $State.ContainsKey('errors') -or $null -eq $State['errors']) {
-            $State['errors'] = [System.Collections.Generic.List[string]]::new()
-        }
-        $State['errors'].Add($Msg)
-    }
-
-    try {
-        $cpOut = Copy-CtsG1bGuestFileVerified -GuestSession $State.sessions.Client -GuestPath $Ac.stdoutGuest -HostDestinationPath $stdoutHost
-        if ($cpOut.copied) {
-            $sumObj = Get-CtsTrafficTcpSummary -Path $stdoutHost
-            if ($sumObj.Complete -and -not [string]::IsNullOrWhiteSpace($sumObj.Summary)) {
-                $summaryOut = $sumObj.Summary
-            } else {
-                & $addSlotError "Client $slotName stdout summary incomplete ($($Ac.stdoutGuest)): $($sumObj.Issue)"
-            }
-        } else {
-            & $addSlotError "Client $slotName stdout file was not copied ($($Ac.stdoutGuest)): $($cpOut.reason)"
-        }
-    }
-    catch {
-        & $addSlotError "Client $slotName stdout copy/parse failed ($($Ac.stdoutGuest)): $($_.Exception.Message)"
-    }
-    try {
-        $cpErr = Copy-CtsG1bGuestFileVerified -GuestSession $State.sessions.Client -GuestPath $Ac.stderrGuest -HostDestinationPath $stderrHost
-        if (-not $cpErr.copied) {
-            & $addSlotError "Client $slotName stderr file was not copied ($($Ac.stderrGuest)): $($cpErr.reason)"
-        }
-    }
-    catch {
-        & $addSlotError "Client $slotName stderr copy failed ($($Ac.stderrGuest)): $($_.Exception.Message)"
-    }
-    try {
-        $cpConn = Copy-CtsG1bGuestFileVerified -GuestSession $State.sessions.Client -GuestPath $Ac.connCsvGuest -HostDestinationPath $connHost
-        if ($cpConn.copied) {
-            $connRes = Get-CtsTrafficTcpConnectionResults -Path $connHost
-            $sr = [System.IO.StreamReader]::new($connHost, [System.Text.Encoding]::UTF8, $true)
-            try {
-                $hdr = $sr.ReadLine()
-                if ($null -eq $hdr) {
-                    throw "Connection CSV '$connHost' is empty."
-                }
-                $lineNo = 1
-                while ($null -ne ($line = $sr.ReadLine())) {
-                    $lineNo++
-                    if ([string]::IsNullOrWhiteSpace($line)) { continue }
-                    $f = $line.Split(',')
-                    if ($f.Count -ne 10) {
-                        throw "Connection CSV '$connHost' line $lineNo has $($f.Count) fields (expected 10)."
-                    }
-                    $State.clientWorkCumulative.completedConnections += 1L
-                    $State.clientWorkCumulative.bytesSent += [int64]$f[3]
-                    $State.clientWorkCumulative.bytesRecv += [int64]$f[5]
-                }
-            }
-            finally { $sr.Dispose() }
-            $Ac.connectionSummary = $connRes
-        } else {
-            & $addSlotError "Client $slotName connection CSV was not copied ($($Ac.connCsvGuest)): $($cpConn.reason)"
-        }
-    }
-    catch {
-        & $addSlotError "Client $slotName connection CSV copy/parse failed ($($Ac.connCsvGuest)): $($_.Exception.Message)"
-    }
-    try {
-        $cpSt = Copy-CtsG1bGuestFileVerified -GuestSession $State.sessions.Client -GuestPath $Ac.statusCsvGuest -HostDestinationPath $statusHost
-        if ($cpSt.copied) {
-            $Ac.statusSummary = Get-CtsTrafficTcpStatus -Path $statusHost
-        } else {
-            & $addSlotError "Client $slotName status CSV was not copied ($($Ac.statusCsvGuest)): $($cpSt.reason)"
-        }
-    }
-    catch {
-        & $addSlotError "Client $slotName status CSV copy/parse failed ($($Ac.statusCsvGuest)): $($_.Exception.Message)"
-    }
-
-    if ($null -ne $Ac.hostAuth) { try { $Ac.hostAuth.Dispose() } catch {} }
-    if ($null -ne $Ac.secret) { try { $Ac.secret.Dispose() } catch {} }
-    if ($null -ne $Ac.slotSigner) { try { $Ac.slotSigner.Dispose() } catch {} }
-
-    $Ac.exitCode = $exitCodeOut
-    $Ac.summary = $summaryOut
-    $State.slotResults[$Ac.slotIndex] = $Ac
-    return $Ac
 }
 
 function Invoke-CtsG1bLiveCloseoutServerForAbort {
@@ -2039,7 +2051,8 @@ function Invoke-CtsG1bLiveStartServer {
             -ServerSession $State.sessions.Server `
             -ClientSession $State.sessions.Client `
             -ServerVmId $State.vmIds.Server `
-            -ClientVmId $State.vmIds.Client
+            -ClientVmId $State.vmIds.Client `
+            -DumpDirectory (Get-CtsG1bLiveDumpDirectory $State)
         if ($baseHealth.healthProbeFailed -or $baseHealth.crashed -or $baseHealth.rebooted) {
             $State.healthProbeFailed = $true
             $State.bootstrapFailed = $true
@@ -2494,6 +2507,9 @@ function Invoke-CtsG1bLiveStartClient {
         $null = Invoke-CtsPilotConnectedAuthHandshake -HostAuthSession $ac.hostAuth `
             -Token $gStart.Token -TimeoutSeconds 15 -GuestSession $State.sessions.Client
 
+        if ((& $State.clock.GetElapsedMs) -ge $DeadlineMs) {
+            throw "Client $SlotName startup deadline ($DeadlineMs ms) expired before admission Use."
+        }
         $cliUse = Invoke-CtsPilotAnchoredAdmission -Binding $ac.slotAuthorityBinding -Operation Use -Data @{
             Binding = $cliRoleBinding; Start = $ac.startId
         } -AttemptSession $ac.attemptSession
@@ -2512,6 +2528,9 @@ function Invoke-CtsG1bLiveStartClient {
             -TimeoutSeconds 15 -GuestSession $State.sessions.Client
 
         Invoke-CtsG1bLiveRenewServerLease -State $State
+        if ((& $State.clock.GetElapsedMs) -ge $DeadlineMs) {
+            throw "Client $SlotName startup deadline ($DeadlineMs ms) expired before SpendAndLaunch."
+        }
         $launchResp = Send-CtsPilotConnectedAuthFrameRpc -HostAuthSession $ac.hostAuth -FrameType 'SpendAndLaunch' `
             -Body @{
                 startId        = $ac.startId.ToString('D')
@@ -2895,7 +2914,8 @@ function Invoke-CtsG1bLiveCheckRebootOrCrash {
         -ClientSession $State.sessions.Client `
         -ServerVmId $State.vmIds.Server `
         -ClientVmId $State.vmIds.Client `
-        -BaselineHealth $State.baselineHealth
+        -BaselineHealth $State.baselineHealth `
+        -DumpDirectory (Get-CtsG1bLiveDumpDirectory $State)
     if ($null -eq $h -or -not ($h.rebooted -is [bool]) -or -not ($h.crashed -is [bool]) -or $h.healthProbeFailed) {
         $State.healthProbeFailed = $true
         $State.healthChecked = $false
@@ -4298,13 +4318,15 @@ function Invoke-CtsG1bLiveFailureCleanupRehearsal {
     $reconciledToIdle = $false
 
     try {
-        $startSrv = & $bundle.Adapters.StartServer (& $clock.GetElapsedMs) 30000L
+        $startSrvNowMs = & $clock.GetElapsedMs
+        $startSrv = & $bundle.Adapters.StartServer $startSrvNowMs ($startSrvNowMs + 30000L)
         if (-not [bool]$startSrv.started) {
             throw "Cleanup rehearsal StartServer failed: $($startSrv.detail)"
         }
 
         if ($Mode -ceq 'WarmupAndAbort') {
-            $startCli = & $bundle.Adapters.StartClient 0 'client-0' (& $clock.GetElapsedMs) 60000L
+            $startCliNowMs = & $clock.GetElapsedMs
+            $startCli = & $bundle.Adapters.StartClient 0 'client-0' $startCliNowMs ($startCliNowMs + 60000L)
             if (-not [bool]$startCli.started) {
                 throw "Cleanup rehearsal StartClient failed: $($startCli.detail)"
             }

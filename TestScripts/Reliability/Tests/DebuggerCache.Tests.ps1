@@ -3,16 +3,8 @@
 # Unit tests build real minimal MSI databases in TestDrive through the Windows Installer COM API, so the MSI
 # reader is exercised for real; only Authenticode (test MSIs are unsigned) and guest calls are mocked.
 # 'Share' tests read the real debugger MSI from the internal share configured in lab.local.json and are
-# excluded unless the runner passes -IncludeShare.
-
-BeforeDiscovery {
-    # 'Share' tests are skipped (not failed) when this host has no ARM64 debugger source in lab.local.json.
-    $script:HasArm64ShareSource = $false
-    try {
-        Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
-        $script:HasArm64ShareSource = [bool](Get-CtsLabDefinition).debugger.sources.arm64
-    } catch { }
-}
+# excluded unless the runner passes -IncludeShare. When requested on a host without an ARM64 source they
+# fail; a direct Invoke-Pester on such a host needs -ExcludeTagFilter Share.
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
@@ -29,18 +21,24 @@ BeforeAll {
         param([string]$Path, [string]$Version, [string]$Padding = '')
         $null = New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force
         if (Test-Path $Path) { Remove-Item $Path -Force }
-        $installer = New-Object -ComObject WindowsInstaller.Installer
-        $db = Invoke-Com $installer 'OpenDatabase' @($Path, 3)
-        $view = Invoke-Com $db 'OpenView' @('CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL PRIMARY KEY `Property`)')
-        $null = Invoke-Com $view 'Execute' $null; $null = Invoke-Com $view 'Close' $null
-        $props = [ordered]@{ ProductVersion = $Version; ProductCode = '{11111111-2222-3333-4444-555555555555}'; ProductName = 'Debugging Tools for Windows (test)'; Manufacturer = 'Pester'; Padding = "x$Padding" }
-        foreach ($k in $props.Keys) {
-            $view = Invoke-Com $db 'OpenView' @("INSERT INTO ``Property`` (``Property``, ``Value``) VALUES ('$k', '$($props[$k])')")
+        $installer = $db = $view = $null
+        try {
+            $installer = New-Object -ComObject WindowsInstaller.Installer
+            $db = Invoke-Com $installer 'OpenDatabase' @($Path, 3)
+            $view = Invoke-Com $db 'OpenView' @('CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL PRIMARY KEY `Property`)')
             $null = Invoke-Com $view 'Execute' $null; $null = Invoke-Com $view 'Close' $null
+            $props = [ordered]@{ ProductVersion = $Version; ProductCode = '{11111111-2222-3333-4444-555555555555}'; ProductName = 'Debugging Tools for Windows (test)'; Manufacturer = 'Pester'; Padding = "x$Padding" }
+            foreach ($k in $props.Keys) {
+                $view = Invoke-Com $db 'OpenView' @("INSERT INTO ``Property`` (``Property``, ``Value``) VALUES ('$k', '$($props[$k])')")
+                $null = Invoke-Com $view 'Execute' $null; $null = Invoke-Com $view 'Close' $null
+            }
+            $null = Invoke-Com $db 'Commit' $null
         }
-        $null = Invoke-Com $db 'Commit' $null
-        foreach ($o in $view, $db, $installer) { $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($o) }
-        [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+        finally {
+            # Release on a failure too, so a half-built database does not keep the file locked.
+            foreach ($o in $view, $db, $installer) { if ($null -ne $o) { $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($o) } }
+            [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+        }
     }
 
     function Get-ValidSignature { [pscustomobject]@{ Status = 'Valid'; StatusMessage = 'ok'; SignerCertificate = $null } }
@@ -314,7 +312,7 @@ Describe 'Debugger package query script (this machine)' -Tag 'Live' {
     }
 }
 
-Describe 'Real debugger share' -Tag 'Share' -Skip:(-not $script:HasArm64ShareSource) {
+Describe 'Real debugger share' -Tag 'Share' {
     BeforeAll {
         # Intentional host read: Share tests need the debugger source configured in the host's lab.local.json.
         $script:Definition = Get-CtsLabDefinition

@@ -414,3 +414,39 @@ Describe 'IPv4 prefix parsing and operator-value escaping (no raw control charac
         @($message.ToCharArray() | Where-Object { [int]$_ -lt 0x20 -or [int]$_ -eq 0x202E }).Count | Should -Be 0 -Because "raw control character in: $message"
     }
 }
+
+Describe 'Lab definition: diskMode and management subnet contracts' {
+    It 'rejects diskMode Copy because provisioning always creates a differencing disk (BS16)' {
+        $path = New-TestDefinitionFile -Mutate { param($d) $d.vm.diskMode = 'Copy' }
+        { Get-CtsLabDefinition -Path $path -LocalPath (Join-Path $TestDrive 'none.json') } | Should -Throw -ExpectedMessage '*diskMode*'
+    }
+
+    It 'still accepts diskMode Differencing' {
+        $path = New-TestDefinitionFile -Mutate { param($d) $d.vm.diskMode = 'Differencing' }
+        { Get-CtsLabDefinition -Path $path -LocalPath (Join-Path $TestDrive 'none.json') } | Should -Not -Throw
+    }
+
+    It 'never derives a management address outside a non-/24 management subnet: <Subnet> (BS17)' -ForEach @(
+        @{ Subnet = '192.168.250.64/26'; HostAddress = '192.168.250.65' }
+        @{ Subnet = '192.168.250.128/25'; HostAddress = '192.168.250.129' }
+    ) {
+        $path = New-TestDefinitionFile -Mutate {
+            param($d)
+            $d.management.subnet = $Subnet
+            $d.management.hostAddress = $HostAddress
+        }.GetNewClosure()
+        $d = $null
+        $rejected = $false
+        try { $d = Get-CtsLabDefinition -Path $path -LocalPath (Join-Path $TestDrive 'none.json') } catch { $rejected = $true }
+        if (-not $rejected) {
+            # A fix may either require /24 in the validator or compute the addresses from the network address.
+            $topology = Get-CtsLabTopology -Definition $d
+            $network = [System.Net.IPAddress]::Parse($Subnet.Split('/')[0]).GetAddressBytes()
+            foreach ($vm in $topology.Vms) {
+                $ip = [System.Net.IPAddress]::Parse($vm.MgmtNic.IPv4Address).GetAddressBytes()
+                $inside = ($ip[0] -eq $network[0]) -and ($ip[1] -eq $network[1]) -and ($ip[2] -eq $network[2]) -and ($ip[3] -ge $network[3])
+                $inside | Should -BeTrue -Because "$($vm.Name) management address $($vm.MgmtNic.IPv4Address) must be inside $Subnet"
+            }
+        }
+    }
+}

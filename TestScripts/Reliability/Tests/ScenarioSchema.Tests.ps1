@@ -81,8 +81,9 @@ BeforeAll {
     $script:LabMulti = New-CtsTestLab -VmCount 3 -Ipv4Count 2 -Ipv6Count 2
 
     function Invoke-TestSchema {
-        # Never throws: returns @{ Threw; Exception; Errors } so a test can assert on both outcomes.
-        param([byte[]]$Bytes, $Object, $Definition, [switch]$UseObject)
+        # Returns @{ Threw; Exception; Errors }. A throw is rethrown unless -AllowThrow, because an empty Errors
+        # from a failed call would satisfy "no errors" and "no error of code X" assertions.
+        param([byte[]]$Bytes, $Object, $Definition, [switch]$UseObject, [switch]$AllowThrow)
         $result = @{ Threw = $false; Exception = $null; Errors = @() }
         try {
             $result.Errors = @(& $script:Module {
@@ -92,6 +93,7 @@ BeforeAll {
                     if ($UseObject) { Test-CtsScenarioSchema -Scenario $Object @splat } else { Test-CtsScenarioSchema -ScenarioBytes $Bytes @splat }
                 } $Bytes $Object $Definition $UseObject.IsPresent ($null -ne $Definition))
         } catch {
+            if (-not $AllowThrow) { throw }
             $result.Threw = $true
             $result.Exception = $_
         }
@@ -173,7 +175,7 @@ Describe 'Test-CtsScenarioSchema: interface and result shape' -Tag 'SchemaV2', '
     It 'throws for a null or empty argument (and only for those)' {
         { & $script:Module { Test-CtsScenarioSchema -ScenarioBytes $null } } | Should -Throw
         # Empty bytes: the forge's stated interface throws, the implementation reports SCN-JSON-INVALID; both are non-silent.
-        $empty = Invoke-TestSchema -Bytes ([byte[]]@())
+        $empty = Invoke-TestSchema -Bytes ([byte[]]@()) -AllowThrow
         if (-not $empty.Threw) { @($empty.Errors).Count | Should -BeGreaterThan 0 }
         { & $script:Module { Test-CtsScenarioSchema -Scenario $null } } | Should -Throw
     }
@@ -238,7 +240,7 @@ Describe 'Test-CtsScenarioSchema: negative table (exact code and JSON pointer, a
 
     It '<Name>: is rejected with the table''s code and path' -ForEach $script:SchemaNegative {
         $bytes = New-TestScenarioBytes -BaseText $script:BaseText -Row $Row
-        $r = Invoke-TestSchema -Bytes $bytes -Definition $script:Lab3
+        $r = Invoke-TestSchema -Bytes $bytes -Definition $script:Lab3 -AllowThrow:($bytes.Length -eq 0)
         if ($bytes.Length -eq 0) {
             # An empty document is either an argument error or SCN-JSON-INVALID; the spec does not choose.
             ($r.Threw -or @($r.Errors | Where-Object { $_.code -cmatch '^SCN-[A-Z0-9-]+$' }).Count -gt 0) | Should -BeTrue
@@ -429,10 +431,11 @@ Describe 'Test-CtsScenarioSchema: multi-address lab (counts come from the lab, n
 
     It 'IPv6 binds are bounded by the IPv6 count, not the IPv4 count' {
         $edits = @((New-TestEdit 'replace' '/requires/ipv6Min' 1), (New-TestEdit 'replace' '/instances/0/bind/family' 'ipv6'), (New-TestEdit 'replace' '/instances/0/bind/indices' @(0, 1)), (New-TestEdit 'replace' '/instances/1/bind/family' 'ipv6'))
-        $multi = Invoke-TestSchema -Bytes (Edit-TestBase $edits) -Definition $script:LabMulti
-        $multi.Errors.Count | Should -Be 0 -Because (Format-TestErrors $multi.Errors)
-        $single = Invoke-TestSchema -Bytes (Edit-TestBase $edits) -Definition $script:Lab3
-        @($single.Errors | Where-Object { $_.code -ceq 'SCN-BIND-INVALID' }).Count | Should -BeGreaterThan 0 -Because (Format-TestErrors $single.Errors)
+        # Different counts per family, so a bound taken from the wrong family changes the verdict in both labs.
+        $moreV6 = Invoke-TestSchema -Bytes (Edit-TestBase $edits) -Definition (New-CtsTestLab -VmCount 3 -Ipv4Count 1 -Ipv6Count 2)
+        $moreV6.Errors.Count | Should -Be 0 -Because (Format-TestErrors $moreV6.Errors)
+        $moreV4 = Invoke-TestSchema -Bytes (Edit-TestBase $edits) -Definition (New-CtsTestLab -VmCount 3 -Ipv4Count 2 -Ipv6Count 1)
+        @($moreV4.Errors | Where-Object { $_.code -ceq 'SCN-BIND-INVALID' }).Count | Should -BeGreaterThan 0 -Because (Format-TestErrors $moreV4.Errors)
     }
 
     It 'the same port on different addresses of one VM is not a conflict, on the same address it is' {

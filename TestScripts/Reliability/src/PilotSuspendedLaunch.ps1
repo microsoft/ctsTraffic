@@ -39,7 +39,10 @@ Post-conditions:
     WaitForSingleObject(5000). When termination cannot be confirmed, the last
     PilotOriginalProcessHandle is retained (never disposed by Session.Dispose or
     ResumeArbitrator) on both Session.RetainedOriginalHandle and the thrown
-    ErrorRecord.TargetObject.
+    ErrorRecord.TargetObject. ResumeArbitrator makes one post-resume RequestStop
+    attempt (PostResumeStopIssued) and records its result or exception in
+    StopOutcome; TryTriggerWatchdogLoss and the watchdog callback do not rethrow
+    it, PublishRetainedHandle does.
 #>
 
 function Initialize-CtsPilotSuspendedLaunchType {
@@ -1045,6 +1048,7 @@ namespace CtsReliability.PilotSuspended
         private object retainedHandle;
         private object retainedIdentity;
         private MethodInfo requestStopMethod;
+        private object stopOutcome;
 
         internal object SyncRoot { get { return sync; } }
 
@@ -1053,6 +1057,8 @@ namespace CtsReliability.PilotSuspended
         public bool IsWatchdogLost { get { lock (sync) { return watchdogLost; } } }
         public bool IsResumed { get { lock (sync) { return resumed; } } }
         public bool PostResumeStopIssued { get { lock (sync) { return postResumeStopIssued; } } }
+        // What the single RequestStop attempt returned, or the exception it threw.
+        public object StopOutcome { get { lock (sync) { return stopOutcome; } } }
         public string LossReason { get { lock (sync) { return lossReason; } } }
         public object RetainedOriginalHandle { get { lock (sync) { return retainedHandle; } } }
 
@@ -1139,7 +1145,9 @@ namespace CtsReliability.PilotSuspended
 
                 if (retainedHandle != null && !postResumeStopIssued)
                 {
-                    IssueStopLocked();
+                    // This runs on watchdog timer threads; the error is kept in StopOutcome.
+                    try { IssueStopLocked(); }
+                    catch (Exception) { }
                 }
 
                 return firstTrigger;
@@ -1158,8 +1166,16 @@ namespace CtsReliability.PilotSuspended
 
         private void IssueStopLocked()
         {
-            requestStopMethod.Invoke(retainedHandle, new object[] { retainedIdentity, 1u });
             postResumeStopIssued = true;
+            try
+            {
+                stopOutcome = requestStopMethod.Invoke(retainedHandle, new object[] { retainedIdentity, 1u });
+            }
+            catch (Exception ex)
+            {
+                stopOutcome = ex is TargetInvocationException && ex.InnerException != null ? ex.InnerException : ex;
+                throw;
+            }
         }
     }
 
