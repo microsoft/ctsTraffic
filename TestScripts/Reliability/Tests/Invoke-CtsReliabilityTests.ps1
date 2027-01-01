@@ -21,8 +21,9 @@ Post-conditions:
     - Writes `<edition>.nunit.xml` (host step only), `<edition>.summary.json` and `summary.md` under
       `-OutputDirectory\<utc>`.
     - `-PlanOnly` emits the run plan object (`steps`) and exits 0 without creating anything or running tests.
-    - Exits `0` if all steps pass; `1` if any test or parse check fails; `4` (and stops before any later step) if
-      integrated fixture custody is blocked or a child exits non-zero / produces an invalid or missing summary.
+    - Exits `0` if all steps pass; `1` if any test or parse check fails, or the guest smoke child fails or prints a
+      malformed report (summary.md is still written); `4` (and stops before any later step) if integrated fixture custody
+      is blocked or the host test child exits non-zero / produces an invalid or missing summary.
 
 Tags:
   Live      reads the real local machine (CIM, Credential Manager, Hyper-V module); included by default.
@@ -50,7 +51,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\HostRequirements.ps1')
 $null = Assert-CtsHostPowerShell
-if (@($Edition).Count -eq 0) {
+if ($null -eq $Edition -or @($Edition).Count -eq 0) {
     throw "-Edition must not be empty; the host suite runs only under PowerShell 7 (-Edition pwsh)."
 }
 foreach ($requested in $Edition) {
@@ -163,10 +164,23 @@ $summaries = foreach ($step in $plan) {
                 # A child that exits 0 but prints something other than the report must not stop the runner before summary.md.
                 try {
                     $candidate = ($out | Out-String) | ConvertFrom-Json -ErrorAction Stop
-                    if ($candidate -is [pscustomobject] -and $null -ne $candidate.PSObject.Properties['files'] -and
-                        $null -ne $candidate.PSObject.Properties['psVersion']) {
-                        $smoke = $candidate
+                    $reportShapeOk = $candidate -is [pscustomobject] -and
+                        $null -ne $candidate.PSObject.Properties['psVersion'] -and
+                        $null -ne $candidate.PSObject.Properties['missing'] -and
+                        $null -ne $candidate.PSObject.Properties['files']
+                    if ($reportShapeOk) {
+                        # Element types too: the values are rendered into summary.md and counted below.
+                        if ($candidate.psVersion -isnot [string] -or $candidate.missing -isnot [array] -or $candidate.files -isnot [array] -or
+                            @($candidate.missing | Where-Object { $_ -isnot [string] }).Count -gt 0) { $reportShapeOk = $false }
                     }
+                    if ($reportShapeOk) {
+                        foreach ($entry in @($candidate.files)) {
+                            if ($entry -isnot [pscustomobject] -or $null -eq $entry.PSObject.Properties['path'] -or
+                                $entry.path -isnot [string] -or $null -eq $entry.PSObject.Properties['errors'] -or
+                                $entry.errors -isnot [array] -or @($entry.errors | Where-Object { $_ -isnot [string] }).Count -gt 0) { $reportShapeOk = $false }
+                        }
+                    }
+                    if ($reportShapeOk) { $smoke = $candidate }
                 }
                 catch { $smoke = $null }
             }

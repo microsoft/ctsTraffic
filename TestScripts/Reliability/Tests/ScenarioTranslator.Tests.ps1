@@ -1423,6 +1423,34 @@ Describe 'Resolve-CtsScenarioPlan: snapshot adapter name validation (SCN-SNAPSHO
     }
 }
 
+Describe 'Resolve-CtsScenarioPlan: guest device named like a dictionary member (BS05-R1)' -Tag 'S4', 'S4Translator' {
+    BeforeAll {
+        function Get-TestSnapshotWithExtraGuest([string]$VmName) {
+            # A fourth guest device that is not a lab VM; the lab lists VMs A, B, C.
+            $snapshot = New-CtsTestSnapshot -Definition (New-CtsTestLab -VmCount 3)
+            $extra = ($snapshot.devices | Where-Object { $_.role -ceq 'guest' } | Select-Object -First 1) | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable
+            $extra.vmName = $VmName
+            $extra.deviceId = "EXTRA-$VmName"
+            $snapshot.devices = @($snapshot.devices) + $extra
+            return , (ConvertTo-CtsTestSnapshotBytes -Snapshot $snapshot)
+        }
+    }
+
+    It 'control: an extra guest device named <Name> is reported as not a lab VM by that name' -ForEach @(
+        @{ Name = 'Extra' }, @{ Name = 'Count' }
+    ) {
+        $r = Invoke-TestTranslate -Override @{ snapshotBytes = (Get-TestSnapshotWithExtraGuest $Name) }
+        $r.Threw | Should -BeTrue
+        @($r.Errors | Where-Object { $_.code -ceq 'SCN-SNAPSHOT-INVALID' -and $_.message -match "guest device '$Name' that is not a lab VM" }).Count | Should -Be 1 -Because (Get-TestErrorKeys $r)
+    }
+
+    It 'an extra guest device literally named Keys is reported by name, not lost to the hashtable member' {
+        $r = Invoke-TestTranslate -Override @{ snapshotBytes = (Get-TestSnapshotWithExtraGuest 'Keys') }
+        $r.Threw | Should -BeTrue
+        @($r.Errors | Where-Object { $_.code -ceq 'SCN-SNAPSHOT-INVALID' -and $_.message -match "guest device 'Keys' that is not a lab VM" }).Count | Should -Be 1 -Because (Get-TestErrorKeys $r)
+    }
+}
+
 Describe 'Resolve-CtsScenarioPlan: id collisions (case-insensitive) after expansion' -Tag 'S4', 'S4Translator' {
     It 'instance ids differing only by case are rejected by the translator as SCN-ID-DUPLICATE' {
         $second = [pscustomobject]@{ id = 'SERVER-A'; role = 'server'; mode = 'server'; bind = [pscustomobject]@{ link = 'AB'; family = 'ipv4'; indices = @(0) }; port = 4601; persistent = $false; listen = 'bind' }

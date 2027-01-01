@@ -216,7 +216,7 @@ function Get-CtsPlanSnapshotFacts {
         }
         $vms[[string]$vm.Letter] = @{ Architecture = $architecture; Adapters = $list }
     }
-    foreach ($name in @($byName.Keys)) {
+    foreach ($name in @($byName.get_Keys())) {
         if (-not $known.ContainsKey($name)) { Add-CtsPlanError $errors 'SCN-SNAPSHOT-INVALID' '/identity/snapshotSha256' "the snapshot has a guest device '$(Format-CtsMessageValue $name)' that is not a lab VM." }
     }
     return @{ Errors = $errors; Vms = $vms }
@@ -686,7 +686,7 @@ function Resolve-CtsScenarioPlan {
         $labVm = @($topology.Vms | Where-Object { Test-CtsScnOrdinalEq $_.Letter $letter })[0]
         $adapters = $facts.Vms[$letter].Adapters
         $nics = [System.Collections.Generic.List[object]]::new()
-        foreach ($linkId in (Sort-CtsPlanOrdinal @($scenarioLinks[$letter].Keys))) {
+        foreach ($linkId in (Sort-CtsPlanOrdinal @($scenarioLinks[$letter].get_Keys()))) {
             $nic = @($labVm.TestNics | Where-Object { Test-CtsScnOrdinalEq $_.Link $linkId })
             if ($nic.Count -ne 1) { Add-CtsPlanError $errors 'SCN-SNAPSHOT-INVALID' "/topology/vms/$letter" "VM '$letter' has no test NIC on link '$(Format-CtsMessageValue $linkId)'."; continue }
             $matched = @($adapters | Where-Object { Test-CtsScnOrdinalEq $_.Mac ([string]$nic[0].MacAddress).ToUpperInvariant() })

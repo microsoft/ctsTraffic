@@ -5,6 +5,15 @@
 # 'Share' tests read the real debugger MSI from the internal share configured in lab.local.json and are
 # excluded unless the runner passes -IncludeShare.
 
+BeforeDiscovery {
+    # 'Share' tests are skipped (not failed) when this host has no ARM64 debugger source in lab.local.json.
+    $script:HasArm64ShareSource = $false
+    try {
+        Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
+        $script:HasArm64ShareSource = [bool](Get-CtsLabDefinition).debugger.sources.arm64
+    } catch { }
+}
+
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
     . (Join-Path $PSScriptRoot 'CtsTestLab.Fixture.ps1')
@@ -305,7 +314,7 @@ Describe 'Debugger package query script (this machine)' -Tag 'Live' {
     }
 }
 
-Describe 'Real debugger share' -Tag 'Share' {
+Describe 'Real debugger share' -Tag 'Share' -Skip:(-not $script:HasArm64ShareSource) {
     BeforeAll {
         # Intentional host read: Share tests need the debugger source configured in the host's lab.local.json.
         $script:Definition = Get-CtsLabDefinition

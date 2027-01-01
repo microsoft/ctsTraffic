@@ -5,22 +5,28 @@ Purpose:
     Pester offline harness contract suite (`-Tag OfflineHarnessContracts`)
     verifying scratch opt-in, path guards, custody latches, summary schema
     failure containment (`VLT-02`/`BH-04`), registry isolation (`BH-06`),
-    and SUBST/DefineDosDeviceW rejection (`SEC-R1-01`).
+    and SUBST/DefineDosDeviceW rejection (`SEC-R1-01`). Nested runner cases
+    start `Invoke-CtsReliabilityTests.ps1 -Edition pwsh -IncludeGuestSmoke`:
+    the host step is PowerShell 7 and the later "edition" is the Windows
+    PowerShell 5.1 guest smoke step, which a blocked custody must not start.
 
 Preconditions:
-    - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester >= 5.0.
+    - PowerShell 7+ on Windows with Pester >= 5.0 (nested runs re-import the
+      caller's loaded Pester); the guest smoke step uses Windows PowerShell 5.1.
     - Sibling `PilotHarnessFixture.ps1`, `Invoke-CtsReliabilityTests.ps1`,
       `PilotGuardianStop.Tests.ps1`, `PilotSupervisorRehearsal.Tests.ps1`,
       `PilotTrackedProcessFixture.ps1`, and `..\CtsReliability.psm1` exist.
-    - Scratch-dependent cases require `CTS_PILOT_HARNESS_SCRATCH` (or
-      `D:\cts-pilot-scratch`) pointing to a valid owned fixed-drive root;
-      otherwise those cases skip cleanly.
+    - The scratch-dependent Describe (17 of 19 cases) requires
+      `CTS_PILOT_HARNESS_SCRATCH` (or `D:\cts-pilot-scratch` as TEMP) to point
+      to a protected owned fixed-drive directory; without it those cases skip
+      cleanly and never run their expectations.
 
 Post-conditions:
     - Child PowerShell and Pester invocations inherit the caller's loaded
       Pester manifest/version (or fall back to `-MinimumVersion 5.0`).
-    - Cleans owned temporary test directories, SUBST/DOS device mounts, and
-      child processes in `finally` blocks.
+    - Cleans owned temporary test directories (including the shared case
+      directory in `AfterAll`), SUBST/DOS device mounts, and child processes in
+      `finally` blocks.
 #>
 
 BeforeDiscovery {
@@ -35,6 +41,7 @@ Describe 'Independent offline harness contracts' -Tag 'OfflineHarnessContracts' 
         $fixtureHelper = Join-Path $PSScriptRoot 'PilotHarnessFixture.ps1'
         $runner = Join-Path $PSScriptRoot 'Invoke-CtsReliabilityTests.ps1'
         $case = New-PilotHarnessCaseDirectory
+        $caseBase = Get-PilotHarnessScratchBase
         $image = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' })
         $loadedPester = Get-Module -Name Pester |
             Where-Object { $_.Version -ge [version]'5.0' } |
@@ -50,6 +57,12 @@ Describe 'Independent offline harness contracts' -Tag 'OfflineHarnessContracts' 
         }
     }
 
+    AfterAll {
+        if ($case -and [IO.Directory]::Exists($case)) {
+            Remove-PilotHarnessScratchTree $case $caseBase
+        }
+    }
+
     It 'copies exact source bytes to a writable per-case file and can remove the owned tree' {
         $source = Join-Path $case 'source.bin'
         $root = Join-Path $case 'owned'
@@ -57,12 +70,15 @@ Describe 'Independent offline harness contracts' -Tag 'OfflineHarnessContracts' 
         [IO.File]::WriteAllBytes($source, [byte[]]@(0, 13, 10, 255))
         $inputFile = Get-Item -LiteralPath $source
         $inputFile.IsReadOnly = $true
-        $null = [IO.Directory]::CreateDirectory($root)
-        Copy-PilotHarnessWritableFile $source $destination $root
-        (Get-FileHash -LiteralPath $destination).Hash | Should -BeExactly (Get-FileHash -LiteralPath $source).Hash
-        (Get-Item -LiteralPath $destination).IsReadOnly | Should -BeFalse
-        { Remove-PilotHarnessScratchTree $root $case } | Should -Not -Throw
-        Test-Path -LiteralPath $root | Should -BeFalse
+        try {
+            $null = [IO.Directory]::CreateDirectory($root)
+            Copy-PilotHarnessWritableFile $source $destination $root
+            (Get-FileHash -LiteralPath $destination).Hash | Should -BeExactly (Get-FileHash -LiteralPath $source).Hash
+            (Get-Item -LiteralPath $destination).IsReadOnly | Should -BeFalse
+            { Remove-PilotHarnessScratchTree $root $case } | Should -Not -Throw
+            Test-Path -LiteralPath $root | Should -BeFalse
+        }
+        finally { $inputFile.IsReadOnly = $false }
     }
 
     It 'keeps the unmodified C drive guard and accepts only the exact authorized fixture root' {
@@ -148,10 +164,9 @@ Describe 'Later selector guard' {
     }
 }
 '@)
-        $editions = "'pwsh'"
         $first = 'pwsh'
         $escaped = @(@($runner, $probe, $later, $out) | ForEach-Object { "'" + $_.Replace("'", "''") + "'" })
-        $command = "$script:PesterImportStatement; & $($escaped[0]) -Edition @($editions) -IncludeGuestSmoke -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
+        $command = "$script:PesterImportStatement; & $($escaped[0]) -Edition @('pwsh') -IncludeGuestSmoke -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
         $start = [Diagnostics.ProcessStartInfo]::new($image, "-NoProfile -NonInteractive -EncodedCommand $encoded")
         $start.UseShellExecute = $false
@@ -183,7 +198,7 @@ Describe 'Later selector guard' {
             if ($Stage -eq 'no-result') {
                 Test-Path -LiteralPath (Join-Path $result[0].FullName "$first.summary.json") | Should -BeFalse
             }
-            $stdout.Result | Should -Not -Match ('=== ' + $(if ($first -eq 'pwsh') { 'powershell' } else { 'pwsh' }) + ' ===')
+            $stdout.Result | Should -Not -Match '=== powershell ==='
             Test-Path -LiteralPath $mustNotRun | Should -BeFalse
         }
         finally { Complete-PilotHarnessProcess $child $handle $work }
@@ -248,18 +263,15 @@ Describe 'Later selector guard' {
     }
 
     It 'blocks the guest smoke step without integrated scratch on <Kind> (VLT-02/BH-04)' -ForEach @(
-        @{ Kind = 'abnormal-exit'; Order = 'pwsh,powershell' }
-        @{ Kind = 'corrupt-json'; Order = 'pwsh,powershell' }
-        @{ Kind = 'root-array-json'; Order = 'pwsh,powershell' }
+        @{ Kind = 'abnormal-exit' }
+        @{ Kind = 'corrupt-json' }
+        @{ Kind = 'root-array-json' }
     ) {
-        $pair = $Order.Split(',')
-        $first, $second = $pair[0], $pair[1]
-        $work = Join-Path $case ("vlt02-$Kind-" + ($Order -replace ',', '-'))
+        $first = 'pwsh'
+        $work = Join-Path $case "vlt02-$Kind"
         $null = [IO.Directory]::CreateDirectory($work)
         $probe = Join-Path $work 'Probe.Tests.ps1'
-        $later = Join-Path $work 'Later.Tests.ps1'
         $out = Join-Path $work 'results'
-        $mustNotRun = Join-Path $work 'unexpected-second-edition.txt'
 
         $payload = switch ($Kind) {
             'corrupt-json' { '{not-valid-json' }
@@ -284,16 +296,8 @@ Describe 'Markerless host loss probe ($Kind)' {
     }
 }
 "@)
-        [IO.File]::WriteAllText($later, @'
-Describe 'Later edition sentinel' {
-    It 'must not run after unconfirmed custody' {
-        [IO.File]::AppendAllText($env:CTS_SYNTHETIC_LATER_SENTINEL, "$($PSVersionTable.PSEdition)`n")
-        1 | Should -Be 1
-    }
-}
-'@)
-        $escaped = @(@($runner, $probe, $later, $out) | ForEach-Object { "'" + $_.Replace("'", "''") + "'" })
-        $command = "$script:PesterImportStatement; & $($escaped[0]) -Edition @('$first') -IncludeGuestSmoke -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
+        $escaped = @(@($runner, $probe, $out) | ForEach-Object { "'" + $_.Replace("'", "''") + "'" })
+        $command = "$script:PesterImportStatement; & $($escaped[0]) -Edition @('$first') -IncludeGuestSmoke -ExcludeLive -Path @($($escaped[1])) -OutputDirectory $($escaped[2]); exit `$LASTEXITCODE"
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
         $start = [Diagnostics.ProcessStartInfo]::new($image, "-NoProfile -NonInteractive -EncodedCommand $encoded")
         $start.UseShellExecute = $false
@@ -302,7 +306,6 @@ Describe 'Later edition sentinel' {
         $start.RedirectStandardError = $true
         $start.WorkingDirectory = $work
         $start.EnvironmentVariables['CTS_SYNTHETIC_SUMMARY_PAYLOAD'] = $payload
-        $start.EnvironmentVariables['CTS_SYNTHETIC_LATER_SENTINEL'] = $mustNotRun
         $start.EnvironmentVariables.Remove('CTS_PILOT_INTEGRATED_SCRATCH')
         $start.EnvironmentVariables.Remove('CTS_PILOT_INTEGRATED_CUSTODY_BLOCK')
         $start.EnvironmentVariables.Remove('CTS_PILOT_HARNESS_CUSTODY_MARKER')
@@ -313,31 +316,31 @@ Describe 'Later edition sentinel' {
             $stdout = $child.StandardOutput.ReadToEndAsync()
             $stderr = $child.StandardError.ReadToEndAsync()
             if (-not $child.WaitForExit(45000) -or -not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) {
-                throw "Nested runner timed out for $Kind ($Order)."
+                throw "Nested runner timed out for $Kind."
             }
             [IO.File]::WriteAllText((Join-Path $work 'stdout.log'), $stdout.Result)
             [IO.File]::WriteAllText((Join-Path $work 'stderr.log'), $stderr.Result)
-            $child.ExitCode | Should -Be 4 -Because "markerless $Kind in order $Order must block later editions with exit 4"
+            $child.ExitCode | Should -Be 4 -Because "markerless $Kind must block the guest smoke step with exit 4"
             $results = @(Get-ChildItem -LiteralPath $out -Directory)
             $results | Should -HaveCount 1
             $summaryMdPath = Join-Path $results[0].FullName 'summary.md'
             Test-Path -LiteralPath $summaryMdPath | Should -BeTrue
             $summaryMd = Get-Content -LiteralPath $summaryMdPath -Raw
             $summaryMd | Should -Match 'Integrated fixture custody unconfirmed; later editions not started\.'
+            $summaryMd | Should -Match '(?m)^\| pwsh \|'
+            $summaryMd | Should -Not -Match '(?m)^\| powershell \|'
             @(Get-ChildItem -LiteralPath $results[0].FullName -Filter '*.custody-block') | Should -HaveCount 0
-            Test-Path -LiteralPath (Join-Path $results[0].FullName "$second.summary.json") | Should -BeFalse
-            $stdout.Result | Should -Not -Match ("=== $second ===")
-            Test-Path -LiteralPath $mustNotRun | Should -BeFalse
+            # The normal-failure control below proves powershell.summary.json and the "=== powershell ===" banner appear when custody is not blocked.
+            Test-Path -LiteralPath (Join-Path $results[0].FullName 'powershell.summary.json') | Should -BeFalse
+            $stdout.Result | Should -Match '=== pwsh ==='
+            $stdout.Result | Should -Not -Match '=== powershell ==='
         }
         finally { Complete-PilotHarnessProcess $child $handle $work }
     }
 
-    It 'runs the guest smoke step and exits 1 on a normal host test failure with a valid summary (VLT-02/BH-04)' -ForEach @(
-        @{ Order = 'pwsh,powershell' }
-    ) {
-        $pair = $Order.Split(',')
-        $first, $second = $pair[0], $pair[1]
-        $work = Join-Path $case ('vlt02-normal-fail-' + ($Order -replace ',', '-'))
+    It 'runs the guest smoke step and exits 1 on a normal host test failure with a valid summary (VLT-02/BH-04)' {
+        $first, $second = 'pwsh', 'powershell'
+        $work = Join-Path $case 'vlt02-normal-fail'
         $null = [IO.Directory]::CreateDirectory($work)
         $probe = Join-Path $work 'Probe.Tests.ps1'
         $later = Join-Path $work 'Later.Tests.ps1'
@@ -379,7 +382,7 @@ Describe 'Later selector control' {
             $stdout = $child.StandardOutput.ReadToEndAsync()
             $stderr = $child.StandardError.ReadToEndAsync()
             if (-not $child.WaitForExit(60000) -or -not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) {
-                throw "Nested runner timed out for normal failure control ($Order)."
+                throw 'Nested runner timed out for normal failure control.'
             }
             $child.ExitCode | Should -Be 1 -Because 'a normal failing test with valid summaries must run both editions and exit 1'
             $results = @(Get-ChildItem -LiteralPath $out -Directory)

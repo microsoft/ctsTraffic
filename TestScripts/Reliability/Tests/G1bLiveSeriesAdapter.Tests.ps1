@@ -207,7 +207,7 @@ public sealed class TestStep4MockJob : Job
     $script:CurrentEditionExe = if ($PSVersionTable.PSEdition -eq 'Desktop') {
         $script:Ps51Exe
     } else {
-        (Get-Command 'pwsh.exe' -ErrorAction Stop).Source
+        Join-Path $PSHOME 'pwsh.exe'
     }
 
     $script:ScratchBase = 'C:\cts-step4-adapter-scratch'
@@ -716,6 +716,10 @@ AfterAll {
         }
     }
     finally {
+        # BeforeAll dot-sources src\*.ps1, which redefines the module's PowerShell classes with methods
+        # bound to this Pester scope; that scope is discarded, so later files that reuse the loaded
+        # module would fail to resolve module functions from those classes. Reimport restores them.
+        Import-Module $script:ModulePath -Force -ErrorAction Stop
         [GC]::Collect()
         [GC]::WaitForPendingFinalizers()
         if ($null -ne $script:SuiteRoot -and [IO.Directory]::Exists($script:SuiteRoot)) {
@@ -3548,6 +3552,41 @@ Context 'Series 1 calibration-readiness fixes' {
             }
             Mock New-CtsG1bLiveClock { $simClock }.GetNewClosure()
 
+            if ($SrvExit -gt 0 -and $null -eq $BadResultRow -and $ProtoErrs -eq 0) {
+                # Pure-10054 resets must sit in a -TimeLimit cutoff window, so each simulated client slot runs its full
+                # 300 s limit and the reset rows are rewritten (spread across the slots) to land at each slot's end.
+                $sim.serverStartMs = 0L
+                $sim.slotEnds = [Collections.Generic.List[long]]::new()
+                $resetCsvPath = Join-Path $evDir 'server-connection.csv'
+                $rewriteResetCsv = {
+                    $rows = [Collections.Generic.List[string]]::new()
+                    $rows.Add('TimeSlice,LocalAddress,RemoteAddress,SendBytes,SendBps,RecvBytes,RecvBps,TimeMs,Result,ConnectionId')
+                    for ($k = 1; $k -le 16; $k++) {
+                        $rows.Add("5.0,192.168.1.1:4444,192.168.1.2:$(50000 + $k),256,50,256,50,1000,Succeeded,$k")
+                    }
+                    for ($k = 1; $k -le $localSrvExit; $k++) {
+                        # With no client slot exit there is no window to land in; the rows sit at the server start so the run fails closed.
+                        $endMs = if ($sim.slotEnds.Count -gt 0) { $sim.slotEnds[($k - 1) % $sim.slotEnds.Count] } else { $sim.serverStartMs }
+                        $t = ($endMs - $sim.serverStartMs) / 1000.0
+                        $rows.Add(($t.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)) + ",192.168.1.1:4444,192.168.1.2:$(51000 + $k),0,0,0,0,1000,10054,$(100 + $k)")
+                    }
+                    [IO.File]::WriteAllLines($resetCsvPath, $rows.ToArray(), [Text.Encoding]::UTF8)
+                }.GetNewClosure()
+                $origStartServer = $simAdapters.StartServer
+                $simAdapters.StartServer = { param($nowMs, $dl) $r = & $origStartServer $nowMs $dl; $sim.serverStartMs = $sim.ms; $r }.GetNewClosure()
+                $origPollClient = $simAdapters.PollClient
+                $simAdapters.PollClient = {
+                    param($idx, $slotName, $nowMs)
+                    $r = & $origPollClient $idx $slotName $nowMs
+                    if ($r.exited) { $sim.ms += 300000L; $sim.slotEnds.Add($sim.ms) }
+                    $r
+                }.GetNewClosure()
+                $origDispatchStop = $simAdapters.DispatchStop
+                $simAdapters.DispatchStop = { param($intent, $nowMs) & $rewriteResetCsv; & $origDispatchStop $intent $nowMs }.GetNewClosure()
+                $origPollServerExit = $simAdapters.PollServerExit
+                $simAdapters.PollServerExit = { param($nowMs) & $rewriteResetCsv; & $origPollServerExit $nowMs }.GetNewClosure()
+            }
+
             $res = Invoke-CtsG1bLiveSeries `
                 -Approval $app -Credential $cred -Definition $Fx.Definition `
                 -OutputDirectory $RunsOut -RequireMachineScope $false -EnrollmentRegistryPath $Case.Singleton `
@@ -4820,6 +4859,101 @@ Context 'Server reset provenance & -TimeLimit burst attribution' {
                 -MaxResets $maxResets `
                 -SlotCount $slotCount `
                 -MaxSlotConnections $maxSlotConns `
+                -ServerStartElapsedMs $srvStartMs `
+                -SlotTimings $slotTimings `
+                -EvidenceDir $EvDir
+
+            $actual | Should -Be $Expected
+        }
+    }
+
+    # BS24: pure-10054 resets have no per-row provenance (empty provenance rows is the normal, valid state), but each
+    # reset must still fall in a slot's server-reset window [start+timeLimit-3000, end+22000] (host ms = srvStart + t*1000)
+    # and a slot may hold at most MaxSlotConnections of them. With no resets, no timing input is needed.
+    It 'Test-CtsG1bServerResetProvenance pure-10054 per-slot timing (BS24): <caseName>' -ForEach @(
+        @{ caseName = 'in-window burst of 8 at iter1 cutoff passes'; times = @(300.1, 300.1, 300.1, 300.1, 300.1, 300.1, 300.1, 300.1); timing = 'Two'; expected = $true }
+        @{ caseName = '48 resets as 6 bursts of 8 across 6 slot cutoffs passes'; times = @(0..5 | ForEach-Object { $b = $_; 1..8 | ForEach-Object { 300.0 + (400.0 * $b) } }); timing = 'Six'; expected = $true }
+        @{ caseName = 'window lower edge (297.000s) and upper edge (323.000s) pass'; times = @(297.0, 323.0); timing = 'Two'; expected = $true }
+        @{ caseName = 'reset just before window (296.999s) fails'; times = @(296.999); timing = 'Two'; expected = $false }
+        @{ caseName = 'reset just after window (323.001s) fails'; times = @(323.001); timing = 'Two'; expected = $false }
+        @{ caseName = 'mid-run reset (150s) fails'; times = @(150.0); timing = 'Two'; expected = $false }
+        @{ caseName = 'reset between slots (350s) fails'; times = @(350.0); timing = 'Two'; expected = $false }
+        @{ caseName = 'one in-window burst plus one stray mid-run reset fails'; times = @(300.1, 300.1, 300.1, 300.1, 300.1, 300.1, 300.1, 150.0); timing = 'Two'; expected = $false }
+        @{ caseName = 'in-window resets matching second slot pass'; times = @(700.0, 700.5); timing = 'Two'; expected = $true }
+        @{ caseName = '9 resets in one slot window (> MaxSlotConnections 8) fails'; times = @(300.1, 300.1, 300.1, 300.1, 300.1, 300.1, 300.1, 300.1, 300.1); timing = 'Two'; expected = $false }
+        @{ caseName = 'in-window resets with null SlotTimings fail closed'; times = @(300.1); timing = 'Null'; expected = $false }
+        @{ caseName = 'in-window resets with empty SlotTimings fail closed'; times = @(300.1); timing = 'Empty'; expected = $false }
+        @{ caseName = 'in-window resets with null ServerStartElapsedMs fail closed'; times = @(300.1); timing = 'NoStart'; expected = $false }
+        @{ caseName = 'in-window resets with only an early-exit slot (ended - started < timeLimit - 2000) fail'; times = @(300.1); timing = 'EarlyExit'; expected = $false }
+        @{ caseName = 'non-zero ServerStartElapsedMs shifts the window (in-window passes)'; times = @(200.1); timing = 'Offset100s'; expected = $true }
+        @{ caseName = 'non-zero ServerStartElapsedMs shifts the window (unshifted time fails)'; times = @(100.0); timing = 'Offset100s'; expected = $false }
+        @{ caseName = 'zero resets needs no timing input and passes'; times = @(); timing = 'Null'; expected = $true }
+    ) {
+        $evDir = Join-Path $case.Work 'prov-10054-ev'
+        $null = [IO.Directory]::CreateDirectory($evDir)
+
+        InModuleScope CtsReliability -Parameters @{
+            EvDir    = $evDir
+            Times    = @($times)
+            Timing   = $timing
+            Expected = $expected
+        } {
+            param($EvDir, $Times, $Timing, $Expected)
+
+            $srvStdoutPath = Join-Path $EvDir 'server-stdout.txt'
+            $srvCsvPath = Join-Path $EvDir 'server-connection.csv'
+            $resetCount = @($Times).Count
+
+            $twoSlots = [ordered]@{
+                iter1 = @{ slotName = 'iter1'; startedElapsedMs = 0L; endedElapsedMs = 301000L; timeLimitMs = 300000L }
+                iter2 = @{ slotName = 'iter2'; startedElapsedMs = 400000L; endedElapsedMs = 701000L; timeLimitMs = 300000L }
+            }
+            $srvStartMs = 0.0
+            $slotCount = 6
+            $slotTimings = switch ($Timing) {
+                'Two' { $twoSlots }
+                'Six' {
+                    $s = [ordered]@{}
+                    foreach ($i in 0..5) {
+                        $s["iter$($i + 1)"] = @{ slotName = "iter$($i + 1)"; startedElapsedMs = [long](400000 * $i); endedElapsedMs = [long](400000 * $i + 301000); timeLimitMs = 300000L }
+                    }
+                    $s
+                }
+                'Null' { $null }
+                'Empty' { @{} }
+                'NoStart' { $srvStartMs = $null; $twoSlots }
+                'EarlyExit' { @{ iter1 = @{ slotName = 'iter1'; startedElapsedMs = 0L; endedElapsedMs = 100000L; timeLimitMs = 300000L } } }
+                'Offset100s' { $srvStartMs = 100000.0; $twoSlots }
+            }
+
+            $srvSummary = @(
+                'Historic Connection Statistics (all connections over the complete lifetime)'
+                "SuccessfulConnections [16] NetworkErrors [$resetCount] ProtocolErrors [0]"
+                'Total Bytes Recv : 4096'
+                'Total Bytes Sent : 4096'
+                'Total Time : 800000 ms.'
+            ) -join "`r`n"
+            [IO.File]::WriteAllText($srvStdoutPath, $srvSummary, [Text.Encoding]::UTF8)
+
+            $csvRows = [Collections.Generic.List[string]]::new()
+            $csvRows.Add('TimeSlice,LocalAddress,RemoteAddress,SendBytes,SendBps,RecvBytes,RecvBps,TimeMs,Result,ConnectionId')
+            for ($k = 1; $k -le 16; $k++) {
+                $csvRows.Add("5.0,192.168.1.1:4444,192.168.1.2:$(50000 + $k),256,50,256,50,1000,Succeeded,$k")
+            }
+            $k = 0
+            foreach ($t in $Times) {
+                $k++
+                $csvRows.Add(($t.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)) + ",192.168.1.1:4444,192.168.1.2:$(53300 + $k),0,0,0,0,295100,10054,$(100 + $k)")
+            }
+            [IO.File]::WriteAllLines($srvCsvPath, $csvRows.ToArray(), [Text.Encoding]::UTF8)
+
+            $actual = Test-CtsG1bServerResetProvenance `
+                -ServerStdoutPath $srvStdoutPath `
+                -ServerConnectionCsvPath $srvCsvPath `
+                -ServerExitCode $resetCount `
+                -MaxResets 48 `
+                -SlotCount $slotCount `
+                -MaxSlotConnections 8 `
                 -ServerStartElapsedMs $srvStartMs `
                 -SlotTimings $slotTimings `
                 -EvidenceDir $EvDir

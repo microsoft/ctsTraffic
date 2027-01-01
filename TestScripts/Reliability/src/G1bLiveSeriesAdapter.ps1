@@ -3354,6 +3354,16 @@ function Test-CtsG1bServerResetProvenance {
         Copy-CtsG1bGuestFileVerified verifies host-guest copy integrity
         (size + SHA-256 over PowerShell Direct) and does not independently
         authenticate the guest OS against a compromised or untrusted guest.
+        Every error row (10054, 10053, ErrorNotAllDataTransferred) must fall in
+        a valid slot's -TimeLimit cutoff window within the per-slot connection
+        cap, so a pure-10054 run with any reset needs valid SlotTimings and
+        ServerStartElapsedMs and fails closed without them. 10054 rows carry no
+        remote address, so only 10053 and ErrorNotAllDataTransferred rows get
+        the per-row address cross-checks; empty provenance rows are normal for
+        pure 10054. A run with no errors returns true without timing input.
+        A run with any error needs SlotCount, MaxSlotConnections and an existing
+        EvidenceDir even for pure 10054 (no stdout is needed beyond the summary
+        counts); without them it returns false.
         Test-CtsG1bServerResetProvenance operates within the pinned
         ctsTraffic.exe SHA-256 and provisioned-guest trust boundary to prevent
         misattributing mid-iteration protocol/network failures or data-integrity
@@ -3455,7 +3465,7 @@ function Test-CtsG1bServerResetProvenance {
             return $false
         }
 
-        if ($protoErrCount -eq 0L -and $abort10053Count -eq 0L) {
+        if ($protoErrCount -eq 0L -and $abort10053Count -eq 0L -and $reset10054Count -eq 0L) {
             return $true
         }
 
@@ -3608,8 +3618,7 @@ function Test-CtsG1bServerResetProvenance {
             $abort10053Times.Count -ne $abort10053Count -or
             $netErrTimes.Count -ne $netErrCount -or
             $protoErrRows.Count -ne $protoErrCount -or
-            $allErrorTimes.Count -gt $MaxResets -or
-            $provenanceRows.Count -eq 0) {
+            $allErrorTimes.Count -gt $MaxResets) {
             return $false
         }
 

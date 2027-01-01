@@ -29,7 +29,7 @@ function Assert-CtsHostPowerShell {
         [version]$MinimumVersion = $script:CtsMinimumHostPowerShell,
         [System.Collections.IDictionary]$VersionTable = $PSVersionTable,
         [switch]$RequirePwsh,
-        [scriptblock]$PwshResolver = { (Get-Command -Name 'pwsh.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
+        [scriptblock]$PwshResolver = { $candidate = Join-Path $PSHOME 'pwsh.exe'; if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidate } }
     )
     $found = $VersionTable['PSVersion']
     $edition = [string]$VersionTable['PSEdition']
@@ -52,7 +52,7 @@ function Assert-CtsHostPowerShell {
         $pwsh = & $PwshResolver
         if ([string]::IsNullOrWhiteSpace([string]$pwsh)) {
             throw [System.InvalidOperationException]::new(
-                "pwsh.exe was not found on PATH. Install PowerShell $MinimumVersion or later ('$install') and reopen the terminal.")
+                "pwsh.exe was not found. Install PowerShell $MinimumVersion or later ('$install') and reopen the terminal.")
         }
         return [string]$pwsh
     }

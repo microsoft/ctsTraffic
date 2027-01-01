@@ -988,7 +988,7 @@ function Test-CtsScnDocument {
             if ($need -gt $check.limit) { Add-CtsScnError $Ctx 'SCN-LIMIT' $path "exceeds the limit of $($check.limit) addresses per NIC and family."; continue }
             if ($null -eq $Ctx.Lab) { continue }
             $least = $null
-            foreach ($linkId in $Ctx.Links.Keys) {
+            foreach ($linkId in $Ctx.Links.get_Keys()) {
                 foreach ($vm in $Ctx.Links[$linkId]) {
                     if (-not (Test-CtsScnOrdinalIn $vm $Ctx.ParticipantVms)) { continue }
                     $have = Get-CtsScnLabCount $Ctx $vm $linkId $check.family

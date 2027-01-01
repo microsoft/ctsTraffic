@@ -40,14 +40,16 @@ Describe 'Get-CtsDeviceInventory (local machine)' -Tag 'Live' {
         $script:Inventory.sections.identity.data.computerName | Should -Be $env:COMPUTERNAME
     }
 
-    It 'captures both configured and active driver verifier output' {
+    # Skipped when not elevated: the IFEO/verifier registry read is denied, so status is 'unavailable' (requires elevation).
+    It 'captures both configured and active driver verifier output' -Skip:(-not $script:IsElevated) {
         $verifier = $script:Inventory.sections.verifier
         $verifier.status | Should -Be 'ok' -Because $verifier.reason
         @($verifier.data.driverVerifierSettings).Count | Should -BeGreaterThan 0
         @($verifier.data.driverVerifierActive).Count | Should -BeGreaterThan 0
     }
 
-    It 'marks verifier evidence unavailable when the native query fails' {
+    # Skipped when not elevated: the IFEO scan throws before the mocked verifier.exe call, so the reason differs (requires elevation).
+    It 'marks verifier evidence unavailable when the native query fails' -Skip:(-not $script:IsElevated) {
         Mock -ModuleName CtsReliability verifier.exe { $global:LASTEXITCODE = 1; 'simulated failure' }
         $inventory = Get-CtsDeviceInventory -RootPath (Join-Path $TestDrive 'root')
         $inventory.sections.verifier.status | Should -Be 'unavailable'

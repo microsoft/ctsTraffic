@@ -47,37 +47,102 @@ function Get-CtsGuestScriptSet {
 $script:CtsGuestSevenOnlyAllow = @{}
 $script:CtsSevenOnlyTokenKinds = @('QuestionDot', 'QuestionLBracket', 'QuestionQuestion', 'QuestionQuestionEquals',
     'QuestionMark', 'AndAnd', 'OrOr')
+# Command is a list of cmdlet names; a command is first reduced to its cmdlet (module qualifier dropped, alias resolved
+# through CtsCommandAlias). A command whose name cannot be resolved statically ('& $c', '& (''a'' + ''b'')') is checked
+# against every parameter, by exact name only because an abbreviation cannot be attributed to any cmdlet.
+# Heuristic limits, not covered: splatted parameters (@args), Set-Alias or New-Alias definitions, Invoke-Expression strings.
+$script:CtsCommandAlias = @{
+    '%' = 'ForEach-Object'; 'foreach' = 'ForEach-Object'
+    'gc' = 'Get-Content'; 'cat' = 'Get-Content'; 'type' = 'Get-Content'
+    'sc' = 'Set-Content'; 'ac' = 'Add-Content'
+    'irm' = 'Invoke-RestMethod'; 'iwr' = 'Invoke-WebRequest'; 'curl' = 'Invoke-WebRequest'; 'wget' = 'Invoke-WebRequest'
+}
 $script:CtsSevenOnlyParameters = @(
-    @{ Name = 'AsHashtable'; Command = 'ConvertFrom-Json' }, @{ Name = 'DateKind'; Command = 'ConvertFrom-Json' },
-    @{ Name = 'AsByteStream'; Command = '*' }, @{ Name = 'Parallel'; Command = 'ForEach-Object' },
-    @{ Name = 'ThrottleLimit'; Command = 'ForEach-Object' }, @{ Name = 'NoNewline'; Command = 'Join-String' })
+    @{ Name = 'AsHashtable'; Command = @('ConvertFrom-Json') }, @{ Name = 'DateKind'; Command = @('ConvertFrom-Json') },
+    @{ Name = 'AsByteStream'; Command = @('Get-Content', 'Set-Content', 'Add-Content') },
+    @{ Name = 'Parallel'; Command = @('ForEach-Object') },
+    @{ Name = 'ThrottleLimit'; Command = @('ForEach-Object') }, @{ Name = 'NoNewline'; Command = @('Join-String') },
+    @{ Name = 'EnumsAsStrings'; Command = @('ConvertTo-Json') },
+    @{ Name = 'SkipHttpErrorCheck'; Command = @('Invoke-RestMethod', 'Invoke-WebRequest') })
+# Commands that do not exist in Windows PowerShell 5.1.
+$script:CtsSevenOnlyCommands = @('Join-String', 'Get-Error', 'Test-Json')
+
+# Tokens inside an expandable string or here-string ("$($a ?? 1)") are only reachable through NestedTokens.
+function Get-CtsFlatToken {
+    param($Tokens)
+    foreach ($t in @($Tokens)) {
+        $t
+        $nested = $t.PSObject.Properties['NestedTokens']
+        if ($null -ne $nested -and $null -ne $nested.Value) { Get-CtsFlatToken $nested.Value }
+    }
+}
+
+function Resolve-CtsCommandName {
+    param([string]$Name)
+    if ([string]::IsNullOrEmpty($Name)) { return $null }
+    # 'Microsoft.PowerShell.Utility\Join-String' is the same command as 'Join-String'.
+    $qualified = [regex]::Match($Name, '^[\w.]+\\([^\\]+)$')
+    if ($qualified.Success) { $Name = $qualified.Groups[1].Value }
+    if ($script:CtsCommandAlias.ContainsKey($Name)) { return $script:CtsCommandAlias[$Name] }
+    $Name
+}
+
+# Validates every allow-list entry, whether or not its file is scanned: a malformed key or a blank reason is a finding.
+function Test-CtsGuestAllowList {
+    [CmdletBinding()]
+    param([hashtable]$Allow = $script:CtsGuestSevenOnlyAllow)
+    foreach ($key in @($Allow.get_Keys())) {
+        if ($key -isnot [string] -or $key -notmatch '^[^|]+\|[^|]+$') {
+            ("allow-list key '{0}' is not '<relative path>|<construct>'" -f $key)
+            continue
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$Allow[$key])) { ("allow-list entry '{0}' has no reason, so it is not honored" -f $key) }
+    }
+}
 
 function Find-CtsSevenOnlyConstruct {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Ast, $Tokens, [string]$Relative = '', [hashtable]$Allow = $script:CtsGuestSevenOnlyAllow)
     $found = New-Object System.Collections.Generic.List[string]
-    $add = { param($Name, $Line) if (-not $Allow.ContainsKey("$Relative|$Name")) { $found.Add(('{0}:SevenOnly {1} is not available in Windows PowerShell 5.1' -f $Line, $Name)) } }
-    foreach ($t in @($Tokens)) {
+    # An allow-list entry is honored only with a non-blank reason; the entry itself is reported so it cannot suppress silently.
+    $add = { param($Name, $Line)
+        $key = "$Relative|$Name"
+        if (-not ($Allow.ContainsKey($key) -and -not [string]::IsNullOrWhiteSpace([string]$Allow[$key]))) { $found.Add(('{0}:SevenOnly {1} is not available in Windows PowerShell 5.1' -f $Line, $Name)) }
+    }
+    foreach ($key in @($Allow.get_Keys())) {
+        if (([string]$key).StartsWith("$Relative|", [StringComparison]::OrdinalIgnoreCase) -and [string]::IsNullOrWhiteSpace([string]$Allow[$key])) {
+            $found.Add(("0:SevenOnly allow-list entry '{0}' has no reason, so it is not honored" -f $key))
+        }
+    }
+    foreach ($t in @(Get-CtsFlatToken $Tokens)) {
         $kind = $t.Kind.ToString()
         if ($script:CtsSevenOnlyTokenKinds -contains $kind) { & $add $t.Text $t.Extent.StartLineNumber }
     }
     foreach ($node in @($Ast.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -or
-                $n -is [Management.Automation.Language.StringConstantExpressionAst] }, $true))) {
+                $n -is [Management.Automation.Language.StringConstantExpressionAst] -or
+                $n -is [Management.Automation.Language.VariableExpressionAst] }, $true))) {
         if ($node -is [Management.Automation.Language.StringConstantExpressionAst]) {
             if ($node.Value -ieq 'utf8NoBOM') { & $add 'utf8NoBOM' $node.Extent.StartLineNumber }
             continue
         }
+        if ($node -is [Management.Automation.Language.VariableExpressionAst]) {
+            if ($node.VariablePath.UserPath -imatch '^(?:(?:global|script|local|private|using|variable):)?PSStyle$') { & $add '$PSStyle' $node.Extent.StartLineNumber }
+            continue
+        }
         if ($node -isnot [Management.Automation.Language.CommandAst]) { continue }
-        $name = $node.GetCommandName()
-        if ($name -ieq 'Join-String') { & $add 'Join-String' $node.Extent.StartLineNumber }
+        $name = Resolve-CtsCommandName $node.GetCommandName()
+        foreach ($sevenOnly in $script:CtsSevenOnlyCommands) {
+            if ($name -ieq $sevenOnly) { & $add $sevenOnly $node.Extent.StartLineNumber }
+        }
         foreach ($element in $node.CommandElements) {
             if ($element -isnot [Management.Automation.Language.CommandParameterAst]) { continue }
             foreach ($p in $script:CtsSevenOnlyParameters) {
-                if ($p.Command -ne '*' -and $name -ine $p.Command) { continue }
-                # Parameters may be abbreviated, so match any unambiguous prefix.
-                if ($element.ParameterName.Length -ge 2 -and $p.Name.StartsWith($element.ParameterName, [StringComparison]::OrdinalIgnoreCase)) {
-                    & $add ('-' + $p.Name) $element.Extent.StartLineNumber
-                }
+                if ($null -ne $name -and @($p.Command | Where-Object { $_ -ieq $name }).Count -eq 0) { continue }
+                # A literal command name lets an abbreviation be attributed to it, so match any prefix; for an unresolved
+                # name ('& $c') only the full parameter name is certain, or an abbreviation could belong to any cmdlet.
+                $matched = if ($null -eq $name) { $element.ParameterName -ieq $p.Name }
+                    else { $element.ParameterName.Length -ge 2 -and $p.Name.StartsWith($element.ParameterName, [StringComparison]::OrdinalIgnoreCase) }
+                if ($matched) { & $add ('-' + $p.Name) $element.Extent.StartLineNumber }
             }
         }
     }

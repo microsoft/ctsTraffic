@@ -34,6 +34,10 @@ Post-conditions:
       or guest VMs are modified.
 #>
 
+BeforeDiscovery {
+    $script:IsElevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
     . (Join-Path $PSScriptRoot 'CtsTestLab.Fixture.ps1')
@@ -3889,7 +3893,8 @@ Describe 'No provisioning or runner code passes -AllowHyperVHost (source check)'
     }
 }
 
-Describe 'Guest script: live dry run on this machine' -Tag 'Live' {
+# Skipped when not elevated: the HKLM TimeSync activation key is unreadable, so the dry run reports a Blocked item (requires elevation).
+Describe 'Guest script: live dry run on this machine' -Tag 'Live' -Skip:(-not $script:IsElevated) {
     It 'reads every section of a real VM configuration and changes nothing' {
         $c = Get-CtsGuestConfiguration -Definition $script:Def -Topology $script:Top2 -VmName 'ctsRel-A'
         $r = Invoke-CtsGuestConfiguration -Configuration $c

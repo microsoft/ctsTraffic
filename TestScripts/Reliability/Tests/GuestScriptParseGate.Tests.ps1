@@ -114,6 +114,111 @@ Describe 'Guest script 7-only construct scan (mutation proof)' {
         @((Test-CtsGuestParse -Path $file -Root $TestDrive -Allow @{ 'allowed.ps1|Join-String' = 'host-only block' }).Errors) | Should -BeNullOrEmpty
     }
 
+    It 'rejects an allow-list entry whose reason is <Name> instead of letting it suppress the finding (INFO-R2-2)' -ForEach @(
+        @{ Name = 'empty'; Reason = '' }
+        @{ Name = 'blank'; Reason = '   ' }
+        @{ Name = 'null'; Reason = $null }
+    ) {
+        $file = Join-Path $TestDrive 'noreason.ps1'
+        Set-Content -LiteralPath $file -Value '1,2 | Join-String'
+        $outcome = try { @((Test-CtsGuestParse -Path $file -Root $TestDrive -Allow @{ 'noreason.ps1|Join-String' = $Reason }).Errors) -join '; ' }
+        catch { $_.Exception.Message }
+        $outcome | Should -Match '(?i)reason' -Because 'an allow-list entry without a reason must be reported, not honored silently'
+    }
+
+    It 'flags <Name> nested in an expandable string' -ForEach @(
+        @{ Name = 'null coalescing ??'; Body = '$a = $null; "v: $($a ?? 1)"'; Needle = '\?\?' }
+        @{ Name = 'null-conditional ?.'; Body = '$a = $null; "v: $(${a}?.Length)"'; Needle = '\?\.' }
+        @{ Name = 'ternary ?:'; Body = '"v: $($true ? 1 : 2)"'; Needle = '\?' }
+        @{ Name = 'pipeline chain &&'; Body = '"v: $(Get-Date && Get-Date)"'; Needle = '&&' }
+        @{ Name = 'null coalescing ?? in a here-string'; Body = "`$a = `$null`n@`"`n`$(`$a ?? 1)`n`"@"; Needle = '\?\?' }
+    ) {
+        $errors = Invoke-MutantScan $Body
+        @($errors | Where-Object { $_ -match 'SevenOnly' -and $_ -match $Needle }).Count | Should -BeGreaterThan 0 -Because ($errors -join '; ')
+    }
+
+    It 'flags <Name> (alias or dynamic command name)' -ForEach @(
+        @{ Name = '% -Parallel'; Body = '1..3 | % -Parallel { $_ }'; Needle = 'Parallel' }
+        @{ Name = 'foreach -Parallel'; Body = '1..3 | foreach -Parallel { $_ }'; Needle = 'Parallel' }
+        @{ Name = '% -ThrottleLimit'; Body = '1..3 | % -ThrottleLimit 2 { $_ }'; Needle = 'ThrottleLimit' }
+        @{ Name = 'dynamic & $command -AsHashtable'; Body = '$c = ''ConvertFrom-Json''; ''{}'' | & $c -AsHashtable'; Needle = 'AsHashtable' }
+        @{ Name = 'computed & name -AsHashtable'; Body = '''{}'' | & (''ConvertFrom'' + ''-Json'') -AsHashtable'; Needle = 'AsHashtable' }
+    ) {
+        $errors = Invoke-MutantScan $Body
+        @($errors | Where-Object { $_ -match 'SevenOnly' -and $_ -match $Needle }).Count | Should -BeGreaterThan 0 -Because ($errors -join '; ')
+    }
+
+    It 'flags the 7-only member <Name> (V-11)' -ForEach @(
+        @{ Name = 'Get-Error'; Body = 'Get-Error'; Needle = 'Get-Error' }
+        @{ Name = 'Test-Json'; Body = '''{}'' | Test-Json'; Needle = 'Test-Json' }
+        @{ Name = 'ConvertTo-Json -EnumsAsStrings'; Body = '1 | ConvertTo-Json -EnumsAsStrings'; Needle = 'EnumsAsStrings' }
+        @{ Name = 'Invoke-RestMethod -SkipHttpErrorCheck'; Body = 'Invoke-RestMethod -Uri $u -SkipHttpErrorCheck'; Needle = 'SkipHttpErrorCheck' }
+        @{ Name = 'Invoke-WebRequest -SkipHttpErrorCheck'; Body = 'Invoke-WebRequest -Uri $u -SkipHttpErrorCheck'; Needle = 'SkipHttpErrorCheck' }
+        @{ Name = '$PSStyle'; Body = '$PSStyle.Foreground.Red'; Needle = 'PSStyle' }
+    ) {
+        $errors = Invoke-MutantScan $Body
+        @($errors | Where-Object { $_ -match 'SevenOnly' -and $_ -match $Needle }).Count | Should -BeGreaterThan 0 -Because ($errors -join '; ')
+    }
+
+    It 'does not flag -As or -AsB on a command that is not ConvertFrom-Json or Get-Content (<Body>)' -ForEach @(
+        @{ Body = 'Invoke-Thing -As 1' }
+        @{ Body = 'Invoke-Thing -AsB 1' }
+    ) {
+        $errors = Invoke-MutantScan $Body
+        @($errors | Where-Object { $_ -match 'SevenOnly' }) | Should -BeNullOrEmpty -Because ($errors -join '; ')
+    }
+
+    It 'flags <Name> (V2 aliases of the checked commands)' -ForEach @(
+        @{ Name = 'gc -AsByteStream'; Body = 'gc $p -AsByteStream'; Needle = 'AsByteStream' }
+        @{ Name = 'cat -AsByteStream'; Body = 'cat $p -AsByteStream'; Needle = 'AsByteStream' }
+        @{ Name = 'type -AsByteStream'; Body = 'type $p -AsByteStream'; Needle = 'AsByteStream' }
+        @{ Name = 'sc -AsByteStream'; Body = 'sc $p -Value 1 -AsByteStream'; Needle = 'AsByteStream' }
+        @{ Name = 'ac -AsByteStream'; Body = 'ac $p -Value 1 -AsByteStream'; Needle = 'AsByteStream' }
+        @{ Name = 'irm -SkipHttpErrorCheck'; Body = 'irm $u -SkipHttpErrorCheck'; Needle = 'SkipHttpErrorCheck' }
+        @{ Name = 'iwr -SkipHttpErrorCheck'; Body = 'iwr $u -SkipHttpErrorCheck'; Needle = 'SkipHttpErrorCheck' }
+        @{ Name = 'curl -SkipHttpErrorCheck'; Body = 'curl $u -SkipHttpErrorCheck'; Needle = 'SkipHttpErrorCheck' }
+        @{ Name = 'wget -SkipHttpErrorCheck'; Body = 'wget $u -SkipHttpErrorCheck'; Needle = 'SkipHttpErrorCheck' }
+    ) {
+        $errors = Invoke-MutantScan $Body
+        @($errors | Where-Object { $_ -match 'SevenOnly' -and $_ -match $Needle }).Count | Should -BeGreaterThan 0 -Because ($errors -join '; ')
+    }
+
+    It 'flags <Name> (BH-O1 module-qualified command name)' -ForEach @(
+        @{ Name = 'Microsoft.PowerShell.Utility\Join-String'; Body = '1,2 | Microsoft.PowerShell.Utility\Join-String'; Needle = 'Join-String' }
+        @{ Name = 'Microsoft.PowerShell.Utility\ConvertFrom-Json -AsHashtable'; Body = '''{}'' | Microsoft.PowerShell.Utility\ConvertFrom-Json -AsHashtable'; Needle = 'AsHashtable' }
+        @{ Name = 'Microsoft.PowerShell.Management\gc -AsByteStream'; Body = 'Microsoft.PowerShell.Management\Get-Content $p -AsByteStream'; Needle = 'AsByteStream' }
+    ) {
+        $errors = Invoke-MutantScan $Body
+        @($errors | Where-Object { $_ -match 'SevenOnly' -and $_ -match $Needle }).Count | Should -BeGreaterThan 0 -Because ($errors -join '; ')
+    }
+
+    It 'flags $PSStyle through the <Scope> scope qualifier (BH-O2)' -ForEach @(
+        @{ Scope = 'global'; Body = '$global:PSStyle.Foreground.Red' }
+        @{ Scope = 'script'; Body = '$script:PSStyle.Reset' }
+        @{ Scope = 'using'; Body = 'Invoke-Command -ScriptBlock { $using:PSStyle.Reset }' }
+    ) {
+        $errors = Invoke-MutantScan $Body
+        @($errors | Where-Object { $_ -match 'SevenOnly' -and $_ -match 'PSStyle' }).Count | Should -BeGreaterThan 0 -Because ($errors -join '; ')
+    }
+
+    It 'does not flag a variable that only starts with PSStyle' {
+        @(Invoke-MutantScan '$PSStyleX = 1; $global:PSStyles = 2') | Should -BeNullOrEmpty
+    }
+
+    It 'does not flag a parameter abbreviation on an unresolved dynamic command (<Body>) but still flags the full name (BH-O5)' -ForEach @(
+        @{ Body = '$c = ''Get-ChildItem''; & $c -Pa x' }
+        @{ Body = '$c = ''Set-Content''; & $c -No' }
+        @{ Body = '$c = ''Get-Date''; & $c -AsH' }
+    ) {
+        $errors = Invoke-MutantScan $Body
+        @($errors | Where-Object { $_ -match 'SevenOnly' }) | Should -BeNullOrEmpty -Because ($errors -join '; ')
+        @(Invoke-MutantScan '$c = ''ConvertFrom-Json''; ''{}'' | & $c -AsHashtable' | Where-Object { $_ -match 'AsHashtable' }).Count | Should -BeGreaterThan 0
+    }
+
+    It 'still flags an abbreviation on a literal command name' {
+        @(Invoke-MutantScan '1..3 | ForEach-Object -Par { $_ }' | Where-Object { $_ -match 'Parallel' }).Count | Should -BeGreaterThan 0
+    }
+
     It 'is also enforced by the real 5.1 child report path (a 5.1 run flags a runtime-only construct)' -Skip:(-not (Test-Path -LiteralPath (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'))) {
         $file = Join-Path $TestDrive 'runtime-only.ps1'
         Set-Content -LiteralPath $file -Value '1,2 | Join-String'
@@ -132,5 +237,41 @@ Describe 'Guest parse report edition (L1)' {
 
     It 'reports Desktop when emitted under powershell.exe' -Skip:(-not (Test-Path -LiteralPath (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'))) {
         $script:report.psEdition | Should -Be 'Desktop'
+    }
+}
+
+Describe 'Guest script allow-list validation (BH-O4)' {
+    It 'reports a blank reason for an entry whose file is not scanned' -ForEach @(
+        @{ Reason = '' }
+        @{ Reason = '   ' }
+        @{ Reason = $null }
+    ) {
+        $problems = @(Test-CtsGuestAllowList -Allow @{ 'src\NotScannedAnywhere.ps1|Join-String' = $Reason })
+        ($problems -join '; ') | Should -Match '(?i)no reason'
+    }
+
+    It 'reports a malformed key without throwing (<Key>)' -ForEach @(
+        @{ Key = 'nopipe' }
+        @{ Key = '|leading' }
+        @{ Key = 'trailing|' }
+        @{ Key = 42 }
+    ) {
+        $problems = @(Test-CtsGuestAllowList -Allow @{ $Key = 'reason' })
+        $problems.Count | Should -Be 1
+        $problems[0] | Should -Match 'allow-list key'
+    }
+
+    It 'accepts a well-formed entry with a reason' {
+        @(Test-CtsGuestAllowList -Allow @{ 'src\X.ps1|Join-String' = 'host-only block' }) | Should -BeNullOrEmpty
+    }
+
+    It 'does not throw in the per-file scan on a non-string key' {
+        $file = Join-Path $TestDrive 'nonstring.ps1'
+        Set-Content -LiteralPath $file -Value '$a = 1'
+        { Test-CtsGuestParse -Path $file -Root $TestDrive -Allow @{ 42 = 'reason' } } | Should -Not -Throw
+    }
+
+    It 'has no problem in the real allow-list' {
+        @(Test-CtsGuestAllowList) | Should -BeNullOrEmpty
     }
 }

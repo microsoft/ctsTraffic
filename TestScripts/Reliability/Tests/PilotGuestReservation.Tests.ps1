@@ -12,7 +12,8 @@ Preconditions:
     The sibling module must contain the frozen offline and connected guest,
     host admission/authority wrapper, and native custody APIs. The current
     account must be able to create and protect C:\cts-step2-guest-<guid> and
-    C:\cts-step3b1-guest-scratch\<case> trees as well as HKCU test anchors under
+    C:\cts-step3b1-guest-<run guid>\case-<guid> trees (the run root carries an
+    owner marker) as well as HKCU test anchors under
     HKCU:\Software\ctsReliability-Test\Anchor\<guid32>. Ordinary cases use
     RequireAdminOwner false. No elevation, VM, remote session, network, or
     traffic executable is needed. Runtime execution requires a separate
@@ -21,6 +22,9 @@ Post-conditions:
     Pester owns result reporting. Tracked custody objects, authority signers,
     and child test processes are disposed before removing only the test-owned
     scratch trees and HKCU test anchor keys, including on assertion failure.
+    Recursive deletion is limited to case trees this run created under its
+    marker-validated run root, and HKCU anchor leaves this run created; shared
+    anchor parent keys are removed only if this run created them and they are empty.
     Cleanup failure blocks later fixtures and is not suppressed. No traffic
     process, durable machine enrollment, job, live provider, or global
     configuration is created. Exact clock-boundary equality is an explicit
@@ -377,7 +381,13 @@ namespace CtsGuestReservationTest {
             } finally {
                 if ($case.Session -is [IDisposable]) { $case.Session.Dispose() }
             }
-            if ([IO.Directory]::Exists($case.Root)) { [IO.Directory]::Delete($case.Root, $true) }
+            if ([IO.Directory]::Exists($case.Root)) {
+                if ($case.Root -cnotmatch '\AC:\\cts-step2-guest-[0-9a-f]{32}\z' -or
+                    ([IO.File]::GetAttributes($case.Root) -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw "Refusing recursive cleanup outside the owned offline root grammar: $($case.Root)"
+                }
+                [IO.Directory]::Delete($case.Root, $true)
+            }
             [IO.Directory]::Exists($case.Root) | Should -BeFalse
         } catch { $suite.Blocked = $true; throw }
     }
@@ -866,15 +876,22 @@ Describe 'Connected guest reservation frozen contracts' -Tag 'PilotGuestReservat
         $bindingType = $startedType.GetProperty('Binding').PropertyType
         $clockFrequency = [Diagnostics.Stopwatch]::Frequency
         $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-        $scratchBase = 'C:\cts-step3b1-guest-scratch'
+        $runId = [guid]::NewGuid().ToString('N')
+        $scratchBase = "C:\cts-step3b1-guest-$runId"
+        $scratchMarker = Join-Path $scratchBase '.cts-test-owner'
         $testAnchorRootKey = 'HKCU:\Software\ctsReliability-Test'
         $testAnchorContainerKey = 'HKCU:\Software\ctsReliability-Test\Anchor'
-        $suite = @{ Blocked = $false }
+        $suite = @{
+            Blocked = $false
+            OwnedCases = [Collections.Generic.List[string]]::new()
+            RootKeyPreexisted = (Test-Path -LiteralPath $testAnchorRootKey)
+            ContainerKeyPreexisted = (Test-Path -LiteralPath $testAnchorContainerKey)
+        }
 
         $currentExe = if ($PSVersionTable.PSEdition -eq 'Desktop') {
             Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         } else {
-            (Get-Command -Name 'pwsh.exe' -ErrorAction Stop).Source
+            Join-Path $PSHOME 'pwsh.exe'
         }
         if (-not (Test-Path -LiteralPath $currentExe -PathType Leaf)) {
             throw "Fixture prerequisite missing current edition executable: $currentExe"
@@ -956,6 +973,53 @@ namespace CtsGuestConnectedTest {
             }
         }
 
+        function Assert-ConnectedRunRootOwned {
+            $info = [IO.DirectoryInfo]::new($scratchBase)
+            if (-not $info.Exists -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Connected run root is missing or redirected: $scratchBase"
+            }
+            if (-not [IO.File]::Exists($scratchMarker) -or [IO.File]::ReadAllText($scratchMarker) -cne $runId) {
+                throw "Connected run root lacks this run's owner marker: $scratchBase"
+            }
+        }
+
+        function New-ConnectedRunRoot {
+            if ([IO.Directory]::Exists($scratchBase)) {
+                Assert-ConnectedRunRootOwned
+                return
+            }
+            if ([IO.File]::Exists($scratchBase)) { throw "Connected run root path is occupied by a file: $scratchBase" }
+            $null = [IO.Directory]::CreateDirectory($scratchBase)
+            [IO.File]::WriteAllText($scratchMarker, $runId)
+        }
+
+        # Recursive deletion is limited to a case directory this run created under its marked run root.
+        function Remove-ConnectedCaseTree([string]$CaseRoot) {
+            if ($CaseRoot -cnotmatch ('\A' + [regex]::Escape($scratchBase) + '\\case-[0-9a-f]{32}\z') -or
+                $CaseRoot -cne [IO.Path]::GetFullPath($CaseRoot) -or
+                -not $suite.OwnedCases.Contains($CaseRoot)) {
+                throw "Refusing recursive cleanup of a path this run did not create: $CaseRoot"
+            }
+            Assert-ConnectedRunRootOwned
+            if ([IO.Directory]::Exists($CaseRoot)) {
+                if ([IO.File]::GetAttributes($CaseRoot) -band [IO.FileAttributes]::ReparsePoint) {
+                    throw "Refusing cleanup of a redirected case root: $CaseRoot"
+                }
+                [IO.Directory]::Delete($CaseRoot, $true)
+            }
+        }
+
+        function Remove-ConnectedRunRoot {
+            if (-not [IO.Directory]::Exists($scratchBase)) { return }
+            Assert-ConnectedRunRootOwned
+            $others = @([IO.Directory]::GetFileSystemEntries($scratchBase) | Where-Object { $_ -ine $scratchMarker })
+            if ($others.Count -gt 0) {
+                throw "Connected run root still holds uncleaned entries: $($others -join ', ')"
+            }
+            [IO.File]::Delete($scratchMarker)
+            [IO.Directory]::Delete($scratchBase, $false)
+        }
+
         function Get-ConnectedImageReceipt([string]$Path) {
             $parent = [CtsGuestConnectedTest.Native]::Read([IO.Path]::GetDirectoryName($Path), $true)
             $leaf = [CtsGuestConnectedTest.Native]::Read($Path, $false)
@@ -1029,6 +1093,7 @@ namespace CtsGuestConnectedTest {
                 $case.Signers.Add($signer)
                 $storeIdN = ([guid]$case.HostEnrollment.StoreId).ToString('N')
                 $anchorPath = "HKCU:\Software\ctsReliability-Test\Anchor\$storeIdN"
+                if (Test-Path -LiteralPath $anchorPath) { throw 'Fixture requires an unused anchor leaf.' }
                 $case.RegistryLeaves.Add($anchorPath)
                 $authorityBinding = Invoke-ConnectedApi 'New-CtsPilotHostAuthorityBinding' @{
                     StoreEnrollment = $case.HostEnrollment
@@ -1189,9 +1254,7 @@ namespace CtsGuestConnectedTest {
 
     BeforeEach {
         if ($suite.Blocked) { throw 'Fixture blocked: earlier custody cleanup was not confirmed.' }
-        if (-not [IO.Directory]::Exists($scratchBase)) {
-            $null = [IO.Directory]::CreateDirectory($scratchBase)
-        }
+        New-ConnectedRunRoot
         $case = @{
             Root           = Join-Path $scratchBase ('case-' + [guid]::NewGuid().ToString('N'))
             Handles        = [Collections.Generic.List[IDisposable]]::new()
@@ -1204,6 +1267,7 @@ namespace CtsGuestConnectedTest {
             throw 'Fixture requires an unused owned path.'
         }
         $null = [IO.Directory]::CreateDirectory($case.Root)
+        $suite.OwnedCases.Add($case.Root)
         Protect-ConnectedPath $case.Root
     }
 
@@ -1240,14 +1304,8 @@ namespace CtsGuestConnectedTest {
                         (Test-Path -LiteralPath $leaf) | Should -BeFalse
                     }
                 } finally {
-                    if ([IO.Directory]::Exists($case.Root)) { [IO.Directory]::Delete($case.Root, $true) }
+                    Remove-ConnectedCaseTree $case.Root
                     [IO.Directory]::Exists($case.Root) | Should -BeFalse
-                    if ([IO.Directory]::Exists($scratchBase)) {
-                        $remaining = @([IO.Directory]::GetFileSystemEntries($scratchBase))
-                        if ($remaining.Count -eq 0) {
-                            [IO.Directory]::Delete($scratchBase, $false)
-                        }
-                    }
                 }
             }
         } catch { $suite.Blocked = $true; throw }
@@ -1255,23 +1313,38 @@ namespace CtsGuestConnectedTest {
 
     AfterAll {
         try {
-            if (Test-Path -LiteralPath $testAnchorContainerKey) {
-                $remainingLeaves = @(Get-ChildItem -LiteralPath $testAnchorContainerKey -ErrorAction SilentlyContinue)
-                if ($remainingLeaves.Count -eq 0) {
-                    Remove-Item -LiteralPath $testAnchorContainerKey -Force -ErrorAction SilentlyContinue
-                }
-            }
-            if (Test-Path -LiteralPath $testAnchorRootKey) {
-                $remainingChildren = @(Get-ChildItem -LiteralPath $testAnchorRootKey -ErrorAction SilentlyContinue)
-                if ($remainingChildren.Count -eq 0) {
-                    Remove-Item -LiteralPath $testAnchorRootKey -Force -ErrorAction SilentlyContinue
+            # Shared anchor keys are removed only when this run created them and they are empty.
+            foreach ($entry in @(
+                @{ Path = $testAnchorContainerKey; Preexisted = $suite.ContainerKeyPreexisted }
+                @{ Path = $testAnchorRootKey; Preexisted = $suite.RootKeyPreexisted })) {
+                if (-not $entry.Preexisted -and (Test-Path -LiteralPath $entry.Path)) {
+                    $remaining = @(Get-ChildItem -LiteralPath $entry.Path -ErrorAction Stop)
+                    if ($remaining.Count -eq 0) {
+                        Remove-Item -LiteralPath $entry.Path -Force -ErrorAction Stop
+                    }
                 }
             }
         } finally {
-            if ([IO.Directory]::Exists($scratchBase)) {
-                [IO.Directory]::Delete($scratchBase, $true)
-            }
+            Remove-ConnectedRunRoot
             [IO.Directory]::Exists($scratchBase) | Should -BeFalse
+        }
+    }
+
+    It 'refuses recursive cleanup of paths this run did not create and keeps a foreign sibling intact' {
+        $foreign = Join-Path $scratchBase ('case-' + [guid]::NewGuid().ToString('N'))
+        $null = [IO.Directory]::CreateDirectory($foreign)
+        try {
+            $sentinel = Join-Path $foreign 'keep.txt'
+            [IO.File]::WriteAllText($sentinel, 'keep')
+            { Remove-ConnectedCaseTree $foreign } | Should -Throw '*did not create*'
+            { Remove-ConnectedCaseTree $scratchBase } | Should -Throw '*did not create*'
+            { Remove-ConnectedCaseTree ('C:\cts-step3b1-guest-scratch\case-' + [guid]::NewGuid().ToString('N')) } | Should -Throw '*did not create*'
+            { Remove-ConnectedRunRoot } | Should -Throw '*uncleaned entries*'
+            [IO.File]::ReadAllText($sentinel) | Should -BeExactly 'keep'
+            [IO.File]::ReadAllText($scratchMarker) | Should -BeExactly $runId
+            [IO.Directory]::Exists($case.Root) | Should -BeTrue
+        } finally {
+            if ([IO.Directory]::Exists($foreign)) { [IO.Directory]::Delete($foreign, $true) }
         }
     }
 

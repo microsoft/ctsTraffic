@@ -65,10 +65,24 @@ host-side; the gate parses the whole file under 5.1 as a conservative superset.
 A new guest-executed file must be added to `Tests\GuestScriptParse.ps1`; the
 gate does not discover unclassified files by itself. The gate is a 5.1 parse
 plus a token/AST scan for known 7-only constructs (`?.`, `??`, `??=`, `?:`,
-`&&`, `||`, `ConvertFrom-Json -AsHashtable/-DateKind`, `Join-String`,
-`-AsByteStream`, `utf8NoBOM`, `ForEach-Object -Parallel`), with mutation tests
-and a reasoned allow-list (currently empty). It is not execution under 5.1:
-7-only cmdlets or .NET members not on the list are not caught.
+`&&`, `||`, including inside expandable strings and here-strings;
+`ConvertFrom-Json -AsHashtable/-DateKind`, `Join-String`, `Get-Error`,
+`Test-Json`, `ConvertTo-Json -EnumsAsStrings`, `-SkipHttpErrorCheck`,
+`Get-Content/Set-Content/Add-Content -AsByteStream`, `utf8NoBOM`,
+`ForEach-Object -Parallel/-ThrottleLimit` including the `%` and `foreach`
+aliases, `$PSStyle` (including `$global:`/`$script:`/`$using:` scopes); aliases
+of the checked commands (`gc`, `cat`, `type`, `sc`, `ac`, `irm`, `iwr`, `curl`,
+`wget`) and module-qualified names (`Microsoft.PowerShell.Utility\Join-String`)
+are resolved first; a command whose name is not a literal is checked against
+every such parameter by exact name, while a literal command also accepts an
+unambiguous prefix), with mutation tests and a reasoned allow-list
+(currently empty; every entry is validated whether or not its file is scanned,
+and an entry with a blank reason or a malformed key is reported and not
+honored).
+It is not execution under 5.1:
+7-only cmdlets or .NET members not on the list are not caught. The scan is
+heuristic: splatted parameters, `Set-Alias`-defined aliases and
+`Invoke-Expression` strings are not followed.
 
 Three mixed files (`G1bLiveSeriesAdapter`, `PilotConnectedLaunch`, `Provision`)
 keep `#Requires -Version 5.1` although they hold host-only code; they are

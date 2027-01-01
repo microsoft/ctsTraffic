@@ -146,6 +146,51 @@ Describe 'Assert-CtsHostPowerShell' {
         }
     }
 
+    Context 'pwsh.exe lookup ignores a planted PATH entry (NB-4)' {
+        BeforeAll {
+            $script:plantDir = New-Item -ItemType Directory -Path (Join-Path $TestDrive 'plant') -Force
+            Copy-Item -LiteralPath (Join-Path $env:WINDIR 'System32\cmd.exe') -Destination (Join-Path $script:plantDir.FullName 'pwsh.exe')
+            $script:realPwsh = Join-Path $PSHOME 'pwsh.exe'
+        }
+
+        It 'the default -PwshResolver returns $PSHOME\pwsh.exe, not a pwsh.exe earlier on PATH' {
+            $savedPath = $env:PATH
+            try {
+                $env:PATH = "$($script:plantDir.FullName);$env:PATH"
+                $path = Assert-CtsHostPowerShell -VersionTable (New-Host '7.5.0') -RequirePwsh
+            }
+            finally { $env:PATH = $savedPath }
+            $path | Should -BeExactly $script:realPwsh
+        }
+
+        # Evaluates the default resolver as written in HostRequirements.ps1, with $PSHOME (read-only) pointed at a test folder.
+        It 'the default -PwshResolver returns nothing when $PSHOME\pwsh.exe does not exist (BH-O6)' {
+            $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '..\src\HostRequirements.ps1'), [ref]$null, [ref]$null)
+            $param = $ast.Find({ param($n) $n -is [Management.Automation.Language.ParameterAst] -and $n.Name.VariablePath.UserPath -ceq 'PwshResolver' }, $true)
+            $fakeHome = New-Item -ItemType Directory -Path (Join-Path $TestDrive 'fakehome') -Force
+            $body = $param.DefaultValue.Extent.Text
+            $resolver = [scriptblock]::Create($body.Substring(1, $body.Length - 2).Replace('$PSHOME', "'$($fakeHome.FullName -replace "'", "''")'"))
+            @(& $resolver) | Should -HaveCount 0
+            Copy-Item -LiteralPath (Join-Path $env:WINDIR 'System32\cmd.exe') -Destination (Join-Path $fakeHome.FullName 'pwsh.exe')
+            @(& $resolver) | Should -Be @((Join-Path $fakeHome.FullName 'pwsh.exe'))
+        }
+        # The lookup statements of the two harness suites are evaluated as written in those files, so the test follows them.
+        It 'the child executable chosen by <File> is $PSHOME\pwsh.exe, not a pwsh.exe earlier on PATH' -ForEach @(
+            @{ File = 'G1bLiveSeriesAdapter.Tests.ps1'; Variable = '$script:CurrentEditionExe' }
+            @{ File = 'PilotGuestReservation.Tests.ps1'; Variable = '$currentExe' }
+        ) {
+            $tokens = $null; $errors = $null
+            $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $File), [ref]$tokens, [ref]$errors)
+            $assignments = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq $Variable }, $true))
+            $assignments.Count | Should -Be 1 -Because "$File must assign $Variable exactly once"
+            # Set PATH inside the child: a Store-packaged pwsh prepends its own alias directory at startup.
+            $command = "`$env:PATH = '$($script:plantDir.FullName -replace "'", "''");' + `$env:PATH; " + $assignments[0].Right.Extent.Text
+            $chosen = @(& $script:realPwsh -NoProfile -NonInteractive -Command $command)
+            $chosen | Should -HaveCount 1
+            $chosen[0] | Should -BeExactly $script:realPwsh
+        }
+    }
+
     Context 'no side effects' {
         It 'changes no environment variables, location or variables' {
             $envBefore = (Get-ChildItem Env: | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join "`n"
