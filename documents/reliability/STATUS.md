@@ -73,7 +73,14 @@ They have not been reverted or reviewed; treat the host as modified.
 
 The dual-edition columns below are historical. The runner now runs the host
 suite under PowerShell 7.5+ with Pester 6 only, plus an optional 5.1 guest parse
-step (decision G; implemented in a patch, unreviewed; not yet run on the lab host).
+step (decision G; implemented in `55df84b` and reviewed by Vault, security-sdl
+and bug-hunter; not yet run on the lab host).
+
+2026-12-31 offline pass on `55df84b` (pwsh 7.7.1, Pester 6.2.0, 98 containers,
+same exclusions): 8822 passed, 5 failed (the same 5 listed below), 172 skipped.
+`PilotOfflineAdmission.Tests.ps1` is entirely skipped without its scratch
+opt-in, so the launcher's 7.6 floor is not exercised by any test. The new guest
+smoke step has not been run end to end, and Windows PowerShell 5.1 was not run.
 
 2026-12-31 offline pass on `ce00463` (pwsh 7.7.1, Pester 6.2.0, 95 containers,
 excluding `PilotGuestReservation.Tests.ps1`, which has never been run, so it is
