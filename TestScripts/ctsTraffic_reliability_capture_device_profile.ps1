@@ -1,3 +1,4 @@
+#Requires -Version 5.1
 <#
 .SYNOPSIS
 Creates a reliability device profile populated with local Windows inventory.

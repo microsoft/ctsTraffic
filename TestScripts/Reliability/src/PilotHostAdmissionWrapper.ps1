@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.5
 <#
 Purpose:
     Dot-sourced, internal offline authority wrapper for PilotHostAdmissionStore.ps1.

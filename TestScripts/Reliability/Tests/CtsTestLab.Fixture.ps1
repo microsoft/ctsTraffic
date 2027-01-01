@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.5
 <#
 .SYNOPSIS
     Dot-sourced Pester fixture helpers that build in-memory lab definitions, lab bytes and synthetic snapshots.

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.5
 <#
 Purpose:
     Dot-sourced helper library holding the private, non-exported preset check of the legacy G1B builder

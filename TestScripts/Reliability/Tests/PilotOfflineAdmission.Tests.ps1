@@ -402,8 +402,8 @@ if ($Mode -ne 'Tests') {
     if ($Mode -eq 'Both') {
         $root = Get-AdmissionScratch $Scratch
         if (@(Get-ChildItem -LiteralPath $root -Force).Count) { throw 'Scratch must be empty at startup.' }
-        if ($PSVersionTable.PSEdition -ne 'Core' -or $PSVersionTable.PSVersion -notlike '7.6.*') {
-            throw 'Run the launcher from PowerShell 7.6.'
+        if ($PSVersionTable.PSEdition -ne 'Core' -or $PSVersionTable.PSVersion -lt [System.Management.Automation.SemanticVersion]'7.6.0') {
+            throw 'Run the launcher from PowerShell 7.6.0 or later (Core; a 7.6 prerelease is below the floor); the actual version is recorded in the report.'
         }
         $manifest = (Resolve-Path -LiteralPath $PesterManifest).ProviderPath
         if ((Import-PowerShellDataFile -LiteralPath $manifest).ModuleVersion -ne '6.2.0') {
@@ -420,7 +420,7 @@ if ($Mode -ne 'Tests') {
         try {
             $failedEditions = @()
             foreach ($hostSpec in @(@{ Path = $desktop; Version = '5.1.*'; Edition = 'Desktop' },
-                    @{ Path = $core; Version = '7.6.*'; Edition = 'Core' })) {
+                    @{ Path = $core; Version = '7.*'; Edition = 'Core' })) {
                 $probe = Invoke-AdmissionProcess $hostSpec.Path Run $root $PSCommandPath $custody `
                     -WaitMs 120000 -ChildEnvironment $childEnvironment
                 $report = $probe.Report

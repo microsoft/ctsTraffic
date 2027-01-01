@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.5
 <#
 Purpose:
     Dot-sourced helper library with the single scenario schema (schemaVersion 2) validator of the reliability

@@ -92,18 +92,18 @@ Remaining to close S14:
 
 1. Clone or pull `docs/windows-networking-reliability-plan`; confirm the
    handoff commit is present.
-2. Prerequisites: PowerShell 7.6 or later and Windows PowerShell 5.1; Pester
-   6.2.0 in PowerShell 7 ([tooling tests](tooling-tests.md#how-to-run) record
-   Pester 5.7.1 for 5.1; Pester 5 or later is the stated requirement).
+2. Prerequisites: PowerShell 7.5 or later on the host (7.6 for the offline-admission
+   launcher) and Pester 6 ([tooling tests](tooling-tests.md#how-to-run)). Windows
+   PowerShell 5.1 is needed only for the opt-in `-IncludeGuestSmoke` step.
 3. Run suites from the repository root, one file or a short list per call:
 
    ```powershell
    & TestScripts\Reliability\Tests\Invoke-CtsReliabilityTests.ps1 -ExcludeLive -Path <array of files> -OutputDirectory $env:TEMP\x
    ```
 
-   The runner runs both editions. Cautions found so far:
+   The runner runs PowerShell 7 only by default (`-IncludeGuestSmoke` adds a 5.1 parse step). Cautions found so far:
 
-   - Run each Windows PowerShell 5.1 run alone. Do not run several 5.1 processes
+   - Run each Windows PowerShell 5.1 guest-smoke run alone (it only parses). Do not run several 5.1 processes
      in parallel (a TypeData load artifact was seen once).
    - A known flaky `Clock` test in `GuestConfig.Tests.ps1` reports `NotRun`.
    - Never run `PilotProductionStopBoundary.Tests.ps1` and
@@ -185,7 +185,7 @@ advisories are in the review logs, not preserved in the repository.
 | S14 | Accepted residual | An administrator can pre-create or delete ledger files (no ACL or MAC); harden the ACL in S16 |
 | S14 | Accepted residual | The epoch is equality-only (no monotonic advance) |
 | S14 | Accepted residual | `attemptId` is a fresh GUID with no issuance registry |
-| S14 | Accepted residual | PowerShell 7.0-7.4 lacks `ConvertFrom-Json -DateKind`, so date-like endpoint tokens become `Shape` there |
+| S14 | Accepted residual | PowerShell 7.0-7.4 lacks `ConvertFrom-Json -DateKind`; the host guard now requires 7.5+ (a prerelease of exactly 7.5.0 is rejected), so this only matters if the guard is bypassed |
 | S14 | Accepted residual | Unknown members in store records and context are ignored |
 | S14 | Accepted residual | Only `networkApply` is wired; `run`, `firewall`, `binaryStage`, `cleanup` and `enrollment` are verified but not yet gated |
 | S14 | Accepted residual | `ExpectedEndpoint` and `MachineId` are caller-supplied until S16 derives them from plan and host |

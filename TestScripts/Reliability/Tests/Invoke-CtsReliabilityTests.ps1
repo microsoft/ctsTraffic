@@ -1,28 +1,28 @@
 <#
 .SYNOPSIS
-Runs the CtsReliability Pester tests under PowerShell 7 and Windows PowerShell 5.1 and records the results.
+Runs the CtsReliability Pester tests under PowerShell 7 (Pester 6) and records the results; optionally adds a Windows PowerShell 5.1 guest parse smoke step.
 
 .DESCRIPTION
 Purpose:
-    Standalone test runner that executes CtsReliability Pester suites across
-    selected PowerShell editions (`pwsh` and/or `powershell`) and writes
-    per-edition NUnit XML, JSON summaries, and a combined `summary.md`.
+    Standalone test runner. The host suite runs only under PowerShell 7.5+ (`pwsh`) with Pester 6.x and
+    writes NUnit XML, a JSON summary and a combined `summary.md`. Guests keep in-box Windows PowerShell 5.1, so
+    `-IncludeGuestSmoke` adds a second step that parses every guest-executed file under `powershell.exe`
+    (no Pester, no host tests); see GuestScriptParse.ps1. `-Edition powershell` is rejected for the host suite.
 
 Preconditions:
-    - Windows PowerShell 5.1 and/or PowerShell 7+ (`pwsh`) available on `PATH`.
-    - Pester >= 5.0 available (if an eligible Pester module >= 5.0 is already
-      loaded in the caller session, each edition child imports that exact
-      manifest and version; otherwise falls back to `Import-Module Pester
-      -MinimumVersion 5.0`).
+    - Started from PowerShell 7.5+ Core (Assert-CtsHostPowerShell); started from Windows PowerShell 5.1 (including
+      `powershell.exe -File`) it stops immediately with a clear message. The child runs `$PSHOME\pwsh.exe`.
+    - Pester 6.x available (an already loaded Pester 6.x is imported by exact manifest and version in the
+      child; otherwise `Import-Module Pester -MinimumVersion 6.0 -MaximumVersion 6.99999.99999`).
     - `CTS_PILOT_INTEGRATED_CUSTODY_BLOCK` is unset; target test files exist.
 
 Post-conditions:
-    - Each edition runs in a fresh `-NoProfile -NonInteractive` child process.
-    - Writes `<edition>.nunit.xml`, `<edition>.summary.json`, and `summary.md`
-      under `-OutputDirectory\<utc>`.
-    - Exits `0` if all selected editions pass; `1` if any test fails; `4` (and
-      stops before any later edition) if integrated fixture custody is blocked
-      or a child exits non-zero / produces an invalid or missing summary.
+    - Each step runs in a fresh `-NoProfile -NonInteractive` child process.
+    - Writes `<edition>.nunit.xml` (host step only), `<edition>.summary.json` and `summary.md` under
+      `-OutputDirectory\<utc>`.
+    - `-PlanOnly` emits the run plan object (`steps`) and exits 0 without creating anything or running tests.
+    - Exits `0` if all steps pass; `1` if any test or parse check fails; `4` (and stops before any later step) if
+      integrated fixture custody is blocked or a child exits non-zero / produces an invalid or missing summary.
 
 Tags:
   Live      reads the real local machine (CIM, Credential Manager, Hyper-V module); included by default.
@@ -31,18 +31,49 @@ Tags:
 
 .EXAMPLE
 .\TestScripts\Reliability\Tests\Invoke-CtsReliabilityTests.ps1
-.\TestScripts\Reliability\Tests\Invoke-CtsReliabilityTests.ps1 -IncludeShare -Edition pwsh
+.\TestScripts\Reliability\Tests\Invoke-CtsReliabilityTests.ps1 -IncludeShare -IncludeGuestSmoke
+.\TestScripts\Reliability\Tests\Invoke-CtsReliabilityTests.ps1 -PlanOnly
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('pwsh', 'powershell')][string[]]$Edition = @('pwsh', 'powershell'),
+    [string[]]$Edition = @('pwsh'),
     [switch]$IncludeShare,
+    [switch]$IncludeGuestSmoke,
+    [switch]$PlanOnly,
     [switch]$ExcludeLive,
-    [string[]]$Path = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.Tests.ps1' | Sort-Object Name | ForEach-Object FullName),
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'results')
+    # Defaults are resolved after the host guard: under Windows PowerShell 5.1 `-File`, $PSScriptRoot is empty in a
+    # param default, which would fail with an unrelated binding error before the guard can explain the real problem.
+    [string[]]$Path,
+    [string]$OutputDirectory
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'src\HostRequirements.ps1')
+$null = Assert-CtsHostPowerShell
+if (@($Edition).Count -eq 0) {
+    throw "-Edition must not be empty; the host suite runs only under PowerShell 7 (-Edition pwsh)."
+}
+foreach ($requested in $Edition) {
+    if ($requested -cne 'pwsh') {
+        throw "The host suite runs only under PowerShell 7 (-Edition pwsh); '$requested' is not supported. Use -IncludeGuestSmoke for the Windows PowerShell 5.1 guest parse step."
+    }
+}
+if ($null -eq $Path) {
+    $Path = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.Tests.ps1' | Sort-Object Name | ForEach-Object FullName)
+}
+if ([string]::IsNullOrEmpty($OutputDirectory)) { $OutputDirectory = Join-Path $PSScriptRoot 'results' }
+# The child runs exactly the verified host binary, never a PATH lookup of a bare 'pwsh'.
+$hostPwsh = Join-Path $PSHOME 'pwsh.exe'
+. (Join-Path $PSScriptRoot 'GuestScriptParse.ps1')
+$guestPaths = @(Get-CtsGuestScriptSet -Root (Split-Path -Parent $PSScriptRoot) | ForEach-Object Path)
+$plan = @([pscustomobject]@{ edition = 'pwsh'; executable = $hostPwsh; pesterMinimumVersion = '6.0'; guestSmoke = $false; usesPester3 = $false; paths = @($Path) })
+if ($IncludeGuestSmoke) {
+    $plan += [pscustomobject]@{ edition = 'powershell'; executable = (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'); pesterMinimumVersion = 'n/a'; guestSmoke = $true; usesPester3 = $false; paths = $guestPaths }
+}
+if ($PlanOnly) {
+    [pscustomobject]@{ steps = $plan }
+    return
+}
 if ($env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK) {
     Write-Warning "Unconfirmed integrated fixture custody: $env:CTS_PILOT_INTEGRATED_CUSTODY_BLOCK"
     exit 4
@@ -105,7 +136,7 @@ function Assert-CtsReliabilitySummarySchema($Summary, [string]$ExpectedEdition) 
 }
 
 $loadedPester = Get-Module -Name Pester |
-    Where-Object { $_.Version -ge [version]'5.0' } |
+    Where-Object { $_.Version -ge [version]'6.0' -and $_.Version -lt [version]'7.0' } |
     Sort-Object Version -Descending |
     Select-Object -First 1
 $pesterImport = if ($null -ne $loadedPester) {
@@ -114,10 +145,52 @@ $pesterImport = if ($null -ne $loadedPester) {
     "Import-Module '$($pesterModulePath -replace "'", "''")' -RequiredVersion '$($loadedPester.Version.ToString() -replace "'", "''")' -ErrorAction Stop"
 }
 else {
-    'Import-Module Pester -MinimumVersion 5.0'
+    'Import-Module Pester -MinimumVersion 6.0 -MaximumVersion 6.99999.99999 -ErrorAction Stop'
 }
 
-$summaries = foreach ($exe in $Edition) {
+$summaries = foreach ($step in $plan) {
+    $exe = $step.edition
+    if ($step.guestSmoke) {
+        $json = Join-Path $runDirectory "$exe.summary.json"
+        Write-Host "=== $exe ===" -ForegroundColor Cyan
+        $ps51 = $step.executable
+        $started = [DateTime]::UtcNow
+        $smoke = $null
+        if (Test-Path -LiteralPath $ps51 -PathType Leaf) {
+            $out = & $ps51 -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'GuestScriptParse.ps1') `
+                -Root (Split-Path -Parent $PSScriptRoot) -EmitParseReport
+            if ($LASTEXITCODE -eq 0) {
+                # A child that exits 0 but prints something other than the report must not stop the runner before summary.md.
+                try {
+                    $candidate = ($out | Out-String) | ConvertFrom-Json -ErrorAction Stop
+                    if ($candidate -is [pscustomobject] -and $null -ne $candidate.PSObject.Properties['files'] -and
+                        $null -ne $candidate.PSObject.Properties['psVersion']) {
+                        $smoke = $candidate
+                    }
+                }
+                catch { $smoke = $null }
+            }
+        }
+        if ($null -eq $smoke) {
+            [pscustomobject]@{ edition = $exe; psVersion = 'n/a'; pesterVersion = 'n/a'; passed = 0; failed = 0; skipped = 0; notRun = 0; durationSeconds = 0; failedTests = @("$exe guest parse smoke produced no valid report (powershell.exe missing, failed or printed non-report output)"); files = @() }
+            continue
+        }
+        $entries = @($smoke.files | ForEach-Object {
+            $bad = @($_.errors).Count -gt 0
+            [ordered]@{ file = (Split-Path $_.path -Leaf); total = 1; passed = [int](-not $bad); failed = [int]$bad; skipped = 0; notRun = 0 }
+        })
+        $failures = @($smoke.files | Where-Object { @($_.errors).Count -gt 0 } | ForEach-Object { "$(Split-Path $_.path -Leaf): $(@($_.errors) -join '; ')" }) +
+            @($smoke.missing | ForEach-Object { "missing guest file: $_" })
+        $summary = [ordered]@{
+            edition = $exe; psVersion = [string]$smoke.psVersion; pesterVersion = 'n/a'
+            passed = @($entries | Where-Object { $_.passed -eq 1 }).Count; failed = $failures.Count; skipped = 0; notRun = 0
+            durationSeconds = [math]::Round(([DateTime]::UtcNow - $started).TotalSeconds, 1)
+            failedTests = @($failures); files = $entries
+        }
+        $summary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $json -Encoding UTF8
+        [pscustomobject](($summary | ConvertTo-Json -Depth 4) | ConvertFrom-Json)
+        continue
+    }
     $xml = Join-Path $runDirectory "$exe.nunit.xml"
     $json = Join-Path $runDirectory "$exe.summary.json"
     $marker = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
@@ -127,7 +200,7 @@ $summaries = foreach ($exe in $Edition) {
 `$env:CTS_PILOT_HARNESS_CUSTODY_MARKER = '$($marker -replace "'", "''")'
 $pesterImport
 `$c = New-PesterConfiguration
-`$c.Run.Path = $(ConvertTo-PsLiteral $Path)
+`$c.Run.Path = $(ConvertTo-PsLiteral @($step.paths))
 `$c.Run.PassThru = `$true
 `$c.Filter.ExcludeTag = $(if ($exclude) { ConvertTo-PsLiteral $exclude } else { '@()' })
 `$c.Output.Verbosity = 'Normal'
@@ -160,12 +233,12 @@ if (`$custodyBlock) { exit 4 }
 exit 0
 "@
     Write-Host "=== $exe ===" -ForegroundColor Cyan
-    if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) {
-        Write-Warning "$exe was not found; skipping."
+    if (-not (Test-Path -LiteralPath $step.executable -PathType Leaf)) {
+        Write-Warning "$exe was not found at $($step.executable); skipping."
         [pscustomobject]@{ edition = $exe; psVersion = 'n/a'; pesterVersion = 'n/a'; passed = 0; failed = 0; skipped = 0; notRun = 0; durationSeconds = 0; failedTests = @("$exe not found"); files = @() }
         continue
     }
-    & $exe -NoProfile -NonInteractive -Command $child | Out-Host
+    & $step.executable -NoProfile -NonInteractive -Command $child | Out-Host
     if ($LASTEXITCODE -eq 4 -or $LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $marker) -or -not (Test-Path -LiteralPath $json)) {
         $custodyBlocked = $true
     }

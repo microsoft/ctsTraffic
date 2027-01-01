@@ -148,10 +148,10 @@ Describe 'Later selector guard' {
     }
 }
 '@)
-        $editions = if ($PSVersionTable.PSEdition -eq 'Desktop') { "'powershell','pwsh'" } else { "'pwsh','powershell'" }
-        $first = if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell' } else { 'pwsh' }
+        $editions = "'pwsh'"
+        $first = 'pwsh'
         $escaped = @(@($runner, $probe, $later, $out) | ForEach-Object { "'" + $_.Replace("'", "''") + "'" })
-        $command = "$script:PesterImportStatement; & $($escaped[0]) -Edition @($editions) -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
+        $command = "$script:PesterImportStatement; & $($escaped[0]) -Edition @($editions) -IncludeGuestSmoke -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
         $start = [Diagnostics.ProcessStartInfo]::new($image, "-NoProfile -NonInteractive -EncodedCommand $encoded")
         $start.UseShellExecute = $false
@@ -247,13 +247,10 @@ Describe 'Later selector guard' {
         }
     }
 
-    It 'blocks later editions without integrated scratch on <Kind> in edition order <Order> (VLT-02/BH-04)' -ForEach @(
+    It 'blocks the guest smoke step without integrated scratch on <Kind> (VLT-02/BH-04)' -ForEach @(
         @{ Kind = 'abnormal-exit'; Order = 'pwsh,powershell' }
-        @{ Kind = 'abnormal-exit'; Order = 'powershell,pwsh' }
         @{ Kind = 'corrupt-json'; Order = 'pwsh,powershell' }
-        @{ Kind = 'corrupt-json'; Order = 'powershell,pwsh' }
         @{ Kind = 'root-array-json'; Order = 'pwsh,powershell' }
-        @{ Kind = 'root-array-json'; Order = 'powershell,pwsh' }
     ) {
         $pair = $Order.Split(',')
         $first, $second = $pair[0], $pair[1]
@@ -296,7 +293,7 @@ Describe 'Later edition sentinel' {
 }
 '@)
         $escaped = @(@($runner, $probe, $later, $out) | ForEach-Object { "'" + $_.Replace("'", "''") + "'" })
-        $command = "$script:PesterImportStatement; & $($escaped[0]) -Edition @('$first','$second') -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
+        $command = "$script:PesterImportStatement; & $($escaped[0]) -Edition @('$first') -IncludeGuestSmoke -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
         $start = [Diagnostics.ProcessStartInfo]::new($image, "-NoProfile -NonInteractive -EncodedCommand $encoded")
         $start.UseShellExecute = $false
@@ -335,9 +332,8 @@ Describe 'Later edition sentinel' {
         finally { Complete-PilotHarnessProcess $child $handle $work }
     }
 
-    It 'runs later editions and exits 1 on a normal test failure with a valid summary in order <Order> (VLT-02/BH-04)' -ForEach @(
+    It 'runs the guest smoke step and exits 1 on a normal host test failure with a valid summary (VLT-02/BH-04)' -ForEach @(
         @{ Order = 'pwsh,powershell' }
-        @{ Order = 'powershell,pwsh' }
     ) {
         $pair = $Order.Split(',')
         $first, $second = $pair[0], $pair[1]
@@ -364,7 +360,7 @@ Describe 'Later selector control' {
 }
 '@)
         $escaped = @(@($runner, $probe, $later, $out) | ForEach-Object { "'" + $_.Replace("'", "''") + "'" })
-        $command = "$script:PesterImportStatement; & $($escaped[0]) -Edition @('$first','$second') -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
+        $command = "$script:PesterImportStatement; & $($escaped[0]) -Edition @('$first') -IncludeGuestSmoke -ExcludeLive -Path @($($escaped[1]),$($escaped[2])) -OutputDirectory $($escaped[3]); exit `$LASTEXITCODE"
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
         $start = [Diagnostics.ProcessStartInfo]::new($image, "-NoProfile -NonInteractive -EncodedCommand $encoded")
         $start.UseShellExecute = $false
@@ -395,7 +391,7 @@ Describe 'Later selector control' {
             $stdout.Result | Should -Match ("=== $first ===")
             $stdout.Result | Should -Match ("=== $second ===")
             $editionsRan = @(Get-Content -LiteralPath $ranLog | Where-Object { $_ })
-            $editionsRan | Should -HaveCount 2
+            $editionsRan | Should -HaveCount 1
         }
         finally { Complete-PilotHarnessProcess $child $handle $work }
     }

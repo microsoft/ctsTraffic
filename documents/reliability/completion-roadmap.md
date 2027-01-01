@@ -74,7 +74,7 @@ plan, not done. All come before any scenario-matrix work (Step 14).
 
 | Step | Status | Summary & remaining work |
 | --- | --- | --- |
-| **1. Qualify the offline batch** | **DONE** | Dual-edition `pwsh 7.7.1` & `powershell 5.1` verified (dual-edition qualification is being narrowed per decision G below; historical figures from the earlier AMD64 qualification: `CtsReliability.psm1` `68` exports; `98/98` Medium-IL + `205/205` `absent-tag-zero-r2`; the `2,530/2,531` full 82-file baseline, run `20261224T044017Z`, with `16`/`15` skipped. Current: `CtsReliability.psm1` exports 77 functions and the offline sweep covers 96 test files; the 2026-12-29 sweep reports `0` failed in both editions, see [STATUS](STATUS.md)). The gated scratch suites await a rerun. |
+| **1. Qualify the offline batch** | **DONE** | Dual-edition `pwsh 7.7.1` & `powershell 5.1` verified (dual-edition qualification was narrowed by decision G below (implemented in patch, unreviewed); historical figures from the earlier AMD64 qualification: `CtsReliability.psm1` `68` exports; `98/98` Medium-IL + `205/205` `absent-tag-zero-r2`; the `2,530/2,531` full 82-file baseline, run `20261224T044017Z`, with `16`/`15` skipped. Current: `CtsReliability.psm1` exports 77 functions and the offline sweep covers 96 test files; the 2026-12-29 sweep reports `0` failed in both editions, see [STATUS](STATUS.md)). The gated scratch suites await a rerun. |
 | **2. Production launch & stop boundary** | **DONE (AMD64)** | Durable HKLM admission + `CREATE_SUSPENDED` + `PilotConnectedGuardian.ps1` + `PreLaunchAborted` + bounded C# artifact readers reviewed (`security-sdl`, `Vault`, `bug-hunter`, `security-review` all **PASS**). |
 | **3. Live qualification & finite IPv4 pilot** | **DONE (AMD64 `2.0.4.0`)** | Gates 1a/1b/1c, Gates 2a/2b, and Gate 3 (`1,024 / 1,024` `Succeeded`) passed on `ctsRel-A`/`ctsRel-B`. Repeat on ARM64 as tooling qualification (Step 11). |
 | **4. G1B example-scenario live series runner & rehearsal** | **DONE (AMD64 2-VM IPv4)** | Cleanup rehearsal (`486b5e60`) passed; persistent server `StoppedClean`, `0` missing samples, `S0..S5` quiescence, and `Noise0..2`/`PostCooldown` telemetry proven across 11 live 50-minute runs. |
@@ -115,6 +115,8 @@ plan, not done. All come before any scenario-matrix work (Step 14).
   `$env:CTS_ADMISSION_SCRATCH` is set. Relax the Core pin to a minimum of `7.6`, record the actual
   version in the report, keep the 5.1 pin; the suite also needs a scratch
   directory named `cts-admission-<12 hex>`. Queued behind the gates.
+  (Implemented in patch, unreviewed: the launcher now requires Core >= 7.6 and
+  keeps the 5.1 pin; the host minimum stays 7.5, not conflated with it. Not run.)
 - **PowerShell 7 on host and test runner only (owner decision G, 2026-12-31):**
   PowerShell 7 is required on the host and the test runner. Guests stay on
   in-box Windows PowerShell 5.1: nothing is installed in the guests or the
@@ -133,23 +135,33 @@ plan, not done. All come before any scenario-matrix work (Step 14).
   constructs are known in host code: a partial scan on 2026-12-31 found no PS
   ternary in product code (the `?`/`??` hits were inside embedded C#); a full
   `ForEach-Object -Parallel` scan is not done and is part of item 1. Work
-  items (all **PLAN, not started**):
+  items 2-4 are **implemented in a patch, unreviewed** (status below; item 1
+  classification is recorded in the tooling-tests table; item 5 is this
+  documentation update):
   1. Classify every script as host-only or guest-executed in one
-     source-of-truth table in [tooling-tests](tooling-tests.md#host-and-guest-script-classification)
-     (a draft exists there).
-  2. Raise `#Requires -Version` to 7.x on host-only files (29 files carry
-     `5.1` today: 16 in `src`, 1 in `support`, 12 in `Tests`); keep 5.1 on guest-executed files.
-  3. Add a host bootstrap guard that fails early and clearly when `pwsh` is
-     missing or older than the chosen minimum. Decide the minimum (suggest
-     7.4 LTS or newer). Decision F pins `7.6.*` only for
-     `PilotOfflineAdmission`'s launcher: reconcile by relaxing that pin per
-     decision F, not by conflating it with the host minimum.
-  4. Test runner: run host tests under `pwsh` 7 with Pester 6 only, and add a
-     small 5.1 smoke test for guest-side scripts only, instead of the full
-     dual-edition matrix (`Invoke-CtsReliabilityTests.ps1` defaults to both
-     editions today).
-  5. Update the dual-edition statements in the docs once items 1-4 land
-     (they are marked "being narrowed" until then).
+     source-of-truth table in [tooling-tests](tooling-tests.md#host-and-guest-script-classification).
+  2. Raise `#Requires -Version` to 7.5 on pure host-only files and keep 5.1 on
+     guest-executed files. **Implemented in patch, unreviewed:** 9 `src` files
+     and 12 `Tests` files now require 7.5; the 8 dual files, 2 guest-only
+     files and the 2 standalone `ctsTraffic_reliability_*.ps1` scripts declare
+     `#Requires -Version 5.1`; the 32 mixed files (host code plus
+     guest-executed blocks) keep their existing `#Requires` and are parsed
+     whole under 5.1 by the gate test. Eight tests that pinned Pester
+     `RequiredVersion 6.2.0` now require `ModuleVersion 6.0`.
+  3. Host bootstrap guard `src\HostRequirements.ps1` (`Assert-CtsHostPowerShell`),
+     **implemented in patch, unreviewed**. The minimum is 7.5, not the 7.4
+     suggested earlier: `ApprovalEnvelope.ps1` uses `ConvertFrom-Json -DateKind`
+     (PowerShell 7.5+) and fails closed on 7.0-7.4. The guard is called from
+     `CtsReliability.psm1` (every entry script imports it) and from the test
+     runner. Decision F pins only `PilotOfflineAdmission`'s launcher (7.6+),
+     reconciled by relaxing that pin, not by conflating it with the host minimum.
+  4. Test runner: host tests under `pwsh` 7 with Pester 6 only; opt-in
+     `-IncludeGuestSmoke` adds a 5.1 step that parses the guest-executed files
+     under `powershell.exe` (no Pester); `-PlanOnly` prints the plan.
+     **Implemented in patch, unreviewed.**
+  5. Update the dual-edition statements in the docs once items 1-4 land:
+     done in the same patch for `tooling-tests`, `README` and `STATUS`;
+     historical figures are left as history.
 - **No calibration:** the Step 5 threshold proposal is archived, not needed,
   never approved, with nothing wired into code; the `Characterization` /
   `Acceptance` modes in code stay unused or optional.

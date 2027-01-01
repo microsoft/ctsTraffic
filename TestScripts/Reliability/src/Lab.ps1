@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.5
 <#
 Purpose:
     Dot-sourced helper library for loading and validating the ctsTraffic reliability

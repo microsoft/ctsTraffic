@@ -71,9 +71,9 @@ They have not been reverted or reviewed; treat the host as modified.
 
 ## Tests (offline, ARM64 unless noted)
 
-The dual-edition columns below are historical; dual-edition qualification is
-being narrowed per decision G in the
-[completion roadmap](completion-roadmap.md#decisions-and-work-that-cut-across-steps).
+The dual-edition columns below are historical. The runner now runs the host
+suite under PowerShell 7.5+ with Pester 6 only, plus an optional 5.1 guest parse
+step (decision G; implemented in a patch, unreviewed; not yet run on the lab host).
 
 2026-12-31 offline pass on `ce00463` (pwsh 7.7.1, Pester 6.2.0, 95 containers,
 excluding `PilotGuestReservation.Tests.ps1`, which has never been run, so it is
@@ -98,8 +98,8 @@ The 25 NotRun are the `-ExcludeLive` tag exclusion (`Credential` 5, `DebuggerCac
 Per-file counts: [tooling-tests](tooling-tests.md#recorded-results).
 
 `PilotOfflineAdmission` is skipped (6 tests) unless `$env:CTS_ADMISSION_SCRATCH` is
-set. Its launcher requires PowerShell `7.6.*` and was not run on this 7.7.1 host; the
-pin relaxation (decision F) is queued and must be proven on the ARM64 laptop. The
+set. Its launcher now requires PowerShell Core 7.6 or later (decision F relaxation, in a
+patch, unreviewed, not run) and keeps the 5.1 pin; it must be proven on the ARM64 laptop. The
 `ctsarm64-gated2` rerun result is pending from the owner. Detail:
 [tooling results](history/tooling-results.md).
 

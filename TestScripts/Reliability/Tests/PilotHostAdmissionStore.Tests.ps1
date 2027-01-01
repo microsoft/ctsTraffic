@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.5
 #Requires -Modules @{ ModuleName = 'Pester'; RequiredVersion = '6.2.0' }
 
 <#

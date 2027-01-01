@@ -1,3 +1,4 @@
+#Requires -Version 5.1
 <#
 Purpose:
     Dot-sourced internal Windows suspended-launch verification library for Step 3A

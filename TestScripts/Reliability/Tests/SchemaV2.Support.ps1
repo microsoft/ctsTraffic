@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.5
 <#
 .SYNOPSIS
     Dot-sourced helpers for the SchemaV2 tests: an independent canonical-JSON writer, JSON-pointer edits and plan diffing.

@@ -1,5 +1,9 @@
 Set-StrictMode -Version Latest
 
+# Host-only module (decision G): fail early and clearly under Windows PowerShell 5.1 or a too-old pwsh, before any src file loads.
+. (Join-Path $PSScriptRoot 'src\HostRequirements.ps1')
+Assert-CtsHostPowerShell
+
 foreach ($file in Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.ps1' | Sort-Object Name) {
     . $file.FullName
 }

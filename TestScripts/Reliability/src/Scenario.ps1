@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.5
 <#
 Purpose:
     Dot-sourced helper library with the exported scenario validator Test-CtsScenario. It validates one schemaVersion 2

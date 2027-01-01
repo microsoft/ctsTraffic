@@ -1,3 +1,4 @@
+#Requires -Version 5.1
 # Dedicated guardian process; an optional stop signal is not crash detection.
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$SpecPath)

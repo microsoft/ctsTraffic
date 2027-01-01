@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.5
 <#
 Purpose:
     Pester 6.2.0 contract tests for internal native pilot custody primitives.

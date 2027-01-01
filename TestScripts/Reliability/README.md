@@ -184,11 +184,14 @@ headings; module-returned PowerShell objects retain their original names.
 
 ## Tests
 
-Every script has Pester tests in `Tests\`. Run them under both PowerShell
-editions with (being narrowed per decision G in the
-[completion roadmap](../../documents/reliability/completion-roadmap.md#decisions-and-work-that-cut-across-steps):
-PowerShell 7 on host and test runner only, guest-side scripts stay 5.1; not
-done yet):
+Every script has Pester tests in `Tests\`. Per decision G (see the
+[completion roadmap](../../documents/reliability/completion-roadmap.md#decisions-and-work-that-cut-across-steps)),
+the host, the test suite and the runner require PowerShell 7.5+ (`pwsh`) with
+Pester 6.x; guest-executed scripts stay Windows PowerShell 5.1. The runner
+refuses to start under Windows PowerShell (including `powershell.exe -File`).
+`-IncludeGuestSmoke` adds a 5.1 parse-and-pattern check of the guest files; it
+does not execute the guest code under 5.1. A prerelease of exactly 7.5.0 is
+rejected; the release and later versions are accepted:
 
 ```powershell
 .\TestScripts\Reliability\Tests\Invoke-CtsReliabilityTests.ps1

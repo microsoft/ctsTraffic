@@ -20,9 +20,9 @@ Describe 'reliability test runner' {
         $fixture = Join-Path $TestDrive 'invalid.Tests.ps1'
         [IO.File]::WriteAllText($fixture, "Describe 'invalid' {")
         $runner = Join-Path $PSScriptRoot 'Invoke-CtsReliabilityTests.ps1'
-        $edition = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell' }
+        $edition = 'pwsh'
         $loadedPester = Get-Module -Name Pester |
-            Where-Object { $_.Version -ge [version]'5.0' } |
+            Where-Object { $_.Version -ge [version]'6.0' } |
             Sort-Object Version -Descending |
             Select-Object -First 1
         $pesterImport = if ($null -ne $loadedPester) {
@@ -31,7 +31,7 @@ Describe 'reliability test runner' {
             "Import-Module '$($pesterModulePath -replace "'", "''")' -RequiredVersion '$($loadedPester.Version.ToString() -replace "'", "''")' -ErrorAction Stop"
         }
         else {
-            'Import-Module Pester -MinimumVersion 5.0'
+            'Import-Module Pester -MinimumVersion 6.0'
         }
         $outDir = Join-Path $TestDrive 'results'
         $command = @"

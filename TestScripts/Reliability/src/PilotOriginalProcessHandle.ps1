@@ -1,3 +1,4 @@
+#Requires -Version 5.1
 <#
 Purpose:
     Internal, definition-only dot-sourced library for retaining an existing original

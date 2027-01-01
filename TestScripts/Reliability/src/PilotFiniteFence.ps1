@@ -1,3 +1,4 @@
+#Requires -Version 5.1
 # Private, single-owner transition contract. None of these transitions performs or authorizes I/O.
 enum CtsFiniteRole { Invalid; Server; Client }
 enum CtsFiniteSite { Invalid; HostDispatch; GuestStart }

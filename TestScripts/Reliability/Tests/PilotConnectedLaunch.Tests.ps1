@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.5
 #Requires -Modules @{ ModuleName = 'Pester'; RequiredVersion = '6.2.0' }
 <#
 Purpose:
@@ -237,11 +237,8 @@ public static class TestPilotConnectedLinkCheck
     $script:AdminSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 
     $script:Ps51Exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $script:CurrentEditionExe = if ($PSVersionTable.PSEdition -eq 'Desktop') {
-        $script:Ps51Exe
-    } else {
-        (Get-Command 'pwsh.exe' -ErrorAction Stop).Source
-    }
+    # The host suite runs under pwsh 7.5+ only; children that load host files must use the same pwsh.
+    $script:CurrentEditionExe = Join-Path $PSHOME 'pwsh.exe'
 
     $script:ScratchBase = 'C:\cts-step3b2-connected-scratch'
     $script:RunToken = 'run-' + [guid]::NewGuid().ToString('N').Substring(0, 16)
@@ -1313,13 +1310,8 @@ Context 'Singleton host enrollment and anchored reconciliation' {
         $case.KeyNames.Add($kn)
         $case.Singletons.Add($case.Singleton)
 
-        $childExe = if ($PSVersionTable.PSEdition -eq 'Desktop') {
-            $pwshCmd = Get-Command 'pwsh.exe' -ErrorAction SilentlyContinue
-            if ($null -ne $pwshCmd) { $pwshCmd.Source } else { $script:CurrentEditionExe }
-        }
-        else {
-            $script:Ps51Exe
-        }
+        # The child dot-sources host-only files that require PowerShell 7.5, so it must be this host's pwsh.
+        $childExe = $script:CurrentEditionExe
 
         $childScript = @"
 `$ErrorActionPreference = 'Stop'

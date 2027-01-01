@@ -26,11 +26,12 @@ quietly wrong. The tests exist so that:
 - **Evidence formats stay stable.** Snapshot schema validation, manifest
   hashes, drift comparison and pool-tag parsing are checked against fixed
   inputs.
-- **Both PowerShell editions keep working.** The host may run the scripts
-  under PowerShell 7, while some guest-side code runs under Windows PowerShell
-  5.1, so every test runs under both. (Being narrowed per decision G in the
-  [completion roadmap](completion-roadmap.md#decisions-and-work-that-cut-across-steps):
-  PowerShell 7 on host and test runner only; guest-side code stays 5.1.)
+- **Host PowerShell 7, guests 5.1.** The host suite runs under PowerShell 7.5+
+  with Pester 6 only. Guests keep in-box Windows PowerShell 5.1, so
+  guest-executed files must stay 5.1-compatible; a gate test and the optional
+  runner step parse them under `powershell.exe`. (Decision G in the
+  [completion roadmap](completion-roadmap.md#decisions-and-work-that-cut-across-steps);
+  implemented in patch, unreviewed.)
 - **Anyone can rerun them.** The tests, the runner and this document are in
   the repository. Nothing depends on a session folder or a particular
   machine.
@@ -42,57 +43,81 @@ under [manual verification](#manual-verification-not-automated).
 
 ## Host and guest script classification
 
-Draft; to be verified in item 1 of the decision G work list in the
-[completion roadmap](completion-roadmap.md#decisions-and-work-that-cut-across-steps).
-This table becomes the single source of truth for which files may require
-PowerShell 7 (host only) and which must stay Windows PowerShell 5.1 compatible
-(guest-executed).
+Classification of the 205 scripts under `TestScripts` (src 70, Tests 105, plus
+support, offline and standalone scripts; verified by the classify worker
+report; unreviewed). It is the source of truth for which files may
+require PowerShell 7 (host only) and which must stay Windows PowerShell 5.1
+compatible (guest-executed). The file lists the gate enforces live in
+`Tests\GuestScriptParse.ps1`.
 
-| Class | Runs on | Required edition | Starting-point members |
-| --- | --- | --- | --- |
-| Host-only | Host and test runner | PowerShell 7 (planned) | Host orchestration files in `src` (to be listed by name in item 1; for example `PilotConnectedLaunch.ps1`, `G1bLiveSeriesAdapter.ps1`, `PilotRunner.ps1` and `PilotGuardianLaunch.ps1`, which only carry or validate the guest `powershell.exe` path), `Tests`, offline fixtures |
-| Guest-executed | Guest | Windows PowerShell 5.1 | Only the embedded scriptblocks in `src\GuestConfig.ps1`; `Pilot*`, clock, bugcheck and test-network scriptblocks sent with `Invoke-Command`; the `$startScript` scriptblock that starts `powershell.exe` (`PilotConnectedLaunch.ps1:3067-3069`); guardian support script `support\PilotConnectedGuardian.ps1` |
-| Either console | Host or guest | 5.1-compatible | `offline\Invoke-PilotOffline*.ps1` |
+| Class | Count | Runs on | Required edition | Members |
+| --- | --- | --- | --- | --- |
+| Dual (copied to and run on the guest, also dot-sourced by the host) | 8 `src` files | Host and guest | `#Requires -Version 5.1` | `PilotCustodyNative`, `PilotOriginalProcessHandle`, `PilotFiniteFence`, `PilotSuspendedLaunch`, `PilotGuestReservation`, `PilotTransportAuth`, `SafePath`, `CtsTrafficArguments` |
+| Guest-only | 2 | Guest | `#Requires -Version 5.1` | `support\PilotConnectedGuardian.ps1`, `support\PilotGuardian.ps1` |
+| Mixed (host code plus blocks that run on the guest) | 32 `src` files | Host, with guest blocks | Existing `#Requires` unchanged (5.1 only where it already was); whole file parsed under 5.1 by the gate | `BugcheckTest`, `Clock`, `DebuggerCache`, `G1bLiveSeriesAdapter`, `GuestConfig`, `Inventory`, `PoolTag`, `PilotDirectory`, `Snapshot`, `TestNetwork`, `PilotBinary`, `PilotConnectedLaunch`, `PilotCrash`, `PilotCrashCapture`, `PilotGuardianResult`, `PilotGuardianStage`, `PilotGuardianStartup`, `PilotGuardianStop`, `PilotHealth`, `PilotHeartbeat`, `PilotListener`, `PilotNetwork`, `PilotProcess`, `PilotReboot`, `PilotRebootRecovery`, `PilotRunCloseout`, `PilotRunner`, `PilotSystemDump`, `PilotWer`, `PilotWerTransfer`, `Provision`, `Transport` |
+| Standalone device scripts | 2 | Device | `#Requires -Version 5.1` | `ctsTraffic_reliability_capture_device_profile.ps1`, `ctsTraffic_reliability_populate_template.ps1` |
+| Host bootstrap | 1 | Host, parsed on 5.1 so the guard can explain | none | `src\HostRequirements.ps1` |
+| Pure host-only | Remaining `src` files, `Tests`, offline scripts | Host and test runner | PowerShell 7.5 (`#Requires -Version 7.5` on the 9 `src` and 12 `Tests` files that carried 5.1; other files have no `#Requires` and are covered by the guard in `CtsReliability.psm1`) | `ApprovalEnvelope`, `CanonicalJson`, `Lab`, `PilotHostAdmissionStore`, `PilotHostAdmissionWrapper`, `Scenario`, `ScenarioLegacyPreset`, `ScenarioSchema`, `ScenarioTranslator`, and the rest |
 
 Classify a file by the code it contains, not by the child it launches. The
-scriptblocks inside a host file are guest-executed even though the file is
-host-side, so the file keeps `5.1` only if the scriptblock cannot be split out.
+scriptblocks inside a mixed file are guest-executed even though the file is
+host-side; the gate parses the whole file under 5.1 as a conservative superset.
+A new guest-executed file must be added to `Tests\GuestScriptParse.ps1`; the
+gate does not discover unclassified files by itself. The gate is a 5.1 parse
+plus a token/AST scan for known 7-only constructs (`?.`, `??`, `??=`, `?:`,
+`&&`, `||`, `ConvertFrom-Json -AsHashtable/-DateKind`, `Join-String`,
+`-AsByteStream`, `utf8NoBOM`, `ForEach-Object -Parallel`), with mutation tests
+and a reasoned allow-list (currently empty). It is not execution under 5.1:
+7-only cmdlets or .NET members not on the list are not caught.
+
+Three mixed files (`G1bLiveSeriesAdapter`, `PilotConnectedLaunch`, `Provision`)
+keep `#Requires -Version 5.1` although they hold host-only code; they are
+classified mixed, and their host-only paths rely on the `CtsReliability.psm1`
+guard, so the `#Requires` line must not be read as a statement that they run
+on a 5.1 host.
+
+The runner starts its child as `$PSHOME\pwsh.exe`. A version check treats a
+prerelease of exactly 7.5.0 as below the minimum (fail closed) and accepts
+later prereleases such as 7.6.0-preview. The cross-process singleton and
+reconciliation-signature tests run PowerShell 7 on both sides, because no 5.1
+signer or verifier exists.
 
 ## How to run
 
 Requirements:
 
-- Pester 5 or later in each edition you run. The results below used Pester
-  6.2.0 in PowerShell 7 and Pester 5.7.1 in Windows PowerShell 5.1.
+- PowerShell 7.5 or later (Core) and Pester 6 or later. Started from Windows
+  PowerShell 5.1 the runner stops with a clear message. The results below
+  are historical: Pester 6.2.0 in PowerShell 7 and Pester 5.7.1 in Windows
+  PowerShell 5.1 (the 5.1 column is no longer produced by the runner).
 - No elevation is needed. Elevated-only tests skip themselves.
 - The Hyper-V PowerShell module must be installed for the provisioning tests.
   They mock every Hyper-V cmdlet, but Pester can only mock a command that
   exists. Without the module, those tests are skipped.
 
-Run everything under both editions from the repository root (being narrowed
-per decision G in the [completion roadmap](completion-roadmap.md#decisions-and-work-that-cut-across-steps):
-host tests under PowerShell 7 only, plus a small 5.1 smoke test for guest-side
-scripts; not done yet):
+Run the host suite under PowerShell 7 from the repository root:
 
 ```powershell
 .\TestScripts\Reliability\Tests\Invoke-CtsReliabilityTests.ps1
 ```
 
-The runner starts a clean `-NoProfile` child process per edition and writes
+The runner starts a clean `-NoProfile` child process per step and writes
 these files to `TestScripts\Reliability\Tests\results\<utc>\`, which git
 ignores:
 
 | File | Contents |
 | --- | --- |
-| `summary.md` | Totals per edition, per-file counts, and failed test names |
-| `<edition>.nunit.xml` | NUnit XML for tools or pipelines |
+| `summary.md` | Totals per step, per-file counts, and failed test names |
+| `<edition>.nunit.xml` | NUnit XML for tools or pipelines (host step) |
 | `<edition>.summary.json` | Machine-readable counts |
 
-The runner exits with code 1 if any test fails or an edition cannot run.
+The runner exits with code 1 if any test fails or a step cannot run.
 
 | Option | Effect |
 | --- | --- |
-| `-Edition pwsh` or `-Edition powershell` | Run one edition only |
+| `-IncludeGuestSmoke` | Also run a Windows PowerShell 5.1 step that parses the guest-executed files under `powershell.exe` (no Pester) |
+| `-PlanOnly` | Print the run plan and exit; runs and writes nothing |
+| `-Edition pwsh` | The only accepted value; `powershell` is rejected (use `-IncludeGuestSmoke`) |
 | `-IncludeShare` | Also run tests that read the real debugger MSI from the internal share configured in `lab.local.json` |
 | `-ExcludeLive` | Skip tests that read the real local machine |
 | `-Path <file>` | Run selected test files |
@@ -194,7 +219,7 @@ NotRun are the `-ExcludeLive` tag exclusion: `Credential` 5, `DebuggerCache` 3,
 `GuestConfig` 1 (the live dry-run at `GuestConfig.Tests.ps1:3126`), `Inventory` 9,
 `PilotListener` 1, `PoolTag` 1, `Snapshot` 5; the `Clock` test passed.
 
-Per-file counts, identical on both editions unless stated above:
+Per-file counts (measured under PowerShell 7; historical figures predate decision G) unless stated above:
 `ApprovalEnvelope` 678 (plus 2 intentional skips), `TestNetwork` 749,
 `EntryScripts` 64, `LabAddresses` 313, `ScenarioMultiAddress` 93,
 `ScenarioEquivalence` 51, `CtsTrafficArguments` 365, `PilotSuspendedLaunch` 121,
@@ -207,9 +232,9 @@ runs are in [STATUS](STATUS.md#tests-offline-arm64-unless-noted).
 
 `PilotOfflineAdmission` is not a failure: its `Describe` (about line 511, 6 tests)
 is skipped unless `$env:CTS_ADMISSION_SCRATCH` is set, which only the dedicated
-launcher sets. The launcher requires PowerShell `7.6.*` (about lines 405 and 423),
-so it was not run on this 7.7.1 host; the pin relaxation (decision F) is queued and
-must be proven on the ARM64 laptop (7.7.1).
+launcher sets. The launcher previously required PowerShell `7.6.*` and so was not run on
+this 7.7.1 host; the patch relaxes it to Core 7.6 or later (decision F; unreviewed, not
+run) and it must be proven on the ARM64 laptop (7.7.1).
 
 ## Manual verification not automated
 

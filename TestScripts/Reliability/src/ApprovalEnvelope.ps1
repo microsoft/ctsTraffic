@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.5
 <#
 Purpose:
     Dot-sourced helper library (S14): the signed approval envelope, its trusted-key verifier, the single-use

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.5
 #Requires -Modules @{ ModuleName = 'Pester'; RequiredVersion = '6.2.0' }
 
 <#
@@ -6,8 +6,8 @@ Purpose:
     Independent offline Pester 6.2.0 contract tests for
     `src\PilotHostAdmissionWrapper.ps1` (Step 3A Slice 3A-1 & Step 3B Slice 3B-1).
     Covers ephemeral and persisted CNG KSP ECDSA P-256 authority signing and
-    verification (including cross-edition interchange between PowerShell 5.1
-    and PowerShell 7+), persisted key ExportPolicy=None and Security Descr
+    verification (including interchange between separate PowerShell 7
+    processes), persisted key ExportPolicy=None and Security Descr
     protection, atomic `RegCreateKeyExW` registry anchor creation, full
     ancestor-to-leaf ACL enforcement, DPAPI anchor corruption handling,
     complete `StoreEnrollment` persistence and fresh-process
@@ -22,9 +22,10 @@ Purpose:
     standalone runner.
 
 Preconditions:
-    - Windows PowerShell 5.1 or PowerShell 7+ on Windows with Pester 6.2.0.
-    - Both `pwsh.exe` and `powershell.exe` available on PATH / System32 for
-      cross-edition signature interchange and fresh-process recovery tests.
+    - PowerShell 7.5+ (pwsh) on Windows with Pester 6.2.0. The wrapper is host-only (decision G); no Windows
+      PowerShell 5.1 signer or verifier exists, so no 5.1 leg is tested.
+    - `pwsh.exe` (this host's `$PSHOME`) for the separate-process signature interchange and fresh-process
+      recovery tests.
     - Sibling `..\CtsReliability.psm1`, `..\src\PilotCustodyNative.ps1`,
       `..\src\PilotFiniteFence.ps1`, `..\src\PilotGuestReservation.ps1`,
       `..\src\PilotHostAdmissionStore.ps1`, and
@@ -102,21 +103,9 @@ Describe 'PilotHostAdmissionWrapper offline authority contract' -Tag 'PilotHostA
             $null = Get-Command -Name $fnName -CommandType Function -ErrorAction Stop
         }
 
-        $script:OtherEditionExe = if ($PSVersionTable.PSEdition -eq 'Desktop') {
-            (Get-Command -Name 'pwsh.exe' -ErrorAction Stop).Source
-        }
-        else {
-            Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        }
-        if (-not (Test-Path -LiteralPath $script:OtherEditionExe -PathType Leaf)) {
-            throw "Fixture prerequisite missing other PowerShell edition: $($script:OtherEditionExe)"
-        }
-
-        $script:CurrentEditionExe = if ($PSVersionTable.PSEdition -eq 'Desktop') {
-            Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        }
-        else {
-            (Get-Command -Name 'pwsh.exe' -ErrorAction Stop).Source
+        $script:CurrentEditionExe = Join-Path $PSHOME 'pwsh.exe'
+        if (-not (Test-Path -LiteralPath $script:CurrentEditionExe -PathType Leaf)) {
+            throw "Fixture prerequisite missing pwsh.exe under PSHOME: $($script:CurrentEditionExe)"
         }
 
         $script:CurrentUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -743,7 +732,9 @@ namespace Cts.Pilot.TestHelpers
             $verified | Should -BeTrue
         }
 
-        It 'interchanges ECDSA-P256 reconciliation signatures bidirectionally across PowerShell 5.1 and 7+' {
+        # Host-only since decision G (#Requires 7.5): a Windows PowerShell 5.1 child can no longer load the wrapper, and no
+        # 5.1 signer exists, so the interchange is exercised between this process and a separate pwsh process.
+        It 'interchanges ECDSA-P256 reconciliation signatures bidirectionally across separate PowerShell 7 processes' {
             $ids = @{
                 AuthorizationId  = [guid]::NewGuid().ToString('D')
                 StoreId          = [guid]::NewGuid().ToString('D')
@@ -757,7 +748,7 @@ namespace Cts.Pilot.TestHelpers
                 EvidenceDigest   = 'FEDCBA0987654321' * 4
             }
 
-            # Direction 1: sign in the OTHER PowerShell edition, verify in CURRENT edition
+            # Direction 1: sign in a separate child process, verify in this process
             $signScript = @'
 $ErrorActionPreference = 'Stop'
 . $env:CTS_WRAPPER_PATH
@@ -783,7 +774,7 @@ finally {
     $signer.Dispose()
 }
 '@
-            $rawAuthJson = Invoke-ChildEditionScript -Executable $script:OtherEditionExe -ScriptText $signScript -Environment @{
+            $rawAuthJson = Invoke-ChildEditionScript -Executable $script:CurrentEditionExe -ScriptText $signScript -Environment @{
                 CTS_WRAPPER_PATH    = $script:WrapperPath
                 CTS_SIGN_INPUT_JSON = ($ids | ConvertTo-Json -Compress)
             }
@@ -819,7 +810,7 @@ finally {
                 -ExpectedEvidenceDigest $ids.EvidenceDigest
             $verifiedInCurrent | Should -BeTrue
 
-            # Direction 2: sign in CURRENT edition, verify in the OTHER PowerShell edition
+            # Direction 2: sign in this process, verify in a separate child process
             $localSigner = New-TrackedSigner
             $localAuth = New-CtsPilotSignedReconciliation `
                 -Signer $localSigner `
@@ -870,7 +861,7 @@ $ok = Test-CtsPilotSignedReconciliation `
 if (-not $ok) { throw 'Expected true from Test-CtsPilotSignedReconciliation.' }
 'VERIFIED_TRUE'
 '@
-            $verifyOut = Invoke-ChildEditionScript -Executable $script:OtherEditionExe -ScriptText $verifyScript -Environment @{
+            $verifyOut = Invoke-ChildEditionScript -Executable $script:CurrentEditionExe -ScriptText $verifyScript -Environment @{
                 CTS_WRAPPER_PATH     = $script:WrapperPath
                 CTS_VERIFY_AUTH_JSON = ($localAuth | ConvertTo-Json -Compress)
             }
@@ -1934,7 +1925,7 @@ if (-not $ok) { throw 'Expected true from Test-CtsPilotSignedReconciliation.' }
                 Should -Throw -ErrorId 'PilotHostAdmissionAuthorityKeyMissing*'
         }
 
-        It 'signs and verifies with persisted CNG keys bidirectionally across PowerShell 5.1 and 7+' {
+        It 'signs and verifies with persisted CNG keys bidirectionally across separate PowerShell 7 processes' {
             $ids = @{
                 AuthorizationId  = [guid]::NewGuid().ToString('D')
                 StoreId          = [guid]::NewGuid().ToString('D')
@@ -1948,7 +1939,7 @@ if (-not $ok) { throw 'Expected true from Test-CtsPilotSignedReconciliation.' }
                 EvidenceDigest   = 'FEDCBA0987654321' * 4
             }
 
-            # Direction 1: create persisted key in current edition, open + sign in other edition, verify in current edition
+            # Direction 1: create persisted key here, open + sign in a separate child process, verify here
             $kn1 = New-TrackedPersistedKeyName
             $s1 = New-TrackedPersistedSigner -KeyName $kn1
             $sha1 = $s1.PublicKeySha256
@@ -1979,7 +1970,7 @@ finally {
     $signer.Dispose()
 }
 '@
-            $auth1Json = Invoke-ChildEditionScript -Executable $script:OtherEditionExe -ScriptText $childOpenAndSign -Use3b1Scratch -Environment @{
+            $auth1Json = Invoke-ChildEditionScript -Executable $script:CurrentEditionExe -ScriptText $childOpenAndSign -Use3b1Scratch -Environment @{
                 CTS_WRAPPER_PATH    = $script:WrapperPath
                 CTS_KEY_NAME        = $kn1
                 CTS_SIGN_INPUT_JSON = ($ids | ConvertTo-Json -Compress)
@@ -2014,7 +2005,7 @@ finally {
                 -ExpectedFrozenTailHash $ids.FrozenTailHash `
                 -ExpectedEvidenceDigest $ids.EvidenceDigest) | Should -BeTrue
 
-            # Direction 2: create persisted key + sign in other edition, open + verify + re-sign in current edition, verify in other edition
+            # Direction 2: create persisted key + sign in a separate child process, open + verify here
             $kn2 = New-TrackedPersistedKeyName
             $childCreateAndSign = @'
 $ErrorActionPreference = 'Stop'
@@ -2041,7 +2032,7 @@ finally {
     $signer.Dispose()
 }
 '@
-            $auth2Json = Invoke-ChildEditionScript -Executable $script:OtherEditionExe -ScriptText $childCreateAndSign -Use3b1Scratch -Environment @{
+            $auth2Json = Invoke-ChildEditionScript -Executable $script:CurrentEditionExe -ScriptText $childCreateAndSign -Use3b1Scratch -Environment @{
                 CTS_WRAPPER_PATH    = $script:WrapperPath
                 CTS_KEY_NAME        = $kn2
                 CTS_SIGN_INPUT_JSON = ($ids | ConvertTo-Json -Compress)
@@ -2117,8 +2108,9 @@ finally {
     }
 
     Context '6. StoreEnrollment Persistence & Fresh-Process Recovery (Slice 3B-1)' {
-        It 'persists complete StoreEnrollment and recovers + reconciles a Blocked store in a brand-new child PowerShell process (same and cross edition)' {
-            foreach ($targetExe in @($script:CurrentEditionExe, $script:OtherEditionExe)) {
+        It 'persists complete StoreEnrollment and recovers + reconciles a Blocked store in a brand-new child PowerShell process' {
+            # The other-edition (5.1) leg was removed: the store is host-only (#Requires 7.5) since decision G.
+            foreach ($targetExe in @($script:CurrentEditionExe)) {
                 $f = New-AnchoredStoreFixture -UsePersistedSigner -Use3b1Scratch
                 $f.Binding.AuthorityKeyName | Should -BeExactly $f.Signer.KeyName
                 $f.Binding.LiveDebt | Should -BeExactly 'PrivilegeSeparatedAdminRollback'
