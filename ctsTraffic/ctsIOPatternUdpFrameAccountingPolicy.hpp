@@ -23,7 +23,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // ctl headers
 #include <ctFailfast.hpp>
 
-namespace ctsTraffic::details::pattern
+namespace ctsTraffic::pattern
 {
 //
 // UDP client frame accounting: the circular frame queue and the render decision
@@ -268,4 +268,4 @@ private:
     size_t m_headIndex{0};
     uint32_t m_frameSizeBytes;
 };
-} // namespace ctsTraffic::details::pattern
+} // namespace ctsTraffic::pattern

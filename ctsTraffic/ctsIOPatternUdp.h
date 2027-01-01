@@ -38,7 +38,7 @@ class ctsSocket;
 // The UDP engine seams (refactor plan, "UDP engine plan"). The production implementations live in
 // ctsIOPatternUdpServices.{h,cpp} and are wired through ctsIOPatternFactory.cpp.
 //
-namespace ctsTraffic::details::pattern
+namespace ctsTraffic::pattern
 {
 // Move-only RAII guard keeping ctsSocket alive for the duration of its critical-section lock.
 // m_socket is declared BEFORE m_lock so reverse-order destruction releases m_lock before dropping m_socket.
@@ -161,4 +161,4 @@ concept ctsIoPatternUdpServicesType =
         { T::AcquireSocketLock(parent) } noexcept -> std::same_as<ctsIoPatternUdpSocketLock>;
         { T::PrintConnectionResults(address, address, error, stats) } noexcept;
     };
-} // namespace ctsTraffic::details::pattern
+} // namespace ctsTraffic::pattern

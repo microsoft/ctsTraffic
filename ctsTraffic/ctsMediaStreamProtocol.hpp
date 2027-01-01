@@ -35,7 +35,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wil/network.h>
 #include <wil/resource.h>
 
-namespace ctsTraffic::details::pattern
+namespace ctsTraffic::pattern
 {
 //
 // UDP datagram framing of the MediaStream protocol (behavior contract section 8), host byte order:
@@ -53,6 +53,8 @@ inline constexpr uint32_t c_udpFramingSequenceOffset = c_udpFramingFlagBytes;
 inline constexpr uint32_t c_udpFramingQpcOffset = c_udpFramingSequenceOffset + 8;
 inline constexpr uint32_t c_udpFramingQpfOffset = c_udpFramingQpcOffset + 8;
 inline constexpr uint32_t c_udpFramingDataHeaderBytes = c_udpFramingQpfOffset + 8;
+// below two headers, splitting a frame can underflow the payload length of a datagram
+inline constexpr uint32_t c_udpFramingMinDatagramMaxBytes = 2 * c_udpFramingDataHeaderBytes;
 inline constexpr char c_udpFramingStartString[] = "START";
 inline constexpr uint32_t c_udpFramingStartBytes = 5;
 
@@ -154,7 +156,7 @@ public:
     static void ParseStartMessage(_In_reads_bytes_(inputLength) const char* inputBuffer, uint32_t inputLength)
     {
         if (inputLength == c_udpFramingStartBytes &&
-            0 == memcmp(inputBuffer, c_udpFramingStartString, c_udpFramingStartBytes))
+            memcmp(inputBuffer, c_udpFramingStartString, c_udpFramingStartBytes) == 0)
         {
             return;
         }
@@ -164,7 +166,7 @@ public:
             std::string(inputBuffer, inputLength).c_str());
     }
 };
-} // namespace ctsTraffic::details::pattern
+} // namespace ctsTraffic::pattern
 
 namespace ctsTraffic
 {
@@ -284,11 +286,11 @@ public:
             {
                 if (m_bytesToSend > m_maxDatagramSize)
                 {
-                    m_wsaBufArray[4].len = m_maxDatagramSize - details::pattern::c_udpFramingDataHeaderBytes;
+                    m_wsaBufArray[4].len = m_maxDatagramSize - pattern::c_udpFramingDataHeaderBytes;
                 }
                 else
                 {
-                    m_wsaBufArray[4].len = static_cast<uint32_t>(m_bytesToSend - details::pattern::c_udpFramingDataHeaderBytes);
+                    m_wsaBufArray[4].len = static_cast<uint32_t>(m_bytesToSend - pattern::c_udpFramingDataHeaderBytes);
                 }
 
                 auto totalBytesToSend =
@@ -296,11 +298,11 @@ public:
 
                 // must guarantee that after we send this datagram we have enough bytes for the next send if there are bytes left over
                 const auto bytesRemaining = m_bytesToSend - static_cast<int64_t>(totalBytesToSend);
-                if (bytesRemaining > 0 && bytesRemaining <= details::pattern::c_udpFramingDataHeaderBytes)
+                if (bytesRemaining > 0 && bytesRemaining <= pattern::c_udpFramingDataHeaderBytes)
                 {
                     // subtract out enough bytes so the next datagram will be large enough for the header and at least one byte of data
                     auto newLength = m_wsaBufArray[4].len;
-                    const auto deltaToRemove = details::pattern::c_udpFramingDataHeaderBytes + 1 - static_cast<uint32_t>(bytesRemaining);
+                    const auto deltaToRemove = pattern::c_udpFramingDataHeaderBytes + 1 - static_cast<uint32_t>(bytesRemaining);
                     newLength -= deltaToRemove;
 
                     m_wsaBufArray[4].len = newLength;
@@ -332,12 +334,12 @@ public:
         m_maxDatagramSize(ctsConfig::GetMediaStream().DatagramMaxSize)
     {
         CTS_FAIL_FAST_IF_MSG(
-            bytesToSend <= details::pattern::c_udpFramingDataHeaderBytes,
+            bytesToSend <= pattern::c_udpFramingDataHeaderBytes,
             "ctsMediaStreamSendRequests requires a buffer size to send larger than the ctsTraffic UDP header");
 
         // buffer layout: header#, seq. number, qpc, qpf, then the buffered data
-        m_wsaBuffer[0].buf = reinterpret_cast<char*>(const_cast<uint16_t*>(&details::pattern::c_udpFramingFlagData));
-        m_wsaBuffer[0].len = details::pattern::c_udpFramingFlagBytes;
+        m_wsaBuffer[0].buf = reinterpret_cast<char*>(const_cast<uint16_t*>(&pattern::c_udpFramingFlagData));
+        m_wsaBuffer[0].len = pattern::c_udpFramingFlagBytes;
 
         m_wsaBuffer[1].buf = reinterpret_cast<char*>(&m_sequenceNumber);
         m_wsaBuffer[1].len = sizeof(m_sequenceNumber);

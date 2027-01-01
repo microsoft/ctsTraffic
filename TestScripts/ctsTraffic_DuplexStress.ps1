@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-    Template Duplex RIO stress under AMD64 CDB; local Release or opt-in two-VM three-flavor execution.
+    Duplex RIO stress under AMD64 CDB; local Release or opt-in two-VM three-flavor execution.
 
 .DESCRIPTION
     Purpose:
       Dual-purpose standalone stress orchestrator and dot-sourced worker library
       (-WorkerLibrary; normally launched via TestScripts\ctsTraffic_duplex_stress.cmd).
-      Drives a 6-row Template-engine Duplex RIO stress matrix (template-only
+      Drives a 6-row Duplex RIO stress matrix (
       -IO:rioiocp -Verify:data -PrePostSends:8) across mismatch, broker (rolling client
       TimeLimit cohorts), and combined faults, receive depths 1/5, graceful/rude shutdown,
       and off/ranged pacing under AMD64 CDB.
@@ -845,7 +845,7 @@ function Invoke-Stress {
                 MinLifetimeSeconds = $MinLifetimeSeconds; MaxLifetimeSeconds = $MaxLifetimeSeconds
                 StartupSeconds = $StartupSeconds; DrainSeconds = $DrainSeconds; WatchdogSeconds = $WatchdogSeconds
                 BaselineTimeoutSeconds = $BaselineTimeoutSeconds; DumpGraceSeconds = $DumpGraceSeconds; MinFreeGiB = $MinFreeGiB
-                Debugger = $Debugger; Engine = 'template'; Configuration = 'x64 Release + existing AppVerifier'
+                Debugger = $Debugger; Configuration = 'x64 Release + existing AppVerifier'
                 Transport = 'TCP loopback (dedicated, isolated test host required; not shared-host assurance)'
             }
             if ($List) {

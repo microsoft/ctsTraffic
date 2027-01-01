@@ -1,6 +1,6 @@
 # ctsTraffic Graceful Early Exit & Generic Server Design and Implementation Plan
 
-> **Tracking Status (2026-12-26):** Design approved with all §9 policy defaults locked in. Implementation (Phases 1–5) is intentionally deferred to a **separate follow-up topic branch** after `user/khorton/iopattern_refactor` completes template parity, performance benchmarking, and legacy `ctsIOPattern.*` removal.
+> **Tracking Status (2026-12-26):** Design approved with all §9 policy defaults locked in. Implementation (Phases 1–5) is intentionally deferred to a **separate follow-up topic branch** after `user/khorton/iopattern_refactor` completes template parity and performance benchmarking. The legacy `ctsIOPattern.*` removal it also waited on is done.
 
 ## 1. Problem Statement & Goals
 

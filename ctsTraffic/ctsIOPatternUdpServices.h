@@ -25,7 +25,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wil/resource.h>
 #include <wil/network.h>
 
-namespace ctsTraffic::details::pattern
+namespace ctsTraffic::pattern
 {
 // A one-shot threadpool timer. The callback-only form runs on the process threadpool environment from ctsConfig; the
 // two-argument form names the environment explicitly (nullptr is the default process threadpool).
@@ -79,4 +79,4 @@ public:
 };
 
 static_assert(ctsIoPatternUdpServicesType<ctsIoPatternUdpProductionServices>);
-} // namespace ctsTraffic::details::pattern
+} // namespace ctsTraffic::pattern

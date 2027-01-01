@@ -23,7 +23,6 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsMediaStreamClient.h"
 #include "ctsWinsockLayer.h"
 #include "ctsIOTask.hpp"
-#include "ctsIOPatternBufferPolicy.hpp"
 #include "ctsSocket.h"
 #include "ctsConfig.h"
 // wil headers always included last
@@ -82,8 +81,7 @@ namespace ctsTraffic
                 return;
             }
 
-            // always register our ctsIOPattern callback since it's necessary for this IO Pattern
-            // this callback can be invoked out-of-band directly from the IO Pattern class
+            // the UDP client pattern issues tasks from its timers, outside the completion path, through this callback
             try
             {
                 ctsIoPatternCallback_t callback(
@@ -107,8 +105,8 @@ namespace ctsTraffic
                             }
 
                             //
-                            // the below check with increment_io avoids a possible race-condition: 
-                            // - if increment_io() returns 1, it means our IO count in the main loop
+                            // the below check with IncrementIo avoids a possible race-condition:
+                            // - if IncrementIo() returns 1, it means our IO count in the main loop
                             //   hit an io_count of 0 : which means that main thread will be completing this socket
                             // - if this OOB callback ever returns 1, we cannot use this socket, since this socket
                             //   will either be completed soon, or will have already been completed
@@ -125,7 +123,7 @@ namespace ctsTraffic
                                 const IoImplStatus status = ctsMediaStreamClientIoImpl(
                                     lambdaSharedSocket, lambdaLockedSocket.GetSocket(), lambdaLockedPattern, task);
                                 // decrement the IO count that we added before calling the Impl
-                                // - complete_state if this happened to be the final IO ref-count
+                                // - CompleteState if this happened to be the final IO ref-count
                                 if (lambdaSharedSocket->DecrementIo() == 0)
                                 {
                                     lambdaCompletionError = static_cast<DWORD>(status.m_errorCode);
@@ -210,7 +208,7 @@ namespace ctsTraffic
             {
                 const auto socket = lockedSocket.GetSocket();
                 const wil::network::socket_address targetAddress(sharedSocket->GetRemoteSockaddr());
-                const ctsTask startTask = details::pattern::ctsIoPatternUdpFraming::MakeStartTask();
+                const ctsTask startTask = pattern::ctsIoPatternUdpFraming::MakeStartTask();
 
                 // Not add-ref'ing the IO on the socket since this is a single send() simulating connect()
                 wsIOResult response;

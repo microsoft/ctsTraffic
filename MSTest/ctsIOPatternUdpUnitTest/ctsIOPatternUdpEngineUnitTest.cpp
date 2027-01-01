@@ -49,7 +49,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace ctsTraffic;
-using namespace ctsTraffic::details::pattern;
+using namespace ctsTraffic::pattern;
 
 namespace
 {
@@ -247,14 +247,14 @@ public:
     {
         m_canceled = true;
         m_pendingDelay.reset();
-        if (m_disarmCounter != nullptr)
-        {
-            ++*m_disarmCounter;
-        }
     }
 
     void CancelAndWait() noexcept
     {
+        if (m_callbackInFlight)
+        {
+            SimulateInFlightCallback();
+        }
         DisarmPermanently();
         if (m_cancelCounter != nullptr)
         {
@@ -287,7 +287,8 @@ public:
     std::optional<int64_t> m_pendingDelay;
     ctsIoPatternUdpTimerCallback_t m_timerCallback;
     int* m_cancelCounter{nullptr};
-    int* m_disarmCounter{nullptr};
+    // a callback is running while CancelAndWait waits
+    bool m_callbackInFlight{false};
     bool m_canceled{false};
 };
 
@@ -590,14 +591,14 @@ struct ClientScenario
     ctsTask Receive()
     {
         const auto task = m_client.InitiateIo();
-        Assert::IsTrue(ctsTaskAction::Recv == task.m_ioAction);
+        Assert::IsTrue(task.m_ioAction == ctsTaskAction::Recv);
         return task;
     }
 
     void Complete(const ctsTask& task, const std::vector<char>& datagram)
     {
         Deliver(task, datagram);
-        Assert::IsTrue(ctsIoStatus::ContinueIo == m_client.CompleteIo(task, static_cast<uint32_t>(datagram.size()), NO_ERROR));
+        Assert::IsTrue(m_client.CompleteIo(task, static_cast<uint32_t>(datagram.size()), NO_ERROR) == ctsIoStatus::ContinueIo);
     }
 
     [[nodiscard]] std::vector<char> Frame(int64_t sequence, int64_t senderQpc) const
@@ -612,12 +613,12 @@ struct ClientScenario
         Assert::IsTrue(timer.m_pendingDelay == int64_t{1500});
         SetTime(11500);
         timer.Fire();
-        Assert::IsTrue(1 == m_callbacks.size());
+        Assert::IsTrue(m_callbacks.size() == 1);
         const auto& start = m_callbacks[0];
-        Assert::IsTrue(ctsTaskAction::Send == start.m_ioAction);
+        Assert::IsTrue(start.m_ioAction == ctsTaskAction::Send);
         Assert::AreEqual(5U, start.m_bufferLength);
-        Assert::IsTrue(0 == memcmp(start.m_buffer, "START", 5));
-        Assert::IsTrue(ctsIoStatus::ContinueIo == m_client.CompleteIo(start, 5, NO_ERROR));
+        Assert::IsTrue(memcmp(start.m_buffer, "START", 5) == 0);
+        Assert::IsTrue(m_client.CompleteIo(start, 5, NO_ERROR) == ctsIoStatus::ContinueIo);
     }
 
     FakeServices m_services;
@@ -637,27 +638,27 @@ void RunServerPacedFrames(bool failSecondFrame)
     ctsIoPatternUdpServer<FakeServices, FakeTimestampClock> server(buffers.Get(), 1, c_frameBytes, 2 * c_frameBytes, FakeTimestampClock{&time});
 
     const auto id = server.InitiateIo();
-    Assert::IsTrue(ctsTaskAction::Send == id.m_ioAction);
-    Assert::IsTrue(ctsTask::BufferType::UdpConnectionId == id.m_bufferType);
+    Assert::IsTrue(id.m_ioAction == ctsTaskAction::Send);
+    Assert::IsTrue(id.m_bufferType == ctsTask::BufferType::UdpConnectionId);
     Assert::AreEqual(c_udpFramingConnectionIdDatagramBytes, id.m_bufferLength);
     Assert::IsFalse(id.m_trackIo);
     uint16_t flag{};
     memcpy(&flag, id.m_buffer, sizeof(flag));
-    Assert::IsTrue(c_udpFramingFlagId == flag);
+    Assert::IsTrue(flag == c_udpFramingFlagId);
     const char* connectionId = id.m_buffer + c_udpFramingFlagBytes;
     for (size_t index = 0; index < c_udpFramingConnectionIdBytes - 1; ++index)
     {
         const char ch = connectionId[index];
         const bool dash = index == 8 || index == 13 || index == 18 || index == 23;
-        Assert::IsTrue(dash ? ch == '-' : 0 != isxdigit(static_cast<unsigned char>(ch)), L"connection ID format");
+        Assert::IsTrue(dash ? ch == '-' : isxdigit(static_cast<unsigned char>(ch)) != 0, L"connection ID format");
     }
     Assert::IsTrue(connectionId[c_udpFramingConnectionIdBytes - 1] == '\0');
-    Assert::IsTrue(0 == memcmp(connectionId, server.Statistics().m_connectionIdentifier, c_udpFramingConnectionIdBytes));
-    Assert::IsTrue(ctsIoStatus::ContinueIo == server.CompleteIo(id, id.m_bufferLength, NO_ERROR));
+    Assert::IsTrue(memcmp(connectionId, server.Statistics().m_connectionIdentifier, c_udpFramingConnectionIdBytes) == 0);
+    Assert::IsTrue(server.CompleteIo(id, id.m_bufferLength, NO_ERROR) == ctsIoStatus::ContinueIo);
 
     const auto checkFrame = [&buffers](const ctsTask& task, uint32_t offset, int64_t delayMs) {
-        Assert::IsTrue(ctsTaskAction::Send == task.m_ioAction);
-        Assert::IsTrue(ctsTask::BufferType::Static == task.m_bufferType);
+        Assert::IsTrue(task.m_ioAction == ctsTaskAction::Send);
+        Assert::IsTrue(task.m_bufferType == ctsTask::BufferType::Static);
         Assert::IsTrue(task.m_trackIo && !task.m_waitAll);
         Assert::AreEqual(c_frameBytes, task.m_bufferLength);
         Assert::AreEqual(offset, task.m_bufferOffset);
@@ -670,7 +671,7 @@ void RunServerPacedFrames(bool failSecondFrame)
     checkFrame(first, 0, 1000);
     Assert::IsTrue(IsEmpty(server.InitiateIo()), L"one frame is outstanding at a time");
     time.m_nowMs = 12250;
-    Assert::IsTrue(ctsIoStatus::ContinueIo == server.CompleteIo(first, c_frameBytes, NO_ERROR));
+    Assert::IsTrue(server.CompleteIo(first, c_frameBytes, NO_ERROR) == ctsIoStatus::ContinueIo);
 
     const auto second = server.InitiateIo();
     checkFrame(second, c_frameBytes, -250);
@@ -821,7 +822,7 @@ public:
         totals.TaskIssued(frame);
         // all bytes are issued: no more IO, and the first completion already reports success
         Assert::IsFalse(totals.MoreIo());
-        Assert::IsTrue(ctsIoPatternError::SuccessfullyCompleted == totals.TaskCompleted(frame, 100));
+        Assert::IsTrue(totals.TaskCompleted(frame, 100) == ctsIoPatternError::SuccessfullyCompleted);
         Assert::IsTrue(100ULL == totals.ConfirmedBytes());
         Assert::IsFalse(totals.MoreIo(), L"the other frame is still in flight");
     }
@@ -833,7 +834,7 @@ public:
         untracked.m_bufferLength = 39;
         totals.TaskIssued(untracked);
         Assert::IsTrue(totals.MoreIo());
-        Assert::IsTrue(ctsIoPatternError::NoError == totals.TaskCompleted(untracked, 39));
+        Assert::IsTrue(totals.TaskCompleted(untracked, 39) == ctsIoPatternError::NoError);
         Assert::IsTrue(0ULL == totals.ConfirmedBytes());
     }
 };
@@ -853,19 +854,19 @@ public:
         // the base time is taken when the ID has been issued and the next request arrives; frames are numbered from 1 (Q23)
         time.m_nowMs = 1010;
         auto next = media.Next();
-        Assert::IsTrue(ctsIoPatternUdpServerStep::SendFrame == next.m_step);
-        Assert::IsTrue(1010 + 100 - 1010 == next.m_timeOffsetMs);
-        Assert::IsTrue(1010 == media.BaseTimeMs());
+        Assert::IsTrue(next.m_step == ctsIoPatternUdpServerStep::SendFrame);
+        Assert::IsTrue(next.m_timeOffsetMs == 1010 + 100 - 1010);
+        Assert::IsTrue(media.BaseTimeMs() == 1010);
 
         // the frame is requested once; nothing more until it completes
-        Assert::IsTrue(ctsIoPatternUdpServerStep::None == media.Next().m_step);
+        Assert::IsTrue(media.Next().m_step == ctsIoPatternUdpServerStep::None);
 
         media.Completed(false, c_frameBytes);
         time.m_nowMs = 1100;
         next = media.Next();
-        Assert::IsTrue(ctsIoPatternUdpServerStep::SendFrame == next.m_step);
-        Assert::IsTrue(1010 + 200 - 1100 == next.m_timeOffsetMs);
-        Assert::IsTrue(static_cast<int64_t>(c_frameBytes) * 8 == observer.m_bits);
+        Assert::IsTrue(next.m_step == ctsIoPatternUdpServerStep::SendFrame);
+        Assert::IsTrue(next.m_timeOffsetMs == 1010 + 200 - 1100);
+        Assert::IsTrue(observer.m_bits == static_cast<int64_t>(c_frameBytes) * 8);
     }
 
     TEST_METHOD(ConnectionIdCompletionIsNotFrameData)
@@ -875,10 +876,10 @@ public:
         ctsIoPatternUdpServerMedia media(FakeTimestampClock{&time}, 10, c_frameBytes, observer);
         std::ignore = media.Next();
         media.Completed(true, 39);
-        Assert::IsTrue(0LL == observer.m_bits);
+        Assert::IsTrue(observer.m_bits == 0LL);
         const auto next = media.Next();
-        Assert::IsTrue(ctsIoPatternUdpServerStep::SendFrame == next.m_step);
-        Assert::IsTrue(int64_t{100} == next.m_timeOffsetMs, L"still the first frame");
+        Assert::IsTrue(next.m_step == ctsIoPatternUdpServerStep::SendFrame);
+        Assert::IsTrue(next.m_timeOffsetMs == int64_t{100}, L"still the first frame");
     }
 
     TEST_METHOD(PartialFrameCompletionDoesNotAdvance)
@@ -889,11 +890,11 @@ public:
         std::ignore = media.Next();
         std::ignore = media.Next();
         media.Completed(false, 40);
-        Assert::IsTrue(ctsIoPatternUdpServerStep::None == media.Next().m_step);
+        Assert::IsTrue(media.Next().m_step == ctsIoPatternUdpServerStep::None);
         media.Completed(false, 60);
         const auto next = media.Next();
-        Assert::IsTrue(ctsIoPatternUdpServerStep::SendFrame == next.m_step);
-        Assert::IsTrue(int64_t{200} == next.m_timeOffsetMs, L"the second frame");
+        Assert::IsTrue(next.m_step == ctsIoPatternUdpServerStep::SendFrame);
+        Assert::IsTrue(next.m_timeOffsetMs == int64_t{200}, L"the second frame");
     }
 };
 
@@ -1011,13 +1012,13 @@ public:
         // only frame 1 is due: the next one is 100 ms away
         harness.m_time.m_nowMs = 200;
         harness.RunRendererTimer();
-        Assert::IsTrue(1 == harness.m_observer.m_successful);
-        Assert::IsTrue(0 == harness.m_observer.m_error);
+        Assert::IsTrue(harness.m_observer.m_successful == 1);
+        Assert::IsTrue(harness.m_observer.m_error == 0);
 
         Assert::IsFalse(harness.Record(1));
-        Assert::IsTrue(1 == harness.m_observer.m_error);
-        Assert::IsTrue(1 == harness.m_observer.m_successful);
-        Assert::IsTrue(2 * c_frameBytes * 8LL == harness.m_observer.m_bits, L"late bytes still count as received");
+        Assert::IsTrue(harness.m_observer.m_error == 1);
+        Assert::IsTrue(harness.m_observer.m_successful == 1);
+        Assert::IsTrue(harness.m_observer.m_bits == 2 * c_frameBytes * 8LL, L"late bytes still count as received");
     }
 
     TEST_METHOD(ClassificationOfEachReceiveKind)
@@ -1037,8 +1038,8 @@ public:
         ctsIoPatternUdpFraming::EncodeConnectionId(idDatagram, std::span<const char, c_udpFramingConnectionIdBytes>{id});
         Assert::IsTrue(ctsIoPatternUdpReceiveKind::ConnectionId == harness.m_media.ClassifyReceive(idDatagram));
         // the ID datagram asks for the next receive
-        Assert::IsTrue(1U == harness.PostNeededReceives());
-        Assert::IsTrue(2 == harness.m_observer.m_errors);
+        Assert::IsTrue(harness.PostNeededReceives() == 1U);
+        Assert::IsTrue(harness.m_observer.m_errors == 2);
     }
 
     TEST_METHOD(ZeroByteReceiveAfterFinishIsIgnored)
@@ -1057,9 +1058,9 @@ public:
     {
         MediaHarness harness;
         std::ignore = harness.m_media.NextReceiveLength();
-        Assert::IsTrue(2U == harness.PostNeededReceives());
+        Assert::IsTrue(harness.PostNeededReceives() == 2U);
         std::ignore = harness.Record(1);
-        Assert::IsTrue(1U == harness.PostNeededReceives());
+        Assert::IsTrue(harness.PostNeededReceives() == 1U);
     }
 
     CTS_STRESS_TEST_METHOD(StopClosesTheTeardownRace)
@@ -1130,7 +1131,7 @@ public:
         // the re-armed START timer does not resend once data has arrived, and does not arm again
         scenario.SetTime(13000);
         services.m_timers[ClientScenario::c_start]->Fire();
-        Assert::IsTrue(1 == scenario.m_callbacks.size());
+        Assert::IsTrue(scenario.m_callbacks.size() == 1);
         Assert::IsFalse(services.m_timers[ClientScenario::c_start]->m_pendingDelay.has_value());
 
         scenario.Complete(scenario.Receive(), scenario.Frame(3, 100));
@@ -1144,12 +1145,12 @@ public:
         scenario.SetTime(15000);
         renderer.Fire();
         Assert::IsFalse(renderer.m_pendingDelay.has_value());
-        Assert::IsTrue(2 == scenario.m_callbacks.size());
+        Assert::IsTrue(scenario.m_callbacks.size() == 2);
         const auto& abort = scenario.m_callbacks[1];
-        Assert::IsTrue(ctsTaskAction::Abort == abort.m_ioAction);
+        Assert::IsTrue(abort.m_ioAction == ctsTaskAction::Abort);
 
-        Assert::IsTrue(ctsIoStatus::ContinueIo == client.CompleteIo(retained, 0, NO_ERROR), L"zero-byte receive after finish");
-        Assert::IsTrue(ctsIoStatus::CompletedIo == client.CompleteIo(abort, 0, NO_ERROR));
+        Assert::IsTrue(client.CompleteIo(retained, 0, NO_ERROR) == ctsIoStatus::ContinueIo, L"zero-byte receive after finish");
+        Assert::IsTrue(client.CompleteIo(abort, 0, NO_ERROR) == ctsIoStatus::CompletedIo);
 
         const auto& stats = client.Statistics();
         Assert::AreEqual(int64_t{5} * c_frameBytes * 8, stats.m_bitsReceived.GetValue());
@@ -1157,13 +1158,15 @@ public:
         Assert::AreEqual(int64_t{1}, stats.m_droppedFrames.GetValue());
         Assert::AreEqual(int64_t{1}, stats.m_duplicateFrames.GetValue());
         Assert::AreEqual(int64_t{1}, stats.m_errorFrames.GetValue());
-        Assert::IsTrue(0 == memcmp(stats.m_connectionIdentifier, c_peerId, sizeof(c_peerId)));
+        Assert::IsTrue(memcmp(stats.m_connectionIdentifier, c_peerId, sizeof(c_peerId)) == 0);
 
         // rows: frame 1, dropped frame 2, frame 4; the duplicate frame 3 prints none
         const auto& jitter = services.m_observer.m_jitter;
         const auto& previous = services.m_observer.m_previousJitter;
         Assert::AreEqual(size_t{3}, jitter.size());
         Assert::AreEqual(size_t{3}, previous.size());
+        Assert::AreEqual(int64_t{1}, jitter[0].m_sequenceNumber);
+        Assert::AreEqual(int64_t{100}, jitter[0].m_senderQpc);
         Assert::IsTrue(ctsIoPatternUdpFrameEntry{} == previous[0]);
         Assert::IsTrue(ctsIoPatternUdpFrameEntry{.m_sequenceNumber = 2} == jitter[1]);
         Assert::IsTrue(ctsIoPatternUdpFrameEntry{} == previous[1]);
@@ -1171,6 +1174,8 @@ public:
         Assert::IsTrue(previous[2] == jitter[0], L"the previous successful frame is frame 1");
         // received 2000 ms apart, sent 3000 ms apart
         Assert::AreEqual(-1000.0, jitter[2].m_estimatedTimeInFlightMs, 0.001);
+        Assert::AreEqual(uint32_t{NO_ERROR}, client.GetLastPatternError());
+        Assert::IsTrue(IsEmpty(client.InitiateIo()), L"no task after the terminal status");
     }
 
     TEST_METHOD(ClientAllLost)
@@ -1186,14 +1191,14 @@ public:
         scenario.SetTime(12000);
         services.m_timers[ClientScenario::c_renderer]->Fire();
         Assert::IsFalse(services.m_timers[ClientScenario::c_renderer]->m_pendingDelay.has_value());
-        Assert::IsTrue(2 == scenario.m_callbacks.size());
+        Assert::IsTrue(scenario.m_callbacks.size() == 2);
         const auto& fatal = scenario.m_callbacks[1];
-        Assert::IsTrue(ctsTaskAction::FatalAbort == fatal.m_ioAction);
+        Assert::IsTrue(fatal.m_ioAction == ctsTaskAction::FatalAbort);
 
-        Assert::IsTrue(ctsIoStatus::FailedIo == client.CompleteIo(fatal, 0, NO_ERROR));
-        Assert::IsTrue(ctsIoStatus::FailedIo == client.CompleteIo(first, 0, WSA_OPERATION_ABORTED));
-        Assert::IsTrue(ctsIoStatus::FailedIo == client.CompleteIo(second, 0, WSA_OPERATION_ABORTED));
-        Assert::IsTrue(c_notAllData == client.GetLastPatternError());
+        Assert::IsTrue(client.CompleteIo(fatal, 0, NO_ERROR) == ctsIoStatus::FailedIo);
+        Assert::IsTrue(client.CompleteIo(first, 0, WSA_OPERATION_ABORTED) == ctsIoStatus::FailedIo);
+        Assert::IsTrue(client.CompleteIo(second, 0, WSA_OPERATION_ABORTED) == ctsIoStatus::FailedIo);
+        Assert::IsTrue(client.GetLastPatternError() == c_notAllData);
         Assert::IsTrue(IsEmpty(client.InitiateIo()));
 
         Assert::AreEqual(int64_t{4}, client.Statistics().m_droppedFrames.GetValue());
@@ -1211,6 +1216,7 @@ public:
             std::ignore = scenario.Receive();
 
             scenario.m_client.StopUnderLock();
+            Assert::AreEqual(size_t{2}, services.m_timers.size());
             for (const auto* timer : services.m_timers)
             {
                 Assert::IsTrue(timer->m_canceled);
@@ -1249,7 +1255,7 @@ public:
 
         // with a live parent the callback acts
         services.m_timers[ClientScenario::c_start]->SimulateInFlightCallback();
-        Assert::IsTrue(1 == scenario.m_callbacks.size());
+        Assert::IsTrue(scenario.m_callbacks.size() == 1);
 
         parent.reset();
         const auto startArms = services.m_timers[ClientScenario::c_start]->m_armed.size();
@@ -1258,10 +1264,31 @@ public:
         services.m_timers[ClientScenario::c_start]->SimulateInFlightCallback();
         services.m_timers[ClientScenario::c_renderer]->SimulateInFlightCallback();
 
-        Assert::IsTrue(1 == scenario.m_callbacks.size());
+        Assert::IsTrue(scenario.m_callbacks.size() == 1);
         Assert::AreEqual(startArms, services.m_timers[ClientScenario::c_start]->m_armed.size());
         Assert::AreEqual(rendererArms, services.m_timers[ClientScenario::c_renderer]->m_armed.size());
         Assert::AreEqual(int64_t{0}, services.m_observer.m_droppedBulk);
+        Assert::AreEqual(0, services.m_observer.m_errors);
+    }
+
+    TEST_METHOD(DrainShutdownStopsTheMediaBeforeWaitingForCallbacks)
+    {
+        ClientScenario scenario;
+        auto& services = scenario.m_services;
+        std::ignore = scenario.Receive();
+        scenario.SetTime(100000);
+        Assert::AreEqual(size_t{2}, services.m_timers.size());
+        for (auto* timer : services.m_timers)
+        {
+            timer->m_callbackInFlight = true;
+        }
+
+        scenario.m_client.DrainShutdown();
+
+        // a callback that was still running during the wait found the media stopped
+        Assert::IsTrue(scenario.m_callbacks.empty());
+        Assert::AreEqual(int64_t{0}, services.m_observer.m_droppedBulk);
+        Assert::AreEqual(0, services.m_observer.m_dropped);
         Assert::AreEqual(0, services.m_observer.m_errors);
     }
 
@@ -1292,20 +1319,20 @@ public:
         TestTime time;
         {
             ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
-            Assert::IsTrue(2 == services.m_timers.size());
+            Assert::IsTrue(services.m_timers.size() == 2);
 
             for (auto count = 0; count < 3; ++count)
             {
                 const auto task = client.InitiateIo();
-                Assert::IsTrue(ctsTaskAction::Recv == task.m_ioAction);
-                Assert::IsTrue(ctsTask::BufferType::Dynamic == task.m_bufferType);
-                Assert::IsTrue(c_frameBytes == task.m_bufferLength);
+                Assert::IsTrue(task.m_ioAction == ctsTaskAction::Recv);
+                Assert::IsTrue(task.m_bufferType == ctsTask::BufferType::Dynamic);
+                Assert::IsTrue(task.m_bufferLength == c_frameBytes);
                 Assert::IsFalse(task.m_trackIo);
             }
             Assert::IsTrue(IsEmpty(client.InitiateIo()));
             Assert::IsFalse(services.m_timers[0]->m_armed.empty());
             Assert::IsFalse(services.m_timers[1]->m_armed.empty());
-            Assert::IsTrue(0 == client.GetRioBufferIdCount());
+            Assert::IsTrue(client.GetRioBufferIdCount() == 0);
         }
     }
 
@@ -1327,8 +1354,8 @@ public:
         ctsIoPatternUdpFraming::EncodeConnectionId(datagram, std::span<const char, c_udpFramingConnectionIdBytes>{id});
         Deliver(first, datagram);
 
-        Assert::IsTrue(ctsIoStatus::ContinueIo == client.CompleteIo(first, static_cast<uint32_t>(datagram.size()), NO_ERROR));
-        Assert::IsTrue(0 == memcmp(client.Statistics().m_connectionIdentifier, id.data(), id.size()));
+        Assert::IsTrue(client.CompleteIo(first, static_cast<uint32_t>(datagram.size()), NO_ERROR) == ctsIoStatus::ContinueIo);
+        Assert::IsTrue(memcmp(client.Statistics().m_connectionIdentifier, id.data(), id.size()) == 0);
         Assert::IsFalse(IsEmpty(client.InitiateIo()));
     }
 
@@ -1345,7 +1372,7 @@ public:
         memcpy(datagram.data(), &c_udpFramingFlagId, c_udpFramingFlagBytes);
         Deliver(first, datagram);
 
-        Assert::IsTrue(ctsIoStatus::ContinueIo == client.CompleteIo(first, static_cast<uint32_t>(datagram.size()), NO_ERROR));
+        Assert::IsTrue(client.CompleteIo(first, static_cast<uint32_t>(datagram.size()), NO_ERROR) == ctsIoStatus::ContinueIo);
 
         std::array<char, c_udpFramingConnectionIdBytes - 1> expectedPrefix{};
         expectedPrefix.fill('A');
@@ -1380,7 +1407,7 @@ public:
             const auto task = client.InitiateIo();
             const auto datagram = MakeFrameDatagram(buffers.m_send, c_frameBytes, sequence, sequence * 500, senderQpfs[index]);
             Deliver(task, datagram);
-            Assert::IsTrue(ctsIoStatus::ContinueIo == client.CompleteIo(task, c_frameBytes, NO_ERROR));
+            Assert::IsTrue(client.CompleteIo(task, c_frameBytes, NO_ERROR) == ctsIoStatus::ContinueIo);
         }
 
         time.m_nowMs = 100000;
@@ -1412,20 +1439,20 @@ public:
             const auto task = client.InitiateIo();
             const auto datagram = MakeFrameDatagram(buffers.m_send, c_frameBytes, sequence, sequence * 100, 1000);
             Deliver(task, datagram);
-            Assert::IsTrue(ctsIoStatus::ContinueIo == client.CompleteIo(task, c_frameBytes, NO_ERROR));
+            Assert::IsTrue(client.CompleteIo(task, c_frameBytes, NO_ERROR) == ctsIoStatus::ContinueIo);
         }
-        Assert::IsTrue(4 == client.Statistics().m_bitsReceived.GetValue() / (c_frameBytes * 8));
+        Assert::IsTrue(client.Statistics().m_bitsReceived.GetValue() / (c_frameBytes * 8) == 4);
 
         time.m_nowMs = 100000;
         services.m_timers[0]->m_timerCallback();
         Assert::IsFalse(callbackTasks.m_overflow);
-        Assert::IsTrue(4 == services.m_observer.m_successful);
-        Assert::IsTrue(4 == client.Statistics().m_successfulFrames.GetValue());
-        Assert::IsTrue(callbackTasks.size() == 1 && ctsTaskAction::Abort == callbackTasks[0].m_ioAction);
-        Assert::IsTrue(0 < services.m_lockCount);
+        Assert::IsTrue(services.m_observer.m_successful == 4);
+        Assert::IsTrue(client.Statistics().m_successfulFrames.GetValue() == 4);
+        Assert::IsTrue(callbackTasks.size() == 1 && callbackTasks[0].m_ioAction == ctsTaskAction::Abort);
+        Assert::IsTrue(services.m_lockCount > 0);
 
-        Assert::IsTrue(ctsIoStatus::CompletedIo == client.CompleteIo(callbackTasks[0], 0, NO_ERROR));
-        Assert::IsTrue(NO_ERROR == client.GetLastPatternError());
+        Assert::IsTrue(client.CompleteIo(callbackTasks[0], 0, NO_ERROR) == ctsIoStatus::CompletedIo);
+        Assert::IsTrue(client.GetLastPatternError() == NO_ERROR);
         Assert::IsTrue(IsEmpty(client.InitiateIo()));
     }
 
@@ -1464,15 +1491,15 @@ public:
         services.m_timers[1]->m_timerCallback();
 
         Assert::IsFalse(callbackTasks.m_overflow);
-        Assert::IsTrue(1 == callbackTasks.size());
+        Assert::IsTrue(callbackTasks.size() == 1);
         const auto& start = callbackTasks[0];
-        Assert::IsTrue(ctsTaskAction::Send == start.m_ioAction);
-        Assert::IsTrue(ctsTask::BufferType::Static == start.m_bufferType);
-        Assert::IsTrue(5UL == start.m_bufferLength);
+        Assert::IsTrue(start.m_ioAction == ctsTaskAction::Send);
+        Assert::IsTrue(start.m_bufferType == ctsTask::BufferType::Static);
+        Assert::IsTrue(start.m_bufferLength == 5UL);
         Assert::IsFalse(start.m_trackIo);
-        Assert::IsTrue(0 == memcmp(start.m_buffer, "START", 5));
+        Assert::IsTrue(memcmp(start.m_buffer, "START", 5) == 0);
         // the START send's completion changes nothing
-        Assert::IsTrue(ctsIoStatus::ContinueIo == client.CompleteIo(start, 5, NO_ERROR));
+        Assert::IsTrue(client.CompleteIo(start, 5, NO_ERROR) == ctsIoStatus::ContinueIo);
     }
 
     TEST_METHOD(NothingReceivedFailsWithNotAllDataTransferred)
@@ -1491,10 +1518,10 @@ public:
         services.m_timers[0]->m_timerCallback();
 
         Assert::IsFalse(callbackTasks.m_overflow);
-        Assert::IsTrue(callbackTasks.size() == 1 && ctsTaskAction::FatalAbort == callbackTasks[0].m_ioAction);
-        Assert::IsTrue(4LL == services.m_observer.m_droppedBulk);
-        Assert::IsTrue(ctsIoStatus::FailedIo == client.CompleteIo(callbackTasks[0], 0, NO_ERROR));
-        Assert::IsTrue(c_notAllData == client.GetLastPatternError());
+        Assert::IsTrue(callbackTasks.size() == 1 && callbackTasks[0].m_ioAction == ctsTaskAction::FatalAbort);
+        Assert::IsTrue(services.m_observer.m_droppedBulk == 4LL);
+        Assert::IsTrue(client.CompleteIo(callbackTasks[0], 0, NO_ERROR) == ctsIoStatus::FailedIo);
+        Assert::IsTrue(client.GetLastPatternError() == c_notAllData);
         Assert::IsTrue(IsEmpty(client.InitiateIo()));
     }
 
@@ -1510,9 +1537,9 @@ public:
         datagram.back() = static_cast<char>(~datagram.back());
         Deliver(task, datagram);
 
-        Assert::IsTrue(ctsIoStatus::FailedIo == client.CompleteIo(task, c_frameBytes, NO_ERROR));
-        Assert::IsTrue(c_badPattern == client.GetLastPatternError());
-        Assert::IsTrue(1 == services.m_observer.m_errors);
+        Assert::IsTrue(client.CompleteIo(task, c_frameBytes, NO_ERROR) == ctsIoStatus::FailedIo);
+        Assert::IsTrue(client.GetLastPatternError() == c_badPattern);
+        Assert::IsTrue(services.m_observer.m_errors == 1);
     }
 
     TEST_METHOD(PayloadIsNotVerifiedWhenNotRequested)
@@ -1526,7 +1553,7 @@ public:
         auto datagram = MakeFrameDatagram(buffers.m_send, c_frameBytes, 1, 100, 1000);
         datagram.back() = static_cast<char>(~datagram.back());
         Deliver(task, datagram);
-        Assert::IsTrue(ctsIoStatus::ContinueIo == client.CompleteIo(task, c_frameBytes, NO_ERROR));
+        Assert::IsTrue(client.CompleteIo(task, c_frameBytes, NO_ERROR) == ctsIoStatus::ContinueIo);
     }
 
     TEST_METHOD(ZeroByteAndInvalidReceivesFailWithNotAllDataTransferred)
@@ -1537,8 +1564,8 @@ public:
             TestTime time;
             ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
             const auto task = client.InitiateIo();
-            Assert::IsTrue(ctsIoStatus::FailedIo == client.CompleteIo(task, 0, NO_ERROR));
-            Assert::IsTrue(c_notAllData == client.GetLastPatternError());
+            Assert::IsTrue(client.CompleteIo(task, 0, NO_ERROR) == ctsIoStatus::FailedIo);
+            Assert::IsTrue(client.GetLastPatternError() == c_notAllData);
         }
         {
             FakeServices services;
@@ -1547,8 +1574,8 @@ public:
             ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
             const auto task = client.InitiateIo();
             memset(task.m_buffer, 0x7f, 10);
-            Assert::IsTrue(ctsIoStatus::FailedIo == client.CompleteIo(task, 10, NO_ERROR));
-            Assert::IsTrue(c_notAllData == client.GetLastPatternError());
+            Assert::IsTrue(client.CompleteIo(task, 10, NO_ERROR) == ctsIoStatus::FailedIo);
+            Assert::IsTrue(client.GetLastPatternError() == c_notAllData);
         }
     }
 
@@ -1561,9 +1588,9 @@ public:
 
         const auto first = client.InitiateIo();
         const auto second = client.InitiateIo();
-        Assert::IsTrue(ctsIoStatus::FailedIo == client.CompleteIo(first, 0, WSAECONNRESET));
-        Assert::IsTrue(ctsIoStatus::FailedIo == client.CompleteIo(second, 0, WSAEMSGSIZE));
-        Assert::IsTrue(static_cast<uint32_t>(WSAECONNRESET) == client.GetLastPatternError());
+        Assert::IsTrue(client.CompleteIo(first, 0, WSAECONNRESET) == ctsIoStatus::FailedIo);
+        Assert::IsTrue(client.CompleteIo(second, 0, WSAEMSGSIZE) == ctsIoStatus::FailedIo);
+        Assert::IsTrue(client.GetLastPatternError() == static_cast<uint32_t>(WSAECONNRESET));
         Assert::IsTrue(IsEmpty(client.InitiateIo()));
     }
 
@@ -1574,9 +1601,9 @@ public:
         TestTime time;
         {
             ctsIoPatternUdpClient<FakeServices, FakeTimestampClock> client(buffers.Get(), MakeSettings(), true, FakeTimestampClock{&time});
-            Assert::IsTrue(0 == services.m_cancelCount);
+            Assert::IsTrue(services.m_cancelCount == 0);
         }
-        Assert::IsTrue(2 == services.m_cancelCount);
+        Assert::IsTrue(services.m_cancelCount == 2);
     }
 
     TEST_METHOD(ConstructionRejectsTooFewFrames)
@@ -1602,8 +1629,8 @@ public:
         wil::network::socket_address local;
         wil::network::socket_address remote;
         client.PrintStatistics(local, remote);
-        Assert::IsTrue(1 == services.m_printCount);
-        Assert::IsTrue(static_cast<uint32_t>(WSAECONNRESET) == services.m_printedError);
+        Assert::IsTrue(services.m_printCount == 1);
+        Assert::IsTrue(services.m_printedError == static_cast<uint32_t>(WSAECONNRESET));
     }
 };
 
@@ -1629,40 +1656,40 @@ public:
         ctsIoPatternUdpServer<FakeServices, FakeTimestampClock> server(buffers.Get(), 10, c_frameBytes, 3 * c_frameBytes, FakeTimestampClock{&time});
 
         const auto idTask = server.InitiateIo();
-        Assert::IsTrue(ctsTaskAction::Send == idTask.m_ioAction);
-        Assert::IsTrue(ctsTask::BufferType::UdpConnectionId == idTask.m_bufferType);
-        Assert::IsTrue(c_udpFramingConnectionIdDatagramBytes == idTask.m_bufferLength);
+        Assert::IsTrue(idTask.m_ioAction == ctsTaskAction::Send);
+        Assert::IsTrue(idTask.m_bufferType == ctsTask::BufferType::UdpConnectionId);
+        Assert::IsTrue(idTask.m_bufferLength == c_udpFramingConnectionIdDatagramBytes);
         Assert::IsFalse(idTask.m_trackIo);
         std::vector<char> decoded(c_udpFramingConnectionIdBytes);
         Assert::IsTrue(ctsIoPatternUdpFraming::TryDecodeConnectionId(
             std::span<const char>{idTask.m_buffer, idTask.m_bufferLength}, std::span<char, c_udpFramingConnectionIdBytes>{decoded}));
-        Assert::IsTrue(0 == memcmp(decoded.data(), server.Statistics().m_connectionIdentifier, decoded.size()));
-        Assert::IsTrue(ctsIoStatus::ContinueIo == server.CompleteIo(idTask, idTask.m_bufferLength, NO_ERROR));
+        Assert::IsTrue(memcmp(decoded.data(), server.Statistics().m_connectionIdentifier, decoded.size()) == 0);
+        Assert::IsTrue(server.CompleteIo(idTask, idTask.m_bufferLength, NO_ERROR) == ctsIoStatus::ContinueIo);
 
         for (uint32_t frame = 1; frame <= 3; ++frame)
         {
             time.m_nowMs = 1000 + static_cast<int64_t>(frame - 1) * 100;
             const auto task = server.InitiateIo();
-            Assert::IsTrue(ctsTaskAction::Send == task.m_ioAction);
-            Assert::IsTrue(ctsTask::BufferType::Static == task.m_bufferType);
-            Assert::IsTrue(c_frameBytes == task.m_bufferLength);
+            Assert::IsTrue(task.m_ioAction == ctsTaskAction::Send);
+            Assert::IsTrue(task.m_bufferType == ctsTask::BufferType::Static);
+            Assert::IsTrue(task.m_bufferLength == c_frameBytes);
             Assert::IsTrue(task.m_trackIo);
             Assert::IsTrue(buffers.m_send.data() == task.m_buffer);
-            Assert::IsTrue((frame - 1) * c_frameBytes == task.m_bufferOffset);
+            Assert::IsTrue(task.m_bufferOffset == (frame - 1) * c_frameBytes);
             // the first frame waits one frame period (Q23); later frames are due on the schedule
-            Assert::IsTrue(static_cast<int64_t>(100) == task.m_timeOffsetMilliseconds);
+            Assert::IsTrue(task.m_timeOffsetMilliseconds == static_cast<int64_t>(100));
 
             // one frame is outstanding at a time
             Assert::IsTrue(IsEmpty(server.InitiateIo()));
 
             const auto status = server.CompleteIo(task, c_frameBytes, NO_ERROR);
-            Assert::IsTrue((3 == frame ? ctsIoStatus::CompletedIo : ctsIoStatus::ContinueIo) == status);
+            Assert::IsTrue(status == (frame == 3 ? ctsIoStatus::CompletedIo : ctsIoStatus::ContinueIo));
         }
 
         Assert::IsTrue(IsEmpty(server.InitiateIo()));
-        Assert::IsTrue(NO_ERROR == server.GetLastPatternError());
-        Assert::IsTrue(3 * c_frameBytes * 8LL == server.Statistics().m_bitsReceived.GetValue());
-        Assert::IsTrue(3 * c_frameBytes * 8LL == services.m_observer.m_bits);
+        Assert::IsTrue(server.GetLastPatternError() == NO_ERROR);
+        Assert::IsTrue(server.Statistics().m_bitsReceived.GetValue() == 3 * c_frameBytes * 8LL);
+        Assert::IsTrue(services.m_observer.m_bits == 3 * c_frameBytes * 8LL);
     }
 
     TEST_METHOD(SendErrorFailsTheConnection)
@@ -1673,8 +1700,8 @@ public:
         ctsIoPatternUdpServer<FakeServices, FakeTimestampClock> server(buffers.Get(), 10, c_frameBytes, 3 * c_frameBytes, FakeTimestampClock{&time});
 
         const auto idTask = server.InitiateIo();
-        Assert::IsTrue(ctsIoStatus::FailedIo == server.CompleteIo(idTask, 0, WSAECONNRESET));
-        Assert::IsTrue(static_cast<uint32_t>(WSAECONNRESET) == server.GetLastPatternError());
+        Assert::IsTrue(server.CompleteIo(idTask, 0, WSAECONNRESET) == ctsIoStatus::FailedIo);
+        Assert::IsTrue(server.GetLastPatternError() == static_cast<uint32_t>(WSAECONNRESET));
         Assert::IsTrue(IsEmpty(server.InitiateIo()));
     }
 
@@ -1684,7 +1711,7 @@ public:
         SharedBuffers buffers;
         TestTime time;
         ctsIoPatternUdpServer<FakeServices, FakeTimestampClock> server(buffers.Get(), 10, c_frameBytes, 3 * c_frameBytes, FakeTimestampClock{&time});
-        Assert::IsTrue(0 == server.GetRioBufferIdCount());
+        Assert::IsTrue(server.GetRioBufferIdCount() == 0);
         Assert::IsTrue(services.m_timers.empty());
     }
 };

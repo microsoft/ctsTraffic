@@ -110,7 +110,7 @@ void PrintException(const std::exception&) noexcept
 {
 }
 
-void PrintJitterUpdate(const details::pattern::ctsIoPatternUdpFrameEntry&, const details::pattern::ctsIoPatternUdpFrameEntry&) noexcept
+void PrintJitterUpdate(const pattern::ctsIoPatternUdpFrameEntry&, const pattern::ctsIoPatternUdpFrameEntry&) noexcept
 {
 }
 
@@ -216,8 +216,8 @@ using namespace ctsTraffic;
 
 namespace ctsUnitTest
 {
-using UdpClient = ctsIoPatternUdpClient<details::pattern::ctsIoPatternUdpProductionServices>;
-using UdpServer = ctsIoPatternUdpServer<details::pattern::ctsIoPatternUdpProductionServices>;
+using UdpClient = ctsIoPatternUdpClient<pattern::ctsIoPatternUdpProductionServices>;
+using UdpServer = ctsIoPatternUdpServer<pattern::ctsIoPatternUdpProductionServices>;
 using Client = ctsIoPatternProtocolTcpClient;
 using Server = ctsIoPatternProtocolTcpServer;
 using Push = ctsIoPatternPatternPush;
@@ -455,7 +455,8 @@ public:
         rio::Install();
         UseTemplate(false, ctsConfig::IoPatternType::Push);
         const auto engine = ctsIoPatternInterface::MakeIoPattern();
-        Assert::AreNotEqual(size_t{0}, engine->GetRioBufferIdCount());
+        // a Push client posts no payload receives: connection ID + completion message + PrePostSends (1)
+        Assert::AreEqual(size_t{3}, engine->GetRioBufferIdCount());
     }
 
     ///
@@ -709,18 +710,18 @@ public:
         // Feed a valid UDP data header with intentionally corrupted payload bytes.
         const auto fillCorruptFrame = [](ctsTask& recvTask) noexcept {
             const std::span<char> buffer(recvTask.m_buffer, recvTask.m_bufferLength);
-            constexpr uint16_t flag = details::pattern::c_udpFramingFlagData;
+            constexpr uint16_t flag = pattern::c_udpFramingFlagData;
             constexpr int64_t sequence = 1;
             constexpr int64_t qpc = 100;
             constexpr int64_t qpf = 1000;
             memcpy(buffer.data(), &flag, sizeof flag);
-            memcpy(buffer.data() + details::pattern::c_udpFramingSequenceOffset, &sequence, sizeof sequence);
-            memcpy(buffer.data() + details::pattern::c_udpFramingQpcOffset, &qpc, sizeof qpc);
-            memcpy(buffer.data() + details::pattern::c_udpFramingQpfOffset, &qpf, sizeof qpf);
+            memcpy(buffer.data() + pattern::c_udpFramingSequenceOffset, &sequence, sizeof sequence);
+            memcpy(buffer.data() + pattern::c_udpFramingQpcOffset, &qpc, sizeof qpc);
+            memcpy(buffer.data() + pattern::c_udpFramingQpfOffset, &qpf, sizeof qpf);
             memset(
-                buffer.data() + details::pattern::c_udpFramingDataHeaderBytes,
+                buffer.data() + pattern::c_udpFramingDataHeaderBytes,
                 0xFF,
-                buffer.size() - details::pattern::c_udpFramingDataHeaderBytes);
+                buffer.size() - pattern::c_udpFramingDataHeaderBytes);
         };
         fillCorruptFrame(firstRecv);
         Assert::IsTrue(verifyingClient->CompleteIo(firstRecv, firstRecv.m_bufferLength, NO_ERROR) == ctsIoStatus::FailedIo,

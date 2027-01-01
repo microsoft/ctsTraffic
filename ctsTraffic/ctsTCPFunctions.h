@@ -41,9 +41,9 @@ namespace ctsTraffic
 // Init/Shutdown pairs (InitializeXxx / ShutdownXxx) are driven only via
 // ctsConfigSettings::InitializeFunctors()/ShutdownFunctors():
 // - InitializeXxx: call after ctsIoPatternSharedBuffersGuard::Initialize() and before broker->Start().
-// - ShutdownXxx: call only after broker->Shutdown() has returned (all ctsSocket instances drained).
-//   ShutdownRioIocp() in particular cancels nothing: it waits for every RIO socket context to be
-//   released and will hang if any ctsSocket using RIO is still alive.
+// - ShutdownXxx: call only after broker->Shutdown() has returned (every ctsSocket shut down).
+//   ShutdownRioIocp() in particular cancels nothing: it waits until the count of outstanding RIO socket
+//   contexts reaches zero, and will hang while any context's requests have not completed.
 //
 
 // ReSharper disable once CppInconsistentNaming

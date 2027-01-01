@@ -1003,7 +1003,7 @@ void CapacityIsConstant()
 
 // B14
 template <typename Policy>
-void RegistrationOrderMatchesLegacy()
+void RegistrationOrderIsPoolThenCompletionIdThenReceives()
 {
     TestBuffers buffers;
     Policy policy{buffers.m_shared, c_receiveCount, buffers.m_connectionId};
@@ -1507,12 +1507,12 @@ public:
 
     TEST_METHOD(B14_RegistrationOrder_PrivateRio)
     {
-        RegistrationOrderMatchesLegacy<PrivateRio>();
+        RegistrationOrderIsPoolThenCompletionIdThenReceives<PrivateRio>();
     }
 
     TEST_METHOD(B14_RegistrationOrder_SharedRio)
     {
-        RegistrationOrderMatchesLegacy<SharedRio>();
+        RegistrationOrderIsPoolThenCompletionIdThenReceives<SharedRio>();
     }
 
     TEST_METHOD(B15_RegistrationFailureUnwindsInStrictReverseOrder)

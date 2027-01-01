@@ -55,7 +55,7 @@
           heartbeat fallback under StrictMode, and Phase 4c pre-outage active-traffic gating.
         - Phase 5 deterministic schedule, scenario spec generator, chaos outcome evaluator,
           and failure bundle preservation (New-Phase5DeterministicSchedule, New-Phase5ScenarioSpec,
-          Test-TwoVmChaosPeerOutcome, Invoke-Phase3to5Controller): T1-T6 across template/legacy,
+          Test-TwoVmChaosPeerOutcome, Invoke-Phase3to5Controller): T1-T6,
           ReadWriteFile -MsgWaitAll:off, RioIocp -Buffer:65536, KnownWs5 ERROR_NETNAME_DELETED
           isolation without masking crashes/verifier/hangs, Remove-KnownTwoVmCdbEchoes ignoring
           authentic ChaosMode CommandLine: echoes in CdbText/HangCdbText while failing on
@@ -1323,9 +1323,9 @@ try {
                 [pscustomobject]@{
                     Phase3a = @(); Phase3b = @(); Phase3c = @(); Phase4b = @()
                     Phase5Deterministic = @(); ActivePhase5Tiers = @(); AsanTierStatus = 'NOT_RUN'; TierCoverage = 'PARTIAL'
-                    Phase4a = @([pscustomobject]@{ Phase = '4'; SubPhase = '4a'; Id = 'p4a-1'; ServerFlavor = 'Release'; ClientFlavor = 'Release'; ServerEngine = 'template'; ClientEngine = 'template'; Protocol = 'udp'; BitsPerSecond = 1048576L; FrameRate = 60; BufferDepth = 1; StreamLength = 15; Connections = 1; ExpectedFinalFrame = 900 })
-                    Phase4c = @([pscustomobject]@{ Phase = '4'; SubPhase = '4c'; Id = 'p4c-1'; ServerFlavor = 'Release'; ClientFlavor = 'Release'; ServerEngine = 'template'; ClientEngine = 'template'; Protocol = 'udp'; BitsPerSecond = 1048576L; FrameRate = 60; BufferDepth = 1; StreamLength = 25; Connections = 4; ExpectedFinalFrame = 1500; OutageMilliseconds = 1 })
-                    Phase4d = @([pscustomobject]@{ Phase = '4'; SubPhase = '4d'; Id = 'p4d-udp'; ServerFlavor = 'Release'; ClientFlavor = 'Release'; ServerEngine = 'template'; ClientEngine = 'template'; Protocol = 'udp'; BitsPerSecond = 1048576L; FrameRate = 60; BufferDepth = 1; StreamLength = 15; Connections = 1; ExpectedFinalFrame = 900 })
+                    Phase4a = @([pscustomobject]@{ Phase = '4'; SubPhase = '4a'; Id = 'p4a-1'; ServerFlavor = 'Release'; ClientFlavor = 'Release'; Protocol = 'udp'; BitsPerSecond = 1048576L; FrameRate = 60; BufferDepth = 1; StreamLength = 15; Connections = 1; ExpectedFinalFrame = 900 })
+                    Phase4c = @([pscustomobject]@{ Phase = '4'; SubPhase = '4c'; Id = 'p4c-1'; ServerFlavor = 'Release'; ClientFlavor = 'Release'; Protocol = 'udp'; BitsPerSecond = 1048576L; FrameRate = 60; BufferDepth = 1; StreamLength = 25; Connections = 4; ExpectedFinalFrame = 1500; OutageMilliseconds = 1 })
+                    Phase4d = @([pscustomobject]@{ Phase = '4'; SubPhase = '4d'; Id = 'p4d-udp'; ServerFlavor = 'Release'; ClientFlavor = 'Release'; Protocol = 'udp'; BitsPerSecond = 1048576L; FrameRate = 60; BufferDepth = 1; StreamLength = 15; Connections = 1; ExpectedFinalFrame = 900 })
                 }
             }
             function Resolve-TwoVmPrivateTestNic { param([Parameter(Mandatory)][Alias('ClientVmId', 'ServerVmId')][guid]$VmId, [string]$ExpectedSwitchName) [pscustomobject]@{ Name = 'Private'; SwitchName = 'ctsRel-Private-AB'; VMId = $VmId; Id = "n-$VmId"; MacAddress = '00155D010203' } }
@@ -2106,42 +2106,38 @@ try {
     }
 
     # --- 6. Phase 5 generator, chaos outcome, & failure bundle ---
-    Invoke-TestCase 'Phase5_DeterministicScheduleCoversTiersScenariosAndEngines' {
+    Invoke-TestCase 'Phase5_DeterministicScheduleCoversTiersAndScenarios' {
         $sched3 = New-Phase5DeterministicSchedule -Tiers @('ReleaseVerifier', 'Debug', 'Release')
         Assert-Equal 18 $sched3.Count 'Expected 18 cases for 3 tiers'
         $sched4 = New-Phase5DeterministicSchedule -Tiers @('ReleaseVerifier', 'Debug', 'Release', 'Asan')
         Assert-Equal 24 $sched4.Count 'Expected 24 cases for 4 tiers'
         foreach ($sc in 'T1', 'T2', 'T3', 'T4', 'T5', 'T6') {
-            foreach ($eng in @('template')) {
-                $hit = @($sched3 | Where-Object { $_.Scenario -eq $sc -and $_.Engine -eq $eng })
-                Assert-Equal 3 $hit.Count "Expected 3 tier entries for $sc/$eng"
-            }
+            $hit = @($sched3 | Where-Object { $_.Scenario -eq $sc })
+            Assert-Equal 3 $hit.Count "Expected 3 tier entries for $sc"
         }
     }
 
-    Invoke-TestCase 'Phase5_ScenarioSpecCoversAllEnginesAndConstraints' {
+    Invoke-TestCase 'Phase5_ScenarioSpecCoversAllScenariosAndConstraints' {
         $rng = [System.Random]::new(19643)
-        foreach ($eng in @('template')) {
-            $t1 = New-Phase5ScenarioSpec -Scenario 'T1' -Tier 'Release' -Engine $eng -Rng $rng
-            Assert-Equal 'iocp' $t1.IoFunction "T1/$eng must use iocp"
-            $t2 = New-Phase5ScenarioSpec -Scenario 'T2' -Tier 'Release' -Engine $eng -Rng $rng
-            Assert-Equal 'ReadWriteFile' $t2.IoFunction "T2/$eng must use ReadWriteFile"
-            Assert-True ('-MsgWaitAll:off' -in $t2.ServerArgs) "ReadWriteFile ($eng) must force -MsgWaitAll:off"
-            $t3 = New-Phase5ScenarioSpec -Scenario 'T3' -Tier 'Release' -Engine $eng -Rng $rng
-            Assert-Equal 'RioIocp' $t3.IoFunction "T3/$eng must use RioIocp"
-            Assert-True ('-Buffer:65536' -in $t3.ServerArgs) "RioIocp ($eng) must force -Buffer:65536"
-            $t4 = New-Phase5ScenarioSpec -Scenario 'T4' -Tier 'Release' -Engine $eng -Rng $rng -ForcedInterruptMode 'PeerHardKill_Client'
-            Assert-True ('-Acc:accept' -in $t4.ServerArgs -and '-Conn:connect' -in $t4.ClientArgs) "T4/$eng must use blocking accept/connect"
-            $t5 = New-Phase5ScenarioSpec -Scenario 'T5' -Tier 'Release' -Engine $eng -Rng $rng
-            $hasPacing = @($t5.ServerArgs | Where-Object { $_ -like '-RateLimit:*' -or $_ -like '-BurstCount:*' }).Count -gt 0
-            Assert-True $hasPacing "T5/$eng must emit RateLimit or BurstCount"
-            $t6 = New-Phase5ScenarioSpec -Scenario 'T6' -Tier 'Release' -Engine $eng -Rng $rng
-            Assert-Equal 'UDP' $t6.Protocol "T6/$eng must be UDP"
-            Assert-True ('-Protocol:udp' -in $t6.ServerArgs) "T6/$eng must pass -Protocol:udp"
-        }
+        $t1 = New-Phase5ScenarioSpec -Scenario 'T1' -Tier 'Release' -Rng $rng
+        Assert-Equal 'iocp' $t1.IoFunction 'T1 must use iocp'
+        $t2 = New-Phase5ScenarioSpec -Scenario 'T2' -Tier 'Release' -Rng $rng
+        Assert-Equal 'ReadWriteFile' $t2.IoFunction 'T2 must use ReadWriteFile'
+        Assert-True ('-MsgWaitAll:off' -in $t2.ServerArgs) 'ReadWriteFile must force -MsgWaitAll:off'
+        $t3 = New-Phase5ScenarioSpec -Scenario 'T3' -Tier 'Release' -Rng $rng
+        Assert-Equal 'RioIocp' $t3.IoFunction 'T3 must use RioIocp'
+        Assert-True ('-Buffer:65536' -in $t3.ServerArgs) 'RioIocp must force -Buffer:65536'
+        $t4 = New-Phase5ScenarioSpec -Scenario 'T4' -Tier 'Release' -Rng $rng -ForcedInterruptMode 'PeerHardKill_Client'
+        Assert-True ('-Acc:accept' -in $t4.ServerArgs -and '-Conn:connect' -in $t4.ClientArgs) 'T4 must use blocking accept/connect'
+        $t5 = New-Phase5ScenarioSpec -Scenario 'T5' -Tier 'Release' -Rng $rng
+        $hasPacing = @($t5.ServerArgs | Where-Object { $_ -like '-RateLimit:*' -or $_ -like '-BurstCount:*' }).Count -gt 0
+        Assert-True $hasPacing 'T5 must emit RateLimit or BurstCount'
+        $t6 = New-Phase5ScenarioSpec -Scenario 'T6' -Tier 'Release' -Rng $rng
+        Assert-Equal 'UDP' $t6.Protocol 'T6 must be UDP'
+        Assert-True ('-Protocol:udp' -in $t6.ServerArgs) 'T6 must pass -Protocol:udp'
         # Also verify T5 respects ReadWriteFile/RioIocp constraints across multiple samples.
         for ($s = 1; $s -le 30; $s++) {
-            $t5s = New-Phase5ScenarioSpec -Scenario 'T5' -Tier 'Release' -Engine 'template' -Rng ([System.Random]::new($s))
+            $t5s = New-Phase5ScenarioSpec -Scenario 'T5' -Tier 'Release' -Rng ([System.Random]::new($s))
             if ($t5s.IoFunction -eq 'ReadWriteFile') { Assert-True ('-MsgWaitAll:off' -in $t5s.ServerArgs) 'T5 ReadWriteFile must force -MsgWaitAll:off' }
             if ($t5s.IoFunction -eq 'RioIocp') { Assert-True ('-Buffer:65536' -in $t5s.ServerArgs) 'T5 RioIocp must force -Buffer:65536' }
         }
@@ -2567,7 +2563,7 @@ try {
                     Phase3b = @(); Phase3c = @(); Phase4b = @(); Phase4c = @(); Phase4d = @()
                     Phase5Deterministic = @(); ActivePhase5Tiers = @(); AsanTierStatus = 'NOT_RUN'; TierCoverage = 'PARTIAL'
                     Phase3a = @([pscustomobject]@{ Phase = '3'; SubPhase = '3a'; Id = 'p3a-partial-ok'; ServerFlavor = 'Release'; Pattern = 'Push'; Io = 'iocp'; Transfer = 1048576; PrePostSends = 0; Connections = 1; MsgWaitAll = '' })
-                    Phase4a = @([pscustomobject]@{ Phase = '4'; SubPhase = '4a'; Id = 'p4a-partial-ok'; ServerFlavor = 'Release'; ClientFlavor = 'Release'; ServerEngine = 'template'; ClientEngine = 'template'; Protocol = 'udp'; BitsPerSecond = 1048576L; FrameRate = 60; BufferDepth = 1; StreamLength = 15; Connections = 1; ExpectedFinalFrame = 900 })
+                    Phase4a = @([pscustomobject]@{ Phase = '4'; SubPhase = '4a'; Id = 'p4a-partial-ok'; ServerFlavor = 'Release'; ClientFlavor = 'Release'; Protocol = 'udp'; BitsPerSecond = 1048576L; FrameRate = 60; BufferDepth = 1; StreamLength = 15; Connections = 1; ExpectedFinalFrame = 900 })
                 }
             }
             function Resolve-TwoVmPrivateTestNic { param([Parameter(Mandatory)][Alias('ClientVmId', 'ServerVmId')][guid]$VmId, [string]$ExpectedSwitchName) [pscustomobject]@{ Name = 'Private'; SwitchName = 'ctsRel-Private-AB'; VMId = $VmId; Id = "n-$VmId"; MacAddress = '00155D010203' } }

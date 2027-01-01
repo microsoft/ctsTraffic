@@ -19,16 +19,19 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <ctString.hpp>
 #include "ctsMediaStreamProtocol.hpp"
 
+#include <wil/resource.h>
+
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace ctsTraffic;
-using namespace ctsTraffic::details::pattern;
+using namespace ctsTraffic::pattern;
 
 constexpr uint32_t c_maxDatagramBytes = 1400;
+static uint32_t g_datagramMaxSize = c_maxDatagramBytes;
 
 const ctsConfig::MediaStreamSettings& ctsConfig::GetMediaStream() noexcept
 {
     static MediaStreamSettings returnSettings{};
-    returnSettings.DatagramMaxSize = c_maxDatagramBytes;
+    returnSettings.DatagramMaxSize = g_datagramMaxSize;
     return returnSettings;
 }
 
@@ -36,7 +39,7 @@ namespace ctsUnitTest
 {
 TEST_CLASS(ctsMediaStreamProtocolUnitTest)
 {
-    const int64_t SequenceNumber = 1LL;
+    static constexpr int64_t SequenceNumber = 1LL;
     char* BufferPtr = nullptr;
 
 public:
@@ -142,6 +145,21 @@ public:
         Assert::IsTrue(sizes == std::vector<uint32_t>{c_maxDatagramBytes - c_udpFramingDataHeaderBytes, c_udpFramingDataHeaderBytes + 1});
     }
 
+    TEST_METHOD(SmallestDatagramSizeSplitsAFrameWithoutUnderflow)
+    {
+        g_datagramMaxSize = c_udpFramingMinDatagramMaxBytes;
+        const auto restore = wil::scope_exit([]() noexcept { g_datagramMaxSize = c_maxDatagramBytes; });
+
+        // one byte over a datagram forces the largest reduction: the first datagram is left with no payload
+        ctsMediaStreamSendRequests testbuffer(c_udpFramingMinDatagramMaxBytes + 1, SequenceNumber, BufferPtr);
+        std::vector<uint32_t> payloads;
+        for (const auto& buffer_array : testbuffer)
+        {
+            payloads.push_back(buffer_array[4].len);
+        }
+        Assert::IsTrue(payloads == std::vector<uint32_t>{0, 1});
+    }
+
     TEST_METHOD(ExactlyTwoDatagramSendRequest)
     {
         static constexpr uint32_t buffer_size = 2 * c_maxDatagramBytes;
@@ -169,7 +187,7 @@ public:
     TEST_METHOD(StartTaskCarriesTheStartMessage)
     {
         const ctsTask task = ctsIoPatternUdpFraming::MakeStartTask();
-        Assert::IsTrue(ctsTaskAction::Send == task.m_ioAction);
+        Assert::IsTrue(task.m_ioAction == ctsTaskAction::Send);
         Assert::IsFalse(task.m_trackIo);
         Assert::AreEqual(5u, task.m_bufferLength);
         Assert::AreEqual(0, memcmp(task.m_buffer, "START", 5));

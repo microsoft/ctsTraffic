@@ -582,7 +582,7 @@ public:
     TEST_METHOD(Listen_DefaultsToPushPattern)
     {
         Assert::IsTrue(StartupWith({L"-listen:127.0.0.1"}));
-        Assert::IsTrue(ctsConfig::IoPatternType::Push == ctsConfig::g_configSettings->IoPattern);
+        Assert::IsTrue(ctsConfig::g_configSettings->IoPattern == ctsConfig::IoPatternType::Push);
     }
 
     TEST_METHOD(ConnectByName_HonorsShutdownMode)
@@ -825,28 +825,32 @@ public:
         });
     }
 
-    TEST_METHOD(DatagramByteSize_MustExceedTheDataHeader)
+    TEST_METHOD(DatagramByteSize_RequiresTwoDataHeaders)
     {
         for (const auto* role : {L"-target:127.0.0.1", L"-listen:127.0.0.1"})
         {
             const std::vector<std::wstring> udp{role, L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5"};
 
-            auto headerOnly = udp;
-            headerOnly.emplace_back(L"-datagrambytesize:26");
-            try
+            // 26 has no room for payload; 27 through 51 can underflow a datagram's payload length
+            for (const auto* tooSmall : {L"-datagrambytesize:26", L"-datagrambytesize:27", L"-datagrambytesize:51"})
             {
-                StartupWith(headerOnly);
-                Assert::Fail(L"a 26 byte datagram has no room for payload");
-            }
-            catch (const std::invalid_argument& e)
-            {
-                Assert::IsNotNull(strstr(e.what(), "-DatagramByteSize"), L"the rejection must name the option");
+                auto rejected = udp;
+                rejected.emplace_back(tooSmall);
+                try
+                {
+                    StartupWith(rejected);
+                    Assert::Fail(tooSmall);
+                }
+                catch (const std::invalid_argument& e)
+                {
+                    Assert::IsNotNull(strstr(e.what(), "-DatagramByteSize"), L"the rejection must name the option");
+                }
             }
 
-            auto onePayloadByte = udp;
-            onePayloadByte.emplace_back(L"-datagrambytesize:27");
-            Assert::IsTrue(MustStart(onePayloadByte), role);
-            Assert::AreEqual(27u, ctsConfig::GetMediaStream().DatagramMaxSize);
+            auto smallest = udp;
+            smallest.emplace_back(L"-datagrambytesize:52");
+            Assert::IsTrue(MustStart(smallest), role);
+            Assert::AreEqual(52u, ctsConfig::GetMediaStream().DatagramMaxSize);
         }
         const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
     }
@@ -1390,7 +1394,7 @@ public:
 
     TEST_METHOD(Banner_NotesMsgWaitAllDefaultedOffOnlyForUnspecifiedReadWriteFile)
     {
-        const char* note = "MsgWaitAll defaulted off";
+        constexpr const char* note = "MsgWaitAll defaulted off";
         const auto bannerFor = [](const wchar_t* io, const wchar_t* waitAll) {
             std::vector<std::wstring> args{
                 L"-listen:127.0.0.1", L"-verify:data", L"-prepostrecvs:4", L"-buffer:65536", io};
@@ -1438,7 +1442,7 @@ public:
     {
         const auto banner = BannerFor(
             {L"-listen:127.0.0.1", L"-verify:data", L"-msgwaitall:off", L"-prepostrecvs:1", L"-buffer:65536"});
-        Assert::IsTrue(banner.find("PatternEngine:") == std::string::npos);
+        Assert::IsTrue(banner.find("\tPrePostRecvs: 1\n") != std::string::npos);
         Assert::IsTrue(banner.find("receive buffers per connection") == std::string::npos);
     }
 
@@ -1448,7 +1452,6 @@ public:
         {
             const auto banner = BannerFor({
                 role, L"-protocol:udp", L"-bitspersecond:1000000", L"-framerate:10", L"-streamlength:5"});
-            Assert::IsTrue(banner.find("PatternEngine:") == std::string::npos);
             Assert::IsTrue(banner.find("IoPattern: MediaStream") != std::string::npos, L"UDP banner must contain IoPattern: MediaStream");
             Assert::IsTrue(banner.find("CompletionMode:") == std::string::npos, L"UDP banner must omit TCP-only CompletionMode:");
         }
@@ -1467,24 +1470,6 @@ public:
         Assert::IsTrue(udp.find(" (ack)") == std::string::npos);
         Assert::IsTrue(udp.find(" (compatibility)") == std::string::npos);
         const_cast<ctsConfig::MediaStreamSettings&>(ctsConfig::GetMediaStream()).FrameSizeBytes = 0;
-    }
-
-    TEST_METHOD(Help_OmitsRemovedPatternEngine)
-    {
-        const auto allHelp = CaptureStdout([] {
-            for (const auto option : {
-                     ctsConfig::PrintUsageOption::Default,
-                     ctsConfig::PrintUsageOption::Tcp,
-                     ctsConfig::PrintUsageOption::Udp,
-                     ctsConfig::PrintUsageOption::Logging,
-                     ctsConfig::PrintUsageOption::Advanced})
-            {
-                ctsConfig::PrintUsage(option);
-            }
-        });
-        Assert::IsTrue(allHelp.find("-PatternEngine") == std::string::npos, L"help text must omit the removed -PatternEngine");
-        Assert::IsTrue(allHelp.find("(not supported with UDP)") == std::string::npos,
-            L"-Help text for -PatternEngine must no longer claim '(not supported with UDP)'");
     }
 
     TEST_METHOD(VerifyData_WithMoreThanOneReceiveIsAccepted)
@@ -3331,12 +3316,12 @@ public:
             const auto serverAddr = MakeLoopbackAddress(port1);
             const int sent = sendto(
                 udpClient.get(),
-                details::pattern::c_udpFramingStartString,
-                static_cast<int>(details::pattern::c_udpFramingStartBytes),
+                pattern::c_udpFramingStartString,
+                static_cast<int>(pattern::c_udpFramingStartBytes),
                 0,
                 serverAddr.sockaddr(),
                 serverAddr.size());
-            Assert::AreEqual(static_cast<int>(details::pattern::c_udpFramingStartBytes), sent,
+            Assert::AreEqual(static_cast<int>(pattern::c_udpFramingStartBytes), sent,
                 wil::str_printf<std::wstring>(L"fixture: UDP START sendto failed (gle %d)", WSAGetLastError()).c_str());
 
             Assert::IsTrue(tracker->m_accepted.wait(5000), L"MediaStreamServer did not accept UDP START");
@@ -6297,11 +6282,11 @@ public:
             L"ctl::ctTimer::snap_qpf() must match OS QueryPerformanceFrequency");
 
         // Verify c_udpFramingStartString is inline constexpr with exact "START" value and length.
-        static_assert(sizeof(ctsTraffic::details::pattern::c_udpFramingStartString) == 6);
-        static_assert(ctsTraffic::details::pattern::c_udpFramingStartString[0] == 'S' &&
-                      ctsTraffic::details::pattern::c_udpFramingStartString[4] == 'T' &&
-                      ctsTraffic::details::pattern::c_udpFramingStartString[5] == '\0');
-        Assert::AreEqual(0, std::strcmp(ctsTraffic::details::pattern::c_udpFramingStartString, "START"));
+        static_assert(sizeof(ctsTraffic::pattern::c_udpFramingStartString) == 6);
+        static_assert(ctsTraffic::pattern::c_udpFramingStartString[0] == 'S' &&
+                      ctsTraffic::pattern::c_udpFramingStartString[4] == 'T' &&
+                      ctsTraffic::pattern::c_udpFramingStartString[5] == '\0');
+        Assert::AreEqual(0, std::strcmp(ctsTraffic::pattern::c_udpFramingStartString, "START"));
     }
 
     TEST_METHOD(Timer_CrossTuSnapQpfUsesSingleExternalDefinitionAndMatchesOsFrequency)

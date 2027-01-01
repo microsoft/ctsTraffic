@@ -332,19 +332,19 @@ namespace ctsTraffic { namespace Rioiocp
         {
             // First member: constructed first (increments g_activeContexts) and destroyed last,
             // strictly after ~RioSocketContext deregisters m_rioRemoteAddress and releases CQ slots
-            // and after m_socket releases ctsSocket/ctsIoPattern/RioRegistrations.
+            // and after m_socket releases ctsSocket/IO pattern/RioRegistrations.
             ctl::ctPendingCounter::ScopedRef m_rundownGuard{Rioiocp::g_activeContexts.AcquireScoped()};
             wil::critical_section m_lock{ctsConfig::ctsConfigSettings::c_CriticalSectionSpinlock};
-            // Strong ownership keeps ctsSocket -> ctsIoPattern -> RioRegistrations alive until
+            // Strong ownership keeps ctsSocket -> IO pattern -> RioRegistrations alive until
             // all pended RIO completions and timers for this context have drained.
             std::shared_ptr<ctsSocket> m_socket;
             wil::network::socket_address m_remoteSockaddr;
             RIO_BUF m_rioRemoteAddress{}; // NOLINT(clang-diagnostic-padded): padding is the minimum for this member order
             RIO_RQ m_rioRequestQueue = RIO_INVALID_RQ;
 
-            const uint32_t m_rioRqGrowthFactor = 4;
-            uint32_t m_requestQueueSendSize = m_rioRqGrowthFactor / 2;
-            uint32_t m_requestQueueRecvSize = m_rioRqGrowthFactor / 2;
+            static constexpr uint32_t c_rioRqGrowthFactor = 4;
+            uint32_t m_requestQueueSendSize = c_rioRqGrowthFactor / 2;
+            uint32_t m_requestQueueRecvSize = c_rioRqGrowthFactor / 2;
             uint32_t m_outstandingSends = 0;
             uint32_t m_outstandingRecvs = 0;
             // delayed tasks scheduled with ctsSocket::SetTimer whose callback has not run yet
@@ -366,13 +366,13 @@ namespace ctsTraffic { namespace Rioiocp
                 case ctsTaskAction::Send:
                     if (m_outstandingSends >= m_requestQueueSendSize)
                     {
-                        newSendSize = m_requestQueueSendSize + m_rioRqGrowthFactor;
+                        newSendSize = m_requestQueueSendSize + c_rioRqGrowthFactor;
                     }
                     break;
                 case ctsTaskAction::Recv:
                     if (m_outstandingRecvs >= m_requestQueueRecvSize)
                     {
-                        newRecvSize = m_requestQueueRecvSize + m_rioRqGrowthFactor;
+                        newRecvSize = m_requestQueueRecvSize + c_rioRqGrowthFactor;
                     }
                     break;
                 default:
@@ -382,7 +382,7 @@ namespace ctsTraffic { namespace Rioiocp
                 // guarantee room in the RQ for this next IO
                 if (newSendSize > m_requestQueueSendSize || newRecvSize > m_requestQueueRecvSize)
                 {
-                    const auto makeRoomError = Rioiocp::MakeRoomInCq(m_rioRqGrowthFactor);
+                    const auto makeRoomError = Rioiocp::MakeRoomInCq(c_rioRqGrowthFactor);
                     if (makeRoomError != NO_ERROR)
                     {
                         return std::make_tuple(makeRoomError, nullptr);
@@ -395,7 +395,7 @@ namespace ctsTraffic { namespace Rioiocp
                     {
                         const auto gle = WSAGetLastError();
                         ctsConfig::PrintErrorIfFailed("RIOResizeRequestQueue", gle);
-                        Rioiocp::ReleaseRoomInCompletionQueue(m_rioRqGrowthFactor);
+                        Rioiocp::ReleaseRoomInCompletionQueue(c_rioRqGrowthFactor);
                         return std::make_tuple(gle, nullptr);
                     }
 
@@ -492,12 +492,12 @@ namespace ctsTraffic { namespace Rioiocp
                 // guarantee we have the maximum number of possible IOs that could be sent or received
                 m_tasks.resize(lockedPattern->GetRioBufferIdCount());
 
-                if (Rioiocp::MakeRoomInCq(m_rioRqGrowthFactor) != NO_ERROR)
+                if (Rioiocp::MakeRoomInCq(c_rioRqGrowthFactor) != NO_ERROR)
                 {
                     THROW_WIN32_MSG(WSAENOBUFS, "ctsRioIocp: failed to make room in the cq");
                 }
-                auto releaseRoomInCqOnFailure = wil::scope_exit([growthFactor = m_rioRqGrowthFactor]() noexcept {
-                    Rioiocp::ReleaseRoomInCompletionQueue(growthFactor);
+                auto releaseRoomInCqOnFailure = wil::scope_exit([]() noexcept {
+                    Rioiocp::ReleaseRoomInCompletionQueue(c_rioRqGrowthFactor);
                 });
 
                 constexpr uint32_t rioMaxDataBuffers = 1; // this is the only value accepted as of Win8
@@ -970,7 +970,17 @@ namespace ctsTraffic { namespace Rioiocp
 
         // Wait outside all locks until every RioSocketContext has finished tearing down
         // (including m_rioRemoteAddress deregistration, CQ release, and ctsSocket/pattern release).
-        Rioiocp::g_activeContexts.WaitUntilZero();
+        constexpr DWORD c_stuckContextHintMs = 30000;
+        if (!Rioiocp::g_activeContexts.WaitUntilZeroFor(c_stuckContextHintMs))
+        {
+            if (!WI_IsFlagSet(ctsConfig::g_configSettings->Workarounds, ctsConfig::WorkaroundType::AfdRioCloseHang))
+            {
+                ctsConfig::PrintSummary(
+                    L"Still waiting for outstanding RIO requests to complete after closing their sockets. "
+                    L"If this does not finish, rerun with -Workaround:AfdRioCloseHang\n");
+            }
+            Rioiocp::g_activeContexts.WaitUntilZero();
+        }
 
         {
             const auto queueLock = wil::AcquireSRWLockExclusive(&Rioiocp::g_queueLock);

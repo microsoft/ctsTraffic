@@ -10,7 +10,7 @@
 #include "ctsIOPatternInterface.h"
 #include "ctsIOTask.hpp"
 
-namespace ctsTraffic::details::pattern
+namespace ctsTraffic::pattern
 {
 //
 // UDP completion status and byte accounting (behavior contract section 8, "Completion semantics"). Pure logic with no
@@ -33,11 +33,11 @@ public:
 
     [[nodiscard]] ctsIoStatus Current() const noexcept
     {
-        if (c_statusIoRunning == m_lastError)
+        if (m_lastError == c_statusIoRunning)
         {
             return ctsIoStatus::ContinueIo;
         }
-        if (NO_ERROR == m_lastError)
+        if (m_lastError == NO_ERROR)
         {
             return ctsIoStatus::CompletedIo;
         }
@@ -48,7 +48,7 @@ public:
     // status is no longer running.
     void UpdateError(uint32_t error) noexcept
     {
-        if (c_statusIoRunning != m_lastError)
+        if (m_lastError != c_statusIoRunning)
         {
             return;
         }
@@ -60,11 +60,11 @@ public:
     // reports success (Q24). An earlier error still wins.
     void UpdateResult(ctsIoPatternError result, bool anyBytesTransferred) noexcept
     {
-        if (ctsIoPatternError::SuccessfullyCompleted == result)
+        if (result == ctsIoPatternError::SuccessfullyCompleted)
         {
             UpdateError(anyBytesTransferred ? NO_ERROR : c_statusErrorNotAllDataTransferred);
         }
-        else if (ctsIoPatternError::NoError != result)
+        else if (result != ctsIoPatternError::NoError)
         {
             UpdateError(ctsIoPatternErrorStatus(result));
         }
@@ -94,7 +94,7 @@ public:
             case ctsTaskAction::HardShutdown:
                 if (statusCode != NO_ERROR)
                 {
-                    if (!(ctsTaskAction::Recv == action && m_failed))
+                    if (!(action == ctsTaskAction::Recv && m_failed))
                     {
                         UpdateError(statusCode);
                         return false;
@@ -173,4 +173,4 @@ private:
     uint64_t m_confirmedBytes{0};
     uint64_t m_inFlightBytes{0};
 };
-} // namespace ctsTraffic::details::pattern
+} // namespace ctsTraffic::pattern

@@ -22,7 +22,6 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <ctString.hpp>
 
 #include <ctsConfig.h>
-#include "ctsIOPatternBufferPolicy.hpp"
 #include "ctsSocket.h"
 #include "ctsSocketState.h"
 
@@ -58,62 +57,17 @@ inline std::wstring ToString<wil::network::socket_address>(const wil::network::s
 }
 }
 
-uint64_t g_transferSize = 0ULL;
-bool g_isListening = false;
-
 ///
 /// Fakes
 ///
 namespace ctsTraffic
 {
-int64_t g_tcpBytesPerSecond = 0LL;
-
 namespace ctsConfig
 {
     ctsConfigSettings* g_configSettings;
 
-    void PrintConnectionResults(const wil::network::socket_address&, const wil::network::socket_address&, uint32_t) noexcept
-    {
-    }
-
-    void PrintConnectionResults(const wil::network::socket_address&, const wil::network::socket_address&, uint32_t, const ctsTcpStatistics&) noexcept
-    {
-    }
-
-    void PrintConnectionResults(const wil::network::socket_address&, const wil::network::socket_address&, uint32_t, const ctsUdpStatistics&) noexcept
-    {
-    }
-
-    void PrintDebug(_In_ _Printf_format_string_ PCWSTR, ...) noexcept
-    {
-    }
-
-    void PrintException(const std::exception&) noexcept
-    {
-    }
-
     void PrintErrorInfo(_In_ _Printf_format_string_ PCWSTR, ...) noexcept
     {
-    }
-
-    bool IsListening() noexcept
-    {
-        return g_isListening;
-    }
-
-    uint64_t GetTransferSize() noexcept
-    {
-        return g_transferSize;
-    }
-
-    uint32_t GetMaxBufferSize() noexcept
-    {
-        return static_cast<uint32_t>(g_transferSize);
-    }
-
-    float GetStatusTimeStamp() noexcept
-    {
-        return 0.0f;
     }
 
     bool ShutdownCalled() noexcept
@@ -125,11 +79,6 @@ namespace ctsConfig
     {
         return 0;
     }
-
-    int64_t GetTcpBytesPerSecond() noexcept
-    {
-        return g_tcpBytesPerSecond;
-    }
 }
 
 HANDLE g_RemovedSocketEvent = nullptr;
@@ -137,7 +86,6 @@ std::atomic<uint32_t> g_IOCount = 0;
 std::atomic<uint32_t> g_IOPended = 0;
 uint32_t g_IOStatusCode = ERROR_SUCCESS;
 uint32_t g_IOTimeOffset = 0;
-ctsTaskAction g_TaskAction = ctsTaskAction::None;
 ctsIoStatus g_IOStatus = ctsIoStatus::ContinueIo;
 
 class ctsMediaStreamServerUnitTestIOPattern : public ctsIoPatternInterface
@@ -273,7 +221,6 @@ public:
         g_IOCount = 1;
         g_IOStatus = ctsIoStatus::ContinueIo;
         g_IOStatusCode = ERROR_SUCCESS;
-        g_TaskAction = ctsTaskAction::None;
         g_IOTimeOffset = 0;
         ResetEvent(g_RemovedSocketEvent);
 
@@ -328,7 +275,6 @@ public:
         g_IOCount = 10;
         g_IOStatus = ctsIoStatus::ContinueIo;
         g_IOStatusCode = ERROR_SUCCESS;
-        g_TaskAction = ctsTaskAction::None;
         g_IOTimeOffset = 0;
         ResetEvent(g_RemovedSocketEvent);
 
@@ -383,7 +329,6 @@ public:
         g_IOCount = 10;
         g_IOStatus = ctsIoStatus::ContinueIo;
         g_IOStatusCode = ERROR_SUCCESS;
-        g_TaskAction = ctsTaskAction::None;
         g_IOTimeOffset = 100; // 100ms apart
         ResetEvent(g_RemovedSocketEvent);
 
@@ -443,7 +388,6 @@ public:
         g_IOCount = 2;
         g_IOStatus = ctsIoStatus::FailedIo;
         g_IOStatusCode = ERROR_SUCCESS;
-        g_TaskAction = ctsTaskAction::None;
         ResetEvent(g_RemovedSocketEvent);
 
         const std::vector test_addr(ResolveTestAddresses(L"1.1.1.1"));
@@ -498,7 +442,6 @@ public:
         g_IOCount = 10;
         g_IOStatus = ctsIoStatus::ContinueIo;
         g_IOStatusCode = ERROR_SUCCESS;
-        g_TaskAction = ctsTaskAction::None;
         g_IOTimeOffset = 100; // 100ms apart
         ResetEvent(g_RemovedSocketEvent);
 

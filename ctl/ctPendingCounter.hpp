@@ -142,6 +142,24 @@ public:
         }
     }
 
+    // Bounded form of WaitUntilZero(): returns false if the count is still non-zero after timeoutMs.
+    [[nodiscard]] bool WaitUntilZeroFor(DWORD timeoutMs) noexcept
+    {
+        const auto deadline = GetTickCount64() + timeoutMs;
+        const auto lock = wil::AcquireSRWLockExclusive(&m_lock);
+        while (m_count > 0)
+        {
+            const auto now = GetTickCount64();
+            if (now >= deadline)
+            {
+                return false;
+            }
+#pragma warning(suppress: 26472) // cannot truncate: deadline - now <= timeoutMs
+            SleepConditionVariableSRW(&m_zeroCv, &m_lock, static_cast<DWORD>(deadline - now), 0);
+        }
+        return true;
+    }
+
     // Point-in-time snapshot for diagnostics and tests; never a substitute for WaitUntilZero().
     [[nodiscard]] size_t Count() const noexcept
     {

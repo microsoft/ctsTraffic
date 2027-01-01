@@ -11,14 +11,14 @@
       and Test-Peer definitions) and validates Start-Peer wiring in
       TestScripts\ctsTraffic_AcceptancePeer.ps1:
       - Matrix & CLI -List dry-run contracts (zero binaries started):
-        full default 846-case template-only matrix (126 supplemental + 360 ack
-        + 360 compat, 0 legacy), 7-case -Smoke on x64-release (3 supplemental
+        full default 846-case matrix (126 supplemental + 360 ack
+        + 360 compat), 7-case -Smoke on x64-release (3 supplemental
         + 2 ack + 2 compat), -Suite ack -Flavor x86-verifier (60 cases),
         -Suite compat -Flavor x86-verifier (60 cases), and
         -Suite supplemental -Flavor x64-debug (21 cases).
       - Harness & AST wiring contracts: suite-isolated per-case log directories
         and summary.csv Suite column, compat mode server -ListenCompat:127.0.0.1
-        and x64 2.0.4.0 client without -PatternEngine / WOW64 / AppVerifier /
+        and x64 2.0.4.0 client without WOW64 / AppVerifier /
         debugger-x86.txt even on x86-verifier server flavors, Invoke-Case
         skipping server launch only on ClientOnly (never on mismatch cases),
         all 60 baseline cases (6 combos x 10 variants) without duplicate
@@ -26,7 +26,6 @@
         one-shot debugger-x86.txt wob re-arm, and Start-Peer -DebugCommandFile.
       - Test-Peer positive and discriminating negative cases:
         x64 and x86 WOW64 initial-break / resume-marker / exit-event checks,
-        compat client (-IsCompatClient:$true vs $false) settings checks,
         verification level (-Verify:connection vs -Verify:data), 64-bit 10 GB
         Push/Pull/Duplex, odd Duplex (9999 -> 5000/5000), and PushPull
         (1000000 and 10000000000) byte math, and Exact / AtLeastOne mismatch
@@ -140,8 +139,6 @@ function New-ValidCase {
 
 function New-ValidConnectionsLog {
     param(
-        [string] $Engine = 'template',
-        [bool] $IncludeEngine = $true,
         [string] $Io = 'readwritefile',
         [string] $Pattern = 'Duplex',
         [string] $VerifyLevel = 'Connections & Data',
@@ -166,9 +163,6 @@ function New-ValidConnectionsLog {
         default    { 'Duplex <TCP client/server both sending and receiving>' }
     }
     $lines = [System.Collections.Generic.List[string]]::new()
-    if ($IncludeEngine) {
-        $lines.Add("    PatternEngine: $Engine")
-    }
     $lines.Add("    IO function: $ioDesc")
     $lines.Add("    IoPattern: $patternDesc")
     $lines.Add("    Level of verification: $VerifyLevel")
@@ -245,7 +239,7 @@ function Invoke-ListDryRun {
     foreach ($line in ($raw -split '\r?\n')) {
         $trimmed = $line.Trim()
         if (-not $inTable) {
-            if ($trimmed -match '^-{3,}\s+-{3,}\s+-{3,}\s+-{2,}$') {
+            if ($trimmed -match '^-{3,}\s+-{3,}\s+-{2,}$') {
                 $inTable = $true
             }
             continue
@@ -255,14 +249,13 @@ function Invoke-ListDryRun {
             continue
         }
         $parts = $trimmed -split '\s+'
-        if ($parts.Count -ne 4) {
+        if ($parts.Count -ne 3) {
             throw "Unexpected -List table row format: '$trimmed'"
         }
         $rows.Add([pscustomobject]@{
             Suite  = $parts[0]
             Flavor = $parts[1]
-            Engine = $parts[2]
-            Id     = $parts[3]
+            Id     = $parts[2]
         })
     }
     $summaryMatch = [regex]::Match($raw, '(?m)^(\d+) planned cases \(no binaries started\)\r?$')
@@ -366,19 +359,15 @@ function Invoke-MockedCase {
             param(
                 $Peer,
                 $Case,
-                [string] $Engine,
                 [bool] $Verifier,
                 [int] $DebuggerExit,
-                [bool] $IsWow64 = $false,
-                [bool] $IsCompatClient = $false
+                [bool] $IsWow64 = $false
             )
             $testedPeers.Add([pscustomobject]@{
-                Role           = $Peer.Role
-                Engine         = $Engine
-                Verifier       = $Verifier
-                DebuggerExit   = $DebuggerExit
-                IsWow64        = $IsWow64
-                IsCompatClient = $IsCompatClient
+                Role         = $Peer.Role
+                Verifier     = $Verifier
+                DebuggerExit = $DebuggerExit
+                IsWow64      = $IsWow64
             })
             return $null
         }
@@ -490,7 +479,7 @@ $resumeMarker
 Last event: 1a2c.104: Exit process 0:1a2c, code 0
 "@
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout
-        $actual = Test-Peer $peer (New-ValidCase) 'template' $false 0 $false
+        $actual = Test-Peer $peer (New-ValidCase) $false 0 $false
         Assert-Equal $null $actual 'Valid x64 peer log must pass'
     }
 
@@ -503,7 +492,7 @@ $wow64ResumeMarker
 Last event: 1a2c.104: Exit process 0:1a2c, code 0
 "@
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout
-        $actual = Test-Peer $peer (New-ValidCase) 'template' $false 0 $true
+        $actual = Test-Peer $peer (New-ValidCase) $false 0 $true
         Assert-Equal $null $actual 'Valid x86 WOW64 peer log with single initial 4000001f must pass'
     }
 
@@ -516,7 +505,7 @@ Last event: 1a2c.104: Exit process 0:1a2c, code 0
 Last event: 1a2c.208: Process exited, code 0x0
 "@
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout
-        $actual = Test-Peer $peer (New-ValidCase) 'template' $false 0 $true
+        $actual = Test-Peer $peer (New-ValidCase) $false 0 $true
         Assert-Equal $null $actual 'Valid x86 WOW64 peer log with 0x-prefixed hex codes must pass'
     }
 
@@ -530,7 +519,7 @@ $wow64ResumeMarker
 Last event: 1a2c.104: Exit process 0:1a2c, code 0
 "@
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout
-        $actual = Test-Peer $peer (New-ValidCase) 'template' $true 0 $true
+        $actual = Test-Peer $peer (New-ValidCase) $true 0 $true
         Assert-Equal $null $actual 'Valid x86 WOW64 verifier peer log must pass'
     }
 
@@ -544,7 +533,7 @@ Last event: 1a2c.104: Exit process 0:1a2c, code d
 "@
         $rejectMsg = 'Invalid argument specified: -MsgWaitAll:on cannot be used with -io:ReadWriteFile: ReadFile cannot pass MSG_WAITALL; use -io:iocp or -io:rioiocp, or remove -MsgWaitAll'
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout -Stderr $rejectMsg -ErrorsLog "[0.012] $rejectMsg" -WriteConnectionsAndStatus:$false
-        $actual = Test-Peer $peer (New-ValidCase -ExpectedExit 13) 'template' $false 0 $true
+        $actual = Test-Peer $peer (New-ValidCase -ExpectedExit 13) $false 0 $true
         Assert-Equal $null $actual 'Valid x86 WOW64 exit-13 rejection peer log must pass'
     }
 
@@ -560,7 +549,7 @@ $wow64ResumeMarker
 Last event: 1a2c.104: Exit process 0:1a2c, code 0
 "@
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout
-        $actual = Test-Peer $peer (New-ValidCase) 'template' $false 0 $true
+        $actual = Test-Peer $peer (New-ValidCase) $false 0 $true
         Assert-Equal $expectedBreakDiag $actual 'Second 4000001f break after wow64 resume marker must be rejected'
     }
 
@@ -574,7 +563,7 @@ $wow64ResumeMarker
 Last event: 1a2c.104: Exit process 0:1a2c, code 0
 "@
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout
-        $actual = Test-Peer $peer (New-ValidCase) 'template' $false 0 $true
+        $actual = Test-Peer $peer (New-ValidCase) $false 0 $true
         Assert-Equal $expectedBreakDiag $actual 'Duplicate 4000001f break between markers must be rejected'
     }
 
@@ -586,7 +575,7 @@ $resumeMarker
 Last event: 1a2c.104: Exit process 0:1a2c, code 0
 "@
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout
-        $actual = Test-Peer $peer (New-ValidCase) 'template' $false 0 $false
+        $actual = Test-Peer $peer (New-ValidCase) $false 0 $false
         Assert-Equal $expectedBreakDiag $actual 'x64 (-IsWow64:$false) must reject any 4000001f break'
     }
 
@@ -598,7 +587,7 @@ $resumeMarker
 Last event: 1a2c.104: Exit process 0:1a2c, code 0
 "@
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout
-        $actual = Test-Peer $peer (New-ValidCase) 'template' $false 0 $true
+        $actual = Test-Peer $peer (New-ValidCase) $false 0 $true
         Assert-Equal $expectedWow64Diag $actual 'Missing $wow64ResumeMarker must be rejected when -IsWow64:$true'
     }
 
@@ -612,7 +601,7 @@ $wow64ResumeMarker
 Last event: 1a2c.104: Exit process 0:1a2c, code 0
 "@
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout
-        $actual = Test-Peer $peer (New-ValidCase) 'template' $false 0 $true
+        $actual = Test-Peer $peer (New-ValidCase) $false 0 $true
         Assert-Equal $expectedWow64Diag $actual 'Duplicate $wow64ResumeMarker must be rejected'
     }
 
@@ -624,7 +613,7 @@ $wow64ResumeMarker
 Last event: 1a2c.104: Exit process 0:1a2c, code 0
 "@
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout
-        $actual = Test-Peer $peer (New-ValidCase) 'template' $false 0 $true
+        $actual = Test-Peer $peer (New-ValidCase) $false 0 $true
         Assert-Equal $expectedWow64Diag $actual 'Missing initial 4000001f must be rejected when -IsWow64:$true'
     }
 
@@ -637,7 +626,7 @@ $wow64ResumeMarker
 Last event: 1a2c.104: Exit process 0:1a2c, code 0
 "@
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout
-        $actual = Test-Peer $peer (New-ValidCase) 'template' $false 0 $true
+        $actual = Test-Peer $peer (New-ValidCase) $false 0 $true
         Assert-Equal $expectedWow64Diag $actual '4000001f from a different PID must be rejected'
     }
 
@@ -650,7 +639,7 @@ $wow64ResumeMarker
 Last event: 1a2c.104: Exit process 0:1a2c, code 0
 "@
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout
-        $actual = Test-Peer $peer (New-ValidCase) 'template' $false 0 $true
+        $actual = Test-Peer $peer (New-ValidCase) $false 0 $true
         Assert-Equal $expectedWow64Diag $actual 'Out-of-order 4000001f before $resumeMarker must be rejected'
     }
 
@@ -663,7 +652,7 @@ $wow64ResumeMarker
 Last event: 1a2c.104: Exit process 0:1a2c, code 0
 "@
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout
-        $actual = Test-Peer $peer (New-ValidCase) 'template' $false 0 $true
+        $actual = Test-Peer $peer (New-ValidCase) $false 0 $true
         Assert-Equal $expectedWow64Diag $actual 'Out-of-order 4000001f after $wow64ResumeMarker must be rejected'
     }
 
@@ -676,7 +665,7 @@ Last event: 1a2c.104: Exit process 0:1a2c, code 0
 $wow64ResumeMarker
 "@
         $peer = Write-PeerFixture -Dir (& $nextDir) -Stdout $stdout
-        $actual = Test-Peer $peer (New-ValidCase) 'template' $false 0 $true
+        $actual = Test-Peer $peer (New-ValidCase) $false 0 $true
         Assert-Equal $expectedExitDiag $actual 'Process-exit event before $wow64ResumeMarker must be rejected'
     }
 
@@ -701,7 +690,7 @@ $wow64ResumeMarker
 
     # --- TS-3: Matrix & CLI -List dry-run contracts (zero binaries started) ---
 
-    Invoke-TestCase 'TS3_ListDefaultFullMatrix846TemplateOnly' {
+    Invoke-TestCase 'TS3_ListDefaultFullMatrix846' {
         $res = Invoke-ListDryRun @{ List = $true }
         Assert-Equal 0 $res.ExitCode '-List must exit 0'
         Assert-Equal 846 $res.PlannedCount 'Full default -List must report 846 planned cases'
@@ -709,8 +698,6 @@ $wow64ResumeMarker
         Assert-Equal 126 (@($res.Rows | Where-Object { $_.Suite -eq 'supplemental' }).Count) 'Expected 126 supplemental cases'
         Assert-Equal 360 (@($res.Rows | Where-Object { $_.Suite -eq 'ack' }).Count) 'Expected 360 ack cases'
         Assert-Equal 360 (@($res.Rows | Where-Object { $_.Suite -eq 'compat' }).Count) 'Expected 360 compat cases'
-        Assert-Equal 0 (@($res.Rows | Where-Object { $_.Engine -eq 'legacy' }).Count) 'Expected 0 legacy cases'
-        Assert-Equal 846 (@($res.Rows | Where-Object { $_.Engine -eq 'template' }).Count) 'All planned cases must use template engine'
     }
 
     Invoke-TestCase 'TS3_ListSmokeMatrix7OnX64Release' {
@@ -719,7 +706,6 @@ $wow64ResumeMarker
         Assert-Equal 7 $res.PlannedCount '-List -Smoke must report 7 planned cases'
         Assert-Equal 7 $res.Rows.Count '-List -Smoke table must contain 7 rows'
         Assert-Equal 7 (@($res.Rows | Where-Object { $_.Flavor -eq 'x64-release' }).Count) 'All -Smoke cases must target x64-release'
-        Assert-Equal 7 (@($res.Rows | Where-Object { $_.Engine -eq 'template' }).Count) 'All -Smoke cases must use template engine'
         Assert-Equal 3 (@($res.Rows | Where-Object { $_.Suite -eq 'supplemental' }).Count) 'Expected 3 supplemental smoke cases'
         Assert-Equal 2 (@($res.Rows | Where-Object { $_.Suite -eq 'ack' }).Count) 'Expected 2 ack smoke cases'
         Assert-Equal 2 (@($res.Rows | Where-Object { $_.Suite -eq 'compat' }).Count) 'Expected 2 compat smoke cases'
@@ -730,8 +716,8 @@ $wow64ResumeMarker
         Assert-Equal 0 $res.ExitCode '-List -Suite ack -Flavor x86-verifier must exit 0'
         Assert-Equal 60 $res.PlannedCount 'Expected 60 planned ack cases for x86-verifier'
         Assert-Equal 60 $res.Rows.Count 'Expected 60 table rows'
-        Assert-Equal 60 (@($res.Rows | Where-Object { $_.Suite -eq 'ack' -and $_.Flavor -eq 'x86-verifier' -and $_.Engine -eq 'template' }).Count) `
-            'All 60 rows must be ack / x86-verifier / template'
+        Assert-Equal 60 (@($res.Rows | Where-Object { $_.Suite -eq 'ack' -and $_.Flavor -eq 'x86-verifier' }).Count) `
+            'All 60 rows must be ack / x86-verifier'
         Assert-Equal 0 (@($res.Rows | Where-Object { $_.Suite -eq 'supplemental' }).Count) 'Expected 0 supplemental cases'
         Assert-Equal 0 (@($res.Rows | Where-Object { $_.Suite -eq 'compat' }).Count) 'Expected 0 compat cases'
     }
@@ -741,8 +727,8 @@ $wow64ResumeMarker
         Assert-Equal 0 $res.ExitCode '-List -Suite compat -Flavor x86-verifier must exit 0'
         Assert-Equal 60 $res.PlannedCount 'Expected 60 planned compat cases for x86-verifier'
         Assert-Equal 60 $res.Rows.Count 'Expected 60 table rows'
-        Assert-Equal 60 (@($res.Rows | Where-Object { $_.Suite -eq 'compat' -and $_.Flavor -eq 'x86-verifier' -and $_.Engine -eq 'template' }).Count) `
-            'All 60 rows must be compat / x86-verifier / template'
+        Assert-Equal 60 (@($res.Rows | Where-Object { $_.Suite -eq 'compat' -and $_.Flavor -eq 'x86-verifier' }).Count) `
+            'All 60 rows must be compat / x86-verifier'
         Assert-Equal 0 (@($res.Rows | Where-Object { $_.Suite -eq 'supplemental' }).Count) 'Expected 0 supplemental cases'
         Assert-Equal 0 (@($res.Rows | Where-Object { $_.Suite -eq 'ack' }).Count) 'Expected 0 ack cases'
     }
@@ -752,8 +738,8 @@ $wow64ResumeMarker
         Assert-Equal 0 $res.ExitCode '-List -Suite supplemental -Flavor x64-debug must exit 0'
         Assert-Equal 21 $res.PlannedCount 'Expected 21 planned supplemental cases for x64-debug'
         Assert-Equal 21 $res.Rows.Count 'Expected 21 table rows'
-        Assert-Equal 21 (@($res.Rows | Where-Object { $_.Suite -eq 'supplemental' -and $_.Flavor -eq 'x64-debug' -and $_.Engine -eq 'template' }).Count) `
-            'All 21 rows must be supplemental / x64-debug / template'
+        Assert-Equal 21 (@($res.Rows | Where-Object { $_.Suite -eq 'supplemental' -and $_.Flavor -eq 'x64-debug' }).Count) `
+            'All 21 rows must be supplemental / x64-debug'
         Assert-Equal 0 (@($res.Rows | Where-Object { $_.Suite -eq 'ack' -or $_.Suite -eq 'compat' }).Count) 'Expected 0 ack/compat cases'
     }
 
@@ -762,7 +748,7 @@ $wow64ResumeMarker
     Invoke-TestCase 'TS4_SuiteIsolatedLogPathAndSummaryCsvContract' {
         Assert-True ($overnightText -match '\$directory\s*=\s*Join-Path\s+\$run\s+"?\$\(\$entry\.Suite\)\\\$\(\$entry\.Flavor\)\\\$\(\$entry\.Id\)"?') `
             'Per-case log directory must isolate by $entry.Suite\$entry.Flavor\$entry.Id'
-        Assert-True ($overnightText -match 'Suite\s*=\s*\$entry\.Suite;\s*Flavor\s*=\s*\$entry\.Flavor;\s*Engine\s*=\s*\$entry\.Engine') `
+        Assert-True ($overnightText -match 'Suite\s*=\s*\$entry\.Suite;\s*Flavor\s*=\s*\$entry\.Flavor\s+Case\s*=\s*\$entry\.Id') `
             'summary.csv export must include Suite = $entry.Suite'
         Assert-True ($overnightText -match "Flavor\s*=\s*'compat-client-2\.0\.4\.0'") `
             'artifacts.csv manifest must record compat-client-2.0.4.0 when compat suite is planned'
@@ -772,7 +758,6 @@ $wow64ResumeMarker
         $entry = [pscustomobject]@{
             Suite  = 'compat'
             Flavor = 'x86-verifier'
-            Engine = 'template'
             Id     = 'push-iocp-connectex-presends1'
             Case   = @{
                 Id                = 'push-iocp-connectex-presends1'
@@ -801,20 +786,16 @@ $wow64ResumeMarker
         Assert-Equal 'C:\fake-run\debugger-x86.txt' $srvLaunch.DebugCommandFile 'Compat x86 server must use debugger-x86.txt'
         Assert-True ($srvLaunch.Arguments -contains '-ListenCompat:127.0.0.1') 'Compat server must receive -ListenCompat:127.0.0.1'
         Assert-True (-not ($srvLaunch.Arguments -contains '-Listen:127.0.0.1')) 'Compat server must not receive -Listen:127.0.0.1'
-        Assert-Equal 0 (@($srvLaunch.Arguments | Where-Object { $_ -like '-PatternEngine*' }).Count) 'Compat server must omit -PatternEngine'
 
         Assert-Equal 'C:\fake-repo\Releases\2.0.4.0\x64\ctsTraffic.exe' $cliLaunch.Exe 'Compat client must use $compatExe'
         Assert-Equal 'C:\fake-run\debugger.txt' $cliLaunch.DebugCommandFile 'Compat x64 client must use x64 $debugCommands even on x86-verifier flavor'
-        Assert-Equal 0 (@($cliLaunch.Arguments | Where-Object { $_ -like '-PatternEngine*' }).Count) 'Compat client must NOT receive -PatternEngine'
 
         $srvTest = $mock.Tested | Where-Object { $_.Role -eq 'server' }
         $cliTest = $mock.Tested | Where-Object { $_.Role -eq 'client' }
         Assert-Equal $true $srvTest.IsWow64 'Compat x86 server must keep IsWow64=$true'
         Assert-Equal $true $srvTest.Verifier 'Compat x86-verifier server must keep Verifier=$true'
-        Assert-Equal $false $srvTest.IsCompatClient 'Compat server must have IsCompatClient=$false'
         Assert-Equal $false $cliTest.IsWow64 'Compat x64 client must force IsWow64=$false on x86 flavor'
         Assert-Equal $false $cliTest.Verifier 'Compat x64 client must force Verifier=$false on verifier flavor'
-        Assert-Equal $true $cliTest.IsCompatClient 'Compat client must pass IsCompatClient=$true to Test-Peer'
     }
 
     Invoke-TestCase 'TS4_InvokeCaseSkipsServerOnlyOnClientOnlyNeverMismatch' {
@@ -850,7 +831,6 @@ $wow64ResumeMarker
             $entry = [pscustomobject]@{
                 Suite  = $suiteName
                 Flavor = 'x64-release'
-                Engine = 'template'
                 Id     = $mismatchCase.Id
                 Case   = $mismatchCase
             }
@@ -863,7 +843,6 @@ $wow64ResumeMarker
         $clientOnlyEntry = [pscustomobject]@{
             Suite  = 'supplemental'
             Flavor = 'x64-release'
-            Engine = 'template'
             Id     = 'reject-readwritefile-waitall'
             Case   = @{
                 Id                = 'reject-readwritefile-waitall'
@@ -971,27 +950,11 @@ $casesText
     $expectedByteCountDiag = 'Product: duplicate connection record or incorrect per-connection byte counts'
     $expectedVerifierDiag = 'Setup: verifier.dll module load not confirmed'
 
-    Invoke-TestCase 'TS5_CompatClientPassesWithoutPatternEngineLine' {
-        $connLog = New-ValidConnectionsLog -IncludeEngine:$false -Io 'iocp' -Pattern 'Push' -SendBytes 1000000 -RecvBytes 0
-        $case = New-ValidCase -Id 'push-iocp-connectex-presends1' -Io 'iocp' -Pattern 'Push' -Transfer 1000000 -Verify 'data'
-        $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $connLog
-        $actual = Test-Peer $peer $case 'template' $false 0 $false $true
-        Assert-Equal $null $actual 'Compat client (-IsCompatClient:$true) must pass without PatternEngine: line'
-    }
-
-    Invoke-TestCase 'TS5_RegularPeerAcceptsMissingPatternEngineLine' {
-        $connLog = New-ValidConnectionsLog -IncludeEngine:$false -Io 'iocp' -Pattern 'Push' -SendBytes 1000000 -RecvBytes 0
-        $case = New-ValidCase -Id 'push-iocp-connectex-presends1' -Io 'iocp' -Pattern 'Push' -Transfer 1000000 -Verify 'data'
-        $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $connLog
-        $actual = Test-Peer $peer $case 'template' $false 0 $false $false
-        Assert-Equal $null $actual 'Regular peer (-IsCompatClient:$false) must accept missing PatternEngine: line'
-    }
-
     Invoke-TestCase 'TS5_VerifyConnectionPassesWithConnectionsLevel' {
         $connLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Duplex' -VerifyLevel 'Connections' -SendBytes 500000 -RecvBytes 500000
         $case = New-ValidCase -Id 'duplex-iocp-connectex-verifyconn-prerecvs3' -Io 'iocp' -Pattern 'Duplex' -Transfer 1000000 -Verify 'connection'
         $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $connLog
-        $actual = Test-Peer $peer $case 'template' $false 0 $false $false
+        $actual = Test-Peer $peer $case $false 0 $false
         Assert-Equal $null $actual 'Verify=connection must pass with Level of verification: Connections'
     }
 
@@ -999,7 +962,7 @@ $casesText
         $connLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Duplex' -VerifyLevel 'Connections & Data' -SendBytes 500000 -RecvBytes 500000
         $case = New-ValidCase -Id 'duplex-iocp-connectex-verifyconn-prerecvs3' -Io 'iocp' -Pattern 'Duplex' -Transfer 1000000 -Verify 'connection'
         $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $connLog
-        $actual = Test-Peer $peer $case 'template' $false 0 $false $false
+        $actual = Test-Peer $peer $case $false 0 $false
         Assert-Equal $expectedSettingsDiag $actual 'Verify=connection must reject Level of verification: Connections & Data'
     }
 
@@ -1007,7 +970,7 @@ $casesText
         $connLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Duplex' -VerifyLevel 'Connections' -SendBytes 500000 -RecvBytes 500000
         $case = New-ValidCase -Id 'duplex-iocp-connectex-presends1' -Io 'iocp' -Pattern 'Duplex' -Transfer 1000000 -Verify 'data'
         $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $connLog
-        $actual = Test-Peer $peer $case 'template' $false 0 $false $false
+        $actual = Test-Peer $peer $case $false 0 $false
         Assert-Equal $expectedSettingsDiag $actual 'Verify=data must reject Level of verification: Connections'
     }
 
@@ -1019,16 +982,16 @@ $casesText
 
         $clientLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Push' -SendBytes $transfer10g -RecvBytes 0
         $clientPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $clientLog
-        Assert-Equal $null (Test-Peer $clientPeer $case 'template' $false 0 $false $false) '10 GB Push client must pass'
+        Assert-Equal $null (Test-Peer $clientPeer $case $false 0 $false) '10 GB Push client must pass'
 
         $serverLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Push' -SendBytes 0 -RecvBytes $transfer10g
         $serverPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'server' -Stdout (New-ValidX64Stdout) -ConnectionsLog $serverLog
-        Assert-Equal $null (Test-Peer $serverPeer $case 'template' $false 0 $false $false) '10 GB Push server must pass'
+        Assert-Equal $null (Test-Peer $serverPeer $case $false 0 $false) '10 GB Push server must pass'
 
         # 10000000000 mod 2^32 = 1410065408 (32-bit overflow truncation must fail)
         $overflowLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Push' -SendBytes 1410065408 -RecvBytes 0
         $overflowPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $overflowLog
-        Assert-Equal $expectedByteCountDiag (Test-Peer $overflowPeer $case 'template' $false 0 $false $false) '10 GB Push must reject 32-bit truncated byte count'
+        Assert-Equal $expectedByteCountDiag (Test-Peer $overflowPeer $case $false 0 $false) '10 GB Push must reject 32-bit truncated byte count'
     }
 
     Invoke-TestCase 'TS6_10GBPullClientAndServerPass' {
@@ -1037,11 +1000,11 @@ $casesText
 
         $clientLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Pull' -SendBytes 0 -RecvBytes $transfer10g
         $clientPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $clientLog
-        Assert-Equal $null (Test-Peer $clientPeer $case 'template' $false 0 $false $false) '10 GB Pull client must pass'
+        Assert-Equal $null (Test-Peer $clientPeer $case $false 0 $false) '10 GB Pull client must pass'
 
         $serverLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Pull' -SendBytes $transfer10g -RecvBytes 0
         $serverPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'server' -Stdout (New-ValidX64Stdout) -ConnectionsLog $serverLog
-        Assert-Equal $null (Test-Peer $serverPeer $case 'template' $false 0 $false $false) '10 GB Pull server must pass'
+        Assert-Equal $null (Test-Peer $serverPeer $case $false 0 $false) '10 GB Pull server must pass'
     }
 
     Invoke-TestCase 'TS6_10GBDuplexPassesAndRejects32BitOverflow' {
@@ -1051,26 +1014,26 @@ $casesText
 
         $validLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Duplex' -SendBytes $half10g -RecvBytes $half10g
         $validPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $validLog
-        Assert-Equal $null (Test-Peer $validPeer $case 'template' $false 0 $false $false) '10 GB Duplex (5 GB / 5 GB) must pass'
+        Assert-Equal $null (Test-Peer $validPeer $case $false 0 $false) '10 GB Duplex (5 GB / 5 GB) must pass'
 
         # 5000000000 mod 2^32 = 705032704
         $overflowLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Duplex' -SendBytes 705032704 -RecvBytes 705032704
         $overflowPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $overflowLog
-        Assert-Equal $expectedByteCountDiag (Test-Peer $overflowPeer $case 'template' $false 0 $false $false) '10 GB Duplex must reject 32-bit truncated byte counts'
+        Assert-Equal $expectedByteCountDiag (Test-Peer $overflowPeer $case $false 0 $false) '10 GB Duplex must reject 32-bit truncated byte counts'
     }
 
     Invoke-TestCase 'TS6_OddDuplex9999PassesWith5000Each' {
         $case = New-ValidCase -Id 'duplex-iocp-connectex-burst' -Io 'iocp' -Pattern 'Duplex' -Transfer 9999
         $connLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Duplex' -SendBytes 5000 -RecvBytes 5000
         $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $connLog
-        Assert-Equal $null (Test-Peer $peer $case 'template' $false 0 $false $false) 'Odd Duplex 9999 must round up to 5000 sent / 5000 recv'
+        Assert-Equal $null (Test-Peer $peer $case $false 0 $false) 'Odd Duplex 9999 must round up to 5000 sent / 5000 recv'
     }
 
     Invoke-TestCase 'TS6_OddDuplex9999Rejects4999' {
         $case = New-ValidCase -Id 'duplex-iocp-connectex-burst' -Io 'iocp' -Pattern 'Duplex' -Transfer 9999
         $connLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Duplex' -SendBytes 4999 -RecvBytes 4999
         $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $connLog
-        Assert-Equal $expectedByteCountDiag (Test-Peer $peer $case 'template' $false 0 $false $false) 'Odd Duplex 9999 must reject 4999 sent / 4999 recv'
+        Assert-Equal $expectedByteCountDiag (Test-Peer $peer $case $false 0 $false) 'Odd Duplex 9999 must reject 4999 sent / 4999 recv'
     }
 
     Invoke-TestCase 'TS6_PushPull1000000ClientAndServerPass' {
@@ -1078,11 +1041,11 @@ $casesText
 
         $clientLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'PushPull' -SendBytes 1000000 -RecvBytes 0
         $clientPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $clientLog
-        Assert-Equal $null (Test-Peer $clientPeer $case 'template' $false 0 $false $false) 'PushPull 1000000 client (1000000/0) must pass'
+        Assert-Equal $null (Test-Peer $clientPeer $case $false 0 $false) 'PushPull 1000000 client (1000000/0) must pass'
 
         $serverLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'PushPull' -SendBytes 0 -RecvBytes 1000000
         $serverPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'server' -Stdout (New-ValidX64Stdout) -ConnectionsLog $serverLog
-        Assert-Equal $null (Test-Peer $serverPeer $case 'template' $false 0 $false $false) 'PushPull 1000000 server (0/1000000) must pass'
+        Assert-Equal $null (Test-Peer $serverPeer $case $false 0 $false) 'PushPull 1000000 server (0/1000000) must pass'
     }
 
     Invoke-TestCase 'TS6_PushPull1000000RejectsWrongSplit' {
@@ -1090,11 +1053,11 @@ $casesText
 
         $badClientLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'PushPull' -SendBytes 500000 -RecvBytes 500000
         $badClientPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $badClientLog
-        Assert-Equal $expectedByteCountDiag (Test-Peer $badClientPeer $case 'template' $false 0 $false $false) 'PushPull 1000000 client must reject 500000/500000 split'
+        Assert-Equal $expectedByteCountDiag (Test-Peer $badClientPeer $case $false 0 $false) 'PushPull 1000000 client must reject 500000/500000 split'
 
         $badServerLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'PushPull' -SendBytes 1000000 -RecvBytes 0
         $badServerPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'server' -Stdout (New-ValidX64Stdout) -ConnectionsLog $badServerLog
-        Assert-Equal $expectedByteCountDiag (Test-Peer $badServerPeer $case 'template' $false 0 $false $false) 'PushPull 1000000 server must reject reversed 1000000/0 split'
+        Assert-Equal $expectedByteCountDiag (Test-Peer $badServerPeer $case $false 0 $false) 'PushPull 1000000 server must reject reversed 1000000/0 split'
     }
 
     Invoke-TestCase 'TS6_PushPull10GBClientAndServerPass' {
@@ -1107,11 +1070,11 @@ $casesText
 
         $clientLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'PushPull' -SendBytes $clientSent -RecvBytes $serverSent
         $clientPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $clientLog
-        Assert-Equal $null (Test-Peer $clientPeer $case 'template' $false 0 $false $false) 'PushPull 10 GB client (5000389632/4999610368) must pass'
+        Assert-Equal $null (Test-Peer $clientPeer $case $false 0 $false) 'PushPull 10 GB client (5000389632/4999610368) must pass'
 
         $serverLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'PushPull' -SendBytes $serverSent -RecvBytes $clientSent
         $serverPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'server' -Stdout (New-ValidX64Stdout) -ConnectionsLog $serverLog
-        Assert-Equal $null (Test-Peer $serverPeer $case 'template' $false 0 $false $false) 'PushPull 10 GB server (4999610368/5000389632) must pass'
+        Assert-Equal $null (Test-Peer $serverPeer $case $false 0 $false) 'PushPull 10 GB server (4999610368/5000389632) must pass'
     }
 
     Invoke-TestCase 'TS6_PushPull10GBRejectsWrongSplit' {
@@ -1120,11 +1083,11 @@ $casesText
 
         $evenLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'PushPull' -SendBytes 5000000000 -RecvBytes 5000000000
         $evenPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $evenLog
-        Assert-Equal $expectedByteCountDiag (Test-Peer $evenPeer $case 'template' $false 0 $false $false) 'PushPull 10 GB must reject even 5000000000/5000000000 split'
+        Assert-Equal $expectedByteCountDiag (Test-Peer $evenPeer $case $false 0 $false) 'PushPull 10 GB must reject even 5000000000/5000000000 split'
 
         $offLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'PushPull' -SendBytes 5000396800 -RecvBytes 4999603200
         $offPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout) -ConnectionsLog $offLog
-        Assert-Equal $expectedByteCountDiag (Test-Peer $offPeer $case 'template' $false 0 $false $false) 'PushPull 10 GB must reject off-by-7168 split'
+        Assert-Equal $expectedByteCountDiag (Test-Peer $offPeer $case $false 0 $false) 'PushPull 10 GB must reject off-by-7168 split'
     }
 
     # --- TS-7: Test-Peer mismatch expected-failure contracts ---
@@ -1136,7 +1099,7 @@ $casesText
         $connLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Push' -Rows $rows `
             -Summary '    SuccessfulConnections [0] NetworkErrors [0] ProtocolErrors [100]' -TotalSent 999900 -TotalRecv 0
         $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout -ExitCode 100) -ErrorsLog '' -ConnectionsLog $connLog
-        $actual = Test-Peer $peer $case 'template' $false 0 $false $false
+        $actual = Test-Peer $peer $case $false 0 $false
         Assert-Equal $null $actual 'Exact 100/100 mismatch with empty errors.log and payload progress must pass'
     }
 
@@ -1152,7 +1115,7 @@ $casesText
         $connLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Duplex' -Rows $rows `
             -Summary '    SuccessfulConnections [1] NetworkErrors [1] ProtocolErrors [2]' -TotalSent 19000 -TotalRecv 8000
         $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'server' -Stdout (New-ValidX64Stdout -ExitCode 3) -ErrorsLog '' -ConnectionsLog $connLog
-        $actual = Test-Peer $peer $case 'template' $false 0 $false $false
+        $actual = Test-Peer $peer $case $false 0 $false
         Assert-Equal $null $actual 'AtLeastOne mismatch (3 failed + 1 succeeded, exit=3) must pass'
     }
 
@@ -1169,7 +1132,7 @@ $casesText
         $connLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Duplex' -Rows $rows `
             -Summary '    SuccessfulConnections [2] NetworkErrors [1] ProtocolErrors [1]' -TotalSent 19000 -TotalRecv 12000
         $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'server' -Stdout (New-ValidX64Stdout -ExitCode 3) -ErrorsLog '' -ConnectionsLog $connLog
-        $actual = Test-Peer $peer $case 'template' $false 0 $false $false
+        $actual = Test-Peer $peer $case $false 0 $false
         Assert-True ($actual -like 'Product: mismatch summary counts*inconsistent with exit 3*') `
             "Expected mismatch summary inconsistency diagnostic, got: '$actual'"
     }
@@ -1181,7 +1144,7 @@ $casesText
         $connLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Push' -Rows $rows `
             -Summary '    SuccessfulConnections [0] NetworkErrors [4] ProtocolErrors [0]' -TotalSent 0 -TotalRecv 0
         $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout -ExitCode 4) -ErrorsLog '' -ConnectionsLog $connLog
-        $actual = Test-Peer $peer $case 'template' $false 0 $false $false
+        $actual = Test-Peer $peer $case $false 0 $false
         Assert-Equal 'Product: no failed connection transferred payload bytes before failing' $actual `
             'All-zero SendBytes/RecvBytes on failed rows must be rejected'
     }
@@ -1193,7 +1156,7 @@ $casesText
         $connLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Duplex' -Rows $rows `
             -Summary '    SuccessfulConnections [4] NetworkErrors [0] ProtocolErrors [0]' -TotalSent 20000 -TotalRecv 20000
         $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'server' -Stdout (New-ValidX64Stdout -ExitCode 0) -ErrorsLog '' -ConnectionsLog $connLog
-        $actual = Test-Peer $peer $case 'template' $false 0 $false $false
+        $actual = Test-Peer $peer $case $false 0 $false
         Assert-Equal 'Product: exit 0 (expected 1..4)' $actual 'AtLeastOne must reject targetExit = 0'
     }
 
@@ -1211,7 +1174,7 @@ $casesText
         $connLogA = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Push' -Rows $rowsA `
             -Summary '    SuccessfulConnections [1] NetworkErrors [0] ProtocolErrors [3]' -TotalSent 1029997 -TotalRecv 0
         $peerA = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout -ExitCode 4) -ErrorsLog '' -ConnectionsLog $connLogA
-        $actualA = Test-Peer $peerA $case 'template' $false 0 $false $false
+        $actualA = Test-Peer $peerA $case $false 0 $false
         Assert-True ($null -ne $actualA -and $actualA -like 'Product:*') `
             "Exact ExpectedExit=Connections with SuccessfulConnections=1 (3 errors) must be rejected, got: '$actualA'"
 
@@ -1219,7 +1182,7 @@ $casesText
         $connLogB = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Push' -Rows $rowsA `
             -Summary '    SuccessfulConnections [1] NetworkErrors [0] ProtocolErrors [4]' -TotalSent 1029997 -TotalRecv 0
         $peerB = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout -ExitCode 4) -ErrorsLog '' -ConnectionsLog $connLogB
-        $actualB = Test-Peer $peerB $case 'template' $false 0 $false $false
+        $actualB = Test-Peer $peerB $case $false 0 $false
         Assert-True ($null -ne $actualB -and $actualB -like 'Product:*') `
             "Exact ExpectedExit=Connections with SuccessfulConnections=1 (4 errors) must be rejected, got: '$actualB'"
     }
@@ -1232,7 +1195,7 @@ $casesText
             -Summary '    SuccessfulConnections [0] NetworkErrors [0] ProtocolErrors [4]' -TotalSent 39996 -TotalRecv 0
         $stdout = New-ValidX64Stdout -ExitCode 4 -ExtraAfterResume '(1a2c.104): Break instruction exception - code 80000003 (first chance)'
         $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout $stdout -ErrorsLog '' -ConnectionsLog $connLog
-        $actual = Test-Peer $peer $case 'template' $false 0 $false $false
+        $actual = Test-Peer $peer $case $false 0 $false
         Assert-Equal $expectedBreakDiag $actual 'Mismatch case must still reject unexpected CDB breaks'
     }
 
@@ -1251,7 +1214,7 @@ $casesText
         $clientConnLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Duplex' -Rows $clientRows `
             -Summary '    SuccessfulConnections [0] NetworkErrors [2] ProtocolErrors [2]' -TotalSent 17000 -TotalRecv 3000
         $clientPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout -ExitCode 4) -ErrorsLog '' -ConnectionsLog $clientConnLog
-        $clientActual = Test-Peer $clientPeer $case 'template' $false 0 $false $false
+        $clientActual = Test-Peer $clientPeer $case $false 0 $false
         Assert-Equal $null $clientActual 'ConnectByName client mismatch with IPv4-mapped IPv6 protocol-error and network-error failed rows must pass'
 
         # Server (AtLeastOne): mixed IPv4-mapped IPv6 protocol-error, network-error, and succeeded rows
@@ -1264,7 +1227,7 @@ $casesText
         $serverConnLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Duplex' -Rows $serverRows `
             -Summary '    SuccessfulConnections [2] NetworkErrors [1] ProtocolErrors [1]' -TotalSent 19000 -TotalRecv 12000
         $serverPeer = Write-PeerFixture -Dir (& $nextDir) -Role 'server' -Stdout (New-ValidX64Stdout -ExitCode 2) -ErrorsLog '' -ConnectionsLog $serverConnLog
-        $serverActual = Test-Peer $serverPeer $case 'template' $false 0 $false $false
+        $serverActual = Test-Peer $serverPeer $case $false 0 $false
         Assert-Equal $null $serverActual 'ConnectByName server mismatch with IPv4-mapped IPv6 failed and succeeded rows must pass'
     }
 
@@ -1275,7 +1238,7 @@ $casesText
         $connLog = New-ValidConnectionsLog -Io 'iocp' -Pattern 'Push' -Rows $rows `
             -Summary '    SuccessfulConnections [0] NetworkErrors [0] ProtocolErrors [4]' -TotalSent 39996 -TotalRecv 0
         $peer = Write-PeerFixture -Dir (& $nextDir) -Role 'client' -Stdout (New-ValidX64Stdout -ExitCode 4 -VerifierModLoad:$false) -ErrorsLog '' -ConnectionsLog $connLog
-        $actual = Test-Peer $peer $case 'template' $true 0 $false $false
+        $actual = Test-Peer $peer $case $true 0 $false
         Assert-Equal $expectedVerifierDiag $actual 'Mismatch case with $Verifier=$true must still reject missing verifier.dll ModLoad'
     }
 }

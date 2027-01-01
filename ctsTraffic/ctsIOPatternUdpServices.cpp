@@ -33,7 +33,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wil/win32_helpers.h>
 #include <wil/network.h>
 
-namespace ctsTraffic::details::pattern
+namespace ctsTraffic::pattern
 {
 namespace
 {
@@ -227,4 +227,4 @@ void ctsIoPatternUdpProductionServices::PrintConnectionResults(
 {
     ctsConfig::PrintConnectionResults(localAddr, remoteAddr, error, stats);
 }
-} // namespace ctsTraffic::details::pattern
+} // namespace ctsTraffic::pattern

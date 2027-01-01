@@ -1,28 +1,28 @@
 <#
 .SYNOPSIS
-    Runs template-engine TCP loopback acceptance suites (supplemental, ack, compat) under AMD64 CDB.
+    Runs TCP loopback acceptance suites (supplemental, ack, compat) under AMD64 CDB.
 
 .DESCRIPTION
     Purpose:
       Standalone TCP loopback (127.0.0.1) acceptance runner under AMD64 CDB (typically
       invoked via TestScripts\ctsTraffic_acceptance_test.cmd overnight).
-      Runs the template pattern engine across up to six flavors (x64-release, x64-debug,
+      Runs up to six flavors (x64-release, x64-debug,
       x86-release, x86-debug, x64-verifier, x86-verifier) and three selectable suites
       (-Suite all|supplemental|ack|compat, default all):
-      - supplemental (21 cases/flavor, 126 total): ACK-mode (-Listen:127.0.0.1,
-        template engine on both peers) Push/Pull/Duplex (rioiocp, readwritefile,
+      - supplemental (21 cases/flavor, 126 total): ACK-mode (-Listen:127.0.0.1)
+        Push/Pull/Duplex (rioiocp, readwritefile,
         4 connections), RateLimit/Burst pacing (iocp, rioiocp, readwritefile, plus
         rioiocp default posts), 4-prepost-receive partial-buffer Duplex (1048578 bytes)
         with -MsgWaitAll on/off/auto, and client-only expected exit-13 rejection of
         ReadWriteFile with -MsgWaitAll:on.
-      - ack (60 cases/flavor, 360 total): ACK-mode (-Listen:127.0.0.1,
-        template engine on both peers) baseline TCP acceptance suite mirroring
+      - ack (60 cases/flavor, 360 total): ACK-mode (-Listen:127.0.0.1)
+        baseline TCP acceptance suite mirroring
         TestScripts\ctsTraffic_acceptance_test.cmd (6 Push/Pull/PushPull/Duplex x iocp x
         ConnectEx/Connect/ConnectByName combos x 10 variants: presends1, isb,
         verifyconn-prerecvs3, randbuf, ratelimit-v6, rude, burst, 10gb-waitall-on,
         10gb-verifyconn-waitall-off, mismatch).
-      - compat (60 cases/flavor, 360 total): Compat-mode (-ListenCompat:127.0.0.1 +
-        template engine on the current-flavor server; checked-in x64 2.0.4.0
+      - compat (60 cases/flavor, 360 total): Compat-mode (-ListenCompat:127.0.0.1
+        on the current-flavor server; checked-in x64 2.0.4.0
         client at -CompatClient without WOW64 or AppVerifier) running
         the same 60 baseline TCP acceptance cases.
       Full default matrix: 846 planned cases.
@@ -55,7 +55,7 @@
         Administrators, or TrustedInstaller; ephemeral 127.0.0.1 TCP ports available.
 
     Post-conditions:
-      - With -List: prints the planned Suite, Flavor, Engine, Id table and case count,
+      - With -List: prints the planned Suite, Flavor, Id table and case count,
         exiting 0 without starting binaries or creating directories.
       - Live run: creates a persistent private directory under %LOCALAPPDATA%
         (ctsTraffic-overnight-<UTC>-<guid>) with inheritance disabled and FullControl
@@ -63,7 +63,7 @@
       - Retains debugger.txt (x64, also used for the x64 compat client) and
         debugger-x86.txt (WOW64 x86 one-shot initial wob resume), artifacts.csv (SHA-256
         manifest including compat-client-2.0.4.0 when compat is planned), environment.txt,
-        summary.csv (Suite, Flavor, Engine, Case, Result, Timing, Reason, Directory),
+        summary.csv (Suite, Flavor, Case, Result, Timing, Reason, Directory),
         staged ctstraffic_verifier.exe (+ .pdb if present) for verifier flavors, and
         per-case <suite>\<flavor>\<caseId> logs (command, CDB stdout/stderr, product
         errors, connection settings/totals, and sampled status CSV).
@@ -197,7 +197,7 @@ $common = @(
     }
     New-Case 'rate-rioiocp-defaultposts' 'rioiocp' -Transfer 204800 -Options $rate -Pacing
 )
-$templateOnly = @(
+$supplementalOnly = @(
     # Each Duplex direction ends with a partial 4096-byte buffer.
     $transfer = 1048578
     $multiRecvOptions = @('-PrePostRecvs:4', '-PrePostSends:2')
@@ -264,7 +264,7 @@ $baselineCases = @(
     }
 )
 $suiteCases = @{
-    'supplemental' = $common + $templateOnly
+    'supplemental' = $common + $supplementalOnly
     'ack'          = $baselineCases
     'compat'       = $baselineCases
 }
@@ -281,7 +281,7 @@ $matrix = @(
             foreach ($case in $cases) {
                 if (-not $Smoke -or $case.Id -in $suiteSmoke) {
                     [pscustomobject]@{
-                        Suite = $suiteName; Flavor = $name; Engine = 'template'; Id = $case.Id; Case = $case
+                        Suite = $suiteName; Flavor = $name; Id = $case.Id; Case = $case
                     }
                 }
             }
@@ -289,7 +289,7 @@ $matrix = @(
     }
 )
 if ($List) {
-    $matrix | Select-Object Suite, Flavor, Engine, Id | Format-Table -AutoSize
+    $matrix | Select-Object Suite, Flavor, Id | Format-Table -AutoSize
     Write-Host "$($matrix.Count) planned cases (no binaries started)"
     exit 0
 }
@@ -300,11 +300,9 @@ function Test-Peer {
     param(
         $Peer,
         $Case,
-        [string] $Engine,
         [bool] $Verifier,
         [int] $DebuggerExit,
-        [bool] $IsWow64 = $false,
-        [bool] $IsCompatClient = $false
+        [bool] $IsWow64 = $false
     )
     $prefix = Join-Path $Peer.Directory $Peer.Role
     $stdout = [string](Get-Content -Raw -LiteralPath "$prefix-stdout.log")
@@ -477,7 +475,7 @@ function Test-Peer {
         $expectedSent = if ($sendsPayload) { $transfer64 } else { [int64]0 }
         $expectedReceived = $transfer64 - $expectedSent
     }
-    # Per-connection counters are payload-only in both engines; process totals also include control traffic.
+    # Per-connection counters are payload-only; process totals also include control traffic.
     if ($rows.Count -ne $Case.Connections) { return "Product: expected $($Case.Connections) TCP connection records" }
     $ids = @{}
     foreach ($row in $rows) {
@@ -532,9 +530,8 @@ function Invoke-Case {
             $peerVerifier = if ($isCompatClient) { $false } else { $flavors[$Entry.Flavor].Verifier }
             $peerDebugCommands = if ($peerIsWow64) { $debugCommandsX86 } else { $debugCommands }
             $peerMeta[$role] = @{
-                Verifier       = $peerVerifier
-                IsWow64        = $peerIsWow64
-                IsCompatClient = $isCompatClient
+                Verifier = $peerVerifier
+                IsWow64  = $peerIsWow64
             }
             $endpoint = if ($role -eq 'server') {
                 $listenArg = if ($Entry.Suite -eq 'compat') { '-ListenCompat:127.0.0.1' } else { '-Listen:127.0.0.1' }
@@ -587,7 +584,7 @@ function Invoke-Case {
         if ($exits.ContainsKey($peer.Role)) {
             try {
                 $meta = $peerMeta[$peer.Role]
-                $failure = Test-Peer $peer $case $Entry.Engine $meta.Verifier $exits[$peer.Role] $meta.IsWow64 $meta.IsCompatClient
+                $failure = Test-Peer $peer $case $meta.Verifier $exits[$peer.Role] $meta.IsWow64
                 if ($failure) { $failures.Add("$($peer.Role) $failure") }
             }
             catch { $failures.Add("$($peer.Role) Harness: $($_.Exception.Message)") }
@@ -676,9 +673,9 @@ try {
             'PASS_TRANSFER_ONLY'
         } else { 'PASS' }
         $timingNote = if ($entry.Case.Pacing) { " Timing: $timing" } else { '' }
-        Write-Host "$result $($entry.Suite) $($entry.Flavor) $($entry.Engine) $($entry.Id) $reason$timingNote"
+        Write-Host "$result $($entry.Suite) $($entry.Flavor) $($entry.Id) $reason$timingNote"
         [pscustomobject]@{
-            Suite = $entry.Suite; Flavor = $entry.Flavor; Engine = $entry.Engine
+            Suite = $entry.Suite; Flavor = $entry.Flavor
             Case = $entry.Id; Result = $result; Timing = $timing; Reason = $reason; Directory = $directory
         } | Export-Csv -Append -NoTypeInformation -LiteralPath $summary
     }

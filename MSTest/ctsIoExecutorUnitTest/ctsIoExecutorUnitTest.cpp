@@ -31,7 +31,6 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <vector>
 
 #include "ctsSocket.h"
-#include "ctsIOPatternBufferPolicy.hpp"
 #include "ctsConfig.h"
 #include "ctsTCPFunctions.h"
 // wil headers always included last
@@ -341,6 +340,10 @@ namespace ctsConfig
     }
 
     void PrintErrorIfFailed(_In_ PCSTR, uint32_t) noexcept
+    {
+    }
+
+    void __cdecl PrintSummary(_In_ _Printf_format_string_ PCWSTR, ...) noexcept
     {
     }
 
@@ -1621,7 +1624,7 @@ private:
         g_script->m_serialIo = true;
         ctsRioIocp(connection.m_socket);
 
-        const char message[] = "ACK!";
+        constexpr char message[] = "ACK!";
         for (size_t i = 0; i < sizeof buffer; ++i)
         {
             if (i + 1 == sizeof buffer)
@@ -1722,7 +1725,7 @@ private:
         // after the client side is closed: the peer sees the close (0 or an error), never payload bytes
         void AssertPeerReceivedNoData() const
         {
-            const DWORD timeoutMs = 2000;
+            constexpr DWORD timeoutMs = 2000;
             setsockopt(m_peer.get(), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof timeoutMs);
             char buffer[c_sendLength]{};
             const int received = recv(m_peer.get(), buffer, sizeof buffer, 0);
@@ -1997,7 +2000,7 @@ private:
 
     static void RecvExact(SOCKET sock, char* buffer, int length)
     {
-        const DWORD timeoutMs = 5000;
+        constexpr DWORD timeoutMs = 5000;
         Assert::AreEqual(0, setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof timeoutMs),
             L"fixture: SO_RCVTIMEO");
         int received = 0;

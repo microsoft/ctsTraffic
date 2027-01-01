@@ -33,7 +33,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctl
 {
-	namespace details {
+	namespace details_ctCpuAffinity {
 		// Helper: get per-group processor counts
 		inline std::vector<uint32_t> GetProcessorCountsPerGroup() noexcept
 		{
@@ -146,7 +146,7 @@ namespace ctl
 			return std::nullopt;
 		}
 
-		const auto perGroup = details::GetProcessorCountsPerGroup();
+		const auto perGroup = details_ctCpuAffinity::GetProcessorCountsPerGroup();
 		uint32_t totalProcessors = 0;
 		for (const auto c : perGroup)
 		{
@@ -177,7 +177,7 @@ namespace ctl
 				const uint32_t cpuIndex = i % totalProcessors;
 				GroupAffinity ga{};
 				uint32_t localIndex = 0;
-				details::GlobalCpuIndexToGroupAndIndex(cpuIndex, perGroup, &ga.Group, &localIndex);
+				details_ctCpuAffinity::GlobalCpuIndexToGroupAndIndex(cpuIndex, perGroup, &ga.Group, &localIndex);
 				// Limit mask to 64 bits (KAFFINITY is 64-bit on x64)
 				if (localIndex < (sizeof(KAFFINITY) * 8))
 				{

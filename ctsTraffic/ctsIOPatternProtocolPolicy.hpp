@@ -27,7 +27,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 namespace ctsTraffic
 {
 // what the protocol expects next
-namespace details::pattern
+namespace pattern
 {
 enum class ctsIoPatternType : std::uint8_t
 {
@@ -95,7 +95,7 @@ private:
 
     ctsIoPatternError ReceiveCompletion(const ctsTask& task, uint32_t bytes, const char* expected) noexcept
     {
-        if (0 == bytes || bytes > c_completionMessageSize - m_completionReceiveOffset)
+        if (bytes == 0 || bytes > c_completionMessageSize - m_completionReceiveOffset)
         {
             return ctsIoPatternError::TooFewBytes;
         }
@@ -177,17 +177,17 @@ public:
     // The one exception is UpdateLastPatternError(CorruptedBytes), which always replaces the recorded value (U8).
     uint32_t UpdateLastError(DWORD errorCode) noexcept
     {
-        if (c_statusIoRunning == m_lastError)
+        if (m_lastError == c_statusIoRunning)
         {
             UpdateErrorPerProtocol(errorCode);
-            if (NO_ERROR == errorCode)
+            if (errorCode == NO_ERROR)
             {
-                if (InternalPatternState::ErrorIoFailed != m_internalState)
+                if (m_internalState != InternalPatternState::ErrorIoFailed)
                 {
                     m_lastError = NO_ERROR;
                 }
             }
-            else if (InternalPatternState::ErrorIoFailed == m_internalState)
+            else if (m_internalState == InternalPatternState::ErrorIoFailed)
             {
                 m_lastError = errorCode;
                 m_pendedState = false;
@@ -249,7 +249,7 @@ public:
     // AdvanceToNextPatternType() ADVANCES the state machine (it is not a query): a protocol step it returns is marked
     // pended, so calling it again before that step's CompletedTask() returns NoIo. Call it once per task.
 
-    details::pattern::ctsIoPatternType AdvanceToNextPatternType() noexcept;
+    pattern::ctsIoPatternType AdvanceToNextPatternType() noexcept;
     void NotifyNextTask(const ctsTask& nextTask) noexcept;
     // returns the result of the completed task and records it with UpdateLastPatternError
     ctsIoPatternError CompletedTask(const ctsTask& completedTask, uint32_t completedTransferredBytes) noexcept;
@@ -258,41 +258,41 @@ private:
     //
     // these private methods are specialized by the Protocol specified in the class template
     //
-    details::pattern::ctsIoPatternType GetNextPatternTypePerProtocol() noexcept;
+    pattern::ctsIoPatternType GetNextPatternTypePerProtocol() noexcept;
     ctsIoPatternError CompletedTaskPerProtocol(const ctsTask& completedTask, uint32_t completedTransferredBytes) noexcept;
     void UpdateErrorPerProtocol(DWORD errorCode) noexcept;
 };
 
 template <typename Protocol>
-details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<Protocol>::AdvanceToNextPatternType() noexcept
+pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<Protocol>::AdvanceToNextPatternType() noexcept
 {
     //
     // If already indicated the next state, wait for it to complete before giving another task
     //
     if (m_pendedState)
     {
-        return details::pattern::ctsIoPatternType::NoIo;
+        return pattern::ctsIoPatternType::NoIo;
     }
     //
     // All protocols respect max_transfer
     //
-    if (InternalPatternState::MoreIo == m_internalState)
+    if (m_internalState == InternalPatternState::MoreIo)
     {
         if (m_confirmedBytes + m_inFlightBytes < m_maxTransfer)
         {
-            return details::pattern::ctsIoPatternType::MoreIo;
+            return pattern::ctsIoPatternType::MoreIo;
         }
-        return details::pattern::ctsIoPatternType::NoIo;
+        return pattern::ctsIoPatternType::NoIo;
     }
     //
     // If already failed, don't continue processing
     //
-    if (InternalPatternState::ErrorIoFailed == m_internalState)
+    if (m_internalState == InternalPatternState::ErrorIoFailed)
     {
-        return details::pattern::ctsIoPatternType::NoIo;
+        return pattern::ctsIoPatternType::NoIo;
     }
 
-    details::pattern::ctsIoPatternType nextType{};
+    pattern::ctsIoPatternType nextType{};
     switch (m_internalState)
     {
         case InternalPatternState::Initialized:
@@ -302,14 +302,14 @@ details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<Protocol>::Advance
                 PRINT_DEBUG_INFO(L"\t\tctsIoPatternProtocolPolicy::AdvanceToNextPatternType : ServerSendConnectionGuid\n");
                 m_pendedState = true;
                 m_internalState = InternalPatternState::ServerSendConnectionGuid;
-                nextType = details::pattern::ctsIoPatternType::SendConnectionGuid;
+                nextType = pattern::ctsIoPatternType::SendConnectionGuid;
             }
             else
             {
                 PRINT_DEBUG_INFO(L"\t\tctsIoPatternProtocolPolicy::AdvanceToNextPatternType : RecvConnectionGuid\n");
                 m_pendedState = true;
                 m_internalState = InternalPatternState::ClientRecvConnectionGuid;
-                nextType = details::pattern::ctsIoPatternType::RecvConnectionGuid;
+                nextType = pattern::ctsIoPatternType::RecvConnectionGuid;
             }
             break;
 
@@ -317,7 +317,7 @@ details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<Protocol>::Advance
         case InternalPatternState::ClientRecvConnectionGuid:
             PRINT_DEBUG_INFO(L"\t\tctsIoPatternProtocolPolicy::AdvanceToNextPatternType : MoreIo\n");
             m_internalState = InternalPatternState::MoreIo;
-            nextType = details::pattern::ctsIoPatternType::MoreIo;
+            nextType = pattern::ctsIoPatternType::MoreIo;
             break;
 
         default:
@@ -343,14 +343,14 @@ ctsIoPatternError ctsIoPatternProtocolPolicy<Protocol>::CompletedTask(const ctsT
     //
     // If already failed, don't continue processing
     //
-    if (InternalPatternState::ErrorIoFailed == m_internalState)
+    if (m_internalState == InternalPatternState::ErrorIoFailed)
     {
         return ctsIoPatternError::ErrorIoFailed;
     }
     //
     // if failed to receive our connection id, don't continue processing
     //
-    if (InternalPatternState::ServerSendConnectionGuid == m_internalState || InternalPatternState::ClientRecvConnectionGuid == m_internalState)
+    if (m_internalState == InternalPatternState::ServerSendConnectionGuid || m_internalState == InternalPatternState::ClientRecvConnectionGuid)
     {
         // must have received the full id otherwise fail early
         if (completedTransferredBytes != ctsStatistics::ConnectionIdLength)
@@ -394,7 +394,7 @@ ctsIoPatternError ctsIoPatternProtocolPolicy<Protocol>::CompletedTask(const ctsT
     const auto result = CompletedTaskPerProtocol(completedTask, completedTransferredBytes);
     UpdateLastPatternError(result);
     // the specific TooFewBytes variants are only for the recorded status; callers see TooFewBytes
-    return ctsIoPatternError::TooFewBytesNoData == result ? ctsIoPatternError::TooFewBytes : result;
+    return result == ctsIoPatternError::TooFewBytesNoData ? ctsIoPatternError::TooFewBytes : result;
 }
 
 template <>
@@ -413,8 +413,8 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::UpdateErr
     if (errorCode != 0 && !IsCompleted())
     {
         // The client's RST can race the server's DONE send completion after all payload IO has completed.
-        const bool resetAfterPayload = InternalPatternState::ServerSendFinalStatus == m_internalState &&
-            m_pendedState && WSAECONNRESET == errorCode;
+        const bool resetAfterPayload = m_internalState == InternalPatternState::ServerSendFinalStatus &&
+            m_pendedState && errorCode == WSAECONNRESET;
         if (resetAfterPayload && m_requireAck)
         {
             // Only a valid ACK can establish delivery; the local send status cannot.
@@ -424,9 +424,9 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::UpdateErr
         else if (resetAfterPayload ||
             // A rude client can reset before the returned ACK! send completes.
             // The client's ACK! already proved delivery of DONE.
-            (InternalPatternState::ServerSendAckConfirmation == m_internalState && m_pendedState && WSAECONNRESET == errorCode) ||
-            (InternalPatternState::RequestFin == m_internalState &&
-            (WSAECONNRESET == errorCode || (!m_requireAck && (WSAETIMEDOUT == errorCode || WSAECONNABORTED == errorCode)))))
+            (m_internalState == InternalPatternState::ServerSendAckConfirmation && m_pendedState && errorCode == WSAECONNRESET) ||
+            (m_internalState == InternalPatternState::RequestFin &&
+            (errorCode == WSAECONNRESET || (!m_requireAck && (errorCode == WSAETIMEDOUT || errorCode == WSAECONNABORTED)))))
         {
             // this is actually OK - the client may have just sent an RST instead of a graceful FIN
             m_internalState = InternalPatternState::CompletedTransfer;
@@ -445,39 +445,39 @@ inline void ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::UpdateErr
 }
 
 template <>
-inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient>::GetNextPatternTypePerProtocol() noexcept
+inline pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClient>::GetNextPatternTypePerProtocol() noexcept
 {
     switch (m_internalState)
     {
         case InternalPatternState::ClientRecvServerStatus:
             m_pendedState = true;
-            return details::pattern::ctsIoPatternType::RecvCompletion;
+            return pattern::ctsIoPatternType::RecvCompletion;
 
         case InternalPatternState::ClientSendCompletionAck:
             m_pendedState = true;
-            return details::pattern::ctsIoPatternType::SendCompletionAck;
+            return pattern::ctsIoPatternType::SendCompletionAck;
 
         case InternalPatternState::ClientRecvAckConfirmation:
         case InternalPatternState::ClientRecvAckConfirmationAfterFin:
             m_pendedState = true;
-            return details::pattern::ctsIoPatternType::RecvAckConfirmation;
+            return pattern::ctsIoPatternType::RecvAckConfirmation;
 
         case InternalPatternState::GracefulShutdown:
             m_pendedState = true;
-            return details::pattern::ctsIoPatternType::GracefulShutdown;
+            return pattern::ctsIoPatternType::GracefulShutdown;
 
         case InternalPatternState::HardShutdown:
             m_pendedState = true;
-            return details::pattern::ctsIoPatternType::HardShutdown;
+            return pattern::ctsIoPatternType::HardShutdown;
 
         case InternalPatternState::RequestFin:
             m_pendedState = true;
-            return details::pattern::ctsIoPatternType::RequestFin;
+            return pattern::ctsIoPatternType::RequestFin;
 
         case InternalPatternState::CompletedTransfer:
             [[fallthrough]];
         case InternalPatternState::ErrorIoFailed:
-            return details::pattern::ctsIoPatternType::NoIo;
+            return pattern::ctsIoPatternType::NoIo;
 
         default:
             CTS_FAIL_FAST_MSG(
@@ -487,30 +487,30 @@ inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatter
 }
 
 template <>
-inline details::pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::GetNextPatternTypePerProtocol() noexcept
+inline pattern::ctsIoPatternType ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>::GetNextPatternTypePerProtocol() noexcept
 {
     switch (m_internalState)
     {
         case InternalPatternState::ServerSendFinalStatus:
             m_pendedState = true;
-            return details::pattern::ctsIoPatternType::SendCompletion;
+            return pattern::ctsIoPatternType::SendCompletion;
 
         case InternalPatternState::ServerRecvCompletionAck:
             m_pendedState = true;
-            return details::pattern::ctsIoPatternType::RecvCompletionAck;
+            return pattern::ctsIoPatternType::RecvCompletionAck;
 
         case InternalPatternState::ServerSendAckConfirmation:
             m_pendedState = true;
-            return details::pattern::ctsIoPatternType::SendAckConfirmation;
+            return pattern::ctsIoPatternType::SendAckConfirmation;
 
         case InternalPatternState::RequestFin:
             m_pendedState = true;
-            return details::pattern::ctsIoPatternType::RequestFin;
+            return pattern::ctsIoPatternType::RequestFin;
 
         case InternalPatternState::CompletedTransfer:
             [[fallthrough]];
         case InternalPatternState::ErrorIoFailed:
-            return details::pattern::ctsIoPatternType::NoIo;
+            return pattern::ctsIoPatternType::NoIo;
 
         default:
             CTS_FAIL_FAST_MSG(
@@ -529,19 +529,19 @@ inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClien
     if (alreadyTransferred < m_maxTransfer)
     {
         // guard against the client gracefully exiting before the completion of the transfer
-        if (0 == completedTransferredBytes)
+        if (completedTransferredBytes == 0)
         {
             PRINT_DEBUG_INFO(
                 L"\t\tctsIoPatternProtocolPolicy::completedTask : ErrorIoFailed (TooFewBytes) [transferred %llu, expected transfer %llu]\n",
                 alreadyTransferred, m_maxTransfer);
-            return 0 == alreadyTransferred ? ctsIoPatternError::TooFewBytesNoData : ctsIoPatternError::TooFewBytes;
+            return alreadyTransferred == 0 ? ctsIoPatternError::TooFewBytesNoData : ctsIoPatternError::TooFewBytes;
         }
     }
     else if (alreadyTransferred == m_maxTransfer)
     {
         // With TCP, if inFlightBytes > 0, we are not yet done
         // - we need to wait for that pended IO to complete
-        if (0 == m_inFlightBytes)
+        if (m_inFlightBytes == 0)
         {
             // clients will recv the server status, then process their shutdown sequence
             switch (m_internalState)
@@ -554,7 +554,7 @@ inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClien
                 case InternalPatternState::ClientRecvServerStatus:
                     {
                         const auto result = ReceiveCompletion(completedTask, completedTransferredBytes, c_completionMessage);
-                        if (ctsIoPatternError::SuccessfullyCompleted != result)
+                        if (result != ctsIoPatternError::SuccessfullyCompleted)
                         {
                             return result;
                         }
@@ -567,7 +567,7 @@ inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClien
                     {
                         return ctsIoPatternError::TooFewBytes;
                     }
-                    m_internalState = ctsConfig::TcpShutdownType::GracefulShutdown == ctsConfig::GetShutdownType() ?
+                    m_internalState = ctsConfig::GetShutdownType() == ctsConfig::TcpShutdownType::GracefulShutdown ?
                         InternalPatternState::GracefulShutdown : InternalPatternState::ClientRecvAckConfirmation;
                     break;
 
@@ -575,11 +575,11 @@ inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpClien
                 case InternalPatternState::ClientRecvAckConfirmationAfterFin:
                     {
                         const auto result = ReceiveCompletion(completedTask, completedTransferredBytes, c_completionAck);
-                        if (ctsIoPatternError::SuccessfullyCompleted != result)
+                        if (result != ctsIoPatternError::SuccessfullyCompleted)
                         {
                             return result;
                         }
-                        m_internalState = InternalPatternState::ClientRecvAckConfirmationAfterFin == m_internalState ?
+                        m_internalState = m_internalState == InternalPatternState::ClientRecvAckConfirmationAfterFin ?
                             InternalPatternState::RequestFin : InternalPatternState::HardShutdown;
                         break;
                     }
@@ -633,19 +633,19 @@ inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServe
     if (alreadyTransferred < m_maxTransfer)
     {
         // guard against the client gracefully exiting before the completion of the transfer
-        if (0 == completedTransferredBytes)
+        if (completedTransferredBytes == 0)
         {
             PRINT_DEBUG_INFO(
                 L"\t\tctsIoPatternProtocolPolicy::completedTask : ErrorIoFailed (TooFewBytes) [transferred %llu, expected transfer %llu]\n",
                 alreadyTransferred, m_maxTransfer);
-            return 0 == alreadyTransferred ? ctsIoPatternError::TooFewBytesNoData : ctsIoPatternError::TooFewBytes;
+            return alreadyTransferred == 0 ? ctsIoPatternError::TooFewBytesNoData : ctsIoPatternError::TooFewBytes;
         }
     }
     else if (alreadyTransferred == m_maxTransfer)
     {
         // With TCP, if inFlightBytes > 0, we are not yet done
         // - we need to wait for that pended IO to complete
-        if (0 == m_inFlightBytes)
+        if (m_inFlightBytes == 0)
         {
             // servers will first send their final status before starting their shutdown sequence
             switch (m_internalState)
@@ -670,7 +670,7 @@ inline ctsIoPatternError ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServe
                 case InternalPatternState::ServerRecvCompletionAck:
                     {
                         const auto result = ReceiveCompletion(completedTask, completedTransferredBytes, c_completionAck);
-                        if (ctsIoPatternError::SuccessfullyCompleted != result)
+                        if (result != ctsIoPatternError::SuccessfullyCompleted)
                         {
                             return result;
                         }

@@ -29,6 +29,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsStatistics.hpp"
 #include "ctsConfig.h"
 #include "ctsIOPatternBufferPolicy.hpp"
+#define CTSTRAFFIC_UNIT_TEST_FRIENDS
 #include "ctsIOPatternVerificationPolicy.hpp"
 // wil headers always included last
 #include <wil/stl.h>
@@ -233,13 +234,13 @@ private:
 
     void AdvanceTo(ctsIoPatternVerifyData& verifier, uint32_t target)
     {
-        while (verifier.ExpectedReceiveOffset() < target)
+        while (verifier.m_receiveOffset < target)
         {
-            const uint32_t step = std::min(c_maxBufferSize, target - verifier.ExpectedReceiveOffset());
-            const ctsTask task = MakeReceive(verifier.ExpectedReceiveOffset(), step);
+            const uint32_t step = std::min(c_maxBufferSize, target - verifier.m_receiveOffset);
+            const ctsTask task = MakeReceive(verifier.m_receiveOffset, step);
             Assert::IsTrue(PostAndVerify(verifier, task, step));
         }
-        Assert::AreEqual(target, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(target, verifier.m_receiveOffset);
     }
 
 public:
@@ -267,10 +268,10 @@ public:
     TEST_METHOD(V01_MatchAtOffsetZeroAdvances)
     {
         ctsIoPatternVerifyData verifier{m_shared};
-        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(0u, verifier.m_receiveOffset);
         const ctsTask task = MakeReceive(0, c_maxBufferSize);
         Assert::IsTrue(PostAndVerify(verifier, task, c_maxBufferSize));
-        Assert::AreEqual(c_maxBufferSize, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(c_maxBufferSize, verifier.m_receiveOffset);
         Assert::AreEqual(0u, g_printErrorInfoCount);
     }
 
@@ -299,7 +300,7 @@ public:
             m_receive[i] = static_cast<char>(m_receive[i] ^ 0xff);
         }
         Assert::IsTrue(PostAndVerify(verifier, task, bytes));
-        Assert::AreEqual(bytes, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(bytes, verifier.m_receiveOffset);
         Assert::AreEqual(0u, g_printErrorInfoCount);
     }
 
@@ -309,11 +310,11 @@ public:
         AdvanceTo(verifier, 0xFFF0);
         const ctsTask wrapping = MakeReceive(0xFFF0, 0x20);
         Assert::IsTrue(PostAndVerify(verifier, wrapping, 0x20), L"bytes across the pattern boundary verify");
-        Assert::AreEqual(0x10u, verifier.ExpectedReceiveOffset(), L"0xFFF0 + 0x20 wraps to 0x10");
+        Assert::AreEqual(0x10u, verifier.m_receiveOffset, L"0xFFF0 + 0x20 wraps to 0x10");
 
         const ctsTask next = MakeReceive(0x10, c_maxBufferSize);
         Assert::IsTrue(PostAndVerify(verifier, next, c_maxBufferSize), L"verification continues after the wrap");
-        Assert::AreEqual(0x10u + c_maxBufferSize, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(0x10u + c_maxBufferSize, verifier.m_receiveOffset);
     }
 
     TEST_METHOD(V05_OffsetAdvancesOnCorruption)
@@ -322,11 +323,11 @@ public:
         const ctsTask corrupt = MakeReceive(0, c_maxBufferSize);
         m_receive[3] = static_cast<char>(m_receive[3] ^ 0xff);
         Assert::IsFalse(PostAndVerify(verifier, corrupt, c_maxBufferSize));
-        Assert::AreEqual(c_maxBufferSize, verifier.ExpectedReceiveOffset(), L"offset advances on a mismatch");
+        Assert::AreEqual(c_maxBufferSize, verifier.m_receiveOffset, L"offset advances on a mismatch");
 
         const ctsTask next = MakeReceive(c_maxBufferSize, 16);
         Assert::IsTrue(PostAndVerify(verifier, next, 16), L"the next receive verifies at the advanced offset");
-        Assert::AreEqual(c_maxBufferSize + 16, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(c_maxBufferSize + 16, verifier.m_receiveOffset);
     }
 
     TEST_METHOD(V06_ZeroBytesVerifiesWithoutAdvancing)
@@ -334,12 +335,12 @@ public:
         ctsIoPatternVerifyData verifier{m_shared};
         const ctsTask empty = MakeReceive(0, c_maxBufferSize);
         Assert::IsTrue(PostAndVerify(verifier, empty, 0));
-        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(0u, verifier.m_receiveOffset);
 
         AdvanceTo(verifier, c_maxBufferSize);
         const ctsTask emptyLater = MakeReceive(c_maxBufferSize, c_maxBufferSize);
         Assert::IsTrue(PostAndVerify(verifier, emptyLater, 0));
-        Assert::AreEqual(c_maxBufferSize, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(c_maxBufferSize, verifier.m_receiveOffset);
         Assert::AreEqual(0u, g_printErrorInfoCount);
     }
 
@@ -351,13 +352,13 @@ public:
         send.m_ioAction = ctsTaskAction::Send;
         m_receive[0] = static_cast<char>(m_receive[0] ^ 0xff);
         Assert::IsTrue(verifier.Verify(send, c_maxBufferSize, c_release), L"a send task is not verified");
-        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(0u, verifier.m_receiveOffset);
 
         ctsTask untracked = MakeReceive(0, c_maxBufferSize);
         untracked.m_trackIo = false;
         m_receive[0] = static_cast<char>(m_receive[0] ^ 0xff);
         Assert::IsTrue(verifier.Verify(untracked, c_maxBufferSize, c_release), L"an untracked receive is not verified");
-        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(0u, verifier.m_receiveOffset);
         Assert::AreEqual(0u, g_printErrorInfoCount);
     }
 
@@ -367,26 +368,11 @@ public:
         uint32_t expected = 0;
         for (const uint32_t length : {c_maxBufferSize, 1u, 17u, c_maxBufferSize, 30u, 2u})
         {
-            const ctsTask task = MakeReceive(verifier.ExpectedReceiveOffset(), length);
+            const ctsTask task = MakeReceive(verifier.m_receiveOffset, length);
             Assert::IsTrue(PostAndVerify(verifier, task, length));
             expected += length;
-            Assert::AreEqual(expected, verifier.ExpectedReceiveOffset());
+            Assert::AreEqual(expected, verifier.m_receiveOffset);
         }
-        Assert::AreEqual(0u, g_printErrorInfoCount);
-    }
-
-    TEST_METHOD(V09_VerifyNoneAlwaysPasses)
-    {
-        const ctsTask corrupt = MakeReceive(0, c_maxBufferSize);
-        for (auto& byte : m_receive)
-        {
-            byte = static_cast<char>(byte ^ 0xff);
-        }
-        Assert::IsTrue(ctsIoPatternVerifyNone::Verify(corrupt, c_maxBufferSize, c_release));
-        Assert::AreEqual(0u, ctsIoPatternVerifyNone::ExpectedReceiveOffset());
-        ctsIoPatternVerifyNone none;
-        Assert::IsTrue(none.Verify(corrupt, c_maxBufferSize, c_release));
-        Assert::AreEqual(0u, none.ExpectedReceiveOffset());
         Assert::AreEqual(0u, g_printErrorInfoCount);
     }
 
@@ -403,7 +389,7 @@ public:
         Assert::IsTrue(ctsIoPatternIsValidBufferVerification<PrivateRio, ctsIoPatternVerifyNone>);
     }
 
-    TEST_METHOD(V11_NoHeapOperationsOnMatchOrVerifyNone)
+    TEST_METHOD(V11_NoHeapOperationsOnMatch)
     {
         ctsIoPatternVerifyData verifier{m_shared};
         const ctsTask first = MakeReceive(0, c_maxBufferSize);
@@ -413,10 +399,8 @@ public:
 
         ledger::Arm();
         ok = ok && PostAndVerify(verifier, first, c_maxBufferSize);
-        ok = ok && verifier.ExpectedReceiveOffset() == c_maxBufferSize;
+        ok = ok && verifier.m_receiveOffset == c_maxBufferSize;
         ok = ok && PostAndVerify(verifier, second, 0);
-        ok = ok && ctsIoPatternVerifyNone::Verify(first, c_maxBufferSize, c_release);
-        ok = ok && ctsIoPatternVerifyNone::ExpectedReceiveOffset() == 0;
         ledger::Disarm();
 
         Assert::IsTrue(ok, L"verification succeeded");
@@ -464,7 +448,7 @@ public:
         Assert::AreEqual(0u, verifier.RegisterReceive(first));
         Assert::AreEqual(16u, verifier.RegisterReceive(second));
         Assert::AreEqual(48u, verifier.RegisterReceive(third));
-        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset(), L"nothing resolved yet");
+        Assert::AreEqual(0u, verifier.m_receiveOffset, L"nothing resolved yet");
     }
 
     TEST_METHOD(PP11_RegisteredOffsetWrapsAt0x10000)
@@ -478,7 +462,7 @@ public:
         Assert::AreEqual(0x10u, verifier.RegisterReceive(second), L"0xFFF0 + 0x20 wraps");
         Assert::IsTrue(verifier.Verify(first, 0x20, c_release));
         Assert::IsTrue(verifier.Verify(second, 0x20, c_release));
-        Assert::AreEqual(0x30u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(0x30u, verifier.m_receiveOffset);
     }
 
     TEST_METHOD(PP11_OutOfOrderCompletionsAreResolvedInPostingOrder)
@@ -494,11 +478,11 @@ public:
         }
 
         Assert::IsTrue(verifier.Verify(third, 16, c_release), L"held");
-        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset(), L"a held receive does not advance the offset");
+        Assert::AreEqual(0u, verifier.m_receiveOffset, L"a held receive does not advance the offset");
         Assert::IsTrue(verifier.Verify(second, 16, c_release), L"held");
-        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(0u, verifier.m_receiveOffset);
         Assert::IsTrue(verifier.Verify(first, 16, c_release), L"the oldest completes: all three resolve");
-        Assert::AreEqual(48u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(48u, verifier.m_receiveOffset);
         Assert::AreEqual(0u, g_printErrorInfoCount);
     }
 
@@ -512,13 +496,13 @@ public:
         (void)verifier.RegisterReceive(second);
 
         Assert::IsTrue(verifier.Verify(first, 10, c_release));
-        Assert::AreEqual(10u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(10u, verifier.m_receiveOffset);
         const ctsTask third = MakeOwnReceive(c, m_send, 26, 16);
         Assert::AreEqual(26u, verifier.RegisterReceive(third), L"prediction: the second still pending in full");
         Assert::IsTrue(verifier.Verify(second, 16, c_release));
-        Assert::AreEqual(26u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(26u, verifier.m_receiveOffset);
         Assert::IsTrue(verifier.Verify(third, 16, c_release));
-        Assert::AreEqual(42u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(42u, verifier.m_receiveOffset);
         Assert::AreEqual(0u, g_printErrorInfoCount);
     }
 
@@ -534,7 +518,7 @@ public:
         Assert::IsTrue(verifier.Verify(second, 16, c_release), L"not verified while held");
         Assert::IsFalse(verifier.Verify(first, 10, c_release), L"the held receive fails when it drains");
         Assert::AreEqual(1u, g_printErrorInfoCount);
-        Assert::AreEqual(26u, verifier.ExpectedReceiveOffset(), L"the offset advances on a mismatch");
+        Assert::AreEqual(26u, verifier.m_receiveOffset, L"the offset advances on a mismatch");
     }
 
     TEST_METHOD(PP11_SkipReceiveResolvesAFailedReceiveAsZeroBytes)
@@ -548,7 +532,7 @@ public:
 
         Assert::IsTrue(verifier.Verify(second, 16, c_release), L"held");
         Assert::IsTrue(verifier.SkipReceive(first, c_release), L"the failed receive transferred nothing");
-        Assert::AreEqual(16u, verifier.ExpectedReceiveOffset(), L"the held receive verified at offset 0");
+        Assert::AreEqual(16u, verifier.m_receiveOffset, L"the held receive verified at offset 0");
         Assert::AreEqual(0u, g_printErrorInfoCount);
     }
 
@@ -562,9 +546,9 @@ public:
         (void)verifier.RegisterReceive(second);
 
         Assert::IsTrue(verifier.SkipReceive(second, c_release), L"a failed receive that is not the oldest is held too");
-        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(0u, verifier.m_receiveOffset);
         Assert::IsTrue(verifier.Verify(first, 16, c_release));
-        Assert::AreEqual(16u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(16u, verifier.m_receiveOffset);
     }
 
     // B-2
@@ -587,7 +571,7 @@ public:
         Assert::IsTrue(verifier.Verify(first, 16, c_release), L"accepted unverified");
         Assert::IsTrue(verifier.Verify(second, 3, c_release), L"accepted unverified, any length");
         Assert::IsTrue(verifier.SkipReceive(third, c_release));
-        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset(), L"the offset no longer advances");
+        Assert::AreEqual(0u, verifier.m_receiveOffset, L"the offset no longer advances");
         Assert::AreEqual(0u, g_printErrorInfoCount, L"nothing is reported");
     }
 
@@ -600,7 +584,7 @@ public:
         a[0] = static_cast<char>(a[0] ^ 0xff);
         unregistered.m_expectedPatternOffset = 1234; // would fail fast if it were checked
         Assert::IsTrue(verifier.Verify(unregistered, 16, c_release));
-        Assert::AreEqual(0u, verifier.ExpectedReceiveOffset());
+        Assert::AreEqual(0u, verifier.m_receiveOffset);
         Assert::AreEqual(0u, g_printErrorInfoCount);
     }
 

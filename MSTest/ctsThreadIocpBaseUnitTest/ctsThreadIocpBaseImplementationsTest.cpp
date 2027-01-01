@@ -1157,7 +1157,7 @@ public:
             dest.sin_family = AF_INET;
             dest.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             dest.sin_port = htons(recvPort);
-            const char payload[] = "ping";
+            constexpr char payload[] = "ping";
             for (uint32_t i = 0; i < c_concurrentOps; ++i)
             {
                 const int sent = sendto(
@@ -1236,7 +1236,7 @@ public:
                 destB.sin_family = AF_INET;
                 destB.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
                 destB.sin_port = htons(state->m_portB);
-                const char msg[] = "go";
+                constexpr char msg[] = "go";
                 (void)sendto(
                     state->m_sender.get(), msg, static_cast<int>(sizeof(msg)), 0,
                     reinterpret_cast<const sockaddr*>(&destB), sizeof(destB));
@@ -1288,10 +1288,10 @@ public:
         static_assert(!std::is_invocable_v<decltype(&ctl::ctThreadIocp::close_async), const ctl::ctThreadIocp&, decltype(throwingDrainCb)>);
         static_assert(std::is_invocable_v<decltype(&ctl::ctThreadIocp::close_async), const ctl::ctThreadIocp&, decltype(noexceptDrainCb)>);
 
-        auto throwingPerfCb = [](ctl::details::CallbackAction) {};
-        auto noexceptPerfCb = [](ctl::details::CallbackAction) noexcept {};
-        static_assert(!std::is_constructible_v<ctl::details::ctPerformanceCounterCallback, decltype(throwingPerfCb)>);
-        static_assert(std::is_constructible_v<ctl::details::ctPerformanceCounterCallback, decltype(noexceptPerfCb)>);
+        auto throwingPerfCb = [](ctl::details_ctPerformanceCounter::CallbackAction) {};
+        auto noexceptPerfCb = [](ctl::details_ctPerformanceCounter::CallbackAction) noexcept {};
+        static_assert(!std::is_constructible_v<ctl::details_ctPerformanceCounter::ctPerformanceCounterCallback, decltype(throwingPerfCb)>);
+        static_assert(std::is_constructible_v<ctl::details_ctPerformanceCounter::ctPerformanceCounterCallback, decltype(noexceptPerfCb)>);
     }
 
     TEST_METHOD(ThreadIocp_NewRequestRejectsEmptyCallbackWithoutLeakingRundown)

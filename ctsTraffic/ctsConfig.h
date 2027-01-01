@@ -412,8 +412,8 @@ namespace ctsTraffic
         void PrintLegend() noexcept;
 
         void PrintJitterUpdate(
-            const details::pattern::ctsIoPatternUdpFrameEntry& currentFrame,
-            const details::pattern::ctsIoPatternUdpFrameEntry& previousFrame) noexcept;
+            const pattern::ctsIoPatternUdpFrameEntry& currentFrame,
+            const pattern::ctsIoPatternUdpFrameEntry& previousFrame) noexcept;
 
         void __cdecl PrintSummary(_In_ _Printf_format_string_ PCWSTR text, ...) noexcept;
         void PrintStatusUpdate() noexcept;
@@ -697,9 +697,9 @@ namespace ctsTraffic
                 return NO_ERROR;
             }
 
-            // Preconditions: broker->Shutdown() has returned, so no ctsSocket can still reference a functor's
-            // listener/RIO/IOCP state. Some Stop() implementations (e.g., RIO) wait for, but do not cancel,
-            // outstanding per-socket state and hang if this ordering is violated.
+            // Preconditions: broker->Shutdown() has returned, so every ctsSocket has been shut down. Some Stop()
+            // implementations (e.g., RIO) wait for, but do not cancel, the count of outstanding per-socket
+            // contexts to reach zero, and hang while any context's requests have not completed.
             // Postconditions: idempotent for a single owner thread (Started is not atomic); stops
             // functors in reverse start order.
             void ShutdownFunctors() const noexcept

@@ -123,7 +123,7 @@ inline std::wstring convert_to_wstring(const std::string& str)
 // Note: wcslen(convert_to_ptr(x)) == get_string_length(x) is strictly required for any pair of
 // convert_to_ptr/get_string_length implementations, but can't be cleanly expressed in SAL annotations
 //
-namespace Detail
+namespace details_ctString
 {
     inline bool OrdinalEquals(
         _In_NLS_string_(lhs_size) const wchar_t* lhs,
@@ -250,11 +250,11 @@ template <typename LeftStringT, typename RightStringT>
 bool ordinal_equals(LeftStringT lhs, RightStringT rhs)
 {
 #pragma prefast(suppress:26018, "SAL doesn't offer a way to annotate the requirement that wcslen(convert_to_ptr(x)) == get_string_length(x)")
-    return Detail::OrdinalEquals(
-        Detail::ConvertToPtr(lhs),
-        Detail::GetStringLength(lhs),
-        Detail::ConvertToPtr(rhs),
-        Detail::GetStringLength(rhs),
+    return details_ctString::OrdinalEquals(
+        details_ctString::ConvertToPtr(lhs),
+        details_ctString::GetStringLength(lhs),
+        details_ctString::ConvertToPtr(rhs),
+        details_ctString::GetStringLength(rhs),
         FALSE);
 }
 
@@ -262,11 +262,11 @@ template <typename LeftStringT, typename RightStringT>
 bool iordinal_equals(LeftStringT lhs, RightStringT rhs)
 {
 #pragma prefast(suppress:26018, "SAL doesn't offer a way to annotate the requirement that wcslen(convert_to_ptr(x)) == get_string_length(x)")
-    return Detail::OrdinalEquals(
-        Detail::ConvertToPtr(lhs),
-        Detail::GetStringLength(lhs),
-        Detail::ConvertToPtr(rhs),
-        Detail::GetStringLength(rhs),
+    return details_ctString::OrdinalEquals(
+        details_ctString::ConvertToPtr(lhs),
+        details_ctString::GetStringLength(lhs),
+        details_ctString::ConvertToPtr(rhs),
+        details_ctString::GetStringLength(rhs),
         TRUE);
 }
 

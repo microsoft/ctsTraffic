@@ -44,33 +44,6 @@ See the Apache Version 2.0 License for specific language governing permissions a
     "Both IPv4 and IPv6 are supported: RtlIpv4AddressToStringW is called on IPv4 addresses; RtlIpv6AddressStringW is called on IPv6 addresses")
 
 namespace ctl {
-namespace details {
-/** @brief Private methods to print various data types */
-std::wstring
-PrintHexBinary(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize);
-
-std::wstring
-PrintWcharString(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize);
-std::wstring
-PrintCharString(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize);
-
-std::wstring
-Print64BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize);
-std::wstring
-Print32BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize);
-std::wstring
-Print16BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize);
-std::wstring
-Print8BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize);
-
-static void
-FailFastOnFalseIfBeingDebugged(bool break_on_false)
-{
-    if (break_on_false && IsDebuggerPresent()) {
-        FAIL_FAST();
-    }
-}
-} // namespace details
 /**
  * @class ctEtwRecord
  * @brief Encapsulates accessing all the various properties one can potentially
@@ -304,6 +277,34 @@ class ctEtwRecord
     /** @} */
 
   private:
+    /** @brief Helpers to print various data types */
+    struct details {
+        static std::wstring
+        PrintHexBinary(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize);
+
+        static std::wstring
+        PrintWcharString(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize);
+        static std::wstring
+        PrintCharString(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize);
+
+        static std::wstring
+        Print64BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize);
+        static std::wstring
+        Print32BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize);
+        static std::wstring
+        Print16BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize);
+        static std::wstring
+        Print8BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize);
+
+        static void
+        FailFastOnFalseIfBeingDebugged(bool break_on_false)
+        {
+            if (break_on_false && IsDebuggerPresent()) {
+                FAIL_FAST();
+            }
+        }
+    };
+
     void
     RefreshTraceEventInfoPtr() noexcept
     {
@@ -2058,7 +2059,7 @@ ctEtwRecord::BuildEventPropertyString(ULONG property_index) const
 
 // functions to process conversions to output types
 inline std::wstring
-details::PrintHexBinary(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize)
+ctEtwRecord::details::PrintHexBinary(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize)
 {
     if (propertyByteSize == 0) {
         return L"<empty value>";
@@ -2101,7 +2102,7 @@ details::PrintHexBinary(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffe
 }
 
 inline std::wstring
-details::PrintWcharString(_TDH_OUT_TYPE, const BYTE* propertyBuffer, ULONG propertyByteSize)
+ctEtwRecord::details::PrintWcharString(_TDH_OUT_TYPE, const BYTE* propertyBuffer, ULONG propertyByteSize)
 {
     if (propertyByteSize == 0) {
         return L"<empty value>";
@@ -2117,7 +2118,7 @@ details::PrintWcharString(_TDH_OUT_TYPE, const BYTE* propertyBuffer, ULONG prope
 }
 
 inline std::wstring
-details::PrintCharString(_TDH_OUT_TYPE, const BYTE* propertyBuffer, ULONG propertyByteSize)
+ctEtwRecord::details::PrintCharString(_TDH_OUT_TYPE, const BYTE* propertyBuffer, ULONG propertyByteSize)
 {
     if (propertyByteSize == 0) {
         return L"<empty value>";
@@ -2142,7 +2143,7 @@ details::PrintCharString(_TDH_OUT_TYPE, const BYTE* propertyBuffer, ULONG proper
 }
 
 inline std::wstring
-details::Print64BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize)
+ctEtwRecord::details::Print64BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize)
 {
     details::FailFastOnFalseIfBeingDebugged(propertyByteSize != 8);
     constexpr unsigned cch_StackBuffer = 100;
@@ -2177,7 +2178,7 @@ details::Print64BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBu
 }
 
 inline std::wstring
-details::Print32BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize)
+ctEtwRecord::details::Print32BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize)
 {
     details::FailFastOnFalseIfBeingDebugged(propertyByteSize != 4);
     constexpr unsigned cch_StackBuffer = 100;
@@ -2225,7 +2226,7 @@ details::Print32BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBu
 }
 
 inline std::wstring
-details::Print16BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize)
+ctEtwRecord::details::Print16BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize)
 {
     details::FailFastOnFalseIfBeingDebugged(propertyByteSize != 2);
     constexpr unsigned cch_StackBuffer = 100;
@@ -2265,7 +2266,7 @@ details::Print16BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBu
 }
 
 inline std::wstring
-details::Print8BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize)
+ctEtwRecord::details::Print8BitInteger(_TDH_OUT_TYPE propertyOutType, const BYTE* propertyBuffer, ULONG propertyByteSize)
 {
     details::FailFastOnFalseIfBeingDebugged(propertyByteSize != 1);
     constexpr unsigned cch_StackBuffer = 100;

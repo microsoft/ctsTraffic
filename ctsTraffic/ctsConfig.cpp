@@ -938,7 +938,7 @@ namespace ctsTraffic::ctsConfig
 	//
 	static void ApplyMsgWaitAllDefault()
 	{
-		if (ProtocolType::TCP != g_configSettings->Protocol ||
+		if (g_configSettings->Protocol != ProtocolType::TCP ||
 			g_msgWaitAllSpecified)
 		{
 			return;
@@ -1433,9 +1433,9 @@ namespace ctsTraffic::ctsConfig
 			}
 			g_mediaStreamSettings.DatagramMaxSize = ConvertToIntegral<uint32_t>(
 				ParseArgument(*foundArgument, L"-DatagramByteSize"));
-			if (g_mediaStreamSettings.DatagramMaxSize <= details::pattern::c_udpFramingDataHeaderBytes)
+			if (g_mediaStreamSettings.DatagramMaxSize < pattern::c_udpFramingMinDatagramMaxBytes)
 			{
-				throw invalid_argument("-DatagramByteSize must be larger than the datagram data header (26 bytes)");
+				throw invalid_argument("-DatagramByteSize must be at least 52 bytes (two datagram data headers)");
 			}
 			// always remove the arg from our vector
 			args.erase(foundArgument);
@@ -2861,7 +2861,7 @@ namespace ctsTraffic::ctsConfig
 			{
 				continue;
 			}
-			if (ProtocolType::TCP != g_configSettings->Protocol)
+			if (g_configSettings->Protocol != ProtocolType::TCP)
 			{
 				throw invalid_argument("-ListenCompat requires TCP");
 			}
@@ -3223,7 +3223,7 @@ namespace ctsTraffic::ctsConfig
 				L"   - listen on the specified address, or '*' for all IP addresses; repeat for multiple endpoints\n"
 				L"   - uses -Port when no endpoint port is specified; use [IPv6]:port for IPv6 with a port\n"
 				L"-DatagramByteSize:####\n"
-				L"   - (optional) the maximum size for each datagram to be sent\n"
+				L"   - (optional) the maximum size for each datagram to be sent (at least 52 bytes)\n"
 				L"     <default> = 1400 bytes\n"
 				L"     note : this affects how each Frame is split into individual calls to WSASendTo\n"
 				L"          : this may need to be made within one MTU for some network deployments\n"
@@ -3757,10 +3757,6 @@ namespace ctsTraffic::ctsConfig
 		ParseForIoPattern(args);
 		ParseForThreadpool(args);
 		// validate protocol & pattern combinations
-		if (IoPatternType::NoIoSet == g_configSettings->IoPattern)
-		{
-			throw invalid_argument("Supports the Push, Pull, PushPull, Duplex and MediaStream IO Patterns");
-		}
 		if (ProtocolType::UDP == g_configSettings->Protocol &&
 			IoPatternType::MediaStream != g_configSettings->IoPattern)
 		{
@@ -4552,8 +4548,8 @@ namespace ctsTraffic::ctsConfig
 	}
 
 	void PrintJitterUpdate(
-		const details::pattern::ctsIoPatternUdpFrameEntry& currentFrame,
-		const details::pattern::ctsIoPatternUdpFrameEntry& previousFrame) noexcept
+		const pattern::ctsIoPatternUdpFrameEntry& currentFrame,
+		const pattern::ctsIoPatternUdpFrameEntry& previousFrame) noexcept
 	{
 		if (g_processStatus.load(std::memory_order_acquire) != ExitProcessType::Running)
 		{
@@ -4723,7 +4719,7 @@ namespace ctsTraffic::ctsConfig
 		if (g_connectionLogger && g_connectionLogger->IsCsvFormat())
 		{
 			// csv format : L"TimeSlice,LocalAddress,RemoteAddress,SendBytes,SendBps,RecvBytes,RecvBps,TimeMs,Result,ConnectionId"
-			static const auto* tcpResultCsvFormat = L"%.3f,%ws,%ws,%lld,%lld,%lld,%lld,%lld,%ws,%hs\r\n";
+			static constexpr auto* tcpResultCsvFormat =  L"%.3f,%ws,%ws,%lld,%lld,%lld,%lld,%lld,%ws,%hs\r\n";
 			csvString = wil::str_printf<std::wstring>(
 				tcpResultCsvFormat,
 				currentTime,
@@ -4741,7 +4737,7 @@ namespace ctsTraffic::ctsConfig
 		// - and/or in the case the g_ConnectionLogger isn't writing to csv
 		if (writeToConsole || (g_connectionLogger && !g_connectionLogger->IsCsvFormat()))
 		{
-			static const auto* tcpNetworkFailureResultTextFormat =
+			static constexpr auto* tcpNetworkFailureResultTextFormat =
 				L"[%.3f] TCP connection failed with the error %ws : [%ws - %ws] [%hs] : SendBytes[%lld]  SendBps[%lld]  RecvBytes[%lld]  RecvBps[%lld]  Time[%lld ms]";
 			textString = wil::str_printf<std::wstring>(
 				tcpNetworkFailureResultTextFormat,
@@ -4865,7 +4861,7 @@ namespace ctsTraffic::ctsConfig
 			remoteAddr.format_complete_address_nothrow(wsaRemoteAddress);
 
 			// csv format : L"TimeSlice,LocalAddress,RemoteAddress,SendBytes,SendBps,RecvBytes,RecvBps,TimeMs,Result,ConnectionId"
-			static const auto* tcpResultCsvFormat = L"%.3f,%ws,%ws,%lld,%lld,%lld,%lld,%lld,%ws,%hs\r\n";
+			static constexpr auto* tcpResultCsvFormat =  L"%.3f,%ws,%ws,%lld,%lld,%lld,%lld,%lld,%ws,%hs\r\n";
 			csvString = wil::str_printf<std::wstring>(
 				tcpResultCsvFormat,
 				currentTime,
@@ -4892,7 +4888,7 @@ namespace ctsTraffic::ctsConfig
 
 			if (0 == error)
 			{
-				static const auto* tcpSuccessfulResultTextFormat =
+				static constexpr auto* tcpSuccessfulResultTextFormat =
 					L"[%.3f] TCP connection succeeded : [%ws - %ws] [%hs]: SendBytes[%lld]  SendBps[%lld]  RecvBytes[%lld]  RecvBps[%lld]  Time[%lld ms]";
 				textString = wil::str_printf<std::wstring>(
 					tcpSuccessfulResultTextFormat,
@@ -4908,9 +4904,9 @@ namespace ctsTraffic::ctsConfig
 			}
 			else
 			{
-				static const auto* tcpProtocolFailureResultTextFormat =
+				static constexpr auto* tcpProtocolFailureResultTextFormat =
 					L"[%.3f] TCP connection failed with the protocol error %ws : [%ws - %ws] [%hs] : SendBytes[%lld]  SendBps[%lld]  RecvBytes[%lld]  RecvBps[%lld]  Time[%lld ms]";
-				static const auto* tcpNetworkFailureResultTextFormat =
+				static constexpr auto* tcpNetworkFailureResultTextFormat =
 					L"[%.3f] TCP connection failed with the error %ws : [%ws - %ws] [%hs] : SendBytes[%lld]  SendBps[%lld]  RecvBytes[%lld]  RecvBps[%lld]  Time[%lld ms]";
 				textString = wil::str_printf<std::wstring>(
 					ErrorType::ProtocolError == errorType
@@ -5038,7 +5034,7 @@ namespace ctsTraffic::ctsConfig
 			remoteAddr.format_complete_address_nothrow(wsaRemoteAddress);
 
 			// csv format : "TimeSlice,LocalAddress,RemoteAddress,Bits/Sec,Completed,Dropped,Repeated,Errors,Result,ConnectionId"
-			static const auto* udpResultCsvFormat = L"%.3f,%ws,%ws,%llu,%llu,%llu,%llu,%llu,%ws,%.36hs\r\n";
+			static constexpr auto* udpResultCsvFormat = L"%.3f,%ws,%ws,%llu,%llu,%llu,%llu,%llu,%ws,%.36hs\r\n";
 			csvString = wil::str_printf<std::wstring>(
 				udpResultCsvFormat,
 				currentTime,
@@ -5065,7 +5061,7 @@ namespace ctsTraffic::ctsConfig
 
 			if (0 == error)
 			{
-				static const auto* udpSuccessfulResultTextFormat =
+				static constexpr auto* udpSuccessfulResultTextFormat =
 					L"[%.3f] UDP connection succeeded : [%ws - %ws] [%.36hs] : BitsPerSecond [%llu]  Completed [%llu]  Dropped [%llu]  Repeated [%llu]  Errors [%llu]";
 				textString = wil::str_printf<std::wstring>(
 					udpSuccessfulResultTextFormat,
@@ -5081,9 +5077,9 @@ namespace ctsTraffic::ctsConfig
 			}
 			else
 			{
-				static const auto* udpProtocolFailureResultTextFormat =
+				static constexpr auto* udpProtocolFailureResultTextFormat =
 					L"[%.3f] UDP connection failed with the protocol error %ws : [%ws - %ws] [%.36hs] : BitsPerSecond [%llu]  Completed [%llu]  Dropped [%llu]  Repeated [%llu]  Errors [%llu]";
-				static const auto* udpNetworkFailureResultTextFormat =
+				static constexpr auto* udpNetworkFailureResultTextFormat =
 					L"[%.3f] UDP connection failed with the error %ws : [%ws - %ws] [%.36hs] : BitsPerSecond [%llu]  Completed [%llu]  Dropped [%llu]  Repeated [%llu]  Errors [%llu]";
 				textString = wil::str_printf<std::wstring>(
 					ErrorType::ProtocolError == errorType
@@ -5140,7 +5136,7 @@ namespace ctsTraffic::ctsConfig
 			wil::network::socket_address_wstring wsaRemoteAddress{};
 			remoteAddr.format_complete_address_nothrow(wsaRemoteAddress);
 
-			static const auto* tcpSuccessfulResultTextFormat = L"%.3f, %ws, %ws, %hs, %lld, %lld, %lld, %lld, %lld, ";
+			static constexpr auto* tcpSuccessfulResultTextFormat = L"%.3f, %ws, %ws, %hs, %lld, %lld, %lld, %lld, %lld, ";
 			const int64_t totalTime{ stats.m_endTime.GetValue() - stats.m_startTime.GetValue() };
 			auto textString = wil::str_printf<std::wstring>(
 				tcpSuccessfulResultTextFormat,
@@ -5167,7 +5163,7 @@ namespace ctsTraffic::ctsConfig
 				nullptr) == 0)
 			{
 				// the OS supports TCP_INFO_v1 - write those details
-				static const auto* tcpInfoVersion1TextFormat =
+				static constexpr auto* tcpInfoVersion1TextFormat =
 					L"%lu, %lu, %lu, %lu, %lu, %lu, %lu, %lu, %lu, %lu, %lu\r\n";
 				textString += wil::str_printf<std::wstring>(
 					tcpInfoVersion1TextFormat,
@@ -5198,7 +5194,7 @@ namespace ctsTraffic::ctsConfig
 				nullptr) == 0)
 			{
 				// the OS supports TCP_INFO_v0 - write those details
-				static const auto* tcpInfoVersion0TextFormat = L"%lu, %lu, %lu, %lu, %lu, %lu, %lu, %lu";
+				static constexpr auto* tcpInfoVersion0TextFormat = L"%lu, %lu, %lu, %lu, %lu, %lu, %lu, %lu";
 				textString += wil::str_printf<std::wstring>(
 					tcpInfoVersion0TextFormat,
 					tcpInfo0.BytesReordered,
@@ -5962,7 +5958,7 @@ namespace ctsTraffic::ctsConfig
 			FAIL_FAST_MSG("Unexpected Settings IoPattern");
 		}
 
-		if (ProtocolType::TCP == g_configSettings->Protocol)
+		if (g_configSettings->Protocol == ProtocolType::TCP)
 		{
 			const auto& listeners = g_configSettings->ListenAddresses;
 			const bool hasCompatibility = ranges::any_of(listeners, [](const auto& endpoint) { return !endpoint.RequireAck; });
@@ -5983,12 +5979,12 @@ namespace ctsTraffic::ctsConfig
 			// the Pattern policy's receive-slot count (ctsIOPatternPatternPolicy.hpp InitialReceiveSlotCount):
 			// the stream-sending side (Push client, Pull server) posts no receives, PushPull posts 1
 			uint32_t postingSlots = g_configSettings->PrePostRecvs;
-			if (IoPatternType::PushPull == g_configSettings->IoPattern)
+			if (g_configSettings->IoPattern == IoPatternType::PushPull)
 			{
 				postingSlots = 1;
 			}
-			else if ((IoPatternType::Push == g_configSettings->IoPattern && !IsListening()) ||
-					 (IoPatternType::Pull == g_configSettings->IoPattern && IsListening()))
+			else if ((g_configSettings->IoPattern == IoPatternType::Push && !IsListening()) ||
+					 (g_configSettings->IoPattern == IoPatternType::Pull && IsListening()))
 			{
 				postingSlots = 0;
 			}
@@ -6135,7 +6131,7 @@ namespace ctsTraffic::ctsConfig
 				{
 					settingString.append(L"\t\t");
 					settingString.append(address);
-					if (ProtocolType::TCP == g_configSettings->Protocol)
+					if (g_configSettings->Protocol == ProtocolType::TCP)
 					{
 						settingString.append(endpoint.RequireAck ? L" (ack)" : L" (compatibility)");
 					}

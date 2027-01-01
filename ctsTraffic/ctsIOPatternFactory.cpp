@@ -152,14 +152,14 @@ InterfacePtr MakeMediaStreamPattern(bool listening)
 
     if (listening)
     {
-        return std::make_shared<ctsIoPatternUdpServer<details::pattern::ctsIoPatternUdpProductionServices>>(
+        return std::make_shared<ctsIoPatternUdpServer<pattern::ctsIoPatternUdpProductionServices>>(
             shared,
             media.FramesPerSecond,
             media.FrameSizeBytes,
             ctsConfig::GetTransferSize());
     }
 
-    details::pattern::ctsIoPatternUdpClientSettings settings{};
+    pattern::ctsIoPatternUdpClientSettings settings{};
     settings.m_framesPerSecond = media.FramesPerSecond;
     settings.m_finalFrame = static_cast<int64_t>(media.StreamLengthFrames);
     settings.m_bufferedFrames = static_cast<int64_t>(media.BufferedFrames);
@@ -167,7 +167,7 @@ InterfacePtr MakeMediaStreamPattern(bool listening)
     settings.m_maxDatagramBytes = media.DatagramMaxSize;
     settings.m_receivesToPost = ctsConfig::g_configSettings->PrePostRecvs;
 
-    return std::make_shared<ctsIoPatternUdpClient<details::pattern::ctsIoPatternUdpProductionServices>>(
+    return std::make_shared<ctsIoPatternUdpClient<pattern::ctsIoPatternUdpProductionServices>>(
         shared,
         settings,
         ctsConfig::g_configSettings->ShouldVerifyBuffers);
@@ -177,7 +177,7 @@ InterfacePtr MakeMediaStreamPattern(bool listening)
 std::shared_ptr<ctsIoPatternInterface> ctsIoPatternInterface::MakeIoPattern(bool requireAck)
 {
     const bool listening = ctsConfig::IsListening();
-    if (ctsConfig::IoPatternType::MediaStream == ctsConfig::g_configSettings->IoPattern)
+    if (ctsConfig::g_configSettings->IoPattern == ctsConfig::IoPatternType::MediaStream)
     {
         return MakeMediaStreamPattern(listening);
     }

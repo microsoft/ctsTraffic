@@ -31,11 +31,11 @@ namespace ctsTraffic
 // template parameters, so no per-frame or per-timer call is virtual.
 //
 template <
-    details::pattern::ctsIoPatternUdpServicesType Services,
-    details::pattern::ctsIoPatternUdpTimestampClock Clock = details::pattern::ctsIoPatternUdpQpcClock>
-class ctsIoPatternUdpClient final : public details::pattern::ctsIoPatternUdpBase<Services>
+    pattern::ctsIoPatternUdpServicesType Services,
+    pattern::ctsIoPatternUdpTimestampClock Clock = pattern::ctsIoPatternUdpQpcClock>
+class ctsIoPatternUdpClient final : public pattern::ctsIoPatternUdpBase<Services>
 {
-    using Base = details::pattern::ctsIoPatternUdpBase<Services>;
+    using Base = pattern::ctsIoPatternUdpBase<Services>;
     using Timer = typename Services::Timer;
 
     // the out-of-band actions the media policy requests; each queues a task that the timer callback delivers outside the lock
@@ -49,7 +49,7 @@ class ctsIoPatternUdpClient final : public details::pattern::ctsIoPatternUdpBase
 
         void SendStart() const noexcept
         {
-            m_engine.QueueCallbackTask(details::pattern::ctsIoPatternUdpFraming::MakeStartTask());
+            m_engine.QueueCallbackTask(pattern::ctsIoPatternUdpFraming::MakeStartTask());
         }
 
         void SendAbort() const noexcept
@@ -70,7 +70,7 @@ class ctsIoPatternUdpClient final : public details::pattern::ctsIoPatternUdpBase
         ctsIoPatternUdpClient& m_engine;
     };
 
-    using MediaPolicy = details::pattern::ctsIoPatternUdpClientMedia<Clock, Timer, Sink, typename Base::StatsObserver>;
+    using MediaPolicy = pattern::ctsIoPatternUdpClientMedia<Clock, Timer, Sink, typename Base::StatsObserver>;
 
     using Base::m_buffer;
     using Base::m_callback;
@@ -89,7 +89,7 @@ public:
     // Throws ERROR_INVALID_DATA when the frame queue cannot hold the buffered frames.
     ctsIoPatternUdpClient(
         const ctsIoPatternSharedBuffers& shared,
-        const details::pattern::ctsIoPatternUdpClientSettings& settings,
+        const pattern::ctsIoPatternUdpClientSettings& settings,
         bool verifyPayload,
         Clock clock = Clock{}) :
         Base(shared, settings.m_receivesToPost, static_cast<uint64_t>(settings.m_finalFrame) * settings.m_frameSizeBytes),
@@ -138,7 +138,7 @@ public:
     {
         StartStatistics();
 
-        if (ctsIoStatus::ContinueIo != m_status.Current())
+        if (m_status.Current() != ctsIoStatus::ContinueIo)
         {
             return {};
         }
@@ -267,7 +267,7 @@ private:
 
     Result CompleteReceive(const ctsTask& task, uint32_t completedBytes) noexcept
     {
-        using Kind = details::pattern::ctsIoPatternUdpReceiveKind;
+        using Kind = pattern::ctsIoPatternUdpReceiveKind;
 
         const std::span<const char> datagram{task.m_buffer, completedBytes};
         switch (m_media.ClassifyReceive(datagram))
@@ -280,8 +280,8 @@ private:
                 return Result::TooFewBytes;
 
             case Kind::ConnectionId:
-                std::ignore = details::pattern::ctsIoPatternUdpFraming::TryDecodeConnectionId(
-                    datagram, std::span<char, details::pattern::c_udpFramingConnectionIdBytes>{m_statistics.m_connectionIdentifier});
+                std::ignore = pattern::ctsIoPatternUdpFraming::TryDecodeConnectionId(
+                    datagram, std::span<char, pattern::c_udpFramingConnectionIdBytes>{m_statistics.m_connectionIdentifier});
                 return Result::NoError;
 
             case Kind::Data:
@@ -301,9 +301,9 @@ private:
     // the payload after the header must equal the send pattern from offset 0
     bool VerifyPayload(std::span<const char> datagram) const noexcept
     {
-        const auto payloadBytes = datagram.size() - details::pattern::c_udpFramingDataHeaderBytes;
+        const auto payloadBytes = datagram.size() - pattern::c_udpFramingDataHeaderBytes;
         if (payloadBytes <= m_sendPatternBytes &&
-            RtlCompareMemory(m_sendPattern, datagram.data() + details::pattern::c_udpFramingDataHeaderBytes, payloadBytes) == payloadBytes)
+            RtlCompareMemory(m_sendPattern, datagram.data() + pattern::c_udpFramingDataHeaderBytes, payloadBytes) == payloadBytes)
         {
             return true;
         }

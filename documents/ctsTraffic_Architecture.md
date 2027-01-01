@@ -328,13 +328,13 @@ A custom UDP protocol for measuring frame loss/jitter (see also
   payload; ID datagrams (flag `0x1000`) carry a connection id; a plaintext
   `"START"` control message begins negotiation.
 - **Client** — `ctsMediaStreamClient.{h,cpp}` + pattern
-  `ctsIoPatternMediaStreamClient`: sends `START`, receives the datagram stream,
+  `ctsIoPatternUdpClient`: sends `START`, receives the datagram stream,
   and classifies each frame as successful / dropped / duplicate / error, with
   jitter computed from QPC/QPF deltas. Uses two TP timers: a start-retransmit
   timer and a renderer timer that processes frames after a buffering window.
 - **Server** — `ctsMediaStreamServer.{h,cpp}` (`ctsMediaStreamServerImpl`),
   `ctsMediaStreamServerListeningSocket.*`, `ctsMediaStreamServerConnectedSocket.*`
-  + pattern `ctsIoPatternMediaStreamServer`: per-epoch `ServerState` holds one
+  + pattern `ctsIoPatternUdpServer`: per-epoch `ServerState` holds one
   or more listening UDP sockets demultiplexing clients by source endpoint. A
   `START` matches a waiting `ctsSocket` in `m_acceptingSockets` (or is parked in
   `m_awaitingEndpoints`, bounded by `c_maxAwaitingEndpoints = 4096` with

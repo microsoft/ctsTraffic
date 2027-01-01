@@ -34,9 +34,16 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // - a receive that completes ahead of an earlier posted receive is never copied: the engine keeps its receive slot
 //   leased until the verifier resolves it, and the verifier hands the lease back through a release callback
 //
+#ifdef CTSTRAFFIC_UNIT_TEST_FRIENDS
+namespace ctsUnitTest
+{
+class ctsIOPatternVerificationPolicyUnitTest;
+}
+#endif
+
 namespace ctsTraffic
 {
-namespace details
+namespace details_ctsIOPatternVerificationPolicy
 {
 // RtlCompareMemory returns the first offset at which the buffers differ
 // prints the corruption message on a mismatch; returns whether every byte matched
@@ -65,7 +72,7 @@ inline bool ComparePatternBytes(
     }
     return matched;
 }
-} // namespace details
+} // namespace details_ctsIOPatternVerificationPolicy
 
 class ctsIoPatternVerifyNone
 {
@@ -78,26 +85,9 @@ public:
     {
     }
 
-    [[nodiscard]] static constexpr uint32_t ExpectedReceiveOffset() noexcept
-    {
-        return 0;
-    }
-
-    template <typename Release>
-    [[nodiscard]] static constexpr bool Verify(const ctsTask&, uint32_t, Release&&) noexcept
-    {
-        return true;
-    }
-
     [[nodiscard]] static constexpr uint32_t RegisterReceive(const ctsTask&) noexcept
     {
         return 0;
-    }
-
-    template <typename Release>
-    [[nodiscard]] static constexpr bool SkipReceive(const ctsTask&, Release&&) noexcept
-    {
-        return true;
     }
 };
 
@@ -116,12 +106,6 @@ public:
         m_ring(pendingCapacity)
     {
         CTS_FAIL_FAST_IF_MSG(!m_pattern, "ctsIoPatternVerifyData: null send pattern buffer");
-    }
-
-    // the send-pattern offset of the next byte of the stream that has not been verified yet
-    [[nodiscard]] uint32_t ExpectedReceiveOffset() const noexcept
-    {
-        return m_receiveOffset;
     }
 
     // Registers a payload receive when it is posted, in posting order, and returns the offset to stamp into its
@@ -193,6 +177,9 @@ public:
     }
 
 private:
+#ifdef CTSTRAFFIC_UNIT_TEST_FRIENDS
+    friend class ::ctsUnitTest::ctsIOPatternVerificationPolicyUnitTest;
+#endif
     static constexpr uint32_t c_defaultPendingCapacity = 16;
 
     struct PendingReceive // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
@@ -214,7 +201,7 @@ private:
     template <typename Release>
     [[nodiscard]] bool Resolve(const ctsTask& task, uint32_t bytes, bool dataValid, Release&& release) noexcept
     {
-        if (ctsTaskAction::Recv != task.m_ioAction || !task.m_trackIo)
+        if (task.m_ioAction != ctsTaskAction::Recv || !task.m_trackIo)
         {
             return true;
         }
@@ -263,7 +250,7 @@ private:
         return matched;
     }
 
-    // RtlCompareMemory returns the first offset at which the buffers differ
+    // verifies the next 'bytes' of the stream and advances the offset
     [[nodiscard]] bool VerifyBytes(const char* receivedBuffer, uint32_t bytes) noexcept
     {
         if (bytes == 0)
@@ -271,7 +258,7 @@ private:
             return true;
         }
 
-        const bool matched = details::ComparePatternBytes(m_pattern, m_sharedSize, m_receiveOffset, receivedBuffer, bytes);
+        const bool matched = details_ctsIOPatternVerificationPolicy::ComparePatternBytes(m_pattern, m_sharedSize, m_receiveOffset, receivedBuffer, bytes);
         m_receiveOffset = (m_receiveOffset + bytes) % ctsIoPatternSharedBuffers::c_patternOffsetLimit;
         return matched;
     }
@@ -309,12 +296,6 @@ public:
         CTS_FAIL_FAST_IF_MSG(!m_pattern, "ctsIoPatternVerifyDataWaitAll: null send pattern buffer");
     }
 
-    // the pattern offset the next posted receive will be stamped with
-    [[nodiscard]] uint32_t ExpectedReceiveOffset() const noexcept
-    {
-        return m_postedOffset;
-    }
-
     [[nodiscard]] uint32_t RegisterReceive(const ctsTask& task) noexcept
     {
         const uint32_t stamped = m_postedOffset;
@@ -327,11 +308,11 @@ public:
     template <typename Release>
     [[nodiscard]] bool Verify(const ctsTask& task, uint32_t bytes, Release&&) const noexcept
     {
-        if (ctsTaskAction::Recv != task.m_ioAction || !task.m_trackIo || m_abandoned || 0 == bytes)
+        if (task.m_ioAction != ctsTaskAction::Recv || !task.m_trackIo || m_abandoned || bytes == 0)
         {
             return true;
         }
-        return details::ComparePatternBytes(
+        return details_ctsIOPatternVerificationPolicy::ComparePatternBytes(
             m_pattern, m_sharedSize, task.m_expectedPatternOffset, task.m_buffer + task.m_bufferOffset, bytes);
     }
 

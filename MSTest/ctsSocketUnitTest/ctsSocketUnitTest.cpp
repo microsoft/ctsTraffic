@@ -271,8 +271,8 @@ namespace ctsConfig
     }
 
     void PrintJitterUpdate(
-        const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&,
-        const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&) noexcept
+        const ctsTraffic::pattern::ctsIoPatternUdpFrameEntry&,
+        const ctsTraffic::pattern::ctsIoPatternUdpFrameEntry&) noexcept
     {
     }
 
@@ -358,24 +358,24 @@ class ObservingProductionServices final
 public:
     ObservingProductionServices() = delete;
 
-    using Timer = details::pattern::ctsIoPatternUdpThreadpoolTimer;
+    using Timer = pattern::ctsIoPatternUdpThreadpoolTimer;
 
     static inline std::atomic<std::shared_ptr<UdpTeardownState>> s_state;
 
-    static void AddBitsReceived(int64_t bits) noexcept { details::pattern::ctsIoPatternUdpProductionServices::AddBitsReceived(bits); }
-    static void IncrementFrames(details::pattern::ctsIoPatternUdpFrameCounter counter) noexcept
+    static void AddBitsReceived(int64_t bits) noexcept { pattern::ctsIoPatternUdpProductionServices::AddBitsReceived(bits); }
+    static void IncrementFrames(pattern::ctsIoPatternUdpFrameCounter counter) noexcept
     {
-        details::pattern::ctsIoPatternUdpProductionServices::IncrementFrames(counter);
+        pattern::ctsIoPatternUdpProductionServices::IncrementFrames(counter);
     }
-    static void AddDroppedFrames(int64_t frames) noexcept { details::pattern::ctsIoPatternUdpProductionServices::AddDroppedFrames(frames); }
+    static void AddDroppedFrames(int64_t frames) noexcept { pattern::ctsIoPatternUdpProductionServices::AddDroppedFrames(frames); }
     static void PrintJitter(
-        const details::pattern::ctsIoPatternUdpFrameEntry& current,
-        const details::pattern::ctsIoPatternUdpFrameEntry& previous) noexcept
+        const pattern::ctsIoPatternUdpFrameEntry& current,
+        const pattern::ctsIoPatternUdpFrameEntry& previous) noexcept
     {
-        details::pattern::ctsIoPatternUdpProductionServices::PrintJitter(current, previous);
+        pattern::ctsIoPatternUdpProductionServices::PrintJitter(current, previous);
     }
-    static void PrintError(const wchar_t* text) noexcept { details::pattern::ctsIoPatternUdpProductionServices::PrintError(text); }
-    static details::pattern::ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept
+    static void PrintError(const wchar_t* text) noexcept { pattern::ctsIoPatternUdpProductionServices::PrintError(text); }
+    static pattern::ctsIoPatternUdpSocketLock AcquireSocketLock(const std::weak_ptr<ctsSocket>& parent) noexcept
     {
         const auto state = s_state.load();
         if (state->m_shutdownReturned.load(std::memory_order_acquire))
@@ -383,7 +383,7 @@ public:
             state->m_activityAfterShutdown.fetch_add(1, std::memory_order_acq_rel);
             state->m_lateActivity.SetEvent();
         }
-        auto guard = details::pattern::ctsIoPatternUdpProductionServices::AcquireSocketLock(parent);
+        auto guard = pattern::ctsIoPatternUdpProductionServices::AcquireSocketLock(parent);
         if (guard && state->m_timerLockAcquisitions.fetch_add(1, std::memory_order_acq_rel) == 0)
         {
             state->m_timerActive.SetEvent();
@@ -396,7 +396,7 @@ public:
         uint32_t error,
         const ctsUdpStatistics& stats) noexcept
     {
-        details::pattern::ctsIoPatternUdpProductionServices::PrintConnectionResults(localAddr, remoteAddr, error, stats);
+        pattern::ctsIoPatternUdpProductionServices::PrintConnectionResults(localAddr, remoteAddr, error, stats);
     }
 };
 
@@ -1331,7 +1331,7 @@ public:
             .m_maxBufferSize = c_maxDatagram
         };
 
-        const details::pattern::ctsIoPatternUdpClientSettings settings{
+        const pattern::ctsIoPatternUdpClientSettings settings{
             .m_finalFrame = 200,
             .m_bufferedFrames = 2,
             .m_framesPerSecond = 200,
@@ -1376,8 +1376,8 @@ public:
 
                 // Feed frame 1 so the real renderer timer ticks every ~5 ms while acquiring ctsSocket::m_lock.
                 {
-                    using namespace details::pattern;
-                    const int64_t header[]{1, 100, 1000}; // sequence, QPC, QPF
+                    using namespace pattern;
+                    constexpr int64_t header[]{1, 100, 1000}; // sequence, QPC, QPF
                     static_assert(c_udpFramingQpcOffset == c_udpFramingSequenceOffset + sizeof(int64_t));
                     static_assert(c_udpFramingQpfOffset == c_udpFramingQpcOffset + sizeof(int64_t));
                     Assert::IsTrue(firstRecv.m_bufferLength >= c_udpFramingDataHeaderBytes);
@@ -1572,7 +1572,7 @@ public:
                 auto [client, peer] = CreateConnectedLoopbackPair(enableInlineIocp);
                 const bool transferTraffic = (round % 2u) == 1u;
 
-                const DWORD peerTimeoutMs = 5000;
+                constexpr DWORD peerTimeoutMs = 5000;
                 Assert::AreEqual(0,
                     ::setsockopt(peer.get(), SOL_SOCKET, SO_RCVTIMEO,
                         reinterpret_cast<const char*>(&peerTimeoutMs), sizeof(peerTimeoutMs)),
@@ -1605,7 +1605,7 @@ public:
 
                 if (transferTraffic)
                 {
-                    const uint32_t expectedTotal = burstBytes * 2u;
+                    constexpr uint32_t expectedTotal = burstBytes * 2u;
                     const SOCKET peerSocket = peer.get();
                     peerThread = std::thread([peerSocket, expectedTotal, peerReceived]() noexcept {
                         std::vector<char> recvBuf(16384);

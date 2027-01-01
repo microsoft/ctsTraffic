@@ -28,8 +28,13 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <wil/resource.h>
 #include <wil/win32_helpers.h>
 
-namespace ctsPerf { namespace Details
+namespace ctsPerf
+{
+    class ctsEstats
     {
+    private:
+        struct Details
+        {
         template <TCP_ESTATS_TYPE TcpType>
         struct EstatsTypeConverter
         {
@@ -108,7 +113,7 @@ namespace ctsPerf { namespace Details
         };
 
         template <TCP_ESTATS_TYPE TcpType>
-        void SetPerConnectionEstats(MIB_TCPROW* const tcpRow,
+        static void SetPerConnectionEstats(MIB_TCPROW* const tcpRow,
             typename EstatsTypeConverter<TcpType>::read_write_type* pRw)
         {
             if (const auto err = SetPerTcpConnectionEStats(
@@ -119,7 +124,7 @@ namespace ctsPerf { namespace Details
         }
 
         template <TCP_ESTATS_TYPE TcpType>
-        void SetPerConnectionEstats(MIB_TCP6ROW* const tcpRow,
+        static void SetPerConnectionEstats(MIB_TCP6ROW* const tcpRow,
             typename EstatsTypeConverter<TcpType>::read_write_type* pRw)
         {
             if (const auto err = SetPerTcp6ConnectionEStats(
@@ -130,7 +135,7 @@ namespace ctsPerf { namespace Details
         }
 
         // TcpConnectionEstatsSynOpts is unique in that there isn't a RW type to query for
-        inline ULONG GetPerConnectionStaticEstats(MIB_TCPROW* const tcpRow, TCP_ESTATS_SYN_OPTS_ROS_v0* pRos) noexcept
+        static ULONG GetPerConnectionStaticEstats(MIB_TCPROW* const tcpRow, TCP_ESTATS_SYN_OPTS_ROS_v0* pRos) noexcept
         {
             return GetPerTcpConnectionEStats(
                 tcpRow,
@@ -141,7 +146,7 @@ namespace ctsPerf { namespace Details
         }
 
         template <TCP_ESTATS_TYPE TcpType>
-        ULONG GetPerConnectionStaticEstats(MIB_TCPROW* const tcpRow,
+        static ULONG GetPerConnectionStaticEstats(MIB_TCPROW* const tcpRow,
             typename EstatsTypeConverter<TcpType>::read_only_static_type* pRos) noexcept
         {
             typename EstatsTypeConverter<TcpType>::read_write_type rw;
@@ -164,7 +169,7 @@ namespace ctsPerf { namespace Details
         }
 
         // TcpConnectionEstatsSynOpts is unique in that there isn't a RW type to query for
-        inline ULONG GetPerConnectionStaticEstats(MIB_TCP6ROW* const tcpRow, TCP_ESTATS_SYN_OPTS_ROS_v0* pRos) noexcept
+        static ULONG GetPerConnectionStaticEstats(MIB_TCP6ROW* const tcpRow, TCP_ESTATS_SYN_OPTS_ROS_v0* pRos) noexcept
         {
             return GetPerTcp6ConnectionEStats(
                 tcpRow,
@@ -176,7 +181,7 @@ namespace ctsPerf { namespace Details
         }
 
         template <TCP_ESTATS_TYPE TcpType>
-        ULONG GetPerConnectionStaticEstats(MIB_TCP6ROW* tcpRow,
+        static ULONG GetPerConnectionStaticEstats(MIB_TCP6ROW* tcpRow,
             typename EstatsTypeConverter<TcpType>::read_only_static_type* pRos) noexcept
         {
             typename EstatsTypeConverter<TcpType>::read_write_type rw;
@@ -200,7 +205,7 @@ namespace ctsPerf { namespace Details
 
 
         template <TCP_ESTATS_TYPE TcpType>
-        ULONG GetPerConnectionDynamicEstats(MIB_TCPROW* const tcpRow,
+        static ULONG GetPerConnectionDynamicEstats(MIB_TCPROW* const tcpRow,
             typename EstatsTypeConverter<TcpType>::read_only_dynamic_type* pRod)
         noexcept
         {
@@ -224,7 +229,7 @@ namespace ctsPerf { namespace Details
         }
 
         template <TCP_ESTATS_TYPE TcpType>
-        ULONG GetPerConnectionDynamicEstats(MIB_TCP6ROW* tcpRow,
+        static ULONG GetPerConnectionDynamicEstats(MIB_TCP6ROW* tcpRow,
             typename EstatsTypeConverter<TcpType>::read_only_dynamic_type* pRod)
         noexcept
         {
@@ -779,10 +784,8 @@ namespace ctsPerf { namespace Details
             mutable EstatsDataTracking<TcpType> m_data;
             mutable ULONG m_latestCounter = 0;
         };
-    } // namespace
+        }; // struct Details
 
-    class ctsEstats
-    {
     public:
         ctsEstats() :
             m_pathInfoWriter(L"EstatsPathInfo.csv"),
@@ -905,10 +908,10 @@ namespace ctsPerf { namespace Details
         ctsWriteDetails m_senderCongestionWriter;
 
         // since updates are always serialized on a timer, just reuse the same buffer
-        const ULONG c_StartingTableSize = 4096;
+        static constexpr ULONG c_StartingTableSize = 4096;
         std::vector<char> m_tcpTable{};
         ULONG m_tableCounter = 0;
-        const DWORD OneSecondTimeoutMs = 1000;
+        static constexpr DWORD OneSecondTimeoutMs = 1000;
         FILETIME m_timerInterval =
             wil::filetime::from_int64(-1 * wil::filetime_duration::one_millisecond * OneSecondTimeoutMs);
 

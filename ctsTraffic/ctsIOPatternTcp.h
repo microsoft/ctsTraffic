@@ -44,7 +44,6 @@ See the Apache Version 2.0 License for specific language governing permissions a
 // The policy-composed TCP IO pattern (see ctsIoPattern_BehaviorContract.md section 9)
 // - composes the Protocol, Pattern, Buffer, Verification and rate-limit (pacing) policies
 // - every public method requires the caller to hold the parent socket's lock (section 9.11)
-// - the TCP product path
 // - "PPn decision" comments are explained in ctsIoPatternT_RefactorPlan.md
 //
 namespace ctsTraffic
@@ -121,7 +120,7 @@ public:
 private:
     // the order of these members is load-bearing (contract section 9.2):
     // - the Protocol samples GetTransferSize() before the pacing policy samples GetTcpBytesPerSecond() (U4)
-    //   (PP4 decision: kept; the order is unobservable in the product but keeps the lockstep differential deterministic)
+    //   (PP4 decision: kept; the order is unobservable in the product but keeps random sampling in tests deterministic)
     // - the Pattern needs the Protocol's total; the Buffer needs the Pattern's receive-slot count
     //   and borrows the connection ID from the statistics
     Stats m_stats;
@@ -153,7 +152,7 @@ private:
     // true for a tracked payload receive whose verifier holds receives: its slot is returned when it resolves, not when it completes
     [[nodiscard]] static constexpr bool HoldsDeferredLease(const ctsTask& task) noexcept
     {
-        return Verification::c_holdsReceiveSlots && ctsTaskAction::Recv == task.m_ioAction && task.m_trackIo;
+        return Verification::c_holdsReceiveSlots &&         task.m_ioAction == ctsTaskAction::Recv && task.m_trackIo;
     }
 
     void StartStatistics() noexcept;
@@ -199,37 +198,37 @@ ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verificati
     ctsTask task;
     switch (m_protocol.AdvanceToNextPatternType())
     {
-        case details::pattern::ctsIoPatternType::MoreIo:
+        case pattern::ctsIoPatternType::MoreIo:
             task = NextPayloadTask();
             break;
 
-        case details::pattern::ctsIoPatternType::NoIo:
+        case pattern::ctsIoPatternType::NoIo:
             break;
 
-        case details::pattern::ctsIoPatternType::SendConnectionGuid:
+        case pattern::ctsIoPatternType::SendConnectionGuid:
             task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::ConnectionId, ctsTaskAction::Send);
             break;
 
-        case details::pattern::ctsIoPatternType::RecvConnectionGuid:
+        case pattern::ctsIoPatternType::RecvConnectionGuid:
             task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::ConnectionId, ctsTaskAction::Recv);
             task.m_waitAll = true;
             break;
 
-        case details::pattern::ctsIoPatternType::SendCompletion:
+        case pattern::ctsIoPatternType::SendCompletion:
             // end statistics as early as possible after the payload IO finished
             EndStatistics();
             task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::CompletionMessage, ctsTaskAction::Send);
             break;
 
-        case details::pattern::ctsIoPatternType::SendCompletionAck:
-        case details::pattern::ctsIoPatternType::SendAckConfirmation:
+        case pattern::ctsIoPatternType::SendCompletionAck:
+        case pattern::ctsIoPatternType::SendAckConfirmation:
             task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::CompletionMessage, ctsTaskAction::Send);
             memcpy_s(task.m_buffer, task.m_bufferLength, c_completionAck, sizeof(c_completionAck));
             break;
 
-        case details::pattern::ctsIoPatternType::RecvCompletion:
-        case details::pattern::ctsIoPatternType::RecvCompletionAck:
-        case details::pattern::ctsIoPatternType::RecvAckConfirmation:
+        case pattern::ctsIoPatternType::RecvCompletion:
+        case pattern::ctsIoPatternType::RecvCompletionAck:
+        case pattern::ctsIoPatternType::RecvAckConfirmation:
             EndStatistics();
             task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::CompletionMessage, ctsTaskAction::Recv);
             task.m_bufferOffset = m_protocol.GetCompletionReceiveOffset();
@@ -237,17 +236,17 @@ ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verificati
             task.m_waitAll = true;
             break;
 
-        case details::pattern::ctsIoPatternType::GracefulShutdown:
+        case pattern::ctsIoPatternType::GracefulShutdown:
             EndStatistics();
             task.m_ioAction = ctsTaskAction::GracefulShutdown;
             break;
 
-        case details::pattern::ctsIoPatternType::HardShutdown:
+        case pattern::ctsIoPatternType::HardShutdown:
             EndStatistics();
             task.m_ioAction = ctsTaskAction::HardShutdown;
             break;
 
-        case details::pattern::ctsIoPatternType::RequestFin:
+        case pattern::ctsIoPatternType::RequestFin:
             // one final receive for the zero-byte FIN
             EndStatistics();
             task = m_buffer.AcquireControlBuffer(ctsIoPatternBufferRole::FinReceive, ctsTaskAction::Recv);
@@ -279,7 +278,7 @@ ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verifi
     }
 
     // a delayed Send releases the D1 hold on every status
-    if (ctsTaskAction::Send == task.m_ioAction && task.m_timeOffsetMilliseconds > 0)
+    if (task.m_ioAction == ctsTaskAction::Send && task.m_timeOffsetMilliseconds > 0)
     {
         m_delayedSendPending = false;
     }
@@ -309,15 +308,15 @@ ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verifi
             break;
     }
 
-    if (task.m_ioAction != ctsTaskAction::None && NO_ERROR == statusCode)
+    if (task.m_ioAction != ctsTaskAction::None && statusCode == NO_ERROR)
     {
         // the process-wide counters include control bytes (P8)
         // PP9 decision: kept; user-visible (status output), see contract section 11 "PP9"
-        if (ctsTaskAction::Send == task.m_ioAction)
+        if (task.m_ioAction == ctsTaskAction::Send)
         {
             ctsConfig::g_configSettings->TcpStatusDetails.m_bytesSent.Add(completedBytes);
         }
-        else if (ctsTaskAction::Recv == task.m_ioAction)
+        else if (task.m_ioAction == ctsTaskAction::Recv)
         {
             ctsConfig::g_configSettings->TcpStatusDetails.m_bytesRecv.Add(completedBytes);
         }
@@ -325,11 +324,11 @@ ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verifi
         // only tasks issued from the Pattern policy go back to it
         if (wasMoreIo)
         {
-            if (ctsTaskAction::Send == task.m_ioAction)
+            if (task.m_ioAction == ctsTaskAction::Send)
             {
                 m_stats.m_bytesSent.Add(completedBytes);
             }
-            else if (ctsTaskAction::Recv == task.m_ioAction)
+            else if (task.m_ioAction == ctsTaskAction::Recv)
             {
                 m_stats.m_bytesRecv.Add(completedBytes);
             }
@@ -341,7 +340,7 @@ ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verifi
     // succeeds (Q24): it records NoDataTransferred, reported as TooFewBytes
     if (m_protocol.IsCompleted())
     {
-        if (0 == m_stats.GetBytesTransferred())
+        if (m_stats.GetBytesTransferred() == 0)
         {
             m_protocol.UpdateLastPatternError(ctsIoPatternError::TooFewBytesNoData);
         }
@@ -355,7 +354,7 @@ ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verifi
     // a failed connection discards every pending or held receive instead of leaving it waiting forever;
     // held receives return their slots here, receives still in flight return theirs when they complete
     const uint32_t finalError = m_protocol.GetLastError();
-    if (NO_ERROR != finalError && c_statusIoRunning != finalError)
+    if (finalError != NO_ERROR && finalError != c_statusIoRunning)
     {
         m_verification.Abandon([this](const ctsTask& held) noexcept { ReleaseReceive(held); });
     }
@@ -480,7 +479,7 @@ ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verificati
 
     // nullopt only when every RIO send ID is leased: no IO now, and nothing else changes
     // a Send is also held back while a delayed Send has not completed, so bytes reach the peer in pattern order
-    if (ctsTaskAction::Send == request->m_action && m_delayedSendPending)
+    if (request->m_action == ctsTaskAction::Send && m_delayedSendPending)
     {
         // tracked so its completion is accounted for; it carries no bytes
         ctsTask held;
@@ -495,7 +494,7 @@ ctsTask ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verificati
 
     ctsTask task = *acquired;
     task.m_trackIo = true;
-    if (ctsTaskAction::Recv == task.m_ioAction)
+    if (task.m_ioAction == ctsTaskAction::Recv)
     {
         // the receive is bound to its verification offset here, in posting order, not in completion order
         task.m_expectedPatternOffset = m_verification.RegisterReceive(task);
@@ -517,8 +516,8 @@ template <typename Stats, typename ProtocolTag, typename PatternTag, typename Bu
 void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::CompleteTransfer(
     const ctsTask& task, uint32_t completedBytes, uint32_t statusCode) noexcept
 {
-    if (ctsTask::BufferType::TcpConnectionId == task.m_bufferType ||
-        ctsTask::BufferType::CompletionMessage == task.m_bufferType)
+    if (task.m_bufferType == ctsTask::BufferType::TcpConnectionId ||
+        task.m_bufferType == ctsTask::BufferType::CompletionMessage)
     {
         // control framing: the protocol advances only on success, and it is never verified
         if (statusCode != NO_ERROR)
@@ -536,7 +535,7 @@ void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification,
     {
         // an extra receive canceled after the transfer completed is not a failure
         // PP8 decision: kept; CompletedTask below must still run for it, because it releases the receive's in-flight bytes
-        if (ctsTaskAction::Recv == task.m_ioAction && m_protocol.IsCompleted())
+        if (task.m_ioAction == ctsTaskAction::Recv && m_protocol.IsCompleted())
         {
             PRINT_DEBUG_INFO(L"\t\tctsIoPatternTcp : Recv failed after the pattern completed (error %u)\n", statusCode);
         }
@@ -551,10 +550,10 @@ void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification,
     const ctsIoPatternError patternStatus = m_protocol.CompletedTask(task, completedBytes);
     if constexpr (Verification::c_verifiesData)
     {
-        if (ctsTaskAction::Recv == task.m_ioAction && task.m_trackIo)
+        if (task.m_ioAction == ctsTaskAction::Recv && task.m_trackIo)
         {
             const bool verifiable =
-                ctsIoPatternError::SuccessfullyCompleted == patternStatus || ctsIoPatternError::NoError == patternStatus;
+                patternStatus == ctsIoPatternError::SuccessfullyCompleted || patternStatus == ctsIoPatternError::NoError;
             // every registered receive is resolved exactly once; a receive that could not be verified still
             // releases the receives posted after it
             const uint32_t errorBefore = m_protocol.GetLastError();
@@ -563,7 +562,7 @@ void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification,
             {
                 // once the connection has failed, a mismatch (typically in a held receive resolved after a lost
                 // earlier receive) must not replace the first recorded error
-                if (NO_ERROR != errorBefore && c_statusIoRunning != errorBefore)
+                if (errorBefore != NO_ERROR && errorBefore != c_statusIoRunning)
                 {
                     PRINT_DEBUG_INFO(L"\t\tctsIoPatternTcp : not reporting corruption after the connection failed (error %u)\n", errorBefore);
                     return;
@@ -585,7 +584,7 @@ void ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification,
 {
     if constexpr (Verification::c_verifiesData)
     {
-        if (ctsTaskAction::Recv == task.m_ioAction && task.m_trackIo)
+        if (task.m_ioAction == ctsTaskAction::Recv && task.m_trackIo)
         {
             // held receives return their slots; this receive is not held (it failed), so it returns its own
             m_verification.Abandon([this](const ctsTask& held) noexcept { ReleaseReceive(held); });
@@ -603,11 +602,11 @@ template <typename Stats, typename ProtocolTag, typename PatternTag, typename Bu
 ctsIoStatus ctsIoPatternTcp<Stats, ProtocolTag, PatternTag, BufferPolicy, Verification, RateLimitTag, ProtocolPolicy>::CurrentStatus() const noexcept
 {
     const uint32_t lastError = m_protocol.GetLastError();
-    if (c_statusIoRunning == lastError)
+    if (lastError == c_statusIoRunning)
     {
         return ctsIoStatus::ContinueIo;
     }
-    if (NO_ERROR == lastError)
+    if (lastError == NO_ERROR)
     {
         return ctsIoStatus::CompletedIo;
     }

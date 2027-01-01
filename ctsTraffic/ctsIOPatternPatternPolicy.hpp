@@ -170,7 +170,7 @@ public:
     void NotifyIssued(const ctsTask& task) noexcept
     {
         CTS_FAIL_FAST_IF_MSG(
-            ctsTaskAction::Send != task.m_ioAction && ctsTaskAction::Recv != task.m_ioAction,
+            task.m_ioAction != ctsTaskAction::Send && task.m_ioAction != ctsTaskAction::Recv,
             "ctsIoPatternPatternPolicy::NotifyIssued: invalid action (%u)", static_cast<uint32_t>(task.m_ioAction));
 
         if constexpr (c_pushPull)
@@ -179,7 +179,7 @@ public:
         }
         else
         {
-            if (ctsTaskAction::Recv == task.m_ioAction)
+            if (task.m_ioAction == ctsTaskAction::Recv)
             {
                 CTS_FAIL_FAST_IF_MSG(m_freeReceiveSlots == 0, "ctsIoPatternPatternPolicy::NotifyIssued: Recv issued with no free receive slot");
                 --m_freeReceiveSlots;
@@ -192,7 +192,7 @@ public:
             if constexpr (c_duplex)
             {
                 // reserve the full requested length; Completed() restores what was not transferred
-                uint64_t& remaining = ctsTaskAction::Recv == task.m_ioAction ? m_remainingRecvBytes : m_remainingSendBytes;
+                uint64_t& remaining = task.m_ioAction == ctsTaskAction::Recv ? m_remainingRecvBytes : m_remainingSendBytes;
                 CTS_FAIL_FAST_IF_MSG(
                     task.m_bufferLength > remaining,
                     "ctsIoPatternPatternPolicy::NotifyIssued: Duplex task length (%u) exceeds the remaining budget (%llu)",
@@ -220,7 +220,7 @@ public:
                 m_intraSegmentTransfer > segmentSize,
                 "Invalid ctsIoPatternPatternPolicy PushPull state: intra_segment_transfer (%u), segment_size (%u)",
                 m_intraSegmentTransfer, segmentSize);
-            if (segmentSize == m_intraSegmentTransfer)
+            if (m_intraSegmentTransfer == segmentSize)
             {
                 m_sending = !m_sending;
                 m_intraSegmentTransfer = 0;
@@ -228,11 +228,11 @@ public:
         }
         else
         {
-            if (ctsTaskAction::Recv == task.m_ioAction)
+            if (task.m_ioAction == ctsTaskAction::Recv)
             {
                 ++m_freeReceiveSlots;
             }
-            else if (ctsTaskAction::Send == task.m_ioAction)
+            else if (task.m_ioAction == ctsTaskAction::Send)
             {
                 // the backlog is reduced by the issued length, not the completed bytes,
                 // so a partial send leaves no residue
@@ -246,7 +246,7 @@ public:
             if constexpr (c_duplex)
             {
                 // restore what was reserved at issue but not transferred
-                uint64_t& remaining = ctsTaskAction::Recv == task.m_ioAction ? m_remainingRecvBytes : m_remainingSendBytes;
+                uint64_t& remaining = task.m_ioAction == ctsTaskAction::Recv ? m_remainingRecvBytes : m_remainingSendBytes;
                 remaining += task.m_bufferLength - completedBytes;
             }
         }

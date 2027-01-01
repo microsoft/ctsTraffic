@@ -6,6 +6,9 @@
   `user/khorton/iopattern_refactor`, HEAD `c0db247`. Its source is identical to
   the plan baseline `4468b8085b6ac58c531596216f10e812287174ea`; `c0db247` only
   added the two plan documents. All line numbers below refer to this revision.
+  Files cited below that have since been removed (`ctsIOPattern.*`,
+  `ctsIOPatternState.hpp` and `ctsIOPatternMediaStream.*`) exist only at that
+  revision.
 - **Source-verified.** Behavior marked as such was confirmed by reading the
   cited lines.
 - **Inference.** A behavior derived from source but not directly stated there
@@ -45,7 +48,7 @@ Abbreviations:
 
 ## 1. Task lifecycle
 
-### Legacy (current)
+### Legacy (historical)
 
 **Public operations.** These are on `ctsIoPattern`, declared in
 `ctsIOPattern.h:55-144`.
@@ -219,7 +222,7 @@ exact ordering above. Behavior the template must reproduce:
 
 ## 2. State transitions (TCP)
 
-### Legacy (current)
+### Legacy (historical)
 
 Source: `ctsIOPatternState.hpp:51-67` (internal states), `170-245`
 (`GetNextPatternType`), `255-293` (`UpdateError`) and `295-503`
@@ -333,7 +336,7 @@ See §11 for where the draft differs.
 
 ## 3. Pattern scheduling (Push, Pull, PushPull, Duplex)
 
-### Legacy (current)
+### Legacy (historical)
 
 All pattern scheduling is in `ctsIOPattern.cpp`.
 
@@ -427,7 +430,7 @@ the legacy failure is characterized separately.
 
 ## 4. Resource ownership
 
-### Legacy (current)
+### Legacy (historical)
 
 | Resource | Owner and lifetime | Evidence |
 | --- | --- | --- |
@@ -505,7 +508,7 @@ different sizes; accessing them uninitialized fails fast.
 
 ## 5. Synchronization and lifetime
 
-### Legacy (current)
+### Legacy (historical)
 
 **One lock domain.** The socket lock is a recursive `wil::critical_section`
 (`ctsSocket::AcquireSocketLock`, `ctsSocket.cpp:65`).
@@ -603,7 +606,7 @@ while a delayed Send is pending, so the depth is at most one.
 
 ## 6. Pacing and configuration
 
-### Legacy (current)
+### Legacy (historical)
 
 Pacing applies only to **payload sends** in `CreateNewTask`. Control tasks
 bypass `CreateNewTask`, so they are never paced. Receives are never paced.
@@ -693,7 +696,7 @@ refactor plan's stage E). Implemented in stage E.
 
 ## 7. Errors and reporting
 
-### Legacy (current)
+### Legacy (historical)
 
 **Codes** (`ctsIOPattern.h:46-50`):
 
@@ -764,7 +767,7 @@ initiated:
 
 ## 8. UDP boundary
 
-### Legacy (current)
+### Legacy (historical)
 
 - **State.** UDP starts in MoreIo (`ctsIOPatternState.hpp:108-114`).
   - `CompletedTask` returns SuccessfullyCompleted when confirmed + in-flight ==

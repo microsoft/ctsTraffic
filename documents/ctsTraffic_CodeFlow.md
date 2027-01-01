@@ -241,7 +241,7 @@ both peers agree on the exact number of bytes and detect protocol errors
 
 ## 7. UDP media-stream flow
 
-### Client (`ctsMediaStreamClient.cpp` + `ctsIoPatternMediaStreamClient`)
+### Client (`ctsMediaStreamClient.cpp` + `ctsIoPatternUdpClient`)
 ```
 ConnectFunction = ctsMediaStreamClientConnect
  └─ WSASendTo("START") to server; record addrs; CompleteState → InitiatingIo
@@ -258,7 +258,7 @@ IoFunction = ctsMediaStreamClient
     start TP timer → retransmit START until frames arrive; FatalAbort if none
 ```
 
-### Server (`ctsMediaStreamServer.cpp` + `ctsIoPatternMediaStreamServer`)
+### Server (`ctsMediaStreamServer.cpp` + `ctsIoPatternUdpServer`)
 ```
 AcceptFunction = ctsMediaStreamServerListener
  └─ InitializeFunctors() → ctsMediaStreamServerImpl::Initialize() transitions
@@ -317,7 +317,7 @@ wmain → Startup wires ctsWSASocket/ctsConnectEx/ctsSendRecvIocp
          each state (on TP threads):
            Creating   → ctsWSASocket    → CompleteState(0)
            Connecting → ctsConnectEx    → (IOCP) CompleteState(0)
-           InitiatingIo → SetIoPattern (ctsIoPatternPush) + ctsSendRecvIocp
+           InitiatingIo → SetIoPattern (ctsIoPatternTcp, push) + ctsSendRecvIocp
               InitiateIo → SendConnectionId → MoreIo* (1GB) → SendCompletion → shutdown
               each IO: WSASend/WSARecv → IOCP → CompleteIo → more or done
            on last IO → CompleteState(patternError)

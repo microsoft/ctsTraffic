@@ -198,6 +198,21 @@ public:
         Assert::AreEqual<size_t>(0, counterA.Count());
     }
 
+    TEST_METHOD(WaitUntilZeroForTimesOutWhileAReferenceIsHeld)
+    {
+        ctl::ctPendingCounter counter;
+        Assert::IsTrue(counter.WaitUntilZeroFor(0));
+
+        auto ref = counter.AcquireScoped();
+        Assert::IsFalse(counter.WaitUntilZeroFor(10));
+
+        std::jthread releaser([held = std::move(ref)]() mutable noexcept {
+            Sleep(10);
+            held.reset();
+        });
+        Assert::IsTrue(counter.WaitUntilZeroFor(60000));
+    }
+
     TEST_METHOD(WaitUntilZeroBlocksUntilLastDecrementAndWakesMultipleWaiters)
     {
         struct WaitState

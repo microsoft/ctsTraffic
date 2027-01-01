@@ -1822,7 +1822,7 @@ function New-ScenarioSpec {
         foreach ($a in @(
             "-Listen:127.0.0.1:$Port",
             '-Protocol:udp',
-                        "-BitsPerSecond:$bps",
+            "-BitsPerSecond:$bps",
             "-FrameRate:$fps",
             '-BufferDepth:1',
             '-StreamLength:30',
@@ -1837,7 +1837,7 @@ function New-ScenarioSpec {
             '-Target:127.0.0.1',
             "-Port:$Port",
             '-Protocol:udp',
-                        "-Connections:$connections",
+            "-Connections:$connections",
             '-Iterations:1',
             "-BitsPerSecond:$bps",
             "-FrameRate:$fps",
@@ -1931,7 +1931,7 @@ function New-ScenarioSpec {
         $commonTcp = [System.Collections.Generic.List[string]]::new()
         foreach ($a in @(
             "-Pattern:$pattern",
-                        "-IO:$ioFunction",
+            "-IO:$ioFunction",
             "-MsgWaitAll:$msgWaitAll",
             "-Verify:$verifyMode",
             "-Buffer:$bufferSize",

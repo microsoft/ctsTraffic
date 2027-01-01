@@ -158,7 +158,7 @@ Legacy-only engine/state tests; the implementation and its private state were re
 
 ## ctsConfigUnitTest
 
-Legacy-only option/default/engine checks; the option is rejected and template-only configuration tests are retained.
+This project was named `ctsConfigPatternEngineUnitTest`. These legacy-only option/default/engine checks and the absence-only help check were removed.
 
 - `PatternEngine_OmittingTheOptionAfterTemplateGoesBackToLegacy`
 - `PatternEngine_LegacyWithUdpIsNotRejectedByTheEngineCheck`
@@ -167,10 +167,11 @@ Legacy-only option/default/engine checks; the option is rejected and template-on
 - `TemplateSendDelayCeiling_LegacyAcceptsTheRateLimitsTemplateRejects`
 - `MsgWaitAll_LegacyDefaultIsStillAlwaysOn`
 - `MsgWaitAll_LegacyIsUnchanged`
+- `Help_PatternEngineDoesNotClaimUdpUnsupported`
 
 ## ctsIOPatternFactoryUnitTest
 
-Legacy-only factory or oracle checks; template factory checks and RIO registration are retained.
+Legacy-only factory or oracle checks, and tests of the removed one-line buffer accessors. Factory checks and RIO registration are retained.
 
 - `Interface_LegacyEngine`
 - `Factory_DefaultEngineIsLegacy`
@@ -178,6 +179,16 @@ Legacy-only factory or oracle checks; template factory checks and RIO registrati
 - `Factory_LegacyIgnoresRateAndBurstSettings`
 - `SampleOrder_TemplateMatchesLegacy`
 - `Factory_LegacyMediaStreamStillReturnsLegacyServerAndClient`
+- `SendBuffer_ReturnsTheTaskBufferForASend`
+- `SendBuffer_IsCallableOnAConstTask`
+- `RecvBuffer_ReturnsTheWritableTaskBufferForARecv`
+- `Accessors_IgnoreOffsetAndLength`
+- `Accessors_AreNoexcept`
+
+## ctsIOPatternPatternPolicyUnitTest
+
+- `InitialIdealSendBacklogIsMaxBufferTimesPrePostSends`
+- `InitialIdealSendBacklogIsMaxBufferWhenPrePostSendsIsZero`
 
 ## ctsIOPatternProtocolPolicyUnitTest
 
@@ -187,7 +198,7 @@ Legacy state coexistence/oracle only; the retained policy tests use hard-coded e
 
 ## ctsIOPatternRateLimitPolicyUnitTest
 
-Legacy-only characterization/oracle tests; hard-coded template pacing and burst scripts are retained.
+Legacy-only characterization/oracle tests, and tests that duplicated a retained `Script_*` test.
 
 - `Legacy_WithinBudgetAtOneInstant`
 - `Legacy_FillExactlyThenRestOfFutureQuantumReleased`
@@ -221,30 +232,39 @@ Legacy-only characterization/oracle tests; hard-coded template pacing and burst 
 - `Legacy_PositiveRateIgnoresBurst`
 - `Legacy_Burst_RecvNotCounted`
 - `Legacy_Burst_ControlSendsNotCounted`
+- `Differential_RateSampledBeforeQuantumStart`
+- `Differential_PeriodReadOnEverySend`
+- `Policy_NegativeRateNotPaced`
+- `Policy_TruncatedZeroBudgetNotPaced`
+- `Policy_ZeroRateNotPaced`
 
 ## ctsIOPatternUdpUnitTest
 
-Legacy-only lockstep and UDP client teardown tests; standalone template engine, policy and production-service tests remain.
+Comparisons with the legacy sender and tests of the removed framing helpers.
 
-- `UdpLockstep_ClientMixedFrames`
-- `UdpLockstep_ClientAllLost`
-- `UdpLockstep_ServerPacedFrames`
-- `UdpLockstep_ServerIssuedFrameError`
-- `LegacyUdpClient_StopUnderLockDisarmsTimersAndBlocksRearmAndCallbacks`
-- `LegacyUdpClient_TimerCallbacksNoOpWhenParentSocketExpired`
-- `LegacyUdpClient_DrainShutdownAndDestructorAreIdempotent`
+- `StartMessageMatchesLegacy`
+- `SplitFrameBoundaries`
+- `SplitFrameMatchesLegacySendRequests`
+
+## ctsIOPatternVerificationPolicyUnitTest
+
+`VerifyNone` no longer has a `Verify` to test.
+
+- `V09_VerifyNoneAlwaysPasses`
 
 ## Renamed rather than deleted
 
-Mixed tests with retained template assertions were renamed in config, factory, protocol, pattern and TCP test projects to remove obsolete legacy-comparison wording. The UDP lockstep cases were removed because their assertions required the deleted legacy engine; standalone template UDP tests remain.
+These tests remain under a new name. Most former names compared against the legacy engine; their replacements use hard-coded expectations.
 
-The following former names were reworked to test the sole engine or reject the removed option; they are listed here to distinguish renames/replacements from the deletions above.
-
-| Project | Former test names |
+| Project | Former name → current name |
 | --- | --- |
-| Config | `PatternEngine_DefaultIsLegacy` (now `PatternEngine_DefaultUsesTemplate`); `PatternEngine_LegacyAndTemplateAreAccepted` (now `PatternEngine_LegacyAndTemplateAreRejected`); `PatternEngine_TemplateIsAcceptedForEveryTcpPattern` (now `PatternEngine_EveryTcpPatternIsAcceptedWithoutTheRemovedOption`); `PatternEngine_ValueAndOptionAreCaseInsensitive` (now `PatternEngine_RemovedOptionIsRejectedRegardlessOfCase`); `PatternEngine_TemplateWithMediaStreamOrNoIoSetOnTcpIsRejectedAndLegacyDoesNotAcceptThemEither` (now `PatternEngine_MediaStreamOrNoIoSetOnTcpIsRejected`); `PatternEngine_UdpDefaultRemainsLegacyAndBothEnginesAcceptMediaStream` (now `PatternEngine_UdpDefaultsToMediaStream`); `TemplateSendDelayCeiling_HugePeriodRejectedByTemplateAcceptedByLegacy` (now `TemplateSendDelayCeiling_HugePeriodRejected`); `TemplateSendDelayCeiling_PositiveRateWithZeroBudgetIsRejectedByBothEnginesNotByTheCeiling` (now `TemplateSendDelayCeiling_PositiveRateWithZeroBudgetIsRejectedNotByTheCeiling`); `Banner_ReportsUndoubledReceiveMemoryForWaitAllNoVerifyAndLegacy` (now `Banner_ReportsUndoubledReceiveMemoryForWaitAllAndNoVerify`); `Banner_UdpTemplateReportsPatternEngineAndMediaStreamAndOmitsCompletionMode` (now `Banner_UdpReportsMediaStreamAndOmitsCompletionMode`); `Help_PatternEngineDoesNotClaimUdpUnsupported` (now `Help_OmitsRemovedPatternEngine`); `VerifyData_WithMoreThanOneReceive_TemplateAcceptsAndLegacyRejects` (now `VerifyData_WithMoreThanOneReceiveIsAccepted`) |
-| Factory | `BothEngines_ShareOneStatusType` (now `TemplateEngines_ShareOneStatusType`); `GetRioBufferIdCount_HeapIsZeroOnBothEngines` (now `GetRioBufferIdCount_HeapIsZero`); `GetRioBufferIdCount_RioMatchesLegacy` (now `GetRioBufferIdCount_RioRegistersConfiguredSendDepth`) |
-| Pattern policy | `DuplexPostsOneRecvPerSlotThenSends_MatchesLegacy`; `Duplex_OddTotalMatchesLegacy`; `InitialIdealSendBacklogAllowsTheSameSendsAsLegacy`; `P4_PartialSendsDoNotStallThePolicyWhereLegacyStalls`; `PushPull_MatchesLegacyIncludingPartialCompletions`; `ReceiverPostsOneRecvPerSlotThenNothing_MatchesLegacyPull`; `ReceiverPostsOneRecvPerSlotThenNothing_MatchesLegacyPush` (all retain hard-coded policy expectations) |
-| Protocol policy | `D7_CompletedTaskMatchesLegacyStateOnProtocolErrors`; `D7_CompletedTaskMatchesLegacyStateOnTheClientGracefulPath`; `D7_CompletedTaskMatchesLegacyStateOnTheClientHardPath`; `D7_CompletedTaskMatchesLegacyStateOnTheServerPath`; `IsCurrentStateMoreIo_ClientGracefulMatchesLegacyState`; `IsCurrentStateMoreIo_ClientHardMatchesLegacyState`; `IsCurrentStateMoreIo_ServerMatchesLegacyState`; `T7_ClientGracefulAsksForTheLegacyIoSequence`; `T7_ClientHardAsksForTheLegacyIoSequence` (the retained tests use hard-coded policy expectations) |
-| Rate policy | The 27 former `Differential_*` tests were renamed `Script_*`; their hard-coded pacing/burst expectations remain. The former `Differential_Burst_CountOneRaisedToTwoOnlyChangesLegacy` became `Script_Burst_CountOneRaisedToTwo` and retains the template's explicit U5 expectations. |
-| TCP composed engine | `D8_ProtocolErrorsAreRecognizedByLegacyIsProtocolError` (now `D8_ProtocolErrorsAreRecognizedByIsProtocolError`); `P4_PartialSendsStallLegacyButNotTheTemplate` (now `P4_PartialSendsDoNotStallTheTemplate`); `Rio_BothEnginesRegisterOnlyTheConfiguredSendDepth` (now `Rio_RegistersOnlyTheConfiguredSendDepth`); `RowS_AccessorIsInitializedOnceAndSharesTheLegacyBuffers` (now `RowS_AccessorIsInitializedOnceAndSharesBuffers`); `SetIdealSendBacklog_MatchesLegacyWhenChangedMidTransfer` (now `SetIdealSendBacklog_WhenChangedMidTransfer`); `T7_PushClientMatchesTheLegacyEngine` (now `T7_PushClientGracefulCompletion`); `U9_ServerShortCompletionMessageSendFailsOnlyOnTemplate` (now `U9_ServerShortCompletionMessageSendFails`) |
+| Config | `PatternEngine_DefaultIsLegacy` → `Listen_DefaultsToPushPattern`; `PatternEngine_LegacyAndTemplateAreAccepted` → `RemovedPatternEngineOption_LegacyAndTemplateValuesAreRejected`; `PatternEngine_ValueAndOptionAreCaseInsensitive` → `RemovedPatternEngineOption_IsRejectedRegardlessOfCase`; `PatternEngine_UnknownValueThrows` → `RemovedPatternEngineOption_UnknownValuesThrow`; `PatternEngine_TemplateIsAcceptedForEveryTcpPattern` → `Listen_EveryTcpPatternIsAccepted`; `PatternEngine_TemplateWithUdpIsAcceptedForServers` → `Udp_ServerDefaultsAreAccepted`; `PatternEngine_TemplateWithUdpIsAcceptedForClientsToo` → `Udp_ClientDefaultsAreAccepted`; `PatternEngine_TemplateWithMediaStreamOrNoIoSetOnTcpIsRejectedAndLegacyDoesNotAcceptThemEither` → `Tcp_MediaStreamOrNoIoSetPatternIsRejected`; `PatternEngine_UdpDefaultRemainsLegacyAndBothEnginesAcceptMediaStream` → `Udp_DefaultsToMediaStreamPattern`; `PatternEngine_TemplateAcceptsEveryReachableVerifyAndSharedBufferCombination` → `VerifyData_NeverUsesASharedReceiveBuffer`; `PatternEngine_TemplateUdpWithPrePostRecvsDoesNotDefaultMsgWaitAll` → `Udp_PrePostRecvsDoesNotDefaultMsgWaitAll`; `PatternEngine_TemplateUdpRejectsListenCompat` → `Udp_RejectsListenCompat`; `TemplateSendDelayCeiling_HugePeriodRejectedByTemplateAcceptedByLegacy` → `SendDelayCeiling_HugePeriodRejected`; `TemplateSendDelayCeiling_PositiveRateWithZeroBudgetIsRejectedByBothEnginesNotByTheCeiling` → `SendDelayCeiling_PositiveRateWithZeroBudgetIsRejectedNotByTheCeiling`; the other `TemplateSendDelayCeiling_*`, `TemplateRateCap_*` and `MsgWaitAll_Template*` tests dropped `Template` from the name; `Banner_ReportsUndoubledReceiveMemoryForWaitAllNoVerifyAndLegacy` → `Banner_ReportsUndoubledReceiveMemoryForWaitAllAndNoVerify`; `Banner_UdpTemplateReportsPatternEngineAndMediaStreamAndOmitsCompletionMode` → `Banner_UdpReportsMediaStreamAndOmitsCompletionMode`; `VerifyData_WithMoreThanOneReceive_TemplateAcceptsAndLegacyRejects` → `VerifyData_WithMoreThanOneReceiveIsAccepted` |
+| Factory | `BothEngines_ShareOneStatusType` → `Engines_ShareOneStatusType`; `Interface_TemplateEngine` → `Interface_TcpEngine`; `GetRioBufferIdCount_HeapIsZeroOnBothEngines` → `GetRioBufferIdCount_HeapIsZero`; `GetRioBufferIdCount_RioMatchesLegacy` → `GetRioBufferIdCount_RioRegistersConfiguredSendDepth`; `SampleOrder_TemplateNoPacingDrawsOneRateSampleAfterTransferSize` → `SampleOrder_NoPacingDrawsNoRateSample` and `SampleOrder_ThrottleDrawsOneRateSampleAfterTransferSize`; the `Factory_Template*` tests dropped `Template` from the name |
+| Pattern policy | The `..._MatchesLegacy*` tests dropped that suffix (`ReceiverPostsOneRecvPerSlotThenNothing_Push`/`_Pull`, `DuplexPostsOneRecvPerSlotThenSends`, `PushPull_IncludingPartialCompletions`); `Duplex_OddTotalMatchesLegacy` → `Duplex_OddTotalReservesBothBudgets`; `InitialIdealSendBacklogAllowsTheSameSendsAsLegacy` → `InitialIdealSendBacklogAllowsTheConfiguredSends`; `P4_PartialSendsDoNotStallThePolicyWhereLegacyStalls` → `P4_PartialSendsDoNotStallThePolicy` |
+| Protocol policy | `D7_CompletedTaskMatchesLegacyState*` → `D7_CompletedTaskMatchesExpected*`; `T7_Client*AsksForTheLegacyIoSequence` → `T7_Client*AsksForTheExpectedIoSequence`; `IsCurrentStateMoreIo_*MatchesLegacyState` → `IsCurrentStateMoreIo_*` |
+| Rate policy | The remaining `Differential_*` tests are now `Script_*`; `Differential_Burst_CountOneRaisedToTwoOnlyChangesLegacy` → `Script_Burst_CountOneRaisedToTwo` |
+| TCP composed engine | `Differential_*` → `Transfer_*`; `D8_ProtocolErrorsAreRecognizedByLegacyIsProtocolError` → `D8_ProtocolErrorsAreRecognizedByIsProtocolError`; `P4_PartialSendsStallLegacyButNotTheTemplate` → `P4_PartialSendsDoNotStallTheEngine`; `Rio_BothEnginesRegisterOnlyTheConfiguredSendDepth` → `Rio_RegistersOnlyTheConfiguredSendDepth`; `RowS_AccessorIsInitializedOnceAndSharesTheLegacyBuffers` → `RowS_AccessorIsInitializedOnceAndSharesBuffers`; `SetIdealSendBacklog_MatchesLegacyWhenChangedMidTransfer` → `SetIdealSendBacklog_WhenChangedMidTransfer`; `T7_PushClientMatchesTheLegacyEngine` → `T7_PushClientGracefulCompletion`; `U9_ServerShortCompletionMessageSendFailsOnlyOnTemplate` → `U9_ServerShortCompletionMessageSendFails` |
+| UDP engine | `UdpLockstep_ClientMixedFrames` → `ClientMixedFrames`; `UdpLockstep_ClientAllLost` → `ClientAllLost`; `UdpLockstep_ServerPacedFrames` → `ServerPacedFramesWithALateClockSendANegativeOffset`; `UdpLockstep_ServerIssuedFrameError` → `ServerIssuedFrameError`; `LegacyUdpClient_StopUnderLockDisarmsTimersAndBlocksRearmAndCallbacks` → `StopUnderLockDisarmsTimersAndBlocksRearmAndCallbacks`; `LegacyUdpClient_TimerCallbacksNoOpWhenParentSocketExpired` → `TimerCallbacksDoNothingOnceTheParentSocketExpired`; `LegacyUdpClient_DrainShutdownAndDestructorAreIdempotent` → `DrainShutdownAndDestructorAreIdempotent`; `ConnectionIdThenFramesWithTheLegacyOffsets` → `ConnectionIdThenFramesWithScheduleOffsets`; `JitterUsesTheSenderTimestampsTheLegacySenderWrites` → `JitterUsesTheSenderTimestampsFromTheDataHeader` |
+| UDP framing | `DataHeaderLayoutAndRoundTrip` → `DataHeaderDecodesFromTheWireLayout`; `LegacySenderHeaderDecodesWithTheNewFraming` → `SenderHeaderDecodes` |
+| Media stream protocol | `ConstructStart` → `StartTaskCarriesTheStartMessage` |
+| Verification policy | `V11_NoHeapOperationsOnMatchOrVerifyNone` → `V11_NoHeapOperationsOnMatch` |

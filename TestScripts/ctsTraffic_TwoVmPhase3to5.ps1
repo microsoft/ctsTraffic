@@ -488,28 +488,24 @@ function New-Phase5DeterministicSchedule {
     )
     Set-StrictMode -Version Latest
     $scenarios = @('T1', 'T2', 'T3', 'T4', 'T5', 'T6')
-    $engines = @('template')
     $interruptFamilies = @('TimeLimit', 'CtrlBreak', 'PeerHardKill')
     $schedule = [Collections.Generic.List[object]]::new()
     $idx = 0
     foreach ($tier in $Tiers) {
         foreach ($scenario in $scenarios) {
-            foreach ($engine in $engines) {
-                # Offset by tier so each scenario meets every interrupt family across three tiers.
-                $family = $interruptFamilies[($idx + [Array]::IndexOf($Tiers, $tier)) % $interruptFamilies.Count]
-                $idx++
-                $schedule.Add([pscustomobject]@{
-                    Order           = $idx
-                    Phase           = '5'
-                    SubPhase        = '5-det'
-                    Id              = "p5-det-$($tier.ToLowerInvariant())-$($scenario.ToLowerInvariant())-$engine"
-                    Tier            = $tier
-                    Scenario        = $scenario
-                    Engine          = $engine
-                    InterruptFamily = $family
-                    Deterministic   = $true
-                })
-            }
+            # Offset by tier so each scenario meets every interrupt family across three tiers.
+            $family = $interruptFamilies[($idx + [Array]::IndexOf($Tiers, $tier)) % $interruptFamilies.Count]
+            $idx++
+            $schedule.Add([pscustomobject]@{
+                Order           = $idx
+                Phase           = '5'
+                SubPhase        = '5-det'
+                Id              = "p5-det-$($tier.ToLowerInvariant())-$($scenario.ToLowerInvariant())"
+                Tier            = $tier
+                Scenario        = $scenario
+                InterruptFamily = $family
+                Deterministic   = $true
+            })
         }
     }
     return @($schedule)
@@ -519,7 +515,6 @@ function New-Phase5ScenarioSpec {
     param(
         [Parameter(Mandatory)][string] $Scenario,
         [Parameter(Mandatory)][string] $Tier,
-        [Parameter(Mandatory)][string] $Engine,
         [int] $Port = 4444,
         [Parameter(Mandatory)][System.Random] $Rng,
         [string] $ForcedInterruptMode = '',
@@ -744,7 +739,6 @@ function Get-Phase3to5Matrix {
                 [pscustomobject]@{
                     Phase = '3'; SubPhase = '3a'; Id = "p3a-compat-$($pattern.ToLowerInvariant())-$io"
                     ServerFlavor = 'Release'; ClientFlavor = 'Compat2040'
-                    ServerEngine = 'template'; ClientEngine = 'legacy-2.0.4.0'
                     Pattern = $pattern; Io = $io; Connections = 8; Transfer = 1048576L
                     PrePostSends = 1; MsgWaitAll = $(if ($io -eq 'readwritefile') { 'off' } else { '' })
                     Verify = 'data'
@@ -758,7 +752,6 @@ function Get-Phase3to5Matrix {
             [pscustomobject]@{
                 Phase = '3'; SubPhase = '3b'; Id = "p3b-isb-inline-$inline"
                 ServerFlavor = 'Debug'; ClientFlavor = 'Debug'
-                ServerEngine = 'template'; ClientEngine = 'template'
                 Pattern = 'Push'; Io = 'iocp'; InlineCompletions = $inline
                 PrePostSends = 0; Buffer = 65536; Transfer = 67108864L; Connections = 4
                 ConsoleVerbosity = 6; ConnectionCsv = $true
@@ -772,7 +765,6 @@ function Get-Phase3to5Matrix {
                 [pscustomobject]@{
                     Phase = '3'; SubPhase = '3c'; Id = "p3c-acceptex-$($flavor.ToLowerInvariant())-inline-$inline"
                     ServerFlavor = $flavor; ClientFlavor = $flavor
-                    ServerEngine = 'template'; ClientEngine = 'template'
                     Pattern = 'Duplex'; Io = 'iocp'; Acc = 'AcceptEx'; InlineCompletions = $inline
                     Connections = $AcceptExConnections; Iterations = $AcceptExIterations
                     ExpectedTotalConnections = ([long]$AcceptExConnections * [long]$AcceptExIterations)
@@ -784,14 +776,11 @@ function Get-Phase3to5Matrix {
 
     $p4a = @(if ($runP4) {
         foreach ($flavor in 'Release', 'Debug', 'ReleaseVerifier') {
-            foreach ($engine in 'template') {
-                [pscustomobject]@{
-                    Phase = '4'; SubPhase = '4a'; Id = "p4a-udp-clean-$($flavor.ToLowerInvariant())-$engine"
-                    ServerFlavor = $flavor; ClientFlavor = $flavor
-                    ServerEngine = $engine; ClientEngine = $engine
-                    Protocol = 'udp'; BitsPerSecond = 1048576L; FrameRate = 60; BufferDepth = 1
-                    StreamLength = 15; Connections = 1; ExpectedFinalFrame = (60 * 15)
-                }
+            [pscustomobject]@{
+                Phase = '4'; SubPhase = '4a'; Id = "p4a-udp-clean-$($flavor.ToLowerInvariant())"
+                ServerFlavor = $flavor; ClientFlavor = $flavor
+                Protocol = 'udp'; BitsPerSecond = 1048576L; FrameRate = 60; BufferDepth = 1
+                StreamLength = 15; Connections = 1; ExpectedFinalFrame = (60 * 15)
             }
         }
     })
@@ -800,7 +789,6 @@ function Get-Phase3to5Matrix {
         [pscustomobject]@{
             Phase = '4'; SubPhase = '4b'; Id = 'p4b-udp-startup-outage-fatalabort'
             ServerFlavor = 'Release'; ClientFlavor = 'Release'
-            ServerEngine = 'template'; ClientEngine = 'template'
             Protocol = 'udp'; BitsPerSecond = 1048576L; FrameRate = 60; BufferDepth = 1
             StreamLength = 20; Connections = 2; ExpectedFinalFrame = (60 * 20)
             OutageMode = 'StartupPreLaunch'
@@ -812,7 +800,6 @@ function Get-Phase3to5Matrix {
             [pscustomobject]@{
                 Phase = '4'; SubPhase = '4c'; Id = "p4c-udp-midstream-outage-$($flavor.ToLowerInvariant())"
                 ServerFlavor = $flavor; ClientFlavor = $flavor
-                ServerEngine = 'template'; ClientEngine = 'template'
                 Protocol = 'udp'; BitsPerSecond = 1048576L; FrameRate = 60; BufferDepth = 1
                 StreamLength = 25; Connections = 4; ExpectedFinalFrame = (60 * 25)
                 OutageMode = 'MidStreamAfterFrames'; OutageMilliseconds = 2500
@@ -824,14 +811,12 @@ function Get-Phase3to5Matrix {
         [pscustomobject]@{
             Phase = '4'; SubPhase = '4d'; Id = 'p4d-recovery-tcp-duplex'
             ServerFlavor = 'Release'; ClientFlavor = 'Release'
-            ServerEngine = 'template'; ClientEngine = 'template'
             Protocol = 'tcp'; Pattern = 'Duplex'; Io = 'iocp'
             Connections = 8; Transfer = 1048576L; Buffer = 65536; Verify = 'data'
         }
         [pscustomobject]@{
             Phase = '4'; SubPhase = '4d'; Id = 'p4d-recovery-udp-clean'
             ServerFlavor = 'Release'; ClientFlavor = 'Release'
-            ServerEngine = 'template'; ClientEngine = 'template'
             Protocol = 'udp'; BitsPerSecond = 1048576L; FrameRate = 60; BufferDepth = 1
             StreamLength = 15; Connections = 1; ExpectedFinalFrame = (60 * 15)
         }
@@ -886,36 +871,36 @@ function Format-Phase3to5Plan {
     $lines.Add('')
 
     foreach ($c in $Matrix.Phase3a) {
-        $lines.Add(("[3a] {0} | Server={1}({2}) -ListenCompat | Client=2.0.4.0 | Pattern={3} IO={4} Conns={5} Transfer={6} MsgWaitAll={7}" -f
-            $c.Id, $c.ServerFlavor, $c.ServerEngine, $c.Pattern, $c.Io, $c.Connections, $c.Transfer, $(if ($c.MsgWaitAll) { $c.MsgWaitAll } else { 'default' })))
+        $lines.Add(("[3a] {0} | Server={1} -ListenCompat | Client=2.0.4.0 | Pattern={2} IO={3} Conns={4} Transfer={5} MsgWaitAll={6}" -f
+            $c.Id, $c.ServerFlavor, $c.Pattern, $c.Io, $c.Connections, $c.Transfer, $(if ($c.MsgWaitAll) { $c.MsgWaitAll } else { 'default' })))
     }
     foreach ($c in $Matrix.Phase3b) {
-        $lines.Add(("[3b] {0} | Flavor={1}({2}) | Pattern={3} PrePostSends={4} Buffer={5} Transfer={6} Conns={7} InlineCompletions={8} Verbosity={9}" -f
-            $c.Id, $c.ServerFlavor, $c.ServerEngine, $c.Pattern, $c.PrePostSends, $c.Buffer, $c.Transfer, $c.Connections, $c.InlineCompletions, $c.ConsoleVerbosity))
+        $lines.Add(("[3b] {0} | Flavor={1} | Pattern={2} PrePostSends={3} Buffer={4} Transfer={5} Conns={6} InlineCompletions={7} Verbosity={8}" -f
+            $c.Id, $c.ServerFlavor, $c.Pattern, $c.PrePostSends, $c.Buffer, $c.Transfer, $c.Connections, $c.InlineCompletions, $c.ConsoleVerbosity))
     }
     foreach ($c in $Matrix.Phase3c) {
-        $lines.Add(("[3c] {0} | Flavor={1}({2}) | Pattern={3} IO={4} Acc={5} Conns={6}x{7}={8} Transfer={9} Shutdown={10} InlineCompletions={11}" -f
-            $c.Id, $c.ServerFlavor, $c.ServerEngine, $c.Pattern, $c.Io, $c.Acc, $c.Connections, $c.Iterations, $c.ExpectedTotalConnections, $c.Transfer, $c.Shutdown, $c.InlineCompletions))
+        $lines.Add(("[3c] {0} | Flavor={1} | Pattern={2} IO={3} Acc={4} Conns={5}x{6}={7} Transfer={8} Shutdown={9} InlineCompletions={10}" -f
+            $c.Id, $c.ServerFlavor, $c.Pattern, $c.Io, $c.Acc, $c.Connections, $c.Iterations, $c.ExpectedTotalConnections, $c.Transfer, $c.Shutdown, $c.InlineCompletions))
     }
     foreach ($c in $Matrix.Phase4a) {
-        $lines.Add(("[4a] {0} | Flavor={1}({2}) | UDP MediaStream BPS={3} FPS={4} Depth={5} Len={6}s Conns={7} JitterCsv+QPF" -f
-            $c.Id, $c.ServerFlavor, $c.ServerEngine, $c.BitsPerSecond, $c.FrameRate, $c.BufferDepth, $c.StreamLength, $c.Connections))
+        $lines.Add(("[4a] {0} | Flavor={1} | UDP MediaStream BPS={2} FPS={3} Depth={4} Len={5}s Conns={6} JitterCsv+QPF" -f
+            $c.Id, $c.ServerFlavor, $c.BitsPerSecond, $c.FrameRate, $c.BufferDepth, $c.StreamLength, $c.Connections))
     }
     foreach ($c in $Matrix.Phase4b) {
-        $lines.Add(("[4b] {0} | Flavor={1}({2}) | UDP Startup Outage -> FATALABORT Len={3}s Conns={4} ExpectedFinalFrame={5}" -f
-            $c.Id, $c.ClientFlavor, $c.ClientEngine, $c.StreamLength, $c.Connections, $c.ExpectedFinalFrame))
+        $lines.Add(("[4b] {0} | Flavor={1} | UDP Startup Outage -> FATALABORT Len={2}s Conns={3} ExpectedFinalFrame={4}" -f
+            $c.Id, $c.ClientFlavor, $c.StreamLength, $c.Connections, $c.ExpectedFinalFrame))
     }
     foreach ($c in $Matrix.Phase4c) {
-        $lines.Add(("[4c] {0} | Flavor={1}({2}) | UDP Mid-Stream Outage ({3}ms after >0 frames) Len={4}s Conns={5}" -f
-            $c.Id, $c.ClientFlavor, $c.ClientEngine, $c.OutageMilliseconds, $c.StreamLength, $c.Connections))
+        $lines.Add(("[4c] {0} | Flavor={1} | UDP Mid-Stream Outage ({2}ms after >0 frames) Len={3}s Conns={4}" -f
+            $c.Id, $c.ClientFlavor, $c.OutageMilliseconds, $c.StreamLength, $c.Connections))
     }
     foreach ($c in $Matrix.Phase4d) {
-        $lines.Add(("[4d] {0} | Flavor={1}({2}) | Post-Outage Recovery Protocol={3} Conns={4}" -f
-            $c.Id, $c.ClientFlavor, $c.ClientEngine, $c.Protocol, $c.Connections))
+        $lines.Add(("[4d] {0} | Flavor={1} | Post-Outage Recovery Protocol={2} Conns={3}" -f
+            $c.Id, $c.ClientFlavor, $c.Protocol, $c.Connections))
     }
     foreach ($c in $Matrix.Phase5Deterministic) {
-        $lines.Add(("[5-det] {0} | Tier={1} Scenario={2} Engine={3} InterruptFamily={4}" -f
-            $c.Id, $c.Tier, $c.Scenario, $c.Engine, $c.InterruptFamily))
+        $lines.Add(("[5-det] {0} | Tier={1} Scenario={2} InterruptFamily={3}" -f
+            $c.Id, $c.Tier, $c.Scenario, $c.InterruptFamily))
     }
 
     $lines.Add('')
@@ -3557,12 +3542,12 @@ function Invoke-Phase3to5Controller {
             $lastCheckedTier = ''
 
             $invokeOneChaosRound = {
-                param($roundId, $tierName, $scenario, $engine, $forcedFamily, $isDeterministic)
+                param($roundId, $tierName, $scenario, $forcedFamily, $isDeterministic)
                 $script:activeWorkers = [Collections.Generic.List[hashtable]]::new()
-                $spec = New-Phase5ScenarioSpec -Scenario $scenario -Tier $tierName -Engine $engine -Port $script:TwoVmPort `
+                $spec = New-Phase5ScenarioSpec -Scenario $scenario -Tier $tierName -Port $script:TwoVmPort `
                     -Rng $rng -ForcedInterruptMode $forcedFamily -ServerHasRss $serverEp.RssEnabled `
                     -ServerAddress $script:TwoVmServerIp -ClientAddress $script:TwoVmClientIp
-                $caseId = "p5-r$($roundId.ToString('D4'))-$($tierName.ToLowerInvariant())-$($scenario.ToLowerInvariant())-$engine"
+                $caseId = "p5-r$($roundId.ToString('D4'))-$($tierName.ToLowerInvariant())-$($scenario.ToLowerInvariant())"
                 Update-Phase3to5ControllerHeartbeat -PhaseLabel '5' -SubPhaseLabel $(if ($isDeterministic) { '5-det' } else { '5-rnd' }) -CaseId $caseId
 
                 $null = Wait-VmPortFree -ServerSession $serverEp.Session -Address $script:TwoVmServerIp -Port $script:TwoVmPort -Protocol $spec.Protocol -TimeoutSeconds 15
@@ -3701,7 +3686,6 @@ function Invoke-Phase3to5Controller {
                         CaseId        = $caseId
                         Tier          = $tierName
                         Scenario      = $spec.Scenario
-                        Engine        = $engine
                         InterruptMode = $spec.InterruptMode
                         ServerArgs    = $spec.ServerArgs
                         ClientArgs    = $spec.ClientArgs
@@ -3712,7 +3696,7 @@ function Invoke-Phase3to5Controller {
 
                 $allResults.Add([pscustomobject]@{
                     Phase = '5'; SubPhase = $(if ($isDeterministic) { '5-det' } else { '5-rnd' })
-                    Id = $caseId; Tier = $tierName; Scenario = $spec.Scenario; Engine = $engine
+                    Id = $caseId; Tier = $tierName; Scenario = $spec.Scenario
                     InterruptMode = $spec.InterruptMode; Passed = $passed; KnownWs5 = $knownWs5; Dump = $roundDumpStatus; Reason = $reason
                 })
                 $script:p35Completed++
@@ -3729,7 +3713,7 @@ function Invoke-Phase3to5Controller {
                 }
                 $lastCheckedTier = $item.Tier
                 $p5Rounds++
-                $null = & $invokeOneChaosRound $p5Rounds $item.Tier $item.Scenario $item.Engine $item.InterruptFamily $true
+                $null = & $invokeOneChaosRound $p5Rounds $item.Tier $item.Scenario $item.InterruptFamily $true
                 if ($script:p5Failures -ge $request.Options.Phase5MaxFailures) { break }
             }
             if ($lastCheckedTier) {
@@ -3744,8 +3728,7 @@ function Invoke-Phase3to5Controller {
                 $p5Rounds++
                 $t = $activeTiersArr[$rng.Next(0, $activeTiersArr.Count)]
                 $sc = $scenarios[$rng.Next(0, $scenarios.Count)]
-                $eng = 'template'
-                $null = & $invokeOneChaosRound $p5Rounds $t $sc $eng '' $false
+                $null = & $invokeOneChaosRound $p5Rounds $t $sc '' $false
             }
             $werP5 = Test-TwoVmPhaseWerAndBoot -Endpoints $script:endpoints -Credential $credential -PhaseTag 'phase5-final' -EvidenceRunRoot $request.RunRoot
             $werChecks.Add([pscustomobject]@{ Tag = 'phase5-final'; Check = $werP5 })

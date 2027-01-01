@@ -7,7 +7,7 @@
 // project headers
 #include "ctsIOPatternUdp.h"
 
-namespace ctsTraffic::details::pattern
+namespace ctsTraffic::pattern
 {
 //
 // The UDP server media policy (behavior contract section 8): the connection-ID-then-frames state machine of the
@@ -40,7 +40,7 @@ public:
         m_observer(observer),
         m_frameSizeBytes(frameSizeBytes)
     {
-        CTS_FAIL_FAST_IF_MSG(0 == frameSizeBytes, "ctsIoPatternUdpServerMedia requires a nonzero frame size");
+        CTS_FAIL_FAST_IF_MSG(frameSizeBytes == 0, "ctsIoPatternUdpServerMedia requires a nonzero frame size");
     }
 
     ctsIoPatternUdpServerMedia(const ctsIoPatternUdpServerMedia&) = delete;
@@ -116,4 +116,4 @@ private:
     uint32_t m_currentFrame{1};
     State m_state{State::NotStarted};
 };
-} // namespace ctsTraffic::details::pattern
+} // namespace ctsTraffic::pattern

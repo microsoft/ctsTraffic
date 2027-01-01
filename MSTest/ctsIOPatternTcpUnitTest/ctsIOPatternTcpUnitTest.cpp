@@ -178,7 +178,7 @@ void PrintException(const std::exception&) noexcept
 {
 }
 
-void PrintJitterUpdate(const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&, const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&) noexcept
+void PrintJitterUpdate(const ctsTraffic::pattern::ctsIoPatternUdpFrameEntry&, const ctsTraffic::pattern::ctsIoPatternUdpFrameEntry&) noexcept
 {
 }
 
@@ -292,7 +292,7 @@ using namespace ctsTraffic;
 namespace ctsUnitTest
 {
 // the policy protocol step names
-using PType = ctsTraffic::details::pattern::ctsIoPatternType;
+using PType = ctsTraffic::pattern::ctsIoPatternType;
 
 using Client = ctsIoPatternProtocolTcpClient;
 using Server = ctsIoPatternProtocolTcpServer;
@@ -598,12 +598,7 @@ public:
         return std::make_unique<EngineType>(ctsIoPatternAccessSharedBuffers(), false);
     }
 
-    Pair Post(const wchar_t*)
-    {
-        return PostUnchecked();
-    }
-
-    Pair PostUnchecked()
+    Pair Post()
     {
         const ctsTask task = m_engine->InitiateIo();
         return Pair{.m_engine = task};
@@ -611,7 +606,7 @@ public:
 
     Pair Post(ctsTaskAction expected, const wchar_t* step)
     {
-        const auto pair = Post(step);
+        const auto pair = Post();
         Assert::AreEqual(expected, pair.m_engine.m_ioAction, Label(step, L"expected action").c_str());
         return pair;
     }
@@ -663,13 +658,256 @@ private:
     std::unique_ptr<EngineType> m_engine;
 };
 
+// observes nothing: for runs that check only their own results
+struct NoObserver
+{
+    void Posted(const ctsTask&, const wchar_t*) const noexcept {}
+    void Completed(const ctsTask&, uint32_t) const noexcept {}
+};
+
+//
+// The tasks a ConfigureTransfer() run must post, computed from that configuration alone (never from engine state):
+// every InitiateIo result, including None, is compared field by field with the next expected task.
+//
+class TransferOracle
+{
+public:
+    TransferOracle(bool server, ctsConfig::IoPatternType ioPattern, bool verify, bool rio) noexcept :
+        m_server(server),
+        m_ioPattern(ioPattern),
+        m_verify(verify),
+        m_rio(rio),
+        // -PrePostRecvs 2, except 1 with buffer verification; PushPull has one IO in flight
+        m_maxRecvs(ctsConfig::IoPatternType::PushPull == ioPattern || verify ? 1 : 2),
+        m_sends(ctsConfig::IoPatternType::Duplex == ioPattern ? 501 : ClientSendsFirst(ioPattern) != server ? 1000 : 0),
+        m_recvs(ctsConfig::IoPatternType::Duplex == ioPattern ? 501 : ClientSendsFirst(ioPattern) != server ? 0 : 1000),
+        // PushPull: the client sends the 300-byte push segment first
+        m_segmentSends(!server)
+    {
+        if (ctsConfig::IoPatternType::PushPull == ioPattern)
+        {
+            m_sends = server ? 400 : 600;
+            m_recvs = server ? 600 : 400;
+        }
+
+        using enum ctsTaskAction;
+        using enum ctsTask::BufferType;
+        const auto connectionId = ctsStatistics::ConnectionIdLength;
+        m_prologue = {server ? Send : Recv, TcpConnectionId, connectionId, !server};
+        if (server)
+        {
+            // requireAck is false: status Send, then the FIN Recv
+            m_epilogue = {
+                {Send, CompletionMessage, c_completionMessageSize, false},
+                {Recv, Static, c_completionMessageSize, false}};
+        }
+        else
+        {
+            // status Recv, ACK Send, shutdown, ACK confirmation Recv, FIN Recv
+            m_epilogue = {
+                {Recv, CompletionMessage, c_completionMessageSize, true},
+                {Send, CompletionMessage, c_completionMessageSize, false},
+                {GracefulShutdown, Null, 0, false},
+                {Recv, CompletionMessage, c_completionMessageSize, true},
+                {Recv, Static, c_completionMessageSize, false}};
+        }
+    }
+
+    void Posted(const ctsTask& task, const wchar_t* name)
+    {
+        const Expected expected = Next();
+        const std::wstring step = std::wstring(name) + L": task " + std::to_wstring(m_taskCount);
+        Assert::AreEqual(expected.m_action, task.m_ioAction, Label(step.c_str(), L"action").c_str());
+        if (ctsTaskAction::None == expected.m_action)
+        {
+            return;
+        }
+        ++m_taskCount;
+        Assert::IsTrue(expected.m_type == task.m_bufferType, Label(step.c_str(), L"buffer type").c_str());
+        Assert::AreEqual(expected.m_length, task.m_bufferLength, Label(step.c_str(), L"length").c_str());
+        Assert::AreEqual(expected.m_bufferOffset, task.m_bufferOffset, Label(step.c_str(), L"buffer offset").c_str());
+        Assert::AreEqual(expected.m_patternOffset, task.m_expectedPatternOffset, Label(step.c_str(), L"pattern offset").c_str());
+        Assert::AreEqual(expected.m_payload, task.m_trackIo, Label(step.c_str(), L"trackIo").c_str());
+        Assert::AreEqual(expected.m_waitAll, task.m_waitAll, Label(step.c_str(), L"waitAll").c_str());
+        Assert::AreEqual(int64_t{0}, task.m_timeOffsetMilliseconds, Label(step.c_str(), L"time offset").c_str());
+        if (expected.m_payload && ctsTaskAction::Send == expected.m_action)
+        {
+            Assert::IsTrue(task.m_buffer == ctsIoPatternAccessSharedBuffers().m_sendBuffer, Label(step.c_str(), L"send buffer").c_str());
+        }
+
+        if (!expected.m_payload)
+        {
+            m_controlInFlight = true;
+        }
+        else if (ctsTaskAction::Send == expected.m_action)
+        {
+            m_sendOffset += expected.m_length;
+            m_sendInFlight += expected.m_length;
+        }
+        else
+        {
+            m_recvInFlight += expected.m_length;
+            ++m_recvCount;
+        }
+    }
+
+    void Completed(const ctsTask& task, uint32_t bytes) noexcept
+    {
+        if (!task.m_trackIo)
+        {
+            m_controlInFlight = false;
+            if (m_connectionIdDone)
+            {
+                m_epilogue.erase(m_epilogue.begin());
+            }
+            m_connectionIdDone = true;
+            return;
+        }
+
+        if (ctsTaskAction::Send == task.m_ioAction)
+        {
+            m_sendInFlight -= task.m_bufferLength;
+            m_sends -= bytes;
+        }
+        else
+        {
+            m_recvInFlight -= task.m_bufferLength;
+            --m_recvCount;
+            m_recvs -= bytes;
+            m_received += bytes;
+        }
+
+        m_segmentDone += bytes;
+        if (m_segmentDone == SegmentSize())
+        {
+            m_segmentSends = !m_segmentSends;
+            m_segmentDone = 0;
+        }
+    }
+
+    void AssertFinished(const wchar_t* name) const
+    {
+        Assert::AreEqual(uint64_t{0}, m_sends + m_recvs, Label(name, L"oracle: payload left").c_str());
+        Assert::IsTrue(m_epilogue.empty(), Label(name, L"oracle: control tasks left").c_str());
+    }
+
+private:
+    struct Control
+    {
+        ctsTaskAction m_action;
+        ctsTask::BufferType m_type;
+        uint32_t m_length;
+        bool m_waitAll;
+    };
+
+    struct Expected
+    {
+        ctsTaskAction m_action = ctsTaskAction::None;
+        ctsTask::BufferType m_type = ctsTask::BufferType::Null;
+        uint32_t m_length = 0;
+        uint32_t m_bufferOffset = 0;
+        uint32_t m_patternOffset = 0;
+        bool m_payload = false;
+        bool m_waitAll = false;
+    };
+
+    [[nodiscard]] static bool ClientSendsFirst(ctsConfig::IoPatternType ioPattern) noexcept
+    {
+        return ctsConfig::IoPatternType::Pull != ioPattern;
+    }
+
+    [[nodiscard]] uint32_t SegmentSize() const noexcept
+    {
+        // the push segment is the one the client sends
+        return m_segmentSends != m_server ? 300 : 200;
+    }
+
+    [[nodiscard]] static Expected FromControl(const Control& control) noexcept
+    {
+        return {.m_action = control.m_action, .m_type = control.m_type, .m_length = control.m_length, .m_waitAll = control.m_waitAll};
+    }
+
+    [[nodiscard]] Expected Next() const noexcept
+    {
+        if (m_controlInFlight)
+        {
+            return {};
+        }
+        if (!m_connectionIdDone)
+        {
+            return FromControl(m_prologue);
+        }
+        if (0 == m_sends + m_recvs)
+        {
+            return m_epilogue.empty() ? Expected{} : FromControl(m_epilogue.front());
+        }
+
+        uint64_t sendable = m_sends - m_sendInFlight;
+        uint64_t receivable = m_recvCount < m_maxRecvs ? m_recvs - m_recvInFlight : 0;
+        if (ctsConfig::IoPatternType::PushPull == m_ioPattern)
+        {
+            const uint64_t segmentLeft = SegmentSize() - m_segmentDone;
+            const bool idle = 0 == m_sendInFlight + m_recvInFlight;
+            sendable = idle && m_segmentSends ? segmentLeft : 0;
+            receivable = idle && !m_segmentSends ? segmentLeft : 0;
+        }
+
+        // -PrePostSends 1 (ResetTestState) leaves RIO one send buffer ID; heap Sends are bounded by bytes only
+        if (m_rio && m_sendInFlight > 0)
+        {
+            sendable = 0;
+        }
+
+        // receives are posted before sends
+        if (receivable > 0)
+        {
+            return {
+                .m_action = ctsTaskAction::Recv,
+                .m_type = ctsTask::BufferType::Dynamic,
+                .m_length = static_cast<uint32_t>(std::min<uint64_t>(100, receivable)),
+                .m_patternOffset = m_verify ? m_received : 0,
+                .m_payload = true};
+        }
+        if (sendable > 0)
+        {
+            return {
+                .m_action = ctsTaskAction::Send,
+                .m_type = m_rio ? ctsTask::BufferType::Dynamic : ctsTask::BufferType::Static,
+                .m_length = static_cast<uint32_t>(std::min<uint64_t>(100, sendable)),
+                .m_bufferOffset = m_sendOffset,
+                .m_payload = true};
+        }
+        return {};
+    }
+
+    const bool m_server;
+    const ctsConfig::IoPatternType m_ioPattern;
+    const bool m_verify;
+    const bool m_rio;
+    const uint32_t m_maxRecvs;
+    uint64_t m_sends;
+    uint64_t m_recvs;
+    bool m_segmentSends;
+    uint32_t m_segmentDone = 0;
+    Control m_prologue{};
+    std::vector<Control> m_epilogue;
+    bool m_connectionIdDone = false;
+    bool m_controlInFlight = false;
+    uint32_t m_sendOffset = 0;
+    uint32_t m_sendInFlight = 0;
+    uint32_t m_recvInFlight = 0;
+    uint32_t m_recvCount = 0;
+    uint32_t m_received = 0;
+    uint32_t m_taskCount = 0;
+};
+
 //
 // Drives the engine to the end of the transfer: posts until None, then completes the oldest in-flight task as a
 // well-behaved peer would. Payload Sends always complete in full (partial sends diverge by design, Q4c).
 // Returns the engine's posted tasks.
 //
-template <typename Lockstep>
-std::vector<ctsTask> RunToCompletion(Lockstep& lockstep, bool partialRecvs, const wchar_t* name)
+template <typename Lockstep, typename Observer = NoObserver>
+std::vector<ctsTask> RunToCompletion(Lockstep& lockstep, bool partialRecvs, const wchar_t* name, Observer&& observer = {})
 {
     std::deque<typename Lockstep::Pair> inFlight;
     std::vector<ctsTask> posted;
@@ -678,7 +916,8 @@ std::vector<ctsTask> RunToCompletion(Lockstep& lockstep, bool partialRecvs, cons
     {
         for (;;)
         {
-            const auto pair = lockstep.Post(name);
+            const auto pair = lockstep.Post();
+            observer.Posted(pair.m_engine, name);
             if (ctsTaskAction::None == pair.m_engine.m_ioAction)
             {
                 break;
@@ -695,7 +934,9 @@ std::vector<ctsTask> RunToCompletion(Lockstep& lockstep, bool partialRecvs, cons
 
         const auto pair = inFlight.front();
         inFlight.pop_front();
-        status = lockstep.Complete(pair, NO_ERROR, CompletionBytes(pair.m_engine, partialRecvs), name);
+        const uint32_t bytes = CompletionBytes(pair.m_engine, partialRecvs);
+        status = lockstep.Complete(pair, NO_ERROR, bytes, name);
+        observer.Completed(pair.m_engine, bytes);
     }
 
     Assert::Fail(Label(name, L"the transfer did not finish").c_str());
@@ -738,7 +979,7 @@ PacedRunResult RunPacedToCompletion(Lockstep& lockstep, const wchar_t* name)
         for (;;)
         {
             const bool gated = delayedInFlight();
-            const typename Lockstep::Pair pair = lockstep.PostUnchecked();
+            const typename Lockstep::Pair pair = lockstep.Post();
             if (gated)
             {
                 Assert::AreNotEqual(ctsTaskAction::Send, pair.m_engine.m_ioAction,
@@ -818,7 +1059,9 @@ void RunTransferCase(ctsConfig::IoPatternType ioPattern, bool partialRecvs, cons
         ctsConfig::g_configSettings->PrePostRecvs = 1;
     }
     EngineLockstep<Role, PatternTag, Verification, Receive, DontThrottle, Registration> lockstep;
-    RunToCompletion(lockstep, partialRecvs, name);
+    TransferOracle oracle(std::is_same_v<Role, Server>, ioPattern, Verification::c_verifiesData, Registration::c_rio);
+    RunToCompletion(lockstep, partialRecvs, name, oracle);
+    oracle.AssertFinished(name);
     lockstep.AssertLastError(c_success, name);
     lockstep.AssertEngineCompleted(true, name);
     lockstep.AssertPrintedStatistics(name);

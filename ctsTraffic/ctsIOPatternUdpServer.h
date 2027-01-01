@@ -22,12 +22,12 @@ namespace ctsTraffic
 // It applies no rate limit or burst: the configuration rejects both for UDP (behavior contract Q13).
 //
 template <
-    details::pattern::ctsIoPatternUdpServicesType Services,
-    details::pattern::ctsIoPatternUdpClock Clock = details::pattern::ctsIoPatternUdpQpcClock>
-class ctsIoPatternUdpServer final : public details::pattern::ctsIoPatternUdpBase<Services> // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
+    pattern::ctsIoPatternUdpServicesType Services,
+    pattern::ctsIoPatternUdpClock Clock = pattern::ctsIoPatternUdpQpcClock>
+class ctsIoPatternUdpServer final : public pattern::ctsIoPatternUdpBase<Services> // NOLINT(clang-diagnostic-padded): tail padding is the minimum for this layout
 {
-    using Base = details::pattern::ctsIoPatternUdpBase<Services>;
-    using MediaPolicy = details::pattern::ctsIoPatternUdpServerMedia<Clock, typename Base::StatsObserver>;
+    using Base = pattern::ctsIoPatternUdpBase<Services>;
+    using MediaPolicy = pattern::ctsIoPatternUdpServerMedia<Clock, typename Base::StatsObserver>;
 
     using Base::m_buffer;
     using Base::m_observer;
@@ -85,13 +85,13 @@ public:
         const auto next = m_media.Next();
         switch (next.m_step)
         {
-            case details::pattern::ctsIoPatternUdpServerStep::SendConnectionId:
+            case pattern::ctsIoPatternUdpServerStep::SendConnectionId:
                 return MakeConnectionIdTask();
 
-            case details::pattern::ctsIoPatternUdpServerStep::SendFrame:
+            case pattern::ctsIoPatternUdpServerStep::SendFrame:
                 return MakeFrameTask(next.m_timeOffsetMs);
 
-            case details::pattern::ctsIoPatternUdpServerStep::None:
+            case pattern::ctsIoPatternUdpServerStep::None:
                 break;
         }
         return {};
@@ -101,7 +101,7 @@ public:
     {
         if (BeginCompletion(originalTask, currentTransfer, statusCode))
         {
-            m_media.Completed(ctsTask::BufferType::UdpConnectionId == originalTask.m_bufferType, currentTransfer);
+            m_media.Completed(originalTask.m_bufferType == ctsTask::BufferType::UdpConnectionId, currentTransfer);
         }
         return EndCompletion();
     }
@@ -110,12 +110,12 @@ private:
     // the datagram is built in the receive slot, which stays leased for the connection's life
     ctsTask MakeConnectionIdTask() noexcept
     {
-        auto task = m_buffer.AcquireDataBuffer(ctsTaskAction::Recv, details::pattern::c_udpFramingConnectionIdDatagramBytes);
+        auto task = m_buffer.AcquireDataBuffer(ctsTaskAction::Recv, pattern::c_udpFramingConnectionIdDatagramBytes);
         CTS_FAIL_FAST_IF_MSG(!task.has_value(), "ctsIoPatternUdpServer::InitiateIo: the connection-ID receive slot is not free");
 
-        details::pattern::ctsIoPatternUdpFraming::EncodeConnectionId(
+        pattern::ctsIoPatternUdpFraming::EncodeConnectionId(
             std::span<char>{task->m_buffer, task->m_bufferLength},
-            std::span<const char, details::pattern::c_udpFramingConnectionIdBytes>{m_statistics.m_connectionIdentifier});
+            std::span<const char, pattern::c_udpFramingConnectionIdBytes>{m_statistics.m_connectionIdentifier});
         task->m_ioAction = ctsTaskAction::Send;
         task->m_bufferType = ctsTask::BufferType::UdpConnectionId;
         task->m_trackIo = false;

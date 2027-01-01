@@ -237,7 +237,7 @@ namespace ctl
 
 		class iterator
 		{
-			const uint32_t m_endIteratorIndex = ULONG_MAX;
+			static constexpr uint32_t m_endIteratorIndex = ULONG_MAX;
 
 			wil::com_ptr<IWbemClassObject> m_wbemClassObject{};
 			wil::shared_bstr m_propertyName{};

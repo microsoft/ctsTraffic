@@ -27,7 +27,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace ctsTraffic;
-using namespace ctsTraffic::details::pattern;
+using namespace ctsTraffic::pattern;
 
 namespace
 {
@@ -473,7 +473,7 @@ public:
         schedule.Start();
         Assert::AreEqual(static_cast<int64_t>(1000), schedule.BaseTimeMs());
 
-        // legacy numbers frames from 1 and truncates: 1 * 1000 / 30 = 33
+        // the sender numbers frames from 1 and truncates: 1 * 1000 / 30 = 33
         Assert::AreEqual(static_cast<int64_t>(33), schedule.FrameOffsetMs(1));
         Assert::AreEqual(static_cast<int64_t>(100), schedule.FrameOffsetMs(3));
         now = 1050;

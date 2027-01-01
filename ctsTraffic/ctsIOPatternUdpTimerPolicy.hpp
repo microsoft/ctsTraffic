@@ -22,7 +22,7 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <ctFailfast.hpp>
 #include <ctTimer.hpp>
 
-namespace ctsTraffic::details::pattern
+namespace ctsTraffic::pattern
 {
 //
 // UDP timing decisions behind an injectable clock (behavior contract section 8). Pure logic: the schedule decides when
@@ -91,7 +91,7 @@ public:
         m_initialBufferFrames(initialBufferFrames),
         m_timerWheelOffsetFrames(initialBufferFrames)
     {
-        CTS_FAIL_FAST_IF_MSG(0 == framesPerSecond, "ctsIoPatternUdpClientSchedule requires a nonzero frame rate");
+        CTS_FAIL_FAST_IF_MSG(framesPerSecond == 0, "ctsIoPatternUdpClientSchedule requires a nonzero frame rate");
     }
 
     // the first InitiateIo of the pattern records the base time
@@ -160,7 +160,7 @@ public:
         m_clock(std::move(clock)),
         m_framesPerSecond(framesPerSecond)
     {
-        CTS_FAIL_FAST_IF_MSG(0 == framesPerSecond, "ctsIoPatternUdpServerSchedule requires a nonzero frame rate");
+        CTS_FAIL_FAST_IF_MSG(framesPerSecond == 0, "ctsIoPatternUdpServerSchedule requires a nonzero frame rate");
     }
 
     // records the base time (the connection ID has been sent)
@@ -186,4 +186,4 @@ private:
     uint32_t m_framesPerSecond; // NOLINT(clang-diagnostic-padded): padding is the minimum for this member order
     int64_t m_baseTimeMs{0};
 };
-} // namespace ctsTraffic::details::pattern
+} // namespace ctsTraffic::pattern

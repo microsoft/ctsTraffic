@@ -33,11 +33,6 @@ See the Apache Version 2.0 License for specific language governing permissions a
 
 namespace ctsTraffic
 {
-namespace details::pattern
-{
-class ctsIoPatternUdpProductionServices;
-}
-
 //
 // forward declare ctsSocketState
 // - can't include ctsSocketState.h in this header to avoid circular declarations
@@ -85,6 +80,12 @@ public:
 
     [[nodiscard]] SocketReference AcquireSocketLock() const noexcept;
 
+    // Takes the (recursive) socket lock alone, for a caller that needs neither the SOCKET nor the IO pattern.
+    [[nodiscard]] wil::cs_leave_scope_exit AcquireLock() const noexcept
+    {
+        return m_lock.lock();
+    }
+
     //
     // constructor requiring a parent ctsSocketState weak reference
     //
@@ -96,7 +97,7 @@ public:
     // Assigns the object a new SOCKET value and fully initializes the object for use
     //
     // Must still be the default initialized SOCKET value
-    // - if set_socket() is called twice, will RaiseException
+    // - calling SetSocket() twice fails fast
     //
     // Cannot call any method in this object before this method succeeds
     //
@@ -226,14 +227,6 @@ private:
     //   onDrained runs when it finishes (possibly inline, possibly on an IOCP callback thread).
     //   If Draining under Shutdown(), attaches onDrained; if already Drained, invokes onDrained inline.
     void ShutdownAsync(ShutdownCallbackFn drainCallback) noexcept;
-
-    // ctsIoPattern and ctsIoPatternUdpProductionServices are given friend-access to acquire the socket lock
-    friend class details::pattern::ctsIoPatternUdpProductionServices;
-
-    auto AcquireLock() const noexcept
-    {
-        return m_lock.lock();
-    }
 
     void InitiateIsbNotification() noexcept;
 

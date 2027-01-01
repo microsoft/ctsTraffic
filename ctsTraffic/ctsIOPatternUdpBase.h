@@ -19,7 +19,7 @@
 // wil headers always included last
 #include <wil/network.h>
 
-namespace ctsTraffic::details::pattern
+namespace ctsTraffic::pattern
 {
 //
 // The state both UDP engines share (refactor plan, "UDP engine plan"): the per-connection statistics, the completion
@@ -148,7 +148,7 @@ protected:
     {
         const bool wasIoRequestedFromPattern = !m_status.Failed();
 
-        if (ctsTask::BufferType::Dynamic == task.m_bufferType && ctsTaskAction::Recv == task.m_ioAction)
+        if (task.m_bufferType == ctsTask::BufferType::Dynamic && task.m_ioAction == ctsTaskAction::Recv)
         {
             m_buffer.ReturnBuffer(task);
         }
@@ -158,7 +158,7 @@ protected:
             m_status.UpdateResult(m_totals.TaskCompleted(task, completedBytes), AnyBytesTransferred());
         }
 
-        return ctsTaskAction::None != task.m_ioAction && NO_ERROR == statusCode && wasIoRequestedFromPattern;
+        return task.m_ioAction != ctsTaskAction::None && statusCode == NO_ERROR && wasIoRequestedFromPattern;
     }
 
     // the server's confirmed bytes are updated before its derived step records the statistics, and the client's receives are
@@ -171,7 +171,7 @@ protected:
     // no IO once failed or once the transfer's bytes are all issued
     [[nodiscard]] bool MoreIo() const noexcept
     {
-        return ctsIoStatus::ContinueIo == m_status.Current() && m_totals.MoreIo();
+        return m_status.Current() == ctsIoStatus::ContinueIo && m_totals.MoreIo();
     }
 
     // the end of a completion: a failed pattern ends the statistics; the status is the result
@@ -254,4 +254,4 @@ protected:
     std::shared_ptr<const ctsIoPatternCallback_t> m_callback;
     bool m_started{false};
 };
-} // namespace ctsTraffic::details::pattern
+} // namespace ctsTraffic::pattern

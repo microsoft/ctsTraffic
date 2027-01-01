@@ -57,7 +57,7 @@ struct ctsIoPatternSharedBuffers // NOLINT(clang-diagnostic-padded): tail paddin
     const char* m_sendBuffer = nullptr; // pattern-filled; PAGE_READONLY under heap
     char* m_receiveBuffer = nullptr;    // shared receive sink
     uint32_t m_sharedBufferSize = 0;    // 0x10000 + GetMaxBufferSize()
-    uint32_t m_maxBufferSize = 0;       // GetMaxBufferSize() (ctsConfig.h:264)
+    uint32_t m_maxBufferSize = 0;       // GetMaxBufferSize()
     uint32_t m_rioSendIdCount = 0;      // per-connection send pool
 };
 
@@ -70,7 +70,7 @@ constexpr uint32_t ctsIoPatternSharedBufferSize(uint32_t maxBufferSize) noexcept
 
 // receive-pool sizing: see ctsIOPatternInterface.h (ctsIoPatternReceivePoolSlots)
 
-namespace details
+namespace details_ctsIOPatternBufferPolicy
 {
     struct ctsIoPatternVirtualBufferDeleter
     {
@@ -103,7 +103,7 @@ namespace details
         constexpr uint32_t maxSupportedBytesInFlight = 0x1000000;
         return maxSupportedBytesInFlight / ctsConfig::GetMinBufferSize() + 1;
     }
-} // namespace details
+} // namespace details_ctsIOPatternBufferPolicy
 
 // Explicit per-epoch lifecycle of the process-wide shared IO pattern send/receive VirtualAlloc buffers.
 //
@@ -124,11 +124,11 @@ inline void InitializeIoPatternSharedBuffers()
         "Shared buffer size overflow (maxBufferSize=%u)", maxBufferSize);
 
     // Transactional allocation: if any step fails, earlier pages are freed before throwing.
-    details::ctsIoPatternVirtualBuffer receiverBuffer(static_cast<char*>(
+    details_ctsIOPatternBufferPolicy::ctsIoPatternVirtualBuffer receiverBuffer(static_cast<char*>(
         VirtualAlloc(nullptr, sharedBufferSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
     THROW_LAST_ERROR_IF_NULL_MSG(receiverBuffer.get(), "VirtualAlloc(receiverSharedBuffer, %u) failed", sharedBufferSize);
 
-    details::ctsIoPatternVirtualBuffer senderBuffer(static_cast<char*>(
+    details_ctsIOPatternBufferPolicy::ctsIoPatternVirtualBuffer senderBuffer(static_cast<char*>(
         VirtualAlloc(nullptr, sharedBufferSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)));
     THROW_LAST_ERROR_IF_NULL_MSG(senderBuffer.get(), "VirtualAlloc(senderSharedBuffer, %u) failed", sharedBufferSize);
 
@@ -163,10 +163,10 @@ inline void InitializeIoPatternSharedBuffers()
     }
 
     {
-        const auto lock = details::g_sharedBuffersLock.lock_exclusive();
-        details::g_receiverSharedBuffer.swap(receiverBuffer);
-        details::g_senderSharedBuffer.swap(senderBuffer);
-        details::g_sharedBufferSize = sharedBufferSize;
+        const auto lock = details_ctsIOPatternBufferPolicy::g_sharedBuffersLock.lock_exclusive();
+        details_ctsIOPatternBufferPolicy::g_receiverSharedBuffer.swap(receiverBuffer);
+        details_ctsIOPatternBufferPolicy::g_senderSharedBuffer.swap(senderBuffer);
+        details_ctsIOPatternBufferPolicy::g_sharedBufferSize = sharedBufferSize;
     }
     // receiverBuffer/senderBuffer now own any buffers superseded from an earlier epoch;
     // they are freed on scope exit, outside g_sharedBuffersLock.
@@ -177,14 +177,14 @@ inline void InitializeIoPatternSharedBuffers()
 inline void ShutdownIoPatternSharedBuffers() noexcept
 {
     // ReSharper disable once CppTooWideScope
-    details::ctsIoPatternVirtualBuffer oldReceiver;
+    details_ctsIOPatternBufferPolicy::ctsIoPatternVirtualBuffer oldReceiver;
     // ReSharper disable once CppTooWideScope
-    details::ctsIoPatternVirtualBuffer oldSender;
+    details_ctsIOPatternBufferPolicy::ctsIoPatternVirtualBuffer oldSender;
     {
-        const auto lock = details::g_sharedBuffersLock.lock_exclusive();
-        oldReceiver.swap(details::g_receiverSharedBuffer);
-        oldSender.swap(details::g_senderSharedBuffer);
-        details::g_sharedBufferSize = 0;
+        const auto lock = details_ctsIOPatternBufferPolicy::g_sharedBuffersLock.lock_exclusive();
+        oldReceiver.swap(details_ctsIOPatternBufferPolicy::g_receiverSharedBuffer);
+        oldSender.swap(details_ctsIOPatternBufferPolicy::g_senderSharedBuffer);
+        details_ctsIOPatternBufferPolicy::g_sharedBufferSize = 0;
     }
     // freed outside g_sharedBuffersLock
 }
@@ -194,16 +194,16 @@ inline void ShutdownIoPatternSharedBuffers() noexcept
 inline ctsIoPatternSharedBuffers ctsIoPatternAccessSharedBuffers() noexcept
 {
     constexpr uint32_t c_patternSize = ctsIoPatternSharedBuffers::c_patternOffsetLimit;
-    const auto lock = details::g_sharedBuffersLock.lock_shared();
+    const auto lock = details_ctsIOPatternBufferPolicy::g_sharedBuffersLock.lock_shared();
     CTS_FAIL_FAST_IF_MSG(
-        !details::g_senderSharedBuffer || !details::g_receiverSharedBuffer || details::g_sharedBufferSize < c_patternSize,
+        !details_ctsIOPatternBufferPolicy::g_senderSharedBuffer || !details_ctsIOPatternBufferPolicy::g_receiverSharedBuffer || details_ctsIOPatternBufferPolicy::g_sharedBufferSize < c_patternSize,
         "ctsIoPatternAccessSharedBuffers called before InitializeIoPatternSharedBuffers()");
     ctsIoPatternSharedBuffers shared;
-    shared.m_sendBuffer = details::g_senderSharedBuffer.get();
-    shared.m_receiveBuffer = details::g_receiverSharedBuffer.get();
-    shared.m_sharedBufferSize = details::g_sharedBufferSize;
-    shared.m_maxBufferSize = details::g_sharedBufferSize - c_patternSize; // GetMaxBufferSize() sampled at initialization
-    shared.m_rioSendIdCount = details::ctsIoPatternRioSendPoolSize();
+    shared.m_sendBuffer = details_ctsIOPatternBufferPolicy::g_senderSharedBuffer.get();
+    shared.m_receiveBuffer = details_ctsIOPatternBufferPolicy::g_receiverSharedBuffer.get();
+    shared.m_sharedBufferSize = details_ctsIOPatternBufferPolicy::g_sharedBufferSize;
+    shared.m_maxBufferSize = details_ctsIOPatternBufferPolicy::g_sharedBufferSize - c_patternSize; // GetMaxBufferSize() sampled at initialization
+    shared.m_rioSendIdCount = details_ctsIOPatternBufferPolicy::ctsIoPatternRioSendPoolSize();
     return shared;
 }
 
@@ -319,7 +319,7 @@ public:
     [[nodiscard]] std::optional<ctsTask> AcquireDataBuffer(ctsTaskAction action, uint32_t length) noexcept
     {
         ctsTask task;
-        if (ctsTaskAction::Send == action)
+        if (action == ctsTaskAction::Send)
         {
             CTS_FAIL_FAST_IF_MSG(length == 0, "ctsIoPatternBufferPolicy::AcquireDataBuffer: zero-length Send");
             CTS_FAIL_FAST_IF_MSG(
@@ -351,7 +351,7 @@ public:
         }
 
         CTS_FAIL_FAST_IF_MSG(
-            ctsTaskAction::Recv != action,
+            action != ctsTaskAction::Recv,
             "ctsIoPatternBufferPolicy::AcquireDataBuffer: invalid action (%u)", static_cast<uint32_t>(action));
         // the lowest-index free slot is leased first; none free is not an error: the engine then posts fewer
         // receives until a held receive resolves and returns its slot (only possible when the pool is larger
@@ -386,7 +386,7 @@ public:
     [[nodiscard]] ctsTask AcquireControlBuffer(ctsIoPatternBufferRole role, ctsTaskAction action) noexcept
     {
         CTS_FAIL_FAST_IF_MSG(
-            ctsTaskAction::Send != action && ctsTaskAction::Recv != action,
+            action != ctsTaskAction::Send && action != ctsTaskAction::Recv,
             "ctsIoPatternBufferPolicy::AcquireControlBuffer: invalid action (%u)", static_cast<uint32_t>(action));
 
         ctsTask task;
@@ -410,14 +410,14 @@ public:
                 [[fallthrough]];
             case ctsIoPatternBufferRole::FinReceive:
                 CTS_FAIL_FAST_IF_MSG(
-                    ctsIoPatternBufferRole::FinReceive == role && ctsTaskAction::Recv != action,
+                    role == ctsIoPatternBufferRole::FinReceive && action != ctsTaskAction::Recv,
                     "ctsIoPatternBufferPolicy::AcquireControlBuffer: FIN must be a Recv");
                 CTS_FAIL_FAST_IF_MSG(m_finCompletionLeased, "ctsIoPatternBufferPolicy::AcquireControlBuffer: completion storage already leased");
                 m_finCompletionLeased = true;
                 task.m_buffer = m_completionMessage.data();
                 task.m_bufferLength = c_completionMessageSize;
                 // the FIN receive has the Static type
-                task.m_bufferType = ctsIoPatternBufferRole::FinReceive == role ? ctsTask::BufferType::Static : ctsTask::BufferType::CompletionMessage;
+                task.m_bufferType = role == ctsIoPatternBufferRole::FinReceive ? ctsTask::BufferType::Static : ctsTask::BufferType::CompletionMessage;
                 if constexpr (c_rio)
                 {
                     task.m_rioBufferid = m_rio.m_ids[CompletionIndex()];
@@ -462,7 +462,7 @@ public:
                 if (task.m_buffer == m_completionMessage.data())
                 {
                     CTS_FAIL_FAST_IF_MSG(
-                        ctsTaskAction::Recv != task.m_ioAction,
+                        task.m_ioAction != ctsTaskAction::Recv,
                         "ctsIoPatternBufferPolicy::ReturnBuffer: FIN task is not a Recv (task %p)", &task);
                     ReturnCompletion(task);
                 }
@@ -474,13 +474,13 @@ public:
                 {
                     // a heap send holds no resource
                     CTS_FAIL_FAST_IF_MSG(
-                        ctsTaskAction::Send != task.m_ioAction || task.m_buffer != m_shared.m_sendBuffer,
+                        task.m_ioAction != ctsTaskAction::Send || task.m_buffer != m_shared.m_sendBuffer,
                         "ctsIoPatternBufferPolicy::ReturnBuffer: unexpected Static task (task %p)", &task);
                 }
                 break;
 
             case ctsTask::BufferType::Dynamic:
-                if (ctsTaskAction::Send == task.m_ioAction)
+                if (task.m_ioAction == ctsTaskAction::Send)
                 {
                     if constexpr (c_rio)
                     {
@@ -494,7 +494,7 @@ public:
                 else
                 {
                     CTS_FAIL_FAST_IF_MSG(
-                        ctsTaskAction::Recv != task.m_ioAction,
+                        task.m_ioAction != ctsTaskAction::Recv,
                         "ctsIoPatternBufferPolicy::ReturnBuffer: Dynamic task is neither Send nor Recv (task %p)", &task);
                     ReturnReceive(task);
                 }
@@ -585,7 +585,7 @@ private:
             // so a successful registration is always recorded for deregistration
             CTS_FAIL_FAST_IF_MSG(m_ids.size() >= m_ids.capacity(), "ctsIoPatternBufferPolicy: more RIO registrations than reserved");
             const RIO_BUFFERID id = ctsConfig::g_configSettings->rioFunctions->RIORegisterBuffer(buffer, length); // NOLINT(misc-misplaced-const)
-            if (RIO_INVALID_BUFFERID == id) // NOLINT(performance-no-int-to-ptr, cppcoreguidelines-pro-type-cstyle-cast)
+            if (id == RIO_INVALID_BUFFERID) // NOLINT(performance-no-int-to-ptr, cppcoreguidelines-pro-type-cstyle-cast)
             {
                 THROW_WIN32_MSG(WSAGetLastError(), "RIORegisterBuffer");
             }

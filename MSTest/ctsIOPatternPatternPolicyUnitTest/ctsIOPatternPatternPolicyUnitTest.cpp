@@ -28,7 +28,6 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include "ctsStatistics.hpp"
 #include "ctsIOPatternProtocolPolicy.hpp"
 #include "ctsIOPatternPatternPolicy.hpp"
-#include "ctsIOPatternBufferPolicy.hpp"
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/network.h>
@@ -58,9 +57,7 @@ uint64_t g_transferSize = 0ULL;
 uint32_t g_bufferSize = 0UL;
 bool g_isListening = false;
 constexpr int64_t c_testBaseTimeMs = 1000LL;
-// one shared buffer capacity for the whole DLL; per-IO lengths come from g_bufferSize
 constexpr uint32_t c_maxTestBufferSize = 64UL * 1024UL;
-constexpr uint32_t c_minTestBufferSize = 1UL;
 static ctsTraffic::ctsConfig::MediaStreamSettings g_mediaStreamSettings;
 
 ///
@@ -90,7 +87,7 @@ void PrintException(const std::exception&) noexcept
 {
 }
 
-void PrintJitterUpdate(const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&, const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&) noexcept
+void PrintJitterUpdate(const ctsTraffic::pattern::ctsIoPatternUdpFrameEntry&, const ctsTraffic::pattern::ctsIoPatternUdpFrameEntry&) noexcept
 {
 }
 
@@ -125,11 +122,6 @@ uint64_t GetTransferSize() noexcept
 uint32_t GetMaxBufferSize() noexcept
 {
     return c_maxTestBufferSize;
-}
-
-uint32_t GetMinBufferSize() noexcept
-{
-    return c_minTestBufferSize;
 }
 
 uint32_t GetBufferSize() noexcept
@@ -203,12 +195,10 @@ static void ResetPatternTestState()
 TEST_MODULE_INITIALIZE(PatternPolicyModuleInitialize)
 {
     ResetPatternTestState();
-    InitializeIoPatternSharedBuffers();
 }
 
 TEST_MODULE_CLEANUP(PatternPolicyModuleCleanup)
 {
-    ShutdownIoPatternSharedBuffers();
     delete ctsConfig::g_configSettings;
     ctsConfig::g_configSettings = nullptr;
 }

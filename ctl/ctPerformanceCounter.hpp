@@ -198,7 +198,7 @@ namespace ctl
 		return !(rhs == lhs);
 	}
 
-	namespace details
+	namespace details_ctPerformanceCounter
 	{
 		inline wil::unique_variant ReadCounterFromWbemObjectAccess(
 			_In_ IWbemObjectAccess* instance,
@@ -701,7 +701,7 @@ namespace ctl
 		};
 
 		using ctPerformanceCounterCallback = std::move_only_function<void(CallbackAction) const noexcept>;
-	} // unnamed namespace
+	} // namespace details_ctPerformanceCounter
 
 	// forward-declaration to reference ctPerformanceCounter
 	class ctPerformanceCounter;
@@ -886,7 +886,7 @@ namespace ctl
 				return std::pair<iterator, iterator>(iterator(), iterator());
 			}
 
-			const std::unique_ptr<details::ctPerformanceCounterCounterData<T>>& instanceReference = *foundInstance;
+			const std::unique_ptr<details_ctPerformanceCounter::ctPerformanceCounterCounterData<T>>& instanceReference = *foundInstance;
 			return std::pair<iterator, iterator>(instanceReference->begin(), instanceReference->end());
 		}
 
@@ -922,7 +922,7 @@ namespace ctl
 
 			bool operator==(_In_ IWbemObjectAccess* instance) const
 			{
-				return m_propertyValue == details::ReadCounterFromWbemObjectAccess(instance, m_counterName.c_str());
+				return m_propertyValue == details_ctPerformanceCounter::ReadCounterFromWbemObjectAccess(instance, m_counterName.c_str());
 			}
 
 			bool operator!=(_In_ IWbemObjectAccess* instance) const
@@ -961,7 +961,7 @@ namespace ctl
 		std::vector<ctPerformanceCounterInstanceFilter> m_instanceFilter;
 		// Must lock access to counter_data
 		mutable wil::critical_section m_guardCounterData{ 500 };
-		std::vector<std::unique_ptr<details::ctPerformanceCounterCounterData<T>>> m_counterData;
+		std::vector<std::unique_ptr<details_ctPerformanceCounter::ctPerformanceCounterCounterData<T>>> m_counterData;
 		bool m_dataStopped = true;
 
 	protected:
@@ -970,31 +970,31 @@ namespace ctl
 		// ctPerformanceCounter needs private access to invoke register_callback in the derived type
 		friend class ctPerformanceCounter;
 
-		details::ctPerformanceCounterCallback register_callback()
+		details_ctPerformanceCounter::ctPerformanceCounterCallback register_callback()
 		{
 			// the callback function must be no-except - it can't leak an exception to the caller
 			// as it shouldn't break calling all other callbacks if one happens to fail an update
-			return [this](const details::CallbackAction updateData) noexcept
+			return [this](const details_ctPerformanceCounter::CallbackAction updateData) noexcept
 				{
 					try
 					{
 						switch (updateData)
 						{
-						case details::CallbackAction::Start:
+						case details_ctPerformanceCounter::CallbackAction::Start:
 							update_counter_data();
 							m_dataStopped = false;
 							break;
 
-						case details::CallbackAction::Stop:
+						case details_ctPerformanceCounter::CallbackAction::Stop:
 							m_dataStopped = true;
 							break;
 
-						case details::CallbackAction::Update:
+						case details_ctPerformanceCounter::CallbackAction::Update:
 							// only the derived class has appropriate the accessor class to update the data
 							update_counter_data();
 							break;
 
-						case details::CallbackAction::Clear:
+						case details_ctPerformanceCounter::CallbackAction::Clear:
 						{
 							CTS_FAIL_FAST_IF_MSG(
 								!m_dataStopped,
@@ -1049,7 +1049,7 @@ namespace ctl
 			// - matches at least one filter
 			if (fAddData)
 			{
-				wil::unique_variant instanceName = details::ctQueryInstanceName(instance);
+				wil::unique_variant instanceName = details_ctPerformanceCounter::ctQueryInstanceName(instance);
 				// this would be odd but technically possible
 				// - if this isn't a static class and this instance currently doesn't have a name
 				if (instanceName.vt == VT_NULL)
@@ -1072,7 +1072,7 @@ namespace ctl
 				if (trackedInstance == std::end(m_counterData))
 				{
 					m_counterData.push_back(
-						std::make_unique<details::ctPerformanceCounterCounterData<T>>(
+						std::make_unique<details_ctPerformanceCounter::ctPerformanceCounterCounterData<T>>(
 							m_collectionType, instance, m_counterName.c_str()));
 					(*m_counterData.rbegin())->add(instance);
 				}
@@ -1090,7 +1090,7 @@ namespace ctl
 			if (m_counterData.empty())
 			{
 				m_counterData.push_back(
-					std::make_unique<details::ctPerformanceCounterCounterData<T>>(
+					std::make_unique<details_ctPerformanceCounter::ctPerformanceCounterCounterData<T>>(
 						m_collectionType, instance, m_counterName.c_str()));
 			}
 
@@ -1140,7 +1140,7 @@ namespace ctl
 		//
 		// this concrete template class serves to capture the Enum and Access template types
 		// - so can instantiate the appropriate accessor object
-		details::ctPerformanceCounterDataAccessor<TEnum, TAccess> m_accessor;
+		details_ctPerformanceCounter::ctPerformanceCounterDataAccessor<TEnum, TAccess> m_accessor;
 
 		//
 		// invoked from the parent class to add data matching any/all filters
@@ -1224,7 +1224,7 @@ namespace ctl
 
 			for (auto& callback : m_callbacks)
 			{
-				callback(details::CallbackAction::Start);
+				callback(details_ctPerformanceCounter::CallbackAction::Start);
 			}
 
 			{
@@ -1249,7 +1249,7 @@ namespace ctl
 
 			for (auto& callback : m_callbacks)
 			{
-				callback(details::CallbackAction::Stop);
+				callback(details_ctPerformanceCounter::CallbackAction::Stop);
 			}
 		}
 
@@ -1258,7 +1258,7 @@ namespace ctl
 		{
 			for (const auto& callback : m_callbacks)
 			{
-				callback(details::CallbackAction::Clear);
+				callback(details_ctPerformanceCounter::CallbackAction::Clear);
 			}
 		}
 
@@ -1282,7 +1282,7 @@ namespace ctl
 		wil::com_ptr<IWbemRefresher> m_refresher;
 		wil::com_ptr<IWbemConfigureRefresher> m_configRefresher;
 		// for each interval, callback each of the registered aggregators
-		std::vector<details::ctPerformanceCounterCallback> m_callbacks;
+		std::vector<details_ctPerformanceCounter::ctPerformanceCounterCallback> m_callbacks;
 		uint32_t m_timerIntervalMs{};
 		wil::critical_section m_lock{ 500 };
 		bool m_countersStarted = false;
@@ -1303,7 +1303,7 @@ namespace ctl
 				}
 				for (const auto& callback : pThis->m_callbacks)
 				{
-					callback(details::CallbackAction::Update);
+					callback(details_ctPerformanceCounter::CallbackAction::Update);
 				}
 			}
 			catch (...)
@@ -1430,7 +1430,7 @@ namespace ctl
 		return false;
 	}
 
-	namespace ctPerformanceCounterDetails
+	namespace details_ctPerformanceCounter
 	{
 		// ReSharper disable StringLiteralTypo
 		inline const wchar_t* g_commonStringPropertyNames[]{
@@ -1439,7 +1439,7 @@ namespace ctl
 			L"Name"
 		};
 
-		inline const wchar_t* g_memoryCounter = L"Win32_PerfFormattedData_PerfOS_Memory";
+		inline constexpr const wchar_t* g_memoryCounter = L"Win32_PerfFormattedData_PerfOS_Memory";
 		inline const wchar_t* g_memoryUlongCounterNames[]{
 			L"CacheFaultsPerSec",
 			L"DemandZeroFaultsPerSec",
@@ -1480,7 +1480,7 @@ namespace ctl
 			L"Timestamp_Sys100NS"
 		};
 
-		inline const wchar_t* g_processorInformationCounter = L"Win32_PerfFormattedData_Counters_ProcessorInformation";
+		inline constexpr const wchar_t* g_processorInformationCounter = L"Win32_PerfFormattedData_Counters_ProcessorInformation";
 		inline const wchar_t* g_processorInformationUlongCounterNames[]{
 			L"ClockInterruptsPersec",
 			L"DPCRate",
@@ -1517,7 +1517,7 @@ namespace ctl
 			L"Timestamp_Sys100NS"
 		};
 
-		inline const wchar_t* g_perfProcProcessCounter = L"Win32_PerfFormattedData_PerfProc_Process";
+		inline constexpr const wchar_t* g_perfProcProcessCounter = L"Win32_PerfFormattedData_PerfProc_Process";
 		inline const wchar_t* g_perfProcProcessUlongCounterNames[]{
 			L"CreatingProcessID",
 			L"HandleCount",
@@ -1556,7 +1556,7 @@ namespace ctl
 			L"WorkingSetPeak"
 		};
 
-		inline const wchar_t* g_tcpipNetworkAdapterCounter = L"Win32_PerfFormattedData_Tcpip_NetworkAdapter";
+		inline constexpr const wchar_t* g_tcpipNetworkAdapterCounter = L"Win32_PerfFormattedData_Tcpip_NetworkAdapter";
 		inline const wchar_t* g_tcpipNetworkAdapterULongLongCounterNames[]{
 			L"BytesReceivedPersec",
 			L"BytesSentPersec",
@@ -1585,7 +1585,7 @@ namespace ctl
 			L"Timestamp_Sys100NS"
 		};
 
-		inline const wchar_t* g_tcpipNetworkInterfaceCounter = L"Win32_PerfFormattedData_Tcpip_NetworkInterface";
+		inline constexpr const wchar_t* g_tcpipNetworkInterfaceCounter = L"Win32_PerfFormattedData_Tcpip_NetworkInterface";
 		inline const wchar_t* g_tcpipNetworkInterfaceULongLongCounterNames[]{
 			L"BytesReceivedPerSec",
 			L"BytesSentPerSec",
@@ -1617,8 +1617,8 @@ namespace ctl
 			L"Timestamp_Sys100NS"
 		};
 
-		inline const wchar_t* g_tcpipIpv4Counter = L"Win32_PerfFormattedData_Tcpip_IPv4";
-		inline const wchar_t* g_tcpipIpv6Counter = L"Win32_PerfFormattedData_Tcpip_IPv6";
+		inline constexpr const wchar_t* g_tcpipIpv4Counter = L"Win32_PerfFormattedData_Tcpip_IPv4";
+		inline constexpr const wchar_t* g_tcpipIpv6Counter = L"Win32_PerfFormattedData_Tcpip_IPv6";
 		inline const wchar_t* g_tcpipIpULongCounterNames[]{
 			L"DatagramsForwardedPersec",
 			L"DatagramsOutboundDiscarded",
@@ -1639,8 +1639,8 @@ namespace ctl
 			L"FragmentsReceivedPersec"
 		};
 
-		inline const wchar_t* g_tcpipTcpv4Counter = L"Win32_PerfFormattedData_Tcpip_TCPv4";
-		inline const wchar_t* g_tcpipTcpv6Counter = L"Win32_PerfFormattedData_Tcpip_TCPv6";
+		inline constexpr const wchar_t* g_tcpipTcpv4Counter = L"Win32_PerfFormattedData_Tcpip_TCPv4";
+		inline constexpr const wchar_t* g_tcpipTcpv6Counter = L"Win32_PerfFormattedData_Tcpip_TCPv6";
 		inline const wchar_t* g_tcpipTcpULongCounterNames[]{
 			L"ConnectionFailures",
 			L"ConnectionsActive",
@@ -1653,8 +1653,8 @@ namespace ctl
 			L"SegmentsPersec"
 		};
 
-		inline const wchar_t* g_tcpipUdpv4Counter = L"Win32_PerfFormattedData_Tcpip_UDPv4";
-		inline const wchar_t* g_tcpipUdpv6Counter = L"Win32_PerfFormattedData_Tcpip_UDPv6";
+		inline constexpr const wchar_t* g_tcpipUdpv4Counter = L"Win32_PerfFormattedData_Tcpip_UDPv4";
+		inline constexpr const wchar_t* g_tcpipUdpv6Counter = L"Win32_PerfFormattedData_Tcpip_UDPv6";
 		inline const wchar_t* g_tcpipUdpULongCounterNames[]{
 			L"DatagramsNoPortPersec",
 			L"DatagramsReceivedErrors",
@@ -1663,7 +1663,7 @@ namespace ctl
 			L"DatagramsPersec"
 		};
 
-		inline const wchar_t* g_tcpipPerformanceDiagnosticsCounter =
+		inline constexpr const wchar_t* g_tcpipPerformanceDiagnosticsCounter =
 			L"Win32_PerfFormattedData_TCPIPCounters_TCPIPPerformanceDiagnostics";
 		inline const wchar_t* g_tcpipPerformanceDiagnosticsULongCounterNames[]{
 			L"Deniedconnectorsendrequestsinlowpowermode",
@@ -1689,7 +1689,7 @@ namespace ctl
 			L"TCPinboundsegmentsPersecnotprocessedviafastpath"
 		};
 
-		inline const wchar_t* g_microsoftWinsockBspCounter = L"Win32_PerfFormattedData_AFDCounters_MicrosoftWinsockBSP";
+		inline constexpr const wchar_t* g_microsoftWinsockBspCounter = L"Win32_PerfFormattedData_AFDCounters_MicrosoftWinsockBSP";
 		inline const wchar_t* g_microsoftWinsockBspULongCounterNames[]{
 			L"DroppedDatagrams",
 			L"DroppedDatagramsPersec",
@@ -1697,12 +1697,12 @@ namespace ctl
 			L"RejectedConnectionsPersec"
 		};
 
-		inline const wchar_t* g_wfpFilterCounter = L"Win32_PerfFormattedData_Counters_WFP";
+		inline constexpr const wchar_t* g_wfpFilterCounter = L"Win32_PerfFormattedData_Counters_WFP";
 		inline const wchar_t* g_wfpFilterULongCounterNames[]{
 			L"ProviderCount"
 		};
 
-		inline const wchar_t* g_wfpFilterCountCounter = L"Win32_PerfFormattedData_Counters_WFPFilterCount";
+		inline constexpr const wchar_t* g_wfpFilterCountCounter = L"Win32_PerfFormattedData_Counters_WFPFilterCount";
 		// ReSharper disable once IdentifierTypo
 		inline const wchar_t* g_wfpFilterCountULongLongCounterNames[]{
 			L"FWPM_LAYER_INBOUND_IPPACKET_V4",
@@ -1810,7 +1810,7 @@ namespace ctl
 
 		// this patterns (const array of wchar_t* pointers)
 		// allows for compile-time construction of the array of properties
-		inline const ctPerformanceCounterCounterProperties c_performanceCounterPropertiesArray[]{
+		inline constexpr ctPerformanceCounterCounterProperties c_performanceCounterPropertiesArray[]{
 
 			{
 				.m_classType = ctWmiEnumClassType::Static,
@@ -2046,7 +2046,7 @@ namespace ctl
 		ctPerformanceCounterCollectionType collectionType = ctPerformanceCounterCollectionType::Detailed)
 	{
 		const ctPerformanceCounterCounterProperties* foundProperty = nullptr;
-		for (const auto& counterProperty : ctPerformanceCounterDetails::c_performanceCounterPropertiesArray)
+		for (const auto& counterProperty : details_ctPerformanceCounter::c_performanceCounterPropertiesArray)
 		{
 			if (className == counterProperty.m_className)
 			{

@@ -13,7 +13,7 @@
 // project headers
 #include "ctsIOPatternUdp.h"
 
-namespace ctsTraffic::details::pattern
+namespace ctsTraffic::pattern
 {
 //
 // The UDP client media policy (behavior contract section 8): the START resend, the renderer timer loop, the
@@ -305,4 +305,4 @@ private:
     bool m_finished{false};
     std::atomic<bool> m_stopped{false};
 };
-} // namespace ctsTraffic::details::pattern
+} // namespace ctsTraffic::pattern

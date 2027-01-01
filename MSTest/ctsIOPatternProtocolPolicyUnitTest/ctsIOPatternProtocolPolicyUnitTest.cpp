@@ -28,7 +28,6 @@ See the Apache Version 2.0 License for specific language governing permissions a
 #include <ctTimer.hpp>
 #include "ctsStatistics.hpp"
 #include "ctsIOPatternProtocolPolicy.hpp"
-#include "ctsIOPatternBufferPolicy.hpp"
 // wil headers always included last
 #include <wil/stl.h>
 #include <wil/network.h>
@@ -38,35 +37,36 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 namespace Microsoft::VisualStudio::CppUnitTestFramework
 {
 template <>
-inline std::wstring ToString<ctsTraffic::details::pattern::ctsIoPatternType>(const ctsTraffic::details::pattern::ctsIoPatternType& q)
+inline std::wstring ToString<ctsTraffic::pattern::ctsIoPatternType>(const ctsTraffic::pattern::ctsIoPatternType& q)
 {
+    using enum ctsTraffic::pattern::ctsIoPatternType;
     switch (q)
     {
-        case ctsTraffic::details::pattern::ctsIoPatternType::NoIo:
+        case NoIo:
             return L"NoIo";
-        case ctsTraffic::details::pattern::ctsIoPatternType::SendConnectionGuid:
+        case SendConnectionGuid:
             return L"SendConnectionGuid";
-        case ctsTraffic::details::pattern::ctsIoPatternType::RecvConnectionGuid:
+        case RecvConnectionGuid:
             return L"RecvConnectionGuid";
-        case ctsTraffic::details::pattern::ctsIoPatternType::MoreIo:
+        case MoreIo:
             return L"MoreIo";
-        case ctsTraffic::details::pattern::ctsIoPatternType::SendCompletion:
+        case SendCompletion:
             return L"SendCompletion";
-        case ctsTraffic::details::pattern::ctsIoPatternType::RecvCompletion:
+        case RecvCompletion:
             return L"RecvCompletion";
-        case ctsTraffic::details::pattern::ctsIoPatternType::SendCompletionAck:
+        case SendCompletionAck:
             return L"SendCompletionAck";
-        case ctsTraffic::details::pattern::ctsIoPatternType::RecvCompletionAck:
+        case RecvCompletionAck:
             return L"RecvCompletionAck";
-        case ctsTraffic::details::pattern::ctsIoPatternType::SendAckConfirmation:
+        case SendAckConfirmation:
             return L"SendAckConfirmation";
-        case ctsTraffic::details::pattern::ctsIoPatternType::RecvAckConfirmation:
+        case RecvAckConfirmation:
             return L"RecvAckConfirmation";
-        case ctsTraffic::details::pattern::ctsIoPatternType::GracefulShutdown:
+        case GracefulShutdown:
             return L"GracefulShutdown";
-        case ctsTraffic::details::pattern::ctsIoPatternType::HardShutdown:
+        case HardShutdown:
             return L"HardShutdown";
-        case ctsTraffic::details::pattern::ctsIoPatternType::RequestFin:
+        case RequestFin:
             return L"RequestFIN";
     }
 
@@ -106,10 +106,6 @@ bool g_isListening = false;
 constexpr uint32_t g_TestErrorCode = 1;
 // nonzero base clock: a 0 clock degenerates the statistics' SetConditionally(now, 0)
 constexpr int64_t c_testBaseTimeMs = 1000LL;
-// one buffer capacity for the whole DLL: the shared buffers are sized once for the module,
-// so this must never vary per test. Per-IO lengths come from g_bufferSize.
-constexpr uint32_t c_maxTestBufferSize = 64UL * 1024UL;
-constexpr uint32_t c_minTestBufferSize = 1UL;
 static ctsTraffic::ctsConfig::MediaStreamSettings g_mediaStreamSettings;
 
 ///
@@ -139,7 +135,7 @@ void PrintException(const std::exception&) noexcept
 {
 }
 
-void PrintJitterUpdate(const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&, const ctsTraffic::details::pattern::ctsIoPatternUdpFrameEntry&) noexcept
+void PrintJitterUpdate(const ctsTraffic::pattern::ctsIoPatternUdpFrameEntry&, const ctsTraffic::pattern::ctsIoPatternUdpFrameEntry&) noexcept
 {
 }
 
@@ -169,16 +165,6 @@ int64_t GetTcpBytesPerSecond() noexcept
 uint64_t GetTransferSize() noexcept
 {
     return g_transferSize;
-}
-
-uint32_t GetMaxBufferSize() noexcept
-{
-    return c_maxTestBufferSize;
-}
-
-uint32_t GetMinBufferSize() noexcept
-{
-    return c_minTestBufferSize;
 }
 
 uint32_t GetBufferSize() noexcept
@@ -216,7 +202,7 @@ using namespace ctsTraffic;
 namespace ctsUnitTest
 {
 // the policy's protocol step names
-using ctsTraffic::details::pattern::ctsIoPatternType;
+using ctsTraffic::pattern::ctsIoPatternType;
 using ServerPolicy = ctsIoPatternProtocolPolicy<ctsIoPatternProtocolTcpServer>;
 
 // Register both variants independently so an assertion in one mode cannot skip the other.
@@ -258,17 +244,15 @@ static void ResetProtocolTestState()
 TEST_MODULE_INITIALIZE(ProtocolPolicyModuleInitialize)
 {
     ResetProtocolTestState();
-    InitializeIoPatternSharedBuffers();
 }
 
 TEST_MODULE_CLEANUP(ProtocolPolicyModuleCleanup)
 {
-    ShutdownIoPatternSharedBuffers();
     delete ctsConfig::g_configSettings;
     ctsConfig::g_configSettings = nullptr;
 }
 
-// configures a TCP connection for the lockstep tests: Pull = server sends, client receives; Push = the reverse
+// configures a TCP connection: Pull = server sends, client receives; Push = the reverse
 static void ConfigureLockstep(bool listening, ctsConfig::IoPatternType ioPattern, uint64_t transferSize, uint32_t bufferSize)
 {
     g_isListening = listening;
@@ -1582,7 +1566,7 @@ public:
 
     //
     // IsCurrentStateMoreIo (batch 3+4): the engine reads it before each completion to decide whether the task goes
-    // back to the Pattern policy; the policy checks preserve the original lockstep expectations.
+    // back to the Pattern policy.
     //
     template <typename Role>
     static void AssertMoreIoThroughTheTransfer(bool server, bool hard, bool requireAck = true)
