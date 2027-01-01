@@ -1,8 +1,8 @@
 # Reliability Automation Status
 
-Status snapshot: **2026-12-29** (run IDs are UTC), branch
-`docs/windows-networking-reliability-plan`, based on reliability baseline
-`4bd3a8c`. This page tracks implementation slices, validation evidence, and
+Status snapshot: **2026-12-31** (run IDs are UTC), branch
+`docs/windows-networking-reliability-plan` at HEAD `8d24e26`, based on reliability
+baseline `4bd3a8c`. This page tracks implementation slices, validation evidence, and
 remaining work; open items are identified below. The initial implementation
 was done on an **ARM64 host (`DESKTOP-BCUQIHL`)**; earlier live evidence is
 AMD64. The branch is moving to an AMD64 workstation: **start with
@@ -23,7 +23,7 @@ other shape are example fixtures; nothing is calibrated; no verdict unless a
 scenario supplies criteria. Approval gates still apply under
 `--allow-all` / `--autopilot`.
 
-## Slices ([roadmap](completion-roadmap.md#implementation-slice-status-2026-12-28-updated-2026-12-29-nothing-here-is-committed))
+## Slices ([roadmap](completion-roadmap.md#implementation-slice-status-2026-12-28-updated-2026-12-29-committed-in-ba0e414))
 
 | Slice | Status |
 | --- | --- |
@@ -50,8 +50,8 @@ revert re-stage the ARM64 `ctsTraffic.exe` `2.0.4.0` (SHA256
 `B25DC19081F21248769B9125ABE645E31F3D2CAEC54FC6C34223E2E008694FA4`) and verify
 it in every guest (decision D). VM and checkpoint IDs are in
 [tooling results](history/tooling-results.md). IDs are identity records, not
-authorization to restore or crash a VM. The working tree raises `lab.v1.json`
-to `vm.count = 3` (committed value 2; docs list in the
+authorization to restore or crash a VM. `lab.v1.json` has
+`vm.count = 3` (committed in `ba0e414`; it was 2 before; docs list in the
 [roadmap](completion-roadmap.md#docs-to-update-when-labv1json-goes-to-3)).
 
 Read-only checks passed (2026-12-28): IPv4 and IPv6 verify Ready, isolated, all
@@ -105,11 +105,13 @@ second run; the lab host is still not exercised):
   re-verified and the suite was not re-run.
 
 2026-12-31 offline pass on `ce00463` (pwsh 7.7.1, Pester 6.2.0, 95 containers,
-excluding `PilotGuestReservation.Tests.ps1`, which has never been run, so it is
-an unproven gap rather than a known pass): 8755 passed, 5 failed, 176 skipped.
+excluding `PilotGuestReservation.Tests.ps1` (run once, in a tester scratch copy on
+`97670ce`: 64 tests, 63 passed, 0 failed, 1 skipped; not reviewed, not in a full-tree
+pass): 8755 passed, 5 failed, 176 skipped.
 The 5 failures are Real debugger share x2, Guest script live dry run x1 and
 `Get-CtsDeviceInventory` verifier x2. They also fail on the older HEAD
-`e2eee82`, so they are not caused by this branch; the root cause is not
+`e2eee82` (an older 81-container run that also had 8 other failures), so the
+cause is not shown to be this branch; the root cause is not
 investigated. Windows PowerShell 5.1 was not run in this pass.
 
 | Date (UTC) | Host | Run ID | pwsh 7.7.1 pass/fail/skip | PS 5.1 pass/fail/skip |
@@ -127,13 +129,17 @@ The 25 NotRun are the `-ExcludeLive` tag exclusion (`Credential` 5, `DebuggerCac
 Per-file counts: [tooling-tests](tooling-tests.md#recorded-results).
 
 `PilotOfflineAdmission` is skipped (6 tests) unless `$env:CTS_ADMISSION_SCRATCH` is
-set. Its launcher now requires PowerShell Core 7.6 or later (decision F relaxation, in a
-patch, unreviewed, not run) and keeps the 5.1 pin; it must be proven on the ARM64 laptop. The
+set. Its launcher now requires PowerShell Core 7.6 or later (decision F relaxation, in
+`55df84b`; tester-reported run 6 passed on 5.1 and pwsh 7.7.1 above, rejection of 7.5 or a
+7.6 prerelease not run) and keeps the 5.1 pin; it must be proven on the ARM64 laptop. The
 `ctsarm64-gated2` rerun result is pending from the owner. Detail:
 [tooling results](history/tooling-results.md).
 
 ## Open / blocked
 
+- **Open-work register:** deferred findings, open review items, unrun
+  validations and test gaps are listed once in the
+  [completion roadmap](completion-roadmap.md#open-work-register-branch-head-8d24e26-2026-12-31).
 - **Must be done on an ARM64 device:** see
   [HANDOFF-amd64 section h](HANDOFF-amd64.md#h-must-be-done-on-an-arm64-device).
   Nothing else requires one.

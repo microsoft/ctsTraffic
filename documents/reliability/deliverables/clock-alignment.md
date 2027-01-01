@@ -110,8 +110,7 @@ authorize clock writes or substitute for live host health. Failed queries,
 unusable status or disagreeing sources block planning. Existing approved
 plans need no new saved health fields; the live gate still applies.
 
-For the committed `lab.v1.json`, `vm.count` is 2 (an uncommitted change in the
-working tree raises it to 3, one set of files; see [STATUS](../STATUS.md)) and
+For `lab.v1.json`, `vm.count` is 3 (raised from 2 in `ba0e414`, one set of files; see [STATUS](../STATUS.md)) and
 `namePrefix` is `ctsRel`; the planned guest names are `ctsRel-A` / `CTSREL-A`
 and `ctsRel-B` / `CTSREL-B` (plus `ctsRel-C` / `CTSREL-C` when `vm.count` is 3), addressed only over PowerShell Direct. These are
 configured names, not live identity evidence: the host UUID, Hyper-V VM IDs,

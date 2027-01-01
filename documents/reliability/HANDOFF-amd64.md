@@ -32,7 +32,7 @@ Dependency order: S14 close -> S8 -> S10 -> {S16, S11} -> S12.
 | Slice | What it is | State | Gate evidence | Open carry-forwards |
 | --- | --- | --- | --- | --- |
 | S0 | Contract and plan | Frozen | Contract frozen ([design/plan-reconciled.md](design/plan-reconciled.md)); sign-off recorded in session logs, not in repo | Status line and `cap=1` text refreshed as amendments 2026-12-29 |
-| S1 | Lab `test.addresses`, `Get-CtsTestAddressPlan`, `addressPlanSha256`, caps, `lab.v1.json` `vm.count` 3 | Closed | `security-sdl` + Vault PASS ([roadmap](completion-roadmap.md#implementation-slice-status-2026-12-28-updated-2026-12-29-nothing-here-is-committed)) | none recorded |
+| S1 | Lab `test.addresses`, `Get-CtsTestAddressPlan`, `addressPlanSha256`, caps, `lab.v1.json` `vm.count` 3 | Closed | `security-sdl` + Vault PASS ([roadmap](completion-roadmap.md#implementation-slice-status-2026-12-28-updated-2026-12-29-committed-in-ba0e414)) | none recorded |
 | S2 | Test manifests, negative tables and fixtures from the spec | Closed | Roadmap records "Done"; `security-sdl` + Vault PASS recorded in session logs, not in repo | none recorded |
 | S3 | Single schema (`Test-CtsScenarioSchema`, `Test-CtsScenario`); legacy presets moved to fixtures | Closed | `security-sdl` + Vault PASS | S3 advisories A1-A4 |
 | S4 | `Resolve-CtsScenarioPlan` (address/instance expansion, argvTemplate, ports, firewall rule set, approvals preimage, arch checks), `CtsTrafficArguments.ps1` | Closed | `security-sdl` + Vault PASS | SEC-S4-02..10 |

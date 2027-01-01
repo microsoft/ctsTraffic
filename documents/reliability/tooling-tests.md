@@ -31,7 +31,7 @@ quietly wrong. The tests exist so that:
   guest-executed files must stay 5.1-compatible; a gate test and the optional
   runner step parse them under `powershell.exe`. (Decision G in the
   [completion roadmap](completion-roadmap.md#decisions-and-work-that-cut-across-steps);
-  implemented in patch, unreviewed.)
+  implemented in `55df84b`.)
 - **Anyone can rerun them.** The tests, the runner and this document are in
   the repository. Nothing depends on a session folder or a particular
   machine.
@@ -45,7 +45,7 @@ under [manual verification](#manual-verification-not-automated).
 
 Classification of the 205 scripts under `TestScripts` (src 70, Tests 105, plus
 support, offline and standalone scripts; verified by the classify worker
-report; unreviewed). It is the source of truth for which files may
+report; the `55df84b` edition change was reviewed in rounds, Vault and `security-sdl` PASS). It is the source of truth for which files may
 require PowerShell 7 (host only) and which must stay Windows PowerShell 5.1
 compatible (guest-executed). The file lists the gate enforces live in
 `Tests\GuestScriptParse.ps1`.
@@ -233,7 +233,7 @@ runs are in [STATUS](STATUS.md#tests-offline-arm64-unless-noted).
 `PilotOfflineAdmission` is not a failure: its `Describe` (about line 511, 6 tests)
 is skipped unless `$env:CTS_ADMISSION_SCRATCH` is set, which only the dedicated
 launcher sets. The launcher previously required PowerShell `7.6.*` and so was not run on
-this 7.7.1 host; the patch relaxes it to Core 7.6 or later (decision F; unreviewed). On
+this 7.7.1 host; `55df84b` relaxes it to Core 7.6 or later (decision F). On
 `97670ce` a tester-reported launcher run passed 6 of 6 under 5.1 and pwsh 7.7.1 (see [STATUS](STATUS.md));
 it must still be proven on the ARM64 laptop (7.7.1).
 
