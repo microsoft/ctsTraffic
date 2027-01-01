@@ -100,9 +100,9 @@ second run; the lab host is still not exercised):
   This 45/0 run predates the runner's file-count check (a report whose file
   count differs from the guest set now fails the step) and has not been re-run
   with it.
-- In that run the host suite had 8 failures. The likely cause is that the
-  tester's scratch copy lacked `documents\reliability`; this was not
-  re-verified and the suite was not re-run.
+- In that run the host suite had 8 failures: the tester's scratch copy lacked
+  `documents\reliability` (root-caused; see E3 in the
+  [register](completion-roadmap.md#open-work-register-branch-head-8d24e26-2026-12-31)).
 
 2026-12-31 offline pass on `ce00463` (pwsh 7.7.1, Pester 6.2.0, 95 containers,
 excluding `PilotGuestReservation.Tests.ps1` (run once, in a tester scratch copy on
@@ -110,9 +110,13 @@ excluding `PilotGuestReservation.Tests.ps1` (run once, in a tester scratch copy 
 pass): 8755 passed, 5 failed, 176 skipped.
 The 5 failures are Real debugger share x2, Guest script live dry run x1 and
 `Get-CtsDeviceInventory` verifier x2. They also fail on the older HEAD
-`e2eee82` (an older 81-container run that also had 8 other failures), so the
-cause is not shown to be this branch; the root cause is not
-investigated. Windows PowerShell 5.1 was not run in this pass.
+`e2eee82` (an older 81-container run that also had 8 other failures). Root cause
+(E1 in the register): environmental, the share tests need `debugger.sources.arm64`
+and the other three need elevation; the commit that follows `355c330` adds skip
+guards, and elevated or ARM64-configured runs were not run. Windows PowerShell 5.1
+was not run in this pass. Full offline pass of the change that follows `355c330`
+(pwsh 7.7.1, Pester 6.2.0, non-elevated, 100 containers; run by the coordinator, no worker report): Passed=8988 Failed=0
+Skipped=178; the previous pass on `55df84b` was 8822/5/172.
 
 | Date (UTC) | Host | Run ID | pwsh 7.7.1 pass/fail/skip | PS 5.1 pass/fail/skip |
 | --- | --- | --- | --- | --- |
@@ -138,8 +142,9 @@ set. Its launcher now requires PowerShell Core 7.6 or later (decision F relaxati
 ## Open / blocked
 
 - **Open-work register:** deferred findings, open review items, unrun
-  validations and test gaps are listed once in the
-  [completion roadmap](completion-roadmap.md#open-work-register-branch-head-8d24e26-2026-12-31).
+  validations and test gaps are listed in full in the
+  [completion roadmap](completion-roadmap.md#open-work-register-branch-head-8d24e26-2026-12-31),
+  with the items closed in the commit that follows `355c330` (440b715).
 - **Must be done on an ARM64 device:** see
   [HANDOFF-amd64 section h](HANDOFF-amd64.md#h-must-be-done-on-an-arm64-device).
   Nothing else requires one.

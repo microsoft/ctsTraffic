@@ -76,9 +76,10 @@ of the checked commands (`gc`, `cat`, `type`, `sc`, `ac`, `irm`, `iwr`, `curl`,
 are resolved first; a command whose name is not a literal is checked against
 every such parameter by exact name, while a literal command also accepts an
 unambiguous prefix), with mutation tests and a reasoned allow-list
-(currently empty; every entry is validated whether or not its file is scanned,
-and an entry with a blank reason or a malformed key is reported and not
-honored).
+(currently empty; every entry is validated, whether or not its file is scanned,
+by the gate test (`Test-CtsGuestAllowList`); the 5.1 child reports only a blank-reason
+entry for the file it scans (`Find-CtsSevenOnlyConstruct`), and malformed keys and entries for unscanned files are gate-test-only;
+an entry with a blank reason or a malformed key is reported and not honored).
 It is not execution under 5.1:
 7-only cmdlets or .NET members not on the list are not caught. The scan is
 heuristic: splatted parameters, `Set-Alias`-defined aliases and
@@ -104,7 +105,10 @@ Requirements:
   PowerShell 5.1 the runner stops with a clear message. The results below
   are historical: Pester 6.2.0 in PowerShell 7 and Pester 5.7.1 in Windows
   PowerShell 5.1 (the 5.1 column is no longer produced by the runner).
-- No elevation is needed. Elevated-only tests skip themselves.
+- No elevation is needed. Elevated-only tests skip themselves, as do the
+  `Inventory` driver-verifier tests, the `GuestConfig` live dry run (needs
+  elevation) and the `DebuggerCache` real-share tests (need
+  `debugger.sources.arm64` in `lab.local.json`).
 - The Hyper-V PowerShell module must be installed for the provisioning tests.
   They mock every Hyper-V cmdlet, but Pester can only mock a command that
   exists. Without the module, those tests are skipped.
@@ -132,7 +136,7 @@ The runner exits with code 1 if any test fails or a step cannot run.
 | `-IncludeGuestSmoke` | Also run a Windows PowerShell 5.1 step that parses the guest-executed files under `powershell.exe` (no Pester) |
 | `-PlanOnly` | Print the run plan and exit; runs and writes nothing |
 | `-Edition pwsh` | The only accepted value; `powershell` is rejected (use `-IncludeGuestSmoke`) |
-| `-IncludeShare` | Also run tests that read the real debugger MSI from the internal share configured in `lab.local.json` |
+| `-IncludeShare` | Also run tests that read the real debugger MSI from the internal share configured in `lab.local.json` (report Skipped when `debugger.sources.arm64` is not set) |
 | `-ExcludeLive` | Skip tests that read the real local machine |
 | `-Path <file>` | Run selected test files |
 
@@ -149,7 +153,7 @@ Invoke-Pester .\TestScripts\Reliability\Tests\Provision.Tests.ps1 -Output Detail
 | *(none)* | Fully mocked or uses only `TestDrive` and an HKCU test key | Run |
 | `Live` | Reads the real local machine (CIM inventory, Credential Manager, the installed debugger, a guest-config dry run on the host) without changing configuration | Run |
 | `Elevated` | Needs an administrator session (real Hyper-V inventory, real pool tags); skips itself otherwise | Run, but skipped when not elevated |
-| `Share` | Reads the real MSI on the internal share configured in `lab.local.json` | Excluded unless `-IncludeShare` |
+| `Share` | Reads the real MSI on the internal share configured in `lab.local.json` | Excluded unless `-IncludeShare`; with `-IncludeShare` but no `debugger.sources.arm64` configured, the tests report Skipped, so check the skip count |
 
 The `Live` guest-config dry run only reads settings. Apply mode of the guest
 script is never run on the host.
@@ -194,7 +198,8 @@ All files are in `TestScripts\Reliability\Tests\`.
 | `SnapshotAddresses.Tests.ps1` | `src\Snapshot.ps1` | Slice S7. One address subtree per address in comparison, hostile strings neutralised in report tables, Markdown cell escaping, `schemaVersion` stamp and versions. Count: see the runner. |
 | `ScenarioMultiAddress.Tests.ps1` | `Resolve-CtsScenarioPlan` on an in-memory 3-VM lab | Slice S9b. One multi-address scenario over links AB, AC and BC: default layout, collected-complete-no-verdict, mesh opt-in, table-driven listen layouts, index selection, ports, `-LL` rules, participant reduction, the 24 IPv4 / 64 IPv6 boundary and S4 negative rows. Tagged `S9b`. Count 93 (full sweep 2026-12-29). |
 | `ApprovalEnvelope.Tests.ps1` | `src\ApprovalEnvelope.ps1` | Slice S14 (not closed). Envelope build and strict canonical reader, verification order and every signed member, the enrolled key store, the validity window, the single-use ledger (replay, reparse points, a failure after creation, concurrent consumers in separate processes), the plan gate, the `networkApply` digest, drift refusal and the `Set-CtsTestNetwork` approval context. Tagged `S14`, `S14Approval` (`S14Concurrency` for the concurrent-consumer block). Count 678 plus 2 intentional skips (full sweep 2026-12-29). |
-| `Prototypes.Tests.ps1` | `TestScripts\ctsTraffic_reliability_*.ps1` | The device profile and scenario template scripts fill every token, refuse to overwrite a file, refuse a missing directory or a bad VHDX path, and fail when no processor inventory is returned. |
+| `Prototypes.Tests.ps1` | `TestScripts\ctsTraffic_reliability_*.ps1` | The device profile and scenario template scripts fill every token, refuse to overwrite a file, refuse a missing directory or a bad VHDX path, and fail when no processor inventory is returned. The scripts read their templates from `documents\reliability`, so the tests fail in a copy of `TestScripts` alone (see the completion roadmap, E3). |
+| `TestStateIsolation.Tests.ps1` | `G1bLiveSeriesAdapter.Tests.ps1` AfterAll | Regression for same-process test-state leakage: a child `pwsh` runs one `G1bLiveSeriesAdapter` case and then one `PilotGuestReservation` case, and both must pass (the G1b file's dot-sourced class definitions otherwise break `PilotGuestReservation` when no `-Force` importer runs between them). Covers only that pair; see the completion roadmap, R4. |
 | `Invoke-CtsReliabilityTests.ps1` | — | The runner. It is not itself under test; its output is checked by reading `summary.md` after each run. |
 
 Support files in `Tests\` (dot-sourced, not suites): `SchemaV2.Support.ps1`
