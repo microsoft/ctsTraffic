@@ -121,3 +121,16 @@ Describe 'Guest script 7-only construct scan (mutation proof)' {
         $out | Should -Match 'Join-String'
     }
 }
+
+Describe 'Guest parse report edition (L1)' {
+    It 'reports the real edition: Core when emitted under pwsh' {
+        $json = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -File $script:helper -Root $script:reliabilityRoot -EmitParseReport
+        $r = ($json | Out-String) | ConvertFrom-Json
+        $r.psEdition | Should -Be 'Core'
+        ([version]$r.psVersion).Major | Should -BeGreaterOrEqual 7
+    }
+
+    It 'reports Desktop when emitted under powershell.exe' -Skip:(-not (Test-Path -LiteralPath (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'))) {
+        $script:report.psEdition | Should -Be 'Desktop'
+    }
+}

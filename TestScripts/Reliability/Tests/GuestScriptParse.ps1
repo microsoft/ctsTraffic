@@ -107,7 +107,7 @@ if ($EmitParseReport) {
     $results = @(Test-CtsGuestParse -Path @($present | ForEach-Object Path) -Root ([IO.Path]::GetFullPath($Root)))
     [ordered]@{
         psVersion = $PSVersionTable.PSVersion.ToString()
-        psEdition = if ($PSVersionTable.PSObject.Properties['PSEdition']) { $PSVersionTable.PSEdition } else { 'Desktop' }
+        psEdition = $PSVersionTable.PSEdition
         missing = $missing
         files = @($results | ForEach-Object { [ordered]@{ path = $_.Path; errors = @($_.Errors) } })
     } | ConvertTo-Json -Depth 5

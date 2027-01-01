@@ -233,8 +233,9 @@ runs are in [STATUS](STATUS.md#tests-offline-arm64-unless-noted).
 `PilotOfflineAdmission` is not a failure: its `Describe` (about line 511, 6 tests)
 is skipped unless `$env:CTS_ADMISSION_SCRATCH` is set, which only the dedicated
 launcher sets. The launcher previously required PowerShell `7.6.*` and so was not run on
-this 7.7.1 host; the patch relaxes it to Core 7.6 or later (decision F; unreviewed, not
-run) and it must be proven on the ARM64 laptop (7.7.1).
+this 7.7.1 host; the patch relaxes it to Core 7.6 or later (decision F; unreviewed). On
+`97670ce` a tester-reported launcher run passed 6 of 6 under 5.1 and pwsh 7.7.1 (see [STATUS](STATUS.md));
+it must still be proven on the ARM64 laptop (7.7.1).
 
 ## Manual verification not automated
 

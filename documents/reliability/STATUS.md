@@ -79,8 +79,30 @@ and bug-hunter; not yet run on the lab host).
 2026-12-31 offline pass on `55df84b` (pwsh 7.7.1, Pester 6.2.0, 98 containers,
 same exclusions): 8822 passed, 5 failed (the same 5 listed below), 172 skipped.
 `PilotOfflineAdmission.Tests.ps1` is entirely skipped without its scratch
-opt-in, so the launcher's 7.6 floor is not exercised by any test. The new guest
-smoke step has not been run end to end, and Windows PowerShell 5.1 was not run.
+opt-in, so the launcher's 7.6 floor is not exercised by any test. At that point
+the new guest smoke step had not been run end to end; the follow-up below
+covers it. The host suite is not run under Windows PowerShell 5.1 by design.
+
+Follow-up on `97670ce` (offline, pwsh 7.7.1, Pester 6.2.0, Windows PowerShell
+5.1.29728.1003; figures below are tester-reported runs, not re-verified by a
+second run; the lab host is still not exercised):
+
+- `PilotOfflineAdmission.Tests.ps1`, run through its launcher under both
+  Windows PowerShell 5.1 and pwsh 7.7.1: 6 passed, 0 failed, 0 skipped each.
+  Plain `Invoke-Pester` gives 6 skipped, because the launcher builds
+  `admission-fixture.dll`. Only 7.7.1 is installed, so the launcher's rejection
+  of 7.5 or a 7.6 prerelease was not exercised. The parent `3a586ca` launcher
+  refuses pwsh 7.7.1 on its `-notlike '7.6.*'` check; `55df84b` fixed that.
+- The 5.1 guest smoke step was run end to end (`-IncludeGuestSmoke`, 33.6
+  minutes): the 5.1 row was 45 passed, 0 failed over 45 files. The guest scan
+  parses 45 files under 5.1.29728.1003 and pwsh 7.7.1. `powershell.exe -File`
+  and `-Command` both fail early with the 'requires PowerShell 7.5' message.
+  This 45/0 run predates the runner's file-count check (a report whose file
+  count differs from the guest set now fails the step) and has not been re-run
+  with it.
+- In that run the host suite had 8 failures. The likely cause is that the
+  tester's scratch copy lacked `documents\reliability`; this was not
+  re-verified and the suite was not re-run.
 
 2026-12-31 offline pass on `ce00463` (pwsh 7.7.1, Pester 6.2.0, 95 containers,
 excluding `PilotGuestReservation.Tests.ps1`, which has never been run, so it is

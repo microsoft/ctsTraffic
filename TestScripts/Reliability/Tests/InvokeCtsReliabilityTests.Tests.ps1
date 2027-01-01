@@ -141,3 +141,47 @@ Describe 'Invoke-CtsReliabilityTests run paths' {
         $r.SummaryMd | Should -Match 'no valid report'
     }
 }
+
+Describe 'Invoke-CtsReliabilityTests guest smoke completeness (L2)' {
+    BeforeAll {
+        # The stub supplies a guest set of 3 and a report; $ReportFiles controls how many it lists.
+        function New-StubParse([string]$Name, [int]$ReportFiles) {
+            $stub = Join-Path $TestDrive "$Name.ps1"
+            Set-Content -LiteralPath $stub -Value @(
+                'param([string]$Root, [switch]$EmitParseReport)'
+                'function Get-CtsGuestScriptSet { param($Root) 1..3 | ForEach-Object { [pscustomobject]@{ Path = "C:\guest\g$_.ps1"; Relative = "g$_.ps1"; Kind = "Dual" } } }'
+                'if ($EmitParseReport) {'
+                "  `$f = @(1..$ReportFiles | Where-Object { `$_ -ge 1 } | ForEach-Object { [ordered]@{ path = `"C:\guest\g`$_.ps1`"; errors = @() } })"
+                '  [ordered]@{ psVersion = "5.1.0"; psEdition = "Desktop"; missing = @(); files = $f } | ConvertTo-Json -Depth 5'
+                '}'
+            )
+            $stub
+        }
+    }
+
+    It 'control: a complete clean report is green' {
+        $r = Invoke-SyntheticRunner 'smoke-full' (New-StubParse 'Full' 3) @('-IncludeGuestSmoke') $null
+        $r.SummaryMd | Should -Not -BeNullOrEmpty
+        $r.ExitCode | Should -Be 0
+    }
+
+    It 'fails (and still writes summary.md) when a valid report lists no files' {
+        $stub = Join-Path $TestDrive 'EmptyFiles.ps1'
+        Set-Content -LiteralPath $stub -Value @(
+            'param([string]$Root, [switch]$EmitParseReport)'
+            'function Get-CtsGuestScriptSet { param($Root) 1..3 | ForEach-Object { [pscustomobject]@{ Path = "C:\guest\g$_.ps1"; Relative = "g$_.ps1"; Kind = "Dual" } } }'
+            'if ($EmitParseReport) { ''{"psVersion":"5.1.0","psEdition":"Desktop","missing":[],"files":[]}'' }'
+        )
+        $r = Invoke-SyntheticRunner 'smoke-empty' $stub @('-IncludeGuestSmoke') $null
+        $r.SummaryMd | Should -Not -BeNullOrEmpty
+        $r.ExitCode | Should -Not -Be 0
+        $r.SummaryMd | Should -Match '(?i)guest.*(no files|zero files|expected 3)'
+    }
+
+    It 'fails when the report covers fewer files than the guest set' {
+        $r = Invoke-SyntheticRunner 'smoke-short' (New-StubParse 'Short' 2) @('-IncludeGuestSmoke') $null
+        $r.SummaryMd | Should -Not -BeNullOrEmpty
+        $r.ExitCode | Should -Not -Be 0
+        $r.SummaryMd | Should -Match '(?i)expected 3'
+    }
+}

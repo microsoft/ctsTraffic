@@ -181,6 +181,9 @@ $summaries = foreach ($step in $plan) {
         })
         $failures = @($smoke.files | Where-Object { @($_.errors).Count -gt 0 } | ForEach-Object { "$(Split-Path $_.path -Leaf): $(@($_.errors) -join '; ')" }) +
             @($smoke.missing | ForEach-Object { "missing guest file: $_" })
+        if (@($smoke.files).Count -ne @($step.paths).Count) {
+            $failures += "powershell guest parse smoke covered $(@($smoke.files).Count) files, expected $(@($step.paths).Count)"
+        }
         $summary = [ordered]@{
             edition = $exe; psVersion = [string]$smoke.psVersion; pesterVersion = 'n/a'
             passed = @($entries | Where-Object { $_.passed -eq 1 }).Count; failed = $failures.Count; skipped = 0; notRun = 0

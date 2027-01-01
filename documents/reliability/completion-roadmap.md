@@ -116,7 +116,9 @@ plan, not done. All come before any scenario-matrix work (Step 14).
   version in the report, keep the 5.1 pin; the suite also needs a scratch
   directory named `cts-admission-<12 hex>`. Queued behind the gates.
   (Implemented in patch, unreviewed: the launcher now requires Core >= 7.6 and
-  keeps the 5.1 pin; the host minimum stays 7.5, not conflated with it. Not run.)
+  keeps the 5.1 pin; the host minimum stays 7.5, not conflated with it. Tester-reported run on
+  `97670ce` via the launcher under 5.1 and pwsh 7.7.1: 6 passed each; see
+  [STATUS](STATUS.md). The rejection of 7.5 or a 7.6 prerelease was not run.)
 - **PowerShell 7 on host and test runner only (owner decision G, 2026-12-31):**
   PowerShell 7 is required on the host and the test runner. Guests stay on
   in-box Windows PowerShell 5.1: nothing is installed in the guests or the
