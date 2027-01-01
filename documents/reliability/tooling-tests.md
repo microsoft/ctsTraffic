@@ -28,7 +28,9 @@ quietly wrong. The tests exist so that:
   inputs.
 - **Both PowerShell editions keep working.** The host may run the scripts
   under PowerShell 7, while some guest-side code runs under Windows PowerShell
-  5.1, so every test runs under both.
+  5.1, so every test runs under both. (Being narrowed per decision G in the
+  [completion roadmap](completion-roadmap.md#decisions-and-work-that-cut-across-steps):
+  PowerShell 7 on host and test runner only; guest-side code stays 5.1.)
 - **Anyone can rerun them.** The tests, the runner and this document are in
   the repository. Nothing depends on a session folder or a particular
   machine.
@@ -37,6 +39,24 @@ Most tests mock Hyper-V, CIM, the firewall, storage and the guest session.
 Mocked tests prove the script's decisions and arguments, not that Windows
 behaves as assumed. Behavior that only a real elevated lab can prove is listed
 under [manual verification](#manual-verification-not-automated).
+
+## Host and guest script classification
+
+Draft; to be verified in item 1 of the decision G work list in the
+[completion roadmap](completion-roadmap.md#decisions-and-work-that-cut-across-steps).
+This table becomes the single source of truth for which files may require
+PowerShell 7 (host only) and which must stay Windows PowerShell 5.1 compatible
+(guest-executed).
+
+| Class | Runs on | Required edition | Starting-point members |
+| --- | --- | --- | --- |
+| Host-only | Host and test runner | PowerShell 7 (planned) | Host orchestration files in `src` (to be listed by name in item 1; for example `PilotConnectedLaunch.ps1`, `G1bLiveSeriesAdapter.ps1`, `PilotRunner.ps1` and `PilotGuardianLaunch.ps1`, which only carry or validate the guest `powershell.exe` path), `Tests`, offline fixtures |
+| Guest-executed | Guest | Windows PowerShell 5.1 | Only the embedded scriptblocks in `src\GuestConfig.ps1`; `Pilot*`, clock, bugcheck and test-network scriptblocks sent with `Invoke-Command`; the `$startScript` scriptblock that starts `powershell.exe` (`PilotConnectedLaunch.ps1:3067-3069`); guardian support script `support\PilotConnectedGuardian.ps1` |
+| Either console | Host or guest | 5.1-compatible | `offline\Invoke-PilotOffline*.ps1` |
+
+Classify a file by the code it contains, not by the child it launches. The
+scriptblocks inside a host file are guest-executed even though the file is
+host-side, so the file keeps `5.1` only if the scriptblock cannot be split out.
 
 ## How to run
 
@@ -49,7 +69,10 @@ Requirements:
   They mock every Hyper-V cmdlet, but Pester can only mock a command that
   exists. Without the module, those tests are skipped.
 
-Run everything under both editions from the repository root:
+Run everything under both editions from the repository root (being narrowed
+per decision G in the [completion roadmap](completion-roadmap.md#decisions-and-work-that-cut-across-steps):
+host tests under PowerShell 7 only, plus a small 5.1 smoke test for guest-side
+scripts; not done yet):
 
 ```powershell
 .\TestScripts\Reliability\Tests\Invoke-CtsReliabilityTests.ps1

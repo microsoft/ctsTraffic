@@ -10,7 +10,7 @@ AMD64. The branch is moving to an AMD64 workstation: **start with
 still be done on an ARM64 device). Frozen slice contract:
 [design/plan-reconciled.md](design/plan-reconciled.md).
 
-Pointers: goal, owner decisions A-F, equivalence proof and slice status are in the
+Pointers: goal, owner decisions A-G, equivalence proof and slice status are in the
 [completion roadmap](completion-roadmap.md); phases and gates in the
 [readiness plan](end-to-end-readiness-plan.md); dated evidence in
 [tooling results](history/tooling-results.md); outcomes rule in
@@ -70,6 +70,18 @@ policy, power plan, WinRM start type, and the marker, directories and WER key.
 They have not been reverted or reviewed; treat the host as modified.
 
 ## Tests (offline, ARM64 unless noted)
+
+The dual-edition columns below are historical; dual-edition qualification is
+being narrowed per decision G in the
+[completion roadmap](completion-roadmap.md#decisions-and-work-that-cut-across-steps).
+
+2026-12-31 offline pass on `ce00463` (pwsh 7.7.1, Pester 6.2.0, 95 containers,
+excluding `PilotGuestReservation.Tests.ps1`, which has never been run, so it is
+an unproven gap rather than a known pass): 8755 passed, 5 failed, 176 skipped.
+The 5 failures are Real debugger share x2, Guest script live dry run x1 and
+`Get-CtsDeviceInventory` verifier x2. They also fail on the older HEAD
+`e2eee82`, so they are not caused by this branch; the root cause is not
+investigated. Windows PowerShell 5.1 was not run in this pass.
 
 | Date (UTC) | Host | Run ID | pwsh 7.7.1 pass/fail/skip | PS 5.1 pass/fail/skip |
 | --- | --- | --- | --- | --- |

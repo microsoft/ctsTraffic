@@ -185,7 +185,10 @@ headings; module-returned PowerShell objects retain their original names.
 ## Tests
 
 Every script has Pester tests in `Tests\`. Run them under both PowerShell
-editions with:
+editions with (being narrowed per decision G in the
+[completion roadmap](../../documents/reliability/completion-roadmap.md#decisions-and-work-that-cut-across-steps):
+PowerShell 7 on host and test runner only, guest-side scripts stay 5.1; not
+done yet):
 
 ```powershell
 .\TestScripts\Reliability\Tests\Invoke-CtsReliabilityTests.ps1
