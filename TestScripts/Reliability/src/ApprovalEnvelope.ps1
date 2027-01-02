@@ -13,8 +13,8 @@ Purpose:
     handed to it (-EnrolledAuthorities): the key is looked up by enrolledAuthorityId, its recomputed SHA-256 must
     equal the enrolled hash and the envelope's authority.publicKeySha256, and the envelope epoch must equal the
     enrolled record's epoch. Subjects: run, networkApply, firewall, binaryStage, cleanup, enrollment. The
-    enrollment subject is envelope shape and verification support only: nothing here enrolls, registers or writes
-    a key store. Single use: Use-CtsApprovalLedgerEntry creates <HostLabRoot>\approvals\consumed\<approvalSha256>.json
+    cleanup and enrollment subjects are envelope shape support only (see below); nothing here enrolls, registers or
+    writes a key store. Single use: Use-CtsApprovalLedgerEntry creates <HostLabRoot>\approvals\consumed\<approvalSha256>.json
     with FileMode.CreateNew and FileShare.None, checks the created handle's final path through the S13 pinned-handle
     native helper, and writes {attemptId, epoch, consumedUtcEpoch, consumerId, ...}. An existing entry refuses. A
     consumed approval is never reusable whatever happened afterwards: consume-then-crash is outcome Unknown and
@@ -33,9 +33,9 @@ Purpose:
     $script:CtsApprovalTestNowUtcEpoch (reachable only from code running inside the module, never from the context dictionary).
     NETWORK APPLY SEAM: Use-CtsNetworkApplyApproval is stricter than the general verifier: it needs machineScope to be exactly
     one entry equal to endpoint.hostMachineId, MachineId == endpoint.hostMachineId == the approved plan's host (case-insensitive).
-    cleanup and enrollment subjects stay UNWIRED until S16 defines a canonical preimage for them: Get-CtsExpectedApprovalSha256
-    takes a caller-supplied OperationSha256 for those two subjects (SEC-S14-06), which binds nothing by itself; no production
-    code path may use them yet.
+    cleanup and enrollment FAIL CLOSED (SEC-S14-06): until S16 computes a canonical, domain-separated operation digest itself,
+    Get-CtsExpectedApprovalSha256, Assert-CtsApprovalEnvelope (hence Test-CtsApprovalEnvelope and Use-CtsApprovalEnvelope) and
+    Use-CtsApprovalLedgerEntry refuse both subjects with code Subject, and no caller-supplied operation digest is accepted.
     Functions: New-CtsApprovalAttemptId, New-CtsApprovalEnvelope, ConvertTo-CtsApprovalEnvelopeJson,
     ConvertFrom-CtsApprovalEnvelopeJson, Assert-CtsApprovalEnvelope, Test-CtsApprovalEnvelope,
     Get-CtsApprovalLedgerPath, Test-CtsApprovalConsumed, Use-CtsApprovalLedgerEntry, Use-CtsApprovalEnvelope,
@@ -43,7 +43,7 @@ Purpose:
     Assert-CtsNetworkApplyNoDrift, Get-CtsNetworkApplyApprovalContext, Use-CtsNetworkApplyApproval.
 
 Preconditions:
-    - Windows PowerShell 5.1 or PowerShell 7+ on Windows; compatible with Set-StrictMode -Version Latest.
+    - PowerShell 7.5 or later on Windows (#Requires above); compatible with Set-StrictMode -Version Latest.
     - Loaded as part of CtsReliability.psm1; uses CanonicalJson.ps1, SafePath.ps1, ScenarioSchema.ps1 (ordinal
       comparers), Lab.ps1 (Format-CtsMessageValue), TestNetwork.ps1 (Get-CtsApplyPlanSha256,
       ConvertTo-CtsComparableJson, the plan schema constant) and PilotHostAdmissionWrapper.ps1
@@ -51,7 +51,7 @@ Preconditions:
       C# authority and pinned-file types with Add-Type on first use (FullLanguage mode).
     - The key store and the ledger root are parameters (-EnrolledAuthorities, -HostLabRoot); there is no default
       to the real enrolled store. The ledger root must be an existing canonical local directory (no 8.3 names).
-    - The source is ASCII only; both editions run the same code path.
+    - The source is ASCII only.
 
 Post-conditions:
     - Every function except Use-CtsApprovalLedgerEntry, Use-CtsApprovalEnvelope and Use-CtsNetworkApplyApproval is
@@ -349,7 +349,7 @@ function ConvertFrom-CtsApprovalEnvelopeJson {
     }
     $text = if ($Json.EndsWith("`n", [System.StringComparison]::Ordinal)) { $Json.Substring(0, $Json.Length - 1) } else { $Json }
     try {
-        # PS 7.5+ would turn ISO-date-like strings into DateTime; -DateKind String keeps every token a string on all editions.
+        # PS 7.5+ would turn ISO-date-like strings into DateTime; -DateKind String keeps every token a string.
         $parseArguments = @{ InputObject = $text; ErrorAction = 'Stop' }
         if ((Get-Command -Name ConvertFrom-Json -CommandType Cmdlet).Parameters.ContainsKey('DateKind')) { $parseArguments['DateKind'] = 'String' }
         $parsed = ConvertFrom-Json @parseArguments
@@ -396,6 +396,14 @@ function Get-CtsApprovalEnrolledAuthority {
     throw (New-CtsApprovalFailure 'Authority' "The authority '$(Format-CtsMessageValue $EnrolledAuthorityId 64)' is not enrolled.")
 }
 
+function Assert-CtsApprovalSubjectSupported {
+    # SEC-S14-06: nothing computes a canonical operation digest for cleanup or enrollment yet, so no approval for them is honoured.
+    param([string]$Subject)
+    if ((Test-CtsScnOrdinalEq $Subject 'cleanup') -or (Test-CtsScnOrdinalEq $Subject 'enrollment')) {
+        throw (New-CtsApprovalFailure 'Subject' "The subject '$Subject' is not supported yet: no canonical operation digest is computed for it (SEC-S14-06).")
+    }
+}
+
 function Assert-CtsApprovalEnvelope {
     <#
     .SYNOPSIS
@@ -418,6 +426,7 @@ function Assert-CtsApprovalEnvelope {
         [long]$NowUtcEpoch = (Get-CtsApprovalNowUtcEpoch)
     )
     if (-not (Test-CtsScnOrdinalIn $ExpectedSubject $script:CtsApprovalSubjects)) { throw [System.ArgumentException]::new("ExpectedSubject must be one of: $($script:CtsApprovalSubjects -join ', ').") }
+    Assert-CtsApprovalSubjectSupported $ExpectedSubject
     if ($ExpectedApprovalSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw [System.ArgumentException]::new('ExpectedApprovalSha256 must be 64 lower-case hexadecimal characters.') }
     if (-not (Test-CtsApprovalToken $MachineId)) { throw [System.ArgumentException]::new('MachineId must be a printable ASCII text of 1 to 256 characters.') }
     $expected = Get-CtsApprovalMembers -Object $ExpectedEndpoint -Label 'ExpectedEndpoint'
@@ -535,6 +544,7 @@ function Use-CtsApprovalLedgerEntry {
         [long]$NowUtcEpoch = (Get-CtsApprovalNowUtcEpoch)
     )
     if (-not (Test-CtsScnOrdinalIn $Subject $script:CtsApprovalSubjects)) { throw [System.ArgumentException]::new("Subject must be one of: $($script:CtsApprovalSubjects -join ', ').") }
+    Assert-CtsApprovalSubjectSupported $Subject
     if (-not (Test-CtsApprovalGuidText $AttemptId)) { throw [System.ArgumentException]::new('AttemptId must be a non-empty lower-case D-format GUID.') }
     if (-not (Test-CtsApprovalInteger $Epoch 1)) { throw [System.ArgumentException]::new('Epoch must be an integer from 1 to 2^53.') }
     if (-not (Test-CtsApprovalToken $ConsumerId 128)) { throw [System.ArgumentException]::new('ConsumerId must be a printable ASCII text of 1 to 128 characters.') }
@@ -786,22 +796,17 @@ function Get-CtsExpectedApprovalSha256 {
     .DESCRIPTION
     run, firewall, binaryStage: the scenario plan's own approvals entry (Assert-CtsApprovalPlanUsable: no blockers, approvals present,
     digests recomputed). networkApply: Get-CtsNetworkApplyApprovalSha256 (needs -ApplyPlan and -PlanFileSha256). cleanup, enrollment:
-    the plan mints nothing for them, so the caller supplies -OperationSha256, the digest of its own exact operation description, and it
-    is returned unchanged after a format check (the operation binding is the caller's).
+    refused (code Subject) until S16 computes their operation digest (SEC-S14-06).
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Subject,
         $ScenarioPlan,
         $ApplyPlan,
-        [string]$PlanFileSha256,
-        [string]$OperationSha256
+        [string]$PlanFileSha256
     )
     if (-not (Test-CtsScnOrdinalIn $Subject $script:CtsApprovalSubjects)) { throw [System.ArgumentException]::new("Subject must be one of: $($script:CtsApprovalSubjects -join ', ').") }
-    if ((Test-CtsScnOrdinalEq $Subject 'cleanup') -or (Test-CtsScnOrdinalEq $Subject 'enrollment')) {
-        if ($OperationSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw [System.ArgumentException]::new("The '$Subject' subject needs OperationSha256 (64 lower-case hexadecimal characters).") }
-        return $OperationSha256
-    }
+    Assert-CtsApprovalSubjectSupported $Subject
     if ($null -eq $ScenarioPlan) { throw [System.ArgumentException]::new("The '$Subject' subject needs the scenario plan.") }
     if (Test-CtsScnOrdinalEq $Subject 'networkApply') {
         if ($null -eq $ApplyPlan -or [string]::IsNullOrEmpty($PlanFileSha256)) { throw [System.ArgumentException]::new('The networkApply subject needs ApplyPlan and PlanFileSha256.') }

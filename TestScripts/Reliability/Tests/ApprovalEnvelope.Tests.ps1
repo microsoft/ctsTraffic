@@ -23,6 +23,8 @@
           - the networkApply digest binds the plan-file hash, applyPlanSha256, labId, addressFamily, schema, host, addressPlanSha256 and the
             scenario planSha256 (every one flipped, against independently computed golden digests), drift refuses with nothing consumed,
             a changed plan file or a swapped scenario plan is refused, and the Set-CtsTestNetwork -ApprovalContext validator is strict,
+          - cleanup and enrollment envelopes are built and parsed but every consumer refuses them as Subject and creates no ledger
+            entry (SEC-S14-06),
           - the module exports still total 77 and none of the S14 functions is exported.
         The functions are module-private, so they are reached with Invoke-InLab (the CtsReliability module scope).
 
@@ -116,6 +118,9 @@ BeforeDiscovery {
         'endpoint.vmId', 'endpoint.guestName', 'endpoint.hostMachineId', 'authority.enrolledAuthorityId', 'authority.publicKeySha256'
     ) | ForEach-Object { @{ Path = $_ } }
     $script:Subjects = @('run', 'networkApply', 'firewall', 'binaryStage', 'cleanup', 'enrollment') | ForEach-Object { @{ Subject = $_ } }
+    # cleanup and enrollment envelopes can be built and parsed, but no consumer honours them yet (SEC-S14-06).
+    $script:SupportedSubjects = @($script:Subjects | Where-Object { $_.Subject -cnotin 'cleanup', 'enrollment' })
+    $script:RefusedSubjects = @($script:Subjects | Where-Object { $_.Subject -cin 'cleanup', 'enrollment' })
     $script:ApprovalFunctions = @(
         'New-CtsApprovalAttemptId', 'New-CtsApprovalEnvelope', 'ConvertTo-CtsApprovalEnvelopeJson', 'ConvertFrom-CtsApprovalEnvelopeJson', 'Assert-CtsApprovalEnvelope',
         'Test-CtsApprovalEnvelope', 'Get-CtsApprovalLedgerPath', 'Test-CtsApprovalConsumed', 'Use-CtsApprovalLedgerEntry', 'Use-CtsApprovalEnvelope', 'Assert-CtsApprovalPlanUsable',
@@ -437,7 +442,7 @@ Describe 'approval envelope: verification acceptance' -Tag 'S14', 'S14Approval' 
         $verified.NotAfterUtc | Should -Be $script:NotAfter
     }
 
-    It 'verifies each subject (<Subject>) when the same subject and digest are expected' -ForEach $script:Subjects {
+    It 'verifies each supported subject (<Subject>) when the same subject and digest are expected' -ForEach $script:SupportedSubjects {
         $envelope = New-Env @{ Subject = $Subject }
         Get-Verdict $envelope @{ ExpectedSubject = $Subject } | Should -BeExactly 'None'
     }
@@ -1474,20 +1479,13 @@ Describe 'expected approval digest' -Tag 'S14', 'S14Approval' {
         (Invoke-InLab { param($s, $p) Get-CtsExpectedApprovalSha256 -Subject $s -ScenarioPlan $p } @($Subject, $script:Plan)) | Should -BeExactly (Get-GoldenApprovalSha $script:Plan $PlanSubject)
     }
 
-    It 'returns the caller operation digest unchanged for cleanup and enrollment, and refuses a malformed one' -ForEach @(
-        @{ Subject = 'cleanup' }, @{ Subject = 'enrollment' }
-    ) {
-        $operation = Get-TestSha256Hex (ConvertTo-TestUtf8 "operation for $Subject")
-        (Invoke-InLab { param($s, $o) Get-CtsExpectedApprovalSha256 -Subject $s -OperationSha256 $o } @($Subject, $operation)) | Should -BeExactly $operation
-        foreach ($bad in '', ('A' * 64), ('a' * 63)) {
-            (Get-InLabOutcome { param($s, $o) Get-CtsExpectedApprovalSha256 -Subject $s -OperationSha256 $o } @($Subject, $bad)) | Should -BeExactly 'ArgumentException'
-        }
-        (Get-InLabOutcome { param($s) Get-CtsExpectedApprovalSha256 -Subject $s } @(, $Subject)) | Should -BeExactly 'ArgumentException'
+    It 'accepts no caller-supplied operation digest (there is no OperationSha256 parameter)' {
+        (Invoke-InLab { (Get-Command Get-CtsExpectedApprovalSha256).Parameters.Keys }) | Should -Not -Contain 'OperationSha256'
     }
 
     It 'refuses a missing plan, an unknown subject and a networkApply request without an apply plan' {
         (Get-InLabOutcome { Get-CtsExpectedApprovalSha256 -Subject 'run' }) | Should -BeExactly 'ArgumentException'
-        (Get-InLabOutcome { Get-CtsExpectedApprovalSha256 -Subject 'bogus' -OperationSha256 ('a' * 64) }) | Should -BeExactly 'ArgumentException'
+        (Get-InLabOutcome { Get-CtsExpectedApprovalSha256 -Subject 'bogus' }) | Should -BeExactly 'ArgumentException'
         (Get-InLabOutcome { param($p) Get-CtsExpectedApprovalSha256 -Subject 'networkApply' -ScenarioPlan $p } @(, $script:Plan)) | Should -BeExactly 'ArgumentException'
         (Get-InLabOutcome { param($p, $a) Get-CtsExpectedApprovalSha256 -Subject 'networkApply' -ScenarioPlan $p -ApplyPlan $a } @($script:Plan, (New-ApplyPlan))) | Should -BeExactly 'ArgumentException'
     }
@@ -1502,6 +1500,63 @@ Describe 'expected approval digest' -Tag 'S14', 'S14Approval' {
         $apply = New-ApplyPlan
         $expected = Invoke-InLab { param($p, $a, $f) Get-CtsExpectedApprovalSha256 -Subject 'networkApply' -ScenarioPlan $p -ApplyPlan $a -PlanFileSha256 $f } @($script:Plan, $apply, $script:FileSha)
         $expected | Should -BeExactly (Get-GoldenBinding $script:Plan $apply $script:FileSha)
+    }
+}
+
+Describe 'approval subjects without an operation digest fail closed (SEC-S14-06): <Subject>' -Tag 'S14', 'S14Approval' -ForEach $script:RefusedSubjects {
+    BeforeAll {
+        $script:RefusedMessage = "Approval refused (Subject): The subject '$Subject' is not supported yet: no canonical operation digest is computed for it (SEC-S14-06)."
+        function Assert-Refused($Exception) {
+            $Exception | Should -BeOfType ([System.InvalidOperationException])
+            $Exception.Data['Code'] | Should -BeExactly 'Subject'
+            $Exception.Message | Should -BeExactly $script:RefusedMessage
+        }
+        function New-UseArguments($Envelope, [string]$Root) {
+            @{
+                Envelope = $Envelope; EnrolledAuthorities = $script:Enrolled; ExpectedSubject = $Subject; ExpectedApprovalSha256 = $script:Sha; ExpectedEndpoint = $script:Endpoint
+                MachineId = 'HOST-1'; NowUtcEpoch = $script:Now; HostLabRoot = $Root; ConsumerId = 'consumer-1'
+            }
+        }
+    }
+
+    It 'the envelope is still built, serialized and parsed' {
+        $parsed = Invoke-InLab { param($j) ConvertFrom-CtsApprovalEnvelopeJson -Json $j } @(, (ConvertTo-EnvelopeText (New-Env @{ Subject = $Subject })))
+        $parsed.subject | Should -BeExactly $Subject
+    }
+
+    It 'Get-CtsExpectedApprovalSha256 refuses it, with or without a plan' {
+        Assert-Refused (Get-Thrown { param($s) Get-CtsExpectedApprovalSha256 -Subject $s } @(, $Subject))
+        Assert-Refused (Get-Thrown { param($s, $p) Get-CtsExpectedApprovalSha256 -Subject $s -ScenarioPlan $p } @($Subject, $script:Plan))
+    }
+
+    It 'Assert-CtsApprovalEnvelope refuses a validly signed envelope' {
+        $a = New-UseArguments (New-Env @{ Subject = $Subject }) 'unused'
+        $a.Remove('HostLabRoot'); $a.Remove('ConsumerId')
+        Assert-Refused (Get-Thrown { param($a) Assert-CtsApprovalEnvelope @a } @(, $a))
+    }
+
+    It 'Test-CtsApprovalEnvelope returns false with code Subject' {
+        $a = New-UseArguments (New-Env @{ Subject = $Subject }) 'unused'
+        $a.Remove('HostLabRoot'); $a.Remove('ConsumerId')
+        (Invoke-InLab { param($a) Test-CtsApprovalEnvelope @a } @(, $a)) | Should -BeFalse
+        $detail = Invoke-InLab { param($a) Test-CtsApprovalEnvelope @a -Detail } @(, $a)
+        $detail.Valid | Should -BeFalse
+        $detail.Code | Should -BeExactly 'Subject'
+        $detail.Message | Should -BeExactly $script:RefusedMessage
+        $detail.Verified | Should -BeNullOrEmpty
+    }
+
+    It 'Use-CtsApprovalEnvelope refuses it and creates no ledger directory or file' {
+        $root = New-HostRoot
+        $a = New-UseArguments (New-Env @{ Subject = $Subject }) $root
+        Assert-Refused (Get-Thrown { param($a) Use-CtsApprovalEnvelope @a } @(, $a))
+        @(Get-ChildItem -LiteralPath $root -Force).Count | Should -Be 0
+    }
+
+    It 'Use-CtsApprovalLedgerEntry refuses it before creating anything' {
+        $root = New-HostRoot
+        Assert-Refused (Get-Thrown { param($r, $d, $s) Use-CtsApprovalLedgerEntry -HostLabRoot $r -ApprovalSha256 $d -Subject $s -AttemptId ([guid]::NewGuid().ToString('D')) -Epoch 7 -ConsumerId 'consumer-1' -NowUtcEpoch 1234 } @($root, $script:Sha, $Subject))
+        @(Get-ChildItem -LiteralPath $root -Force).Count | Should -Be 0
     }
 }
 
@@ -2284,6 +2339,18 @@ Describe 'approval key store: one record at a time and as a whole' -Tag 'S14', '
 
     It 'a single record (not wrapped in an array) is a store of one' {
         Get-StoreOutcome (New-Rec) | Should -BeExactly 'None'
+    }
+
+    It 'a key without the uncompressed-point prefix, with the matching hash, fails the whole key store: prefix <Prefix>' -ForEach @(
+        @{ Prefix = '05' }, @{ Prefix = '02' }, @{ Prefix = '00' }
+    ) {
+        $keyHex = $Prefix + $script:Signer.PublicKeyHex.Substring(2)
+        $keyHash = (Get-TestSha256Hex ([Convert]::FromHexString($keyHex))).ToUpperInvariant()
+        $bad = New-Rec @{ EnrolledAuthorityId = 'other'; PublicKeyHex = $keyHex; PublicKeySha256 = $keyHash }
+        $good = New-Rec
+        Get-StoreOutcome @($good, $bad) | Should -BeExactly 'Key'
+        Get-StoreOutcome @($bad, $good) | Should -BeExactly 'Key'
+        Get-Verdict (New-Env) @{ EnrolledAuthorities = @($good, $bad) } | Should -BeExactly 'Key'
     }
 
     It 'one malformed record blocks every authority: <Name>' -ForEach @(

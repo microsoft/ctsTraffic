@@ -30,7 +30,7 @@ scenario supplies criteria. Approval gates still apply under
 | S0 | Contract frozen ([design/plan-reconciled.md](design/plan-reconciled.md)) |
 | S1, S2, S3, S4, S5, S6, S7, S13, S15, S17 | **Closed** (`security-sdl` and Vault PASS per the handoff brief; S17 offline only) |
 | S9a, S9b | **Closed** (tests only; S9b Vault PASS, no security gate needed) |
-| **S14** | **Implemented and tested, NOT closed.** Approval envelope, trusted-key verify, single-use ledger, `networkApply` binding (`src\ApprovalEnvelope.ps1`, optional `-ApprovalEnvelope` / `-ApprovalContext` on `Set-CtsTestNetwork`). Vault PASS on the pre-fix code; `security-sdl` returned NEEDS-ITERATION (SEC-S14-01..05, -07 fixed; tests green: `ApprovalEnvelope` 678 (+2 skipped), `TestNetwork` 749, `EntryScripts` 64). Remaining: `security-sdl` re-review and Vault re-check of the fixed code pending; S14 OPEN; SEC-S14-06 |
+| **S14** | **Closed (offline).** Approval envelope, trusted-key verify, single-use ledger, `networkApply` binding (`src\ApprovalEnvelope.ps1`, optional `-ApprovalEnvelope` / `-ApprovalContext` on `Set-CtsTestNetwork`). `security-sdl` re-review closed SEC-S14-01..05 and -07; Vault PASS on the fixed code. `cleanup`/`enrollment` now fail closed (SEC-S14-06; [S16 obligations](HANDOFF-amd64.md#s16-approval-obligations)). Tests: `ApprovalEnvelope` 694 (+2 skipped, run `20270102T075818Z`), `TestNetwork` 763 |
 | S8 | Not started (link-local resolver, blocking `security-sdl`); after S14 |
 | S10 | Not started (adapter and approval wiring); after S8 |
 | S16, S11 | Not started; after S10 (S16 also needs S14, S15, S9a, and S8 for link-local) |

@@ -44,7 +44,7 @@ Dependency order: S14 close -> S8 -> S10 -> {S16, S11} -> S12.
 | S13 | Canonical JSON and safe-path/pinned-handle helpers | Closed | `security-sdl` + Vault PASS | S13-F2, F5, F6 |
 | S15 | Launch boundary: semantic argument registry and `ConvertTo-CtsWindowsCommandLine` | Closed | `security-sdl` + Vault PASS recorded in session logs, not in repo | SEC-S15-01 (S16 entry condition), -02, -03; Vault O1 |
 | S17 | ARM64 tool/architecture parameterisation (bugcheck path); enrollment deferred | Closed (offline) | `security-sdl` + Vault PASS | S17-F6, F7; no live ARM64 bugcheck |
-| **S14** | Approval envelope, trusted-key verify, single-use ledger, `networkApply` binding | **Implemented and tested, NOT closed** | Vault PASS on the pre-fix code; `security-sdl` returned NEEDS-ITERATION (recorded in session logs, not in repo) | See S14 detail below: re-review, Vault re-check, SEC-S14-06 |
+| **S14** | Approval envelope, trusted-key verify, single-use ledger, `networkApply` binding | Closed (offline) | `security-sdl` PASS (SEC-S14-01..07 closed) + Vault PASS (recorded in session logs, not in repo) | See S14 detail below |
 | S8 | Link-local resolver | Not started | Blocking `security-sdl` review required | Depends on S4, S6, S7 (closed) |
 | S10 | Adapter and approval wiring | Not started | `security-sdl` required | After S8; S9b advisory: cap the expanded instance count above 256 |
 | S16 | Plan-driven runner | Not started | Reviews per the contract | After S10; entry conditions SEC-S15-01 and SEC-S14-06; D3/D8 items |
@@ -55,20 +55,36 @@ Dependency order: S14 close -> S8 -> S10 -> {S16, S11} -> S12.
 `-ApprovalEnvelope` / `-ApprovalContext` seam on `Set-CtsTestNetwork`; tests are
 `Tests\ApprovalEnvelope.Tests.ps1`. `security-sdl` raised SEC-S14-01 (Medium: the
 seam trusted caller context), -02 (Medium: no input length cap), -03 to -05
-(Low) and -07 (domain tag). The fixes for SEC-S14-01..05 and -07 are applied and
-the tests are green at handoff (`ApprovalEnvelope` 678
-plus 2 intentional skips, `TestNetwork` 749, `EntryScripts` 64; full sweep 2026-12-29).
-The `security-sdl` re-review and the Vault re-check of the **fixed** code have
-**not** been done. The full earlier mutation harness for S14 was only partly
-rerun: the new-fix mutants (66) were all killed except the equivalent ones; the
-older families were not rerun after the fixes. S14 therefore stays **open**.
-Remaining to close S14:
+(Low) and -07 (domain tag). The `security-sdl` re-review closed SEC-S14-01..05
+and -07, and Vault passed the fixed code. Test counts: `ApprovalEnvelope` 694
+plus 2 intentional skips (run `20270102T075818Z`, with the SEC-S14-06 tests),
+`TestNetwork` 763. The full earlier mutation
+harness for S14 was only partly rerun: the new-fix mutants (66) were all killed
+except the equivalent ones; the older families were not rerun after the fixes.
 
-1. `security-sdl` re-review of the fixed code.
-2. Vault re-check of the fixed code.
-3. SEC-S14-06: the `cleanup` and `enrollment` `OperationSha256` is
-   caller-supplied. It needs a canonical, domain-separated operation preimage
-   that the consumer recomputes. This is an S16 entry condition.
+SEC-S14-06 is now fail-closed: `cleanup` and `enrollment` are refused with code
+`Subject` wherever an envelope can be verified or consumed, and the
+caller-supplied `OperationSha256` parameter is removed. A targeted review of
+that change passed (`security-sdl`, built-in security review, bug-hunter,
+Vault), so S14 is closed for the offline scope. Host enrollment is not done.
+
+#### S16 approval obligations
+
+Before `cleanup` or `enrollment` can be enabled, S16 must:
+
+- build a typed operation object and hash it with canonical JSON under a fixed
+  domain (`ctsReliability.cleanupOperation/1`,
+  `ctsReliability.enrollmentOperation/1`);
+- bind the host and `planSha256`; for cleanup, the target run/journal and the
+  exact removals; for enrollment, the action, store path, current record digest,
+  new key id, hash and epoch, key name, scope and ACL;
+- execute only from the hashed in-memory object;
+- keep first enrollment a separate, explicit owner step.
+
+S16 must also make the approval gate mandatory on the apply path (the
+`Set-CtsTestNetwork.ps1` wrapper script is currently ungated) and supply
+`HostLabRoot` and `EnrolledAuthorities` from fixed, admin-only, ACL-verified
+configuration.
 
 **Per-slice requirements for what is not started.**
 
@@ -79,8 +95,9 @@ Remaining to close S14:
   rejections. Needs `security-sdl` PASS on S4 (met) and, by the order above, S14
   closed first.
 - **S16:** must refuse any plan with non-empty `blockers`; must supply the S9a
-  D3 and D8 items; applies the S14 envelope; must satisfy SEC-S15-01 (value
-  grammars and repeat cap); link-local instances need S8.
+  D3 and D8 items; applies the S14 envelope and meets the
+  [S16 approval obligations](#s16-approval-obligations); must satisfy SEC-S15-01
+  (value grammars and repeat cap); link-local instances need S8.
 - **S11:** retire `Get-CtsG1bBaselinePlan`, `Assert-CtsG1bPresetFields`, the legacy
   fixture, presets and private check and their tests; keep the golden
   equivalence outputs as committed vectors.
@@ -181,13 +198,13 @@ advisories are in the review logs, not preserved in the repository.
 | S9b | Vault advisory (low) | Port rules open on every scenario link of a listener VM (S5 design; document it) |
 | S9b | Vault advisory (low) | The expanded instance count is not capped above the declared 256; add an `SCN-LIMIT` cap in S4/S10 |
 | S9b | Vault advisory (low) | Wildcard auto-port ordering by scope (any/ipv4/ipv6) is deterministic and pinned; add it to the contract wording |
-| S14 | SEC-S14-06 | `cleanup`/`enrollment` `OperationSha256` is caller-supplied (S16 entry condition) |
+| S14 | SEC-S14-06 | Closed: `cleanup`/`enrollment` fail closed. Enabling them needs the [S16 approval obligations](#s16-approval-obligations) |
 | S14 | Accepted residual | An administrator can pre-create or delete ledger files (no ACL or MAC); harden the ACL in S16 |
 | S14 | Accepted residual | The epoch is equality-only (no monotonic advance) |
 | S14 | Accepted residual | `attemptId` is a fresh GUID with no issuance registry |
 | S14 | Accepted residual | PowerShell 7.0-7.4 lacks `ConvertFrom-Json -DateKind`; the host guard now requires 7.5+ (a prerelease of exactly 7.5.0 is rejected), so this only matters if the guard is bypassed |
 | S14 | Accepted residual | Unknown members in store records and context are ignored |
-| S14 | Accepted residual | Only `networkApply` is wired; `run`, `firewall`, `binaryStage`, `cleanup` and `enrollment` are verified but not yet gated |
+| S14 | Accepted residual | Only `networkApply` is wired; `run`, `firewall` and `binaryStage` are verified but not yet gated (`cleanup` and `enrollment` are refused) |
 | S14 | Accepted residual | `ExpectedEndpoint` and `MachineId` are caller-supplied until S16 derives them from plan and host |
 | S14 | Accepted residual | `HostLabRoot` and `EnrolledAuthorities` must come from fixed host configuration and the ACL-verified key store; S16 wires that |
 | S14 | Accepted residual | S14 should consume the S13 canonical helper (it does) rather than the C# `CanonicalJson` at `PilotHostAdmissionWrapper.ps1:~1542` (checked: present) |
