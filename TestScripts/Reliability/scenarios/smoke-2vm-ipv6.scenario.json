@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 2,
+  "scenarioId": "smoke-2vm-ipv6",
+  "scenarioVersion": 1,
+  "description": "S16-min smoke run: one finite TCP duplex client on VM B against one server on VM A over the IPv6 test link AB.",
+  "goal": "1B",
+  "participants": [
+    { "role": "server", "vm": "A" },
+    { "role": "client", "vm": "B" }
+  ],
+  "links": [
+    { "linkId": "AB", "vms": ["A", "B"] }
+  ],
+  "reachability": "diagonal",
+  "requires": { "ipv4Min": 1, "ipv6Min": 1, "linkLocal": "none" },
+  "instances": [
+    { "id": "server-ab", "role": "server", "mode": "server", "bind": { "link": "AB", "family": "ipv6", "indices": [0] }, "port": 4444, "persistent": false, "listen": "bind" },
+    { "id": "client-b", "role": "client", "mode": "client", "bind": { "link": "AB", "family": "ipv6", "indices": [0] }, "peer": { "instance": "server-ab" } }
+  ],
+  "workload": {
+    "protocol": "tcp",
+    "io": "iocp",
+    "pattern": "duplex",
+    "verify": "data",
+    "connections": 8,
+    "transferBytes": 104857600,
+    "statusUpdateMs": 1000,
+    "timeLimitMs": 240000,
+    "stopAfterIterations": 1
+  },
+  "iterations": {
+    "warmup": 0,
+    "measured": 1,
+    "coolDown": {
+      "quiescence": { "clientsExited": true, "testPortConnectionsRemaining": 0, "cpuBelowPercent": 5, "settleSeconds": 10, "timeoutSeconds": 60 }
+    }
+  },
+  "collect": { "leak": { "enabled": false }, "metrics": [], "sampleIntervalMs": 5000, "requiredSnapshotFields": [] },
+  "instrumentation": { "applicationVerifier": "disabled", "driverVerifier": "disabled", "faultInjection": "none" },
+  "watchdog": { "watchdogMs": 600000 }
+}

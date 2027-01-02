@@ -327,7 +327,10 @@ family (see [Plan, approval binding and guest apply](#plan-approval-binding-and-
 2. `Set-CtsTestNetwork.ps1 -AddressFamily IPv4 -PlanPath <new plan>`.
    Review the plan, including `HostInformation`, and approve its SHA-256.
 3. `Set-CtsTestNetwork.ps1 -AddressFamily IPv4 -Apply -PlanPath <plan>
-   -ApprovedPlanSha256 <hash> -EvidencePath <new journal>`.
+   -ApprovedPlanSha256 <hash> -EvidencePath <new journal>
+   -ApprovalEnvelopePath <networkApply envelope> -ScenarioPath <scenario>
+   -SnapshotPath <snapshot> -RunId <RunId>`. The envelope, runner config and
+   elevation requirements are in the [scenario runner](../scenario-runner.md).
 4. `Set-CtsTestNetwork.ps1 -AddressFamily IPv4 -Verify -EvidencePath <new
    file>` until `Ready`. `-AddressFamily Both` verifies both families in one
    evidence file; add `-Mesh` to check every address pair.

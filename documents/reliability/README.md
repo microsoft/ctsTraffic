@@ -61,6 +61,7 @@ must be done on an ARM64 device). The frozen slice contract (S0-S17) is
 | Current state, lab, approvals, blockers, next steps | [STATUS](STATUS.md) | Every session |
 | Goals, promises, scenario families (examples and later catalog), IO models, address families, verification mode, CSV policy, fault types, optional-criteria matrix | [Goals and scenario catalog](goals-and-scenarios.md) | Designing or judging any scenario |
 | Run inputs, phase steps, and result bundle for any run | [Run lifecycle](run-lifecycle.md) | Runner design, result bundles |
+| Operator commands for the live smoke runner (config, enrollment, envelopes, phases) | [Scenario runner](scenario-runner.md) | Running a smoke scenario |
 | Build order, gates, phase measurement IDs (SET/EXE/CLN) | [End-to-end readiness plan](end-to-end-readiness-plan.md) | Choosing the next phase, gate checks |
 | Guest clock alignment requirements and operator procedure | [Clock alignment](deliverables/clock-alignment.md) | Clock script work or lab use; current 1000 ms baseline versus legacy apply |
 | Test-NIC IPv4/IPv6 setup, external isolation rules and operator procedure | [Test network](deliverables/test-network.md) | Address setup, isolation evidence, pilot per family |
