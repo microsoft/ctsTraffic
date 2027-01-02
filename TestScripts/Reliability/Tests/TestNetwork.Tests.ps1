@@ -146,6 +146,7 @@ BeforeAll {
             Probes = @((New-NoRouteProbe '192.0.2.1'), (New-NoRouteProbe '2001:db8::1'), (New-NoRouteProbe 'fd00:ffff::1')) + @($cross.Probes)
             PinnedProbes = @($cross.Pinned); ActiveProbes = @($cross.Active)
             FirewallRules = New-Section @()
+            FirewallProfiles = New-Section @('Domain', 'Private', 'Public' | ForEach-Object { [pscustomobject]@{ Name = $_; Enabled = 'True'; DefaultInboundAction = 'Block'; DisabledInterfaceAliases = @() } })
             RemoteAccess = New-Section @([pscustomobject]@{ Present = $true; Services = @(New-Svc 'RemoteAccess' 'Stopped' 4) })
             Loopback = New-Section @([pscustomobject]@{ IPv4 = 1; IPv6 = 1 })
         }
@@ -612,19 +613,24 @@ Describe 'route lookup classifier' {
         }
         $script:LabSignature = New-SignatureLookup -Remove 'Destination', 'Routes'
         # Runs the real guest script in Reach mode with stand-in cmdlets; Find-NetRoute throws, optionally with a MessageId.
-        function Invoke-FakeRouteRecord($MessageId) {
+        function Invoke-FakeRouteRecord($MessageId, [object[]]$RouteOutput, [string]$Source = '') {
             $fakeMessageId = $MessageId
+            $fakeRouteOutput = $RouteOutput
             function Get-NetAdapter { [CmdletBinding()] param([switch]$IncludeHidden) }
             function Find-NetRoute {
-                [CmdletBinding()] param([string]$RemoteIPAddress)
+                [CmdletBinding()] param([string]$LocalIPAddress, [string]$RemoteIPAddress)
+                if ($fakeRouteOutput) { return $fakeRouteOutput }
                 $ex = [System.InvalidOperationException]::new('simulated route lookup failure')
                 if ($null -ne $fakeMessageId) { Add-Member -InputObject $ex -NotePropertyName MessageId -NotePropertyValue $fakeMessageId }
                 throw $ex
             }
             function Get-CimInstance { [CmdletBinding()] param([string]$ClassName, [string]$Filter) }
             function Get-NetNeighbor { [CmdletBinding()] param([string]$IPAddress) }
-            $guest = [scriptblock]::Create((& (Get-Module CtsReliability) { $script:CtsTestNetworkGuestScript }).ToString())
-            (& $guest -Mode Reach -NicMac '00155D000001' -PeerAddress '192.0.2.1' -TimeoutMs 100).Route
+            $script = & (Get-Module CtsReliability) { $script:CtsTestNetworkGuestScript }
+            # With a source, Reach mode echoes through ping.exe; replace that door so nothing is sent.
+            $pingDoor = $script.Ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-PingExe' }, $true).Extent.Text
+            $guest = [scriptblock]::Create($script.ToString().Replace($pingDoor, 'function Invoke-PingExe([string[]]$Arguments) { [pscustomobject]@{ Lines = @(); ExitCode = 1 } }'))
+            (& $guest -Mode Reach -NicMac '00155D000001' -PeerAddress '192.0.2.1' -TimeoutMs 100 -SourceAddress $Source).Route
         }
     }
     BeforeEach { Set-NoRoutePatterns @($script:L0Fixture) }
@@ -686,6 +692,25 @@ Describe 'route lookup classifier' {
         $record.ErrorType | Should -Be 'System.InvalidOperationException'
         $record.PSObject.Properties.Name | Should -Contain 'MessageId'
         $record.MessageId | Should -Be $MessageId
+    }
+
+    It 'records the source address of the route interface (source argument: <Source>; matches: <Matches>)' -ForEach @(
+        @{ Source = ''; Matches = 1; Expected = '192.168.1.1'; Outcome = 'RouteFound' }
+        @{ Source = '192.168.1.1'; Matches = 1; Expected = '192.168.1.1'; Outcome = 'RouteFound' }
+        @{ Source = ''; Matches = 0; Expected = $null; Outcome = 'QueryFailed' }
+        @{ Source = '192.168.1.1'; Matches = 2; Expected = $null; Outcome = 'QueryFailed' }
+    ) {
+        $output = @([pscustomobject]@{ InterfaceIndex = 11; InterfaceAlias = 'NIC-AB'; DestinationPrefix = '192.0.2.0/24'; NextHop = '0.0.0.0' })
+        # An address on another interface never counts as a match.
+        $output += [pscustomobject]@{ InterfaceIndex = 12; IPAddress = '192.168.2.1' }
+        foreach ($i in 1..2 | Select-Object -First $Matches) { $output += [pscustomobject]@{ InterfaceIndex = 11; IPAddress = "192.168.1.$i" } }
+        $record = Invoke-FakeRouteRecord $null -RouteOutput $output -Source $Source
+        $record.Completed | Should -BeTrue
+        $record.Source | Should -BeExactly $Source
+        @($record.Routes).Count | Should -Be 1
+        if ($null -eq $Expected) { $null -eq $record.Routes[0].SourceAddress | Should -BeTrue }
+        else { $record.Routes[0].SourceAddress | Should -BeExactly $Expected }
+        Get-RouteOutcome $record | Should -Be $Outcome
     }
 
     It 'treats NoRoute to the peer as Failed and QueryFailed as Insufficient' {
@@ -3149,6 +3174,41 @@ Describe 'three-VM cross-link gates (I6)' {
         (Get-Isolation $fixture).Status | Should -Be 'Isolated'
     }
 
+    It 'gives InsufficientEvidence (I6-Mgmt) without test ports when <Case>' -ForEach @(
+        @{ Case = 'the profile section is missing'; Mutate = { param($d) $d.PSObject.Properties.Remove('FirewallProfiles') } }
+        @{ Case = 'the profile section failed'; Mutate = { param($d) $d.FirewallProfiles = New-FailedSection } }
+        @{ Case = 'a profile is missing'; Mutate = { param($d) $d.FirewallProfiles.Data = @($d.FirewallProfiles.Data | Select-Object -First 2) } }
+        @{ Case = 'there is a fourth profile'; Mutate = { param($d) Add-SectionItem $d.FirewallProfiles ([pscustomobject]@{ Name = 'Other'; Enabled = 'True'; DefaultInboundAction = 'Block'; DisabledInterfaceAliases = @() }) } }
+        @{ Case = 'a name is repeated in place of another'; Mutate = { param($d) $d.FirewallProfiles.Data[1].Name = 'Domain' } }
+        @{ Case = 'Enabled is empty'; Mutate = { param($d) $d.FirewallProfiles.Data[0].Enabled = '' } }
+        @{ Case = 'DefaultInboundAction is missing'; Mutate = { param($d) $d.FirewallProfiles.Data[1].PSObject.Properties.Remove('DefaultInboundAction') } }
+        @{ Case = 'the disabled interface list is missing'; Mutate = { param($d) $d.FirewallProfiles.Data[2].PSObject.Properties.Remove('DisabledInterfaceAliases') } }
+    ) {
+        $fixture = New-Fixture -VmCount 3
+        & $Mutate (Get-GuestData $fixture 'ctsRel-A')
+        $result = Get-Isolation $fixture
+        $result.Status | Should -Be 'InsufficientEvidence'
+        @($result.Findings).Count | Should -Be 0
+        @($result.Insufficient | ForEach-Object Rule | Sort-Object -Unique) | Should -Be @('I6-Mgmt')
+    }
+
+    It 'blocks (I6-Mgmt) without test ports when a firewall profile has <Field> = <Value>' -ForEach @(
+        @{ Field = 'Enabled'; Value = 'False' }
+        @{ Field = 'Enabled'; Value = 'NotConfigured' }
+        @{ Field = 'DefaultInboundAction'; Value = 'Allow' }
+        @{ Field = 'DefaultInboundAction'; Value = 'NotConfigured' }
+        @{ Field = 'DisabledInterfaceAliases'; Value = @('NIC-AB') }
+    ) {
+        $fixture = New-Fixture -VmCount 3
+        (Get-GuestData $fixture 'ctsRel-A').FirewallProfiles.Data[2].$Field = $Value
+        $result = Get-Isolation $fixture
+        $result.Status | Should -Be 'Blocked'
+        @(Get-Rules $result) | Should -Be @('I6-Mgmt')
+        @($result.Findings).Count | Should -Be 1
+        $result.Findings[0].Detail | Should -BeLike '*profile Public*'
+        @($result.Insufficient).Count | Should -Be 0
+    }
+
     It 'derives the test ports from the firewall config and leaves the WinRM management rule out' {
         $config = [pscustomobject]@{ firewall = [pscustomobject]@{ rules = @(
                     [pscustomobject]@{ name = 'ctsRel-WinRM-HTTP'; protocol = 'TCP'; localPort = '5985' }
@@ -3332,7 +3392,7 @@ Describe 'guest script API contract' {
         if (-not $class) { Set-ItResult -Skipped -Because 'Not run: Win32_PingStatus is not available here.'; return }
         foreach ($name in 'Address', 'Timeout', 'StatusCode', 'ProtocolAddress') { @($class.CimClassProperties | ForEach-Object Name) | Should -Contain $name }
         $required = 'Find-NetRoute', 'Get-NetNeighbor', 'Get-NetIPAddress', 'Get-NetRoute', 'Get-NetIPInterface', 'Set-Service', 'Stop-Service'
-        $checked = $required + @('Get-NetAdapter', 'Get-NetAdapterBinding', 'Get-NetFirewallRule', 'Get-DnsClientServerAddress', 'Get-CimInstance', 'Get-Service', 'New-NetIPAddress', 'Remove-NetIPAddress')
+        $checked = $required + @('Get-NetAdapter', 'Get-NetAdapterBinding', 'Get-NetFirewallRule', 'Get-NetFirewallPortFilter', 'Get-NetFirewallAddressFilter', 'Get-NetFirewallProfile', 'Get-DnsClientServerAddress', 'Get-CimInstance', 'Get-Service', 'New-NetIPAddress', 'Remove-NetIPAddress')
         $missing = @($checked | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
         if ($missing) { Set-ItResult -Skipped -Because "Not run: $($missing -join ', ') not available here."; return }
         $scripts = & (Get-Module CtsReliability) { $script:CtsTestNetworkGuestScript; $script:CtsTestNetworkApplyScript }
@@ -3382,12 +3442,14 @@ Describe 'guest echo helpers and reachability evidence (SEC-S6)' {
         }
         $script:FakePing = 'function Invoke-PingExe([string[]]$Arguments) { $global:PingCalls += , @($Arguments); [pscustomobject]@{ Lines = @($global:PingLines); ExitCode = [int]$global:PingExit } }'
         $script:FakeApi = 'function Send-ApiEcho([Net.IPAddress]$Peer, [int]$Milliseconds) { $global:ApiCalls += , @($Peer.ToString(), $Milliseconds, $Peer.GetType().FullName); if ($global:ApiThrow) { throw "send failed" }; if ($global:ApiNull) { return $null }; [pscustomobject]@{ Status = $global:ApiStatus } }'
+        $script:ThrowingApi = 'function Send-ApiEcho([Net.IPAddress]$Peer, [int]$Milliseconds) { throw $global:ApiException }'
+        function New-PingFailure([int]$Code) { [Net.NetworkInformation.PingException]::new('send failed', [ComponentModel.Win32Exception]::new($Code)) }
         function Reset-FakeState {
             $global:PingCalls = @(); $global:PingLines = @(); $global:PingExit = 0
             $global:ApiCalls = @(); $global:ApiThrow = $false; $global:ApiNull = $false; $global:ApiStatus = 'Success'
             $global:CimCalls = 0
         }
-        function Remove-FakeState { foreach ($n in 'PingCalls', 'PingLines', 'PingExit', 'ApiCalls', 'ApiThrow', 'ApiNull', 'ApiStatus', 'CimCalls', 'EchoExit', 'EchoOutput') { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue } }
+        function Remove-FakeState { foreach ($n in 'PingCalls', 'PingLines', 'PingExit', 'ApiCalls', 'ApiThrow', 'ApiNull', 'ApiStatus', 'CimCalls', 'EchoExit', 'EchoOutput', 'ApiException') { Remove-Variable -Name $n -Scope Global -ErrorAction SilentlyContinue } }
         function Use-UICulture([string]$Name, [scriptblock]$Body) {
             $saved = [Globalization.CultureInfo]::CurrentUICulture
             try { [Globalization.CultureInfo]::CurrentUICulture = [Globalization.CultureInfo]::GetCultureInfo($Name); & $Body }
@@ -3404,6 +3466,7 @@ Describe 'guest echo helpers and reachability evidence (SEC-S6)' {
             function Get-NetFirewallRule { }
             function Get-NetFirewallPortFilter { }
             function Get-NetFirewallAddressFilter { }
+            function Get-NetFirewallProfile { }
             function Find-NetRoute { throw 'stand-in' }
             $guest = New-PatchedGuest $Patch
             & $guest -Mode Observe -FirewallScript '' -FirewallConfig $null -Probes @() -NicMac '' -PeerAddress '' -TimeoutMs 0 -SourceAddress '' -PinnedProbes @() -ActiveProbes $Active
@@ -3433,6 +3496,7 @@ Describe 'guest echo helpers and reachability evidence (SEC-S6)' {
             function Get-NetFirewallRule { }
             function Get-NetFirewallPortFilter { }
             function Get-NetFirewallAddressFilter { }
+            function Get-NetFirewallProfile { }
             function Find-NetRoute { throw 'stand-in' }
             $guest = New-PatchedGuest @{}
             & $guest -Mode Observe -FirewallScript '' -FirewallConfig $null -Probes @() -NicMac '' -PeerAddress '' -TimeoutMs 0 -SourceAddress '' -PinnedProbes @($Pair) -ActiveProbes @()
@@ -3506,6 +3570,54 @@ Describe 'guest echo helpers and reachability evidence (SEC-S6)' {
             $global:ApiCalls.Count | Should -Be 1
         }
 
+        It 'records Win32 1231 (network unreachable) from the send as a usable no-reply: <Peer>' -ForEach @(
+            @{ Peer = '192.168.9.9' }, @{ Peer = 'fd00:9::9' }
+        ) {
+            $global:ApiException = New-PingFailure 1231
+            $probe = @((Invoke-GuestObserve -Active @($Peer) -Patch @{ 'Send-ApiEcho' = $script:ThrowingApi }).ActiveProbes)[0]
+            $probe.Ok | Should -BeTrue
+            $probe.Replied | Should -BeFalse
+            . ([scriptblock]::Create($script:ThrowingApi))
+            . ([scriptblock]::Create((Get-GuestFunctionText 'Invoke-ApiEchoProbe')))
+            (Invoke-ApiEchoProbe $Peer 1000).Status | Should -BeExactly 'NetworkUnreachable'
+        }
+
+        It 'records no usable result for another send failure: <Case>' -ForEach @(
+            @{ Case = 'Win32 1232'; Failure = { New-PingFailure 1232 } }
+            @{ Case = 'Win32 5'; Failure = { New-PingFailure 5 } }
+            @{ Case = 'a PingException without an inner exception'; Failure = { [Net.NetworkInformation.PingException]::new('send failed') } }
+            @{ Case = 'a thrown string naming 1231'; Failure = { 'Windows System Error 1231' } }
+        ) {
+            $global:ApiException = & $Failure
+            $probe = @((Invoke-GuestObserve -Active @('192.168.9.9') -Patch @{ 'Send-ApiEcho' = $script:ThrowingApi }).ActiveProbes)[0]
+            $probe.Ok | Should -BeFalse
+            $probe.Replied | Should -BeFalse
+        }
+
+        It 'does not let a 1231 no-reply replace the route evidence: <Case> route lookup' -ForEach @(
+            @{ Case = 'a successful'; Completed = $true; Status = 'Blocked' }
+            @{ Case = 'an unrecognized failed'; Completed = $false; Status = 'InsufficientEvidence' }
+        ) {
+            Set-NoRoutePatterns @($script:L0Fixture)
+            $fixture = New-Fixture -VmCount 3
+            $data = Get-GuestData $fixture 'ctsRel-A'
+            $vm = @($fixture.Topology.Vms | Where-Object Name -eq 'ctsRel-A')[0]
+            $plan = & (Get-Module CtsReliability) { param($t, $v) Get-CtsTestNetworkProbePlan -Topology $t -Vm $v } $fixture.Topology $vm
+            $destination = @($plan.Entries | Where-Object Role -eq 'NonAttached')[0].Destination
+            $global:ApiException = New-PingFailure 1231
+            $observed = @((Invoke-GuestObserve -Active @($destination) -Patch @{ 'Send-ApiEcho' = $script:ThrowingApi }).ActiveProbes)[0]
+            $data.ActiveProbes = @($data.ActiveProbes | ForEach-Object { if ($_.Destination -eq $destination) { $observed } else { $_ } })
+            $route = @($data.Probes | Where-Object Destination -eq $destination)[0]
+            if ($Completed) {
+                $route.Completed = $true; $route.ErrorType = $null; $route.HResult = $null; $route.NativeErrorCode = $null; $route.CategoryReason = $null
+                $route.Routes = @([pscustomobject]@{ InterfaceIndex = 11; InterfaceAlias = 'NIC-AB'; DestinationPrefix = '192.168.0.0/16'; NextHop = '0.0.0.0'; SourceAddress = '192.168.1.1' })
+            }
+            else { $route.NativeErrorCode = 'Failed' }
+            $result = Get-Isolation $fixture
+            $result.Status | Should -Be $Status
+            @(@($result.Findings) + @($result.Insufficient) | ForEach-Object Rule | Sort-Object -Unique) | Should -Be @('I6-Route')
+        }
+
         It 'catches an answered echo in a <Culture> UI culture, where ping.exe text could not be parsed' -ForEach @(
             @{ Culture = 'zh-CN' }, @{ Culture = 'ja-JP' }, @{ Culture = 'fr-FR' }
         ) {
@@ -3554,6 +3666,53 @@ Describe 'guest echo helpers and reachability evidence (SEC-S6)' {
             . ([scriptblock]::Create((Get-GuestFunctionText 'Invoke-ApiEchoProbe')))
             $null = Invoke-ApiEchoProbe '192.168.9.9' $Milliseconds
             $script:SentMilliseconds | Should -Be $Sent
+        }
+    }
+
+    Context 'the firewall collector' {
+        It 'reads rules, filters and profiles from ActiveStore' {
+            # Each stand-in has data only in ActiveStore, as a rule or setting delivered by policy would.
+            function Get-NetAdapter { }
+            function Get-NetIPInterface { }
+            function Get-NetIPAddress { }
+            function Get-NetRoute { }
+            function Get-DnsClientServerAddress { }
+            function Get-NetAdapterBinding { }
+            function Find-NetRoute { throw 'stand-in' }
+            function Get-NetFirewallRule {
+                [CmdletBinding()] param($PolicyStore, $Direction, $Enabled, $Action, $Name)
+                if ($PolicyStore -eq 'ActiveStore') { [pscustomobject]@{ Name = 'GPO-Allow'; InstanceID = 'gpo' } }
+            }
+            function Get-NetFirewallPortFilter {
+                [CmdletBinding()] param([switch]$All, $PolicyStore)
+                if ($PolicyStore -eq 'ActiveStore') { [pscustomobject]@{ InstanceID = 'gpo'; Protocol = 'TCP'; LocalPort = '5000' } }
+            }
+            function Get-NetFirewallAddressFilter {
+                [CmdletBinding()] param([switch]$All, $PolicyStore)
+                if ($PolicyStore -eq 'ActiveStore') { [pscustomobject]@{ InstanceID = 'gpo'; RemoteAddress = 'LocalSubnet' } }
+            }
+            function Get-NetFirewallProfile {
+                [CmdletBinding()] param($PolicyStore)
+                if ($PolicyStore -ne 'ActiveStore') { return }
+                [pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultInboundAction = 'Block'; DisabledInterfaceAliases = $null }
+                [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultInboundAction = 'Block'; DisabledInterfaceAliases = @() }
+                [pscustomobject]@{ Name = 'Public'; Enabled = 'False'; DefaultInboundAction = 'Allow'; DisabledInterfaceAliases = @('NIC-AB') }
+            }
+            $guest = New-PatchedGuest
+            $observed = & $guest -Mode Observe -FirewallScript '' -FirewallConfig $null -Probes @() -NicMac '' -PeerAddress '' -TimeoutMs 0
+
+            $observed.FirewallRules.Ok | Should -BeTrue
+            @($observed.FirewallRules.Data | ForEach-Object { "$($_.Name)|$($_.Protocol)|$($_.LocalPort)|$($_.RemoteAddress)" }) | Should -Be @('GPO-Allow|TCP|5000|LocalSubnet')
+            $observed.FirewallProfiles.Ok | Should -BeTrue
+            @($observed.FirewallProfiles.Data | ForEach-Object { "$($_.Name)|$($_.Enabled)|$($_.DefaultInboundAction)|$(@($_.DisabledInterfaceAliases).Count)" }) |
+                Should -Be @('Domain|True|Block|0', 'Private|True|Block|0', 'Public|False|Allow|1')
+
+            # The gate reads the records as they arrive over remoting: an empty alias list is still an observed field.
+            $fixture = New-Fixture -VmCount 3
+            $observed.FirewallProfiles.Data[2] = [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultInboundAction = 'Block'; DisabledInterfaceAliases = @() }
+            (Get-GuestData $fixture 'ctsRel-A').FirewallProfiles = ConvertTo-Deserialized $observed.FirewallProfiles
+            Set-NoRoutePatterns @($script:L0Fixture)
+            (Get-Isolation $fixture).Status | Should -Be 'Isolated'
         }
     }
 

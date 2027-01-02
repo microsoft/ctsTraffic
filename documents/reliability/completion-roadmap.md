@@ -372,7 +372,7 @@ plan, not done. All come before any scenario-matrix work (Step 14).
 | S11 | **Not started.** Retire the legacy G1B builder; keep the golden vectors. After S10. |
 | S12 | **Not started.** Independent validation. Last. |
 
-Dependency order: S14 close, S8, S10, then S16 and S11, then S12.
+Dependency order: S8, S10, then S16 and S11, then S12 (S14 is closed).
 
 Canonical JSON digests are computed over the unterminated value (no trailing
 LF). A wildcard listen address is allowed only when explicit.

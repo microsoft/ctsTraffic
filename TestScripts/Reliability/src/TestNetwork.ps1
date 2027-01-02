@@ -3,7 +3,7 @@ Purpose:
     Dot-sourced helper library: test-network addressing for one or more planned addresses per test NIC and
     family (IPv4/IPv6), readiness (V1-V6), per-pair reachability (RCH, optional full mesh), and the
     external-connectivity isolation check (G1-G8, host rules H1-H9, cross-link gates I6-Route, I6-Active,
-    I6-Mgmt). I6-Fwd is G4 plus G5 (forwarding, advertising and router discovery disabled) and is reported
+    I6-Mgmt, which includes the guest firewall profile state). I6-Fwd is G4 plus G5 (forwarding, advertising and router discovery disabled) and is reported
     under those rule names. The claim is narrow: no guest-configured route to off-lab destinations.
     Host-mediated network-layer paths (forwarding, proxy ARP, NAT, RRAS) and host application relays are
     accepted host-trust risk and are recorded as information. Plans are schema ctsReliability.testNetworkPlan/2
@@ -286,17 +286,19 @@ $script:CtsTestNetworkGuestScript = {
         }
     }
     function Get-RouteRecord([string]$Destination, [string]$Source = '') {
+        # Locals here and in the nested blocks must not reuse a parameter name: names are case-insensitive, and a
+        # [string] parameter would silently turn an assigned array into a string.
         $record = [ordered]@{ Destination = $Destination; Source = $Source; Completed = $false; Routes = @(); ErrorType = $null; HResult = $null; NativeErrorCode = $null; CategoryReason = $null; MessageId = $null }
         try {
             $out = if ($Source) { @(Find-NetRoute -LocalIPAddress $Source -RemoteIPAddress $Destination -ErrorAction Stop) } else { @(Find-NetRoute -RemoteIPAddress $Destination -ErrorAction Stop) }
             $sources = @($out | Where-Object { $_.PSObject.Properties['IPAddress'] -and -not $_.PSObject.Properties['DestinationPrefix'] })
             $record.Routes = @($out | Where-Object { $_.PSObject.Properties['DestinationPrefix'] } | ForEach-Object {
                     $index = $_.InterfaceIndex
-                    $source = @($sources | Where-Object { $_.InterfaceIndex -eq $index })
+                    $routeSources = @($sources | Where-Object { $_.InterfaceIndex -eq $index })
                     [pscustomobject]@{
                         InterfaceIndex = [int]$_.InterfaceIndex; InterfaceAlias = [string]$_.InterfaceAlias
                         DestinationPrefix = [string]$_.DestinationPrefix; NextHop = [string]$_.NextHop
-                        SourceAddress = if ($source.Count -eq 1) { [string]$source[0].IPAddress } else { $null }
+                        SourceAddress = if ($routeSources.Count -eq 1) { [string]$routeSources[0].IPAddress } else { $null }
                     }
                 })
             $record.Completed = $true
@@ -329,7 +331,17 @@ $script:CtsTestNetworkGuestScript = {
         # outcome counts; any other status (for example a send failure) throws so the caller records no usable result.
         $p = $null
         if (-not [Net.IPAddress]::TryParse($Peer, [ref]$p)) { throw 'The echo peer is not an IP address.' }
-        $echo = Send-ApiEcho $p ([Math]::Max(1, $Milliseconds))
+        try { $echo = Send-ApiEcho $p ([Math]::Max(1, $Milliseconds)) }
+        catch {
+            # Win32 1231 (network unreachable) means the guest has no path to the peer, so it is a definite no-reply.
+            # Every other failure stays unusable. This never replaces the route evidence, which is judged separately.
+            for ($ex = $_.Exception; $ex; $ex = $ex.InnerException) {
+                if ($ex -is [ComponentModel.Win32Exception] -and $ex.NativeErrorCode -eq 1231) {
+                    return [pscustomobject]@{ Replied = $false; Status = 'NetworkUnreachable'; ExitCode = $null }
+                }
+            }
+            throw
+        }
         $status = if ($null -ne $echo) { [string]$echo.Status } else { '' }
         $definiteNoReply = @('TimedOut', 'DestinationNetworkUnreachable', 'DestinationHostUnreachable', 'DestinationUnreachable', 'DestinationProhibited', 'TtlExpired', 'TimeExceeded')
         if ($status -cne 'Success' -and $definiteNoReply -cnotcontains $status) { throw 'The echo API gave no usable status.' }
@@ -475,13 +487,14 @@ $script:CtsTestNetworkGuestScript = {
             catch { [pscustomobject]@{ Destination = $destination; Ok = $false; Replied = $false; ExitCode = $null } }
         })
     $result.FirewallRules = Read-Section {
-        # Every enabled inbound allow rule with its protocol, local ports and remote scope. A rule with no filter row is
-        # recorded as admitting everything, which is the conservative reading for the static I6-Mgmt gate.
+        # Every enabled inbound allow rule with its protocol, local ports and remote scope, from ActiveStore so that
+        # policy and dynamic rules are included. A rule with no filter row is recorded as admitting everything, which is
+        # the conservative reading for the static I6-Mgmt gate.
         $ports = @{}
-        foreach ($f in @(Get-NetFirewallPortFilter -All)) { $ports[[string]$f.InstanceID] = $f }
+        foreach ($f in @(Get-NetFirewallPortFilter -All -PolicyStore ActiveStore)) { $ports[[string]$f.InstanceID] = $f }
         $addresses = @{}
-        foreach ($f in @(Get-NetFirewallAddressFilter -All)) { $addresses[[string]$f.InstanceID] = $f }
-        foreach ($rule in @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow)) {
+        foreach ($f in @(Get-NetFirewallAddressFilter -All -PolicyStore ActiveStore)) { $addresses[[string]$f.InstanceID] = $f }
+        foreach ($rule in @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Enabled True -Action Allow)) {
             $id = [string]$rule.InstanceID
             $pf = $ports[$id]; $af = $addresses[$id]
             [pscustomobject]@{
@@ -489,6 +502,14 @@ $script:CtsTestNetworkGuestScript = {
                 Protocol = $(if ($pf) { [string]$pf.Protocol } else { 'Any' })
                 LocalPort = @(if ($pf) { @($pf.LocalPort) | ForEach-Object { [string]$_ } } else { 'Any' })
                 RemoteAddress = @(if ($af) { @($af.RemoteAddress) | ForEach-Object { [string]$_ } } else { 'Any' })
+            }
+        }
+    }
+    $result.FirewallProfiles = Read-Section {
+        foreach ($fwProfile in @(Get-NetFirewallProfile -PolicyStore ActiveStore)) {
+            [pscustomobject]@{
+                Name = [string]$fwProfile.Name; Enabled = [string]$fwProfile.Enabled; DefaultInboundAction = [string]$fwProfile.DefaultInboundAction
+                DisabledInterfaceAliases = @($fwProfile.DisabledInterfaceAliases | Where-Object { $_ } | ForEach-Object { [string]$_ })
             }
         }
     }
@@ -1188,7 +1209,28 @@ function Test-CtsExternalIsolation {
             elseif ($lookup.Outcome -ne 'NoRoute') { & $add $insufficient 'I6-Route' $vm.Name "Lookup $label was not a recognized outcome: $($lookup.Reason)" }
         }
 
-        # Static I6-Mgmt: no enabled inbound allow rule, generated or pre-existing, admits a test port from the management range.
+        # Static I6-Mgmt: the rule check below only holds if every firewall profile is enabled and blocks inbound by default.
+        $profileSection = Get-CtsProp $d 'FirewallProfiles'
+        if (-not $profileSection -or -not $profileSection.Ok) { & $add $insufficient 'I6-Mgmt' $vm.Name 'Firewall profiles were not observed.' }
+        else {
+            $observedProfiles = @($profileSection.Data)
+            if ($observedProfiles.Count -ne 3) { & $add $insufficient 'I6-Mgmt' $vm.Name "Expected 3 firewall profiles, observed $($observedProfiles.Count)." }
+            foreach ($profileName in 'Domain', 'Private', 'Public') {
+                $match = @($observedProfiles | Where-Object { Test-CtsScnOrdinalEq ([string](Get-CtsProp $_ 'Name')) $profileName })
+                if ($match.Count -ne 1) { & $add $insufficient 'I6-Mgmt' $vm.Name "Firewall profile $profileName was not observed exactly once."; continue }
+                $enabled = [string](Get-CtsProp $match[0] 'Enabled')
+                $inbound = [string](Get-CtsProp $match[0] 'DefaultInboundAction')
+                $aliasProperty = $match[0].PSObject.Properties['DisabledInterfaceAliases']
+                if ($enabled -eq '' -or $inbound -eq '' -or $null -eq $aliasProperty -or $null -eq $aliasProperty.Value) {
+                    & $add $insufficient 'I6-Mgmt' $vm.Name "Firewall profile $profileName was only partly observed."
+                }
+                if ($enabled -ne '' -and $enabled -cne 'True') { & $add $findings 'I6-Mgmt' $vm.Name "Firewall profile $profileName is not enabled." }
+                if ($inbound -ne '' -and $inbound -cne 'Block') { & $add $findings 'I6-Mgmt' $vm.Name "Firewall profile $profileName does not block inbound traffic by default." }
+                if ($aliasProperty -and @($aliasProperty.Value | Where-Object { $_ }).Count -gt 0) { & $add $findings 'I6-Mgmt' $vm.Name "Firewall profile $profileName is disabled on one or more interfaces." }
+            }
+        }
+
+        # No enabled inbound allow rule, generated or pre-existing, admits a test port from the management range.
         $testPorts = @(Get-CtsProp $record[0] 'TestPorts' | Where-Object { $null -ne $_ })
         if ($testPorts.Count -gt 0) {
             $rulesSection = Get-CtsProp $d 'FirewallRules'

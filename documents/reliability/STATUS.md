@@ -37,7 +37,7 @@ scenario supplies criteria. Approval gates still apply under
 | S12 | Not started (independent validation); last |
 | S16 rule | Refuse any plan with non-empty blockers (UDP plans carry `UDP-NOT-LAUNCHABLE`) |
 
-Order: S14 close, S8, S10, then S16 and S11, then S12. Carry-forward
+Order: S8, S10, then S16 and S11, then S12 (S14 is closed). Carry-forward
 ledger: [HANDOFF-amd64](HANDOFF-amd64.md#f-carry-forward-ledger).
 
 ## Lab (ARM64 laptop, provisioned 2026-12-27)

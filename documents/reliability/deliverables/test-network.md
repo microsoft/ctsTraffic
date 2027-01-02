@@ -112,7 +112,13 @@ open item is a planned GR1).
 | I6-Fwd | Not a separate finding: it is G4 plus G5 (forwarding, advertising and router discovery disabled), reported under those rule names |
 | I6-Route | The route lookup toward probe addresses on a link the VM is not attached to finds no route; toward an attached link it selects only that link's NICs and is on-link (no next hop). An unrecognized lookup failure is `InsufficientEvidence` |
 | I6-Active | Echo probes (the .NET ping API, returning an `IPStatus` value, not localized text) toward non-attached-link addresses. **Corroboration only**: a reply fails the check, but a missing reply never proves isolation; no usable echo result is `InsufficientEvidence` |
-| I6-Mgmt | Static: no enabled inbound allow rule, generated or pre-existing, admits a test port from the management range; unobserved rules are `InsufficientEvidence`. Management TCP 5985 evidence is separate (see Verify) |
+| I6-Mgmt | Static: no enabled inbound allow rule (`ActiveStore`), generated or pre-existing, admits a test port from the management range; and the Domain, Private and Public profiles (`ActiveStore`) are each enabled, block inbound by default and have no disabled interface aliases. Unobserved rules, or unobserved, missing or ambiguous profiles, are `InsufficientEvidence`; a rule value that cannot be parsed counts as admitting. Management TCP 5985 evidence is separate (see Verify) |
+
+**Lab guest prep for I6-Mgmt.** Rule scoping by program, service or package is
+not an exemption. Before verification, disable the stock Windows inbound allow
+rules with an `Any` or keyword local port (for example `CoreNet-IPHTTPS-In`) in
+each lab guest; the gate flags them. It also flags any other rule that admits a
+test port from the management range.
 
 ### Hyper-V and host rules (read-only)
 
@@ -217,7 +223,7 @@ enabled-count cap equals 64 now, so `LAB-ADDR-NOTENABLED` can no longer
 fire (`Get-CtsLabAddressCapErrors`). The guest apply script repeats the
 24 / 64 limit on each step.
 
-**Optional approval gate (slice S14, not closed).** `Set-CtsTestNetwork` also accepts
+**Optional approval gate (slice S14, closed offline).** `Set-CtsTestNetwork` also accepts
 `-ApprovalEnvelope` and `-ApprovalContext`, given together. Omitted, behaviour is
 unchanged and the plan-hash binding above is the only gate. Given, a signed,
 single-use approval from an enrolled authority must verify against the plan, the

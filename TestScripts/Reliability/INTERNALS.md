@@ -290,9 +290,9 @@ suspend-margin calibration, and connected benign + replacement `ctsTraffic.exe` 
 ### ApprovalEnvelope (S14 approval gate)
 
 `src\ApprovalEnvelope.ps1` loads with the module but its functions are **not
-exported** (the export count stays 77). It is implemented and tested; slice S14 is
-**open pending re-review of the SEC-S14-06 fix** (see
-[HANDOFF-amd64](../../documents/reliability/HANDOFF-amd64.md)).
+exported** (the export count stays 77). Slice S14 is closed for the offline
+scope (see [HANDOFF-amd64](../../documents/reliability/HANDOFF-amd64.md)); host
+enrollment is not done.
 Only `networkApply` is wired, through an optional seam on `Set-CtsTestNetwork`.
 It requires PowerShell 7.5 or later.
 

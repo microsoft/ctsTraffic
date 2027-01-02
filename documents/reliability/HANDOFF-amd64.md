@@ -27,7 +27,7 @@ Code internals: [INTERNALS](../../TestScripts/Reliability/INTERNALS.md).
 
 ## b. Slice status
 
-Dependency order: S14 close -> S8 -> S10 -> {S16, S11} -> S12.
+Dependency order: S8 -> S10 -> {S16, S11} -> S12 (S14 is closed).
 
 | Slice | What it is | State | Gate evidence | Open carry-forwards |
 | --- | --- | --- | --- | --- |
@@ -289,5 +289,5 @@ Scheduled for when the user returns to the ARM64 laptop `DESKTOP-BCUQIHL`.
   `C:\ctsReliability`** meanwhile. Never touch `wesp-test`, the golden VHDX or
   `lab.local.json`.
 
-Nothing else requires an ARM64 device. S8, S10, S14 close, S16 build, S11, S12
+Nothing else requires an ARM64 device. S8, S10, S16 build, S11, S12
 and the hardening bundle can all be done offline on the workstation.
