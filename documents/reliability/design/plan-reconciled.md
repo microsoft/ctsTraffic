@@ -100,6 +100,9 @@ Launch resolver (S8, guest-side, per instance): (1) NIC by MAC, exactly one matc
 (5) on-link `fe80::/64` route, no next hop; (6) the zone is identical for `-Bind`/`-Target` on that guest. Any failure => launch BLOCKED (no fallback to routable, no retry of unknown). Resolved values go to evidence only, never back into
 the approved plan; post-run verify records LL addresses/ifIndex and fails the RUN if they changed. `ConvertTo-CtsTestAddress` stays strict; new `ConvertTo-CtsLinkLocalTarget`. Not pinned: no identifier-randomization changes.
 Host loopback `-Target:fe80::1%1` scope-id parse confirmed offline in S8.
+Note (2027-01-02): that confirmation was **Not run**. It is deferred, to be checked in a lab guest; the ctsTraffic zone parse stays unconfirmed.
+The translator change planned in the S8 working plan (§1.4, not in repo) was dropped: `preflight-linklocal` is still listed only when `requires.linkLocal`
+is `verify`, even if a bind is `linklocal`. Known gap: link-local targets have no path to send traffic until S16.
 
 ## 6. Approval identity (non-self-referential)
 

@@ -1,17 +1,38 @@
-# Read-only network evidence; it does not authorize or send traffic.
+<#
+Purpose:
+    Dot-sourced helper library: read-only network evidence for a pilot endpoint (address or selected route) and its
+    evaluation; it does not authorize or send traffic. -AddressScope LinkLocal takes zoned link-local literals,
+    looked up only on their own interface; the default is routable.
+
+Preconditions:
+    - Loaded as part of CtsReliability.psm1 on PowerShell 7.5+; the guest script block runs on Windows PowerShell 5.1.
+    - Live sampling needs an open guest session.
+
+Post-conditions:
+    - Dot-sourcing defines functions and a script block only.
+    - Nothing is changed on a guest; an unreadable sample throws and evaluation returns findings as strings.
+#>
 
 $script:CtsPilotNetworkScript = {
     param($Role, $ServerAddress)
     $ErrorActionPreference = 'Stop'
     $route = $null
+    # A zoned link-local literal (validated by the host) is looked up only on its own interface.
+    $parsed = [Net.IPAddress]::Parse($ServerAddress)
+    $scope = @{}
+    $remote = $ServerAddress
+    if ($parsed.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6 -and $parsed.IsIPv6LinkLocal -and $parsed.ScopeId -gt 0) {
+        $scope['InterfaceIndex'] = [int]$parsed.ScopeId
+        $remote = $ServerAddress.Split('%')[0]
+    }
     if ($Role -eq 'Server') {
-        $family = if ([Net.IPAddress]::Parse($ServerAddress).AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6) { 'IPv6' } else { 'IPv4' }
-        $addresses = @(Get-NetIPAddress -AddressFamily $family -IPAddress $ServerAddress -ErrorAction Stop)
+        $family = if ($parsed.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6) { 'IPv6' } else { 'IPv4' }
+        $addresses = @(Get-NetIPAddress -AddressFamily $family -IPAddress $ServerAddress @scope -ErrorAction Stop)
         if ($addresses.Count -ne 1) { throw 'Server address did not resolve to exactly one interface.' }
         $address = $addresses[0]
     }
     elseif ($Role -eq 'Client') {
-        $results = @(Find-NetRoute -RemoteIPAddress $ServerAddress -ErrorAction Stop)
+        $results = @(Find-NetRoute -RemoteIPAddress $remote @scope -ErrorAction Stop)
         $addresses = @($results | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_NetIPAddress' })
         $routes = @($results | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_NetRoute' })
         if ($results.Count -ne 2 -or $addresses.Count -ne 1 -or $routes.Count -ne 1) {
@@ -48,9 +69,11 @@ function Get-CtsPilotNetworkSample {
         [Parameter(Mandatory)]$GuestSession,
         [Parameter(Mandatory)][ValidateSet('Server', 'Client')][string]$Role,
         [Parameter(Mandatory)][string]$ServerAddress,
-        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
+        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds,
+        [ValidateSet('Routable', 'LinkLocal')][string]$AddressScope = 'Routable',
+        [int]$InterfaceIndex = 0
     )
-    Assert-CtsPilotListenerAddress -Address $ServerAddress
+    Assert-CtsPilotListenerAddress -Address $ServerAddress -AddressScope $AddressScope -InterfaceIndex $InterfaceIndex
     try {
         $samples = @(Invoke-CtsLogged -Operation 'PilotNetwork:Sample' -Channel $GuestSession.Channel -Target $GuestSession.Target -LogPath $GuestSession.LogPath -Action {
             $job = $null
@@ -79,10 +102,13 @@ function Test-CtsPilotNetworkSample {
         [Parameter(Mandatory)][string]$ServerAddress,
         [Parameter(Mandatory)][string]$ExpectedAddress,
         [string]$ExpectedPrefix,
-        [string]$ExpectedInterfaceAlias
+        [string]$ExpectedInterfaceAlias,
+        [ValidateSet('Routable', 'LinkLocal')][string]$AddressScope = 'Routable',
+        [int]$InterfaceIndex = 0
     )
-    Assert-CtsPilotListenerAddress -Address $ServerAddress
-    Assert-CtsPilotListenerAddress -Address $ExpectedAddress
+    Assert-CtsPilotListenerAddress -Address $ServerAddress -AddressScope $AddressScope -InterfaceIndex $InterfaceIndex
+    Assert-CtsPilotListenerAddress -Address $ExpectedAddress -AddressScope $AddressScope -InterfaceIndex $InterfaceIndex
+    $linkLocal = $AddressScope -ieq 'LinkLocal'
     if ($Role -eq 'Server' -and $ExpectedAddress -cne $ServerAddress) {
         throw 'The expected server address must match the server destination.'
     }
@@ -96,7 +122,14 @@ function Test-CtsPilotNetworkSample {
     }
     if ([string]::IsNullOrWhiteSpace((Get-CtsProp $Sample 'Guest'))) { 'Guest identity is missing' }
     $selected = Get-CtsProp $Sample 'SelectedAddress'
-    if ($selected -isnot [string] -or -not (Test-CtsSameAddress $selected $ExpectedAddress)) { 'Selected network address does not match' }
+    if ($linkLocal) {
+        # Windows may report the address with or without its zone; a zone that is present must be this interface.
+        $observed = ConvertFrom-CtsLinkLocalObserved ([string]$selected)
+        if ($null -eq $observed -or $observed.Bare -cne $ExpectedAddress.Split('%')[0]) { 'Selected network address does not match' }
+        elseif ($observed.Zone -cne '' -and $observed.Zone -cne [string]$InterfaceIndex) { 'Selected network address zone does not match' }
+        if ((Get-CtsProp $Sample 'InterfaceIndex') -ne $InterfaceIndex) { 'Network interface does not match the address zone' }
+    }
+    elseif ($selected -isnot [string] -or -not (Test-CtsSameAddress $selected $ExpectedAddress)) { 'Selected network address does not match' }
     if ((Get-CtsProp $Sample 'AddressState') -ine 'Preferred') { 'Selected network address is not preferred' }
     $index = Get-CtsProp $Sample 'InterfaceIndex'
     if ($index -isnot [int] -or $index -le 0 -or [string]::IsNullOrWhiteSpace((Get-CtsProp $Sample 'InterfaceAlias'))) {
@@ -122,6 +155,7 @@ function Test-CtsPilotNetworkSample {
             }
             catch { $validRoute = $false }
         }
+        if ($linkLocal -and ($route -cne 'fe80::/64' -or $hop -cne '::')) { $validRoute = $false }
         if (-not $validRoute) {
             'Client route is missing or invalid'
         }

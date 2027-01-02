@@ -68,6 +68,83 @@ Describe 'pilot network sampling' {
     }
 }
 
+Describe 'pilot link-local network evidence' {
+    BeforeAll {
+        $script:LinkSample = [pscustomobject]@{
+            Role = 'Client'; Guest = 'client'; ObservedUtc = '2026-01-01T00:00:00Z'
+            ServerAddress = 'fe80::1%12'; SelectedAddress = 'fe80::2%12'
+            AddressState = 'Preferred'; InterfaceIndex = 12; InterfaceAlias = 'test'
+            AdapterStatus = 'Up'; RoutePrefix = 'fe80::/64'; NextHop = '::'; RouteMetric = 256
+        }
+    }
+
+    It 'looks up the server address only on its own interface' {
+        Mock -ModuleName CtsReliability Get-NetIPAddress {
+            [pscustomobject]@{ IPAddress = 'fe80::1%12'; AddressState = 'Preferred'; InterfaceIndex = 12; InterfaceAlias = 'test' }
+        }
+        Mock -ModuleName CtsReliability Get-NetAdapter { [pscustomobject]@{ ifIndex = 12; Status = 'Up' } }
+        InModuleScope CtsReliability { $null = & $script:CtsPilotNetworkScript 'Server' 'fe80::1%12' }
+        Should -Invoke -ModuleName CtsReliability Get-NetIPAddress -Times 1 -Exactly -ParameterFilter {
+            "$InterfaceIndex" -eq '12' -and "$IPAddress" -eq 'fe80::1%12' -and "$AddressFamily" -eq 'IPv6'
+        }
+    }
+
+    It 'looks up the client route only on the zone interface' {
+        Mock -ModuleName CtsReliability Find-NetRoute {
+            [pscustomobject]@{ CimClass = [pscustomobject]@{ CimClassName = 'MSFT_NetIPAddress' }; IPAddress = 'fe80::2%12'; AddressState = 'Preferred'; InterfaceIndex = 12; InterfaceAlias = 'test' }
+            [pscustomobject]@{ CimClass = [pscustomobject]@{ CimClassName = 'MSFT_NetRoute' }; InterfaceIndex = 12; DestinationPrefix = 'fe80::/64'; NextHop = '::'; RouteMetric = 256 }
+        }
+        Mock -ModuleName CtsReliability Get-NetAdapter { [pscustomobject]@{ ifIndex = 12; Status = 'Up' } }
+        InModuleScope CtsReliability { (& $script:CtsPilotNetworkScript 'Client' 'fe80::1%12').RoutePrefix | Should -Be 'fe80::/64' }
+        Should -Invoke -ModuleName CtsReliability Find-NetRoute -Times 1 -Exactly -ParameterFilter {
+            "$InterfaceIndex" -eq '12' -and "$RemoteIPAddress" -eq 'fe80::1'
+        }
+    }
+
+    It 'samples only a zoned link-local address that matches the interface' {
+        Mock -ModuleName CtsReliability Invoke-CtsLogged { [pscustomobject]@{ Role = 'Client'; ServerAddress = 'fe80::1%12' } }
+        InModuleScope CtsReliability -Parameters @{ Guest = $script:Guest } {
+            param($Guest)
+            $call = @{ GuestSession = $Guest; Role = 'Client'; TimeoutSeconds = 2 }
+            (Get-CtsPilotNetworkSample @call -ServerAddress 'fe80::1%12' -AddressScope LinkLocal -InterfaceIndex 12).Role | Should -Be 'Client'
+            { Get-CtsPilotNetworkSample @call -ServerAddress 'fe80::1%12' } | Should -Throw '*non-wildcard*'
+            { Get-CtsPilotNetworkSample @call -ServerAddress 'fe80::1%12' -AddressScope LinkLocal -InterfaceIndex 7 } | Should -Throw '*link-local*'
+            { Get-CtsPilotNetworkSample @call -ServerAddress 'fe80::1%12' -AddressScope LinkLocal } | Should -Throw '*link-local*'
+        }
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsLogged -Times 1 -Exactly
+    }
+
+    It 'accepts a matching client sample with or without a zone on the selected address' {
+        InModuleScope CtsReliability -Parameters @{ Original = $script:LinkSample } {
+            param($Original)
+            $check = @{ Role = 'Client'; ServerAddress = 'fe80::1%12'; ExpectedAddress = 'fe80::2%12'; ExpectedInterfaceAlias = 'test'; AddressScope = 'LinkLocal'; InterfaceIndex = 12 }
+            @(Test-CtsPilotNetworkSample -Sample $Original @check) | Should -BeNullOrEmpty
+            $sample = $Original.PSObject.Copy()
+            $sample.SelectedAddress = 'fe80::2'
+            @(Test-CtsPilotNetworkSample -Sample $sample @check) | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'reports a wrong <Property>' -ForEach @(
+        @{ Property = 'SelectedAddress'; Value = 'fe80::3%12'; Finding = 'Selected network address does not match' }
+        @{ Property = 'SelectedAddress'; Value = 'fe80::2%7'; Finding = 'Selected network address zone does not match' }
+        @{ Property = 'InterfaceIndex'; Value = 7; Finding = 'Network interface does not match the address zone' }
+        @{ Property = 'InterfaceAlias'; Value = 'Ethernet'; Finding = 'Network interface is not the expected test NIC' }
+        @{ Property = 'RoutePrefix'; Value = 'fe80::1/128'; Finding = 'Client route is missing or invalid' }
+        @{ Property = 'RoutePrefix'; Value = 'fe80::/10'; Finding = 'Client route is missing or invalid' }
+        @{ Property = 'NextHop'; Value = 'fe80::9'; Finding = 'Client route is missing or invalid' }
+    ) {
+        $sample = $script:LinkSample.PSObject.Copy()
+        $sample.$Property = $Value
+        InModuleScope CtsReliability -Parameters @{ Sample = $sample; Finding = $Finding } {
+            param($Sample, $Finding)
+            $findings = @(Test-CtsPilotNetworkSample -Sample $Sample -Role Client -ServerAddress 'fe80::1%12' -ExpectedAddress 'fe80::2%12' `
+                    -ExpectedInterfaceAlias 'test' -AddressScope LinkLocal -InterfaceIndex 12)
+            $findings | Should -Contain $Finding
+        }
+    }
+}
+
 Describe 'pilot network sample checks' {
     It 'accepts a matching client observation' {
         InModuleScope CtsReliability -Parameters @{ Sample = $script:Sample } {

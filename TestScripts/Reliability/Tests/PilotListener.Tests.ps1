@@ -101,6 +101,40 @@ Describe 'listener observation' {
         Should -Invoke -ModuleName CtsReliability Write-CtsPilotHeartbeat -Times 0
     }
 
+    It 'takes a zoned link-local address only in LinkLocal scope with the matching interface' {
+        InModuleScope CtsReliability {
+            { Assert-CtsPilotListenerAddress -Address 'fe80::1%12' -AddressScope LinkLocal -InterfaceIndex 12 } | Should -Not -Throw
+            { Assert-CtsPilotListenerAddress -Address 'fe80::1%12' } | Should -Throw '*non-wildcard*'
+            { Assert-CtsPilotListenerAddress -Address 'fe80::1%12' -InterfaceIndex 12 } | Should -Throw '*non-wildcard*'
+            { Assert-CtsPilotListenerAddress -Address 'fe80::1%12' -AddressScope LinkLocal -InterfaceIndex 7 } | Should -Throw '*link-local*'
+            { Assert-CtsPilotListenerAddress -Address 'fe80::1%12' -AddressScope LinkLocal } | Should -Throw '*link-local*'
+            { Assert-CtsPilotListenerAddress -Address 'fe80::1' -AddressScope LinkLocal -InterfaceIndex 12 } | Should -Throw '*link-local*'
+            { Assert-CtsPilotListenerAddress -Address 'fd00:1::1' -AddressScope LinkLocal -InterfaceIndex 12 } | Should -Throw '*link-local*'
+        }
+    }
+
+    It 'matches a listener zone-exactly: <Local> is <Listening>' -ForEach @(
+        @{ Local = 'fe80::1%12'; Listening = $true }, @{ Local = 'fe80::1%7'; Listening = $false }
+        @{ Local = 'fe80::1'; Listening = $false }, @{ Local = '::'; Listening = $false }
+    ) {
+        Mock -ModuleName CtsReliability Get-CimInstance { [pscustomobject]@{ LocalAddress = $Local; OwningProcess = 123 } }
+        $result = InModuleScope CtsReliability { & $script:CtsPilotListenerScript 'fe80::1%12' 4444 123 }
+        $result.Listening | Should -Be $Listening
+    }
+
+    It 'passes the link-local scope through readiness and observation' {
+        Mock -ModuleName CtsReliability Wait-CtsPilotGuardianStartup { $script:Startup }
+        Mock -ModuleName CtsReliability Invoke-CtsLogged {
+            [pscustomobject]@{ Address = 'fe80::1%12'; Port = 4444; ChildProcessId = 123; Listening = $true }
+        }
+        InModuleScope CtsReliability -Parameters @{ Guest = $script:Guest; Launch = $script:Launch } {
+            param($Guest, $Launch)
+            $result = Wait-CtsPilotServerReadiness -GuestSession $Guest -Directory 'C:\runs\pilot' -Launch $Launch -Address 'fe80::1%12' -Port 4444 `
+                -StartupTimeoutSeconds 2 -ListenerTimeoutSeconds 2 -PollSeconds 1 -TimeoutSeconds 2 -AddressScope LinkLocal -InterfaceIndex 12
+            $result.Outcome | Should -Be 'Listening'
+        }
+    }
+
     It 'observes an IPv6 listener address' {
         Mock -ModuleName CtsReliability Invoke-CtsLogged {
             [pscustomobject]@{ Address = 'fd00:1::1'; Port = 4444; ChildProcessId = 123; Listening = $true }

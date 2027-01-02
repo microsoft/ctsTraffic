@@ -27,7 +27,7 @@ Code internals: [INTERNALS](../../TestScripts/Reliability/INTERNALS.md).
 
 ## b. Slice status
 
-Dependency order: S8 -> S10 -> {S16, S11} -> S12 (S14 is closed).
+Dependency order: S10 -> {S16, S11} -> S12 (S14 is closed; S8 is done offline).
 
 | Slice | What it is | State | Gate evidence | Open carry-forwards |
 | --- | --- | --- | --- | --- |
@@ -45,7 +45,7 @@ Dependency order: S8 -> S10 -> {S16, S11} -> S12 (S14 is closed).
 | S15 | Launch boundary: semantic argument registry and `ConvertTo-CtsWindowsCommandLine` | Closed | `security-sdl` + Vault PASS recorded in session logs, not in repo | SEC-S15-01 (S16 entry condition), -02, -03; Vault O1 |
 | S17 | ARM64 tool/architecture parameterisation (bugcheck path); enrollment deferred | Closed (offline) | `security-sdl` + Vault PASS | S17-F6, F7; no live ARM64 bugcheck |
 | **S14** | Approval envelope, trusted-key verify, single-use ledger, `networkApply` binding | Closed (offline) | `security-sdl` PASS (SEC-S14-01..07 closed) + Vault PASS (recorded in session logs, not in repo) | See S14 detail below |
-| S8 | Link-local resolver | Not started | Blocking `security-sdl` review required | Depends on S4, S6, S7 (closed) |
+| S8 | Link-local resolver | Implemented (offline) | Reviewed offline; tests mocked only | Live link-local formats unverified; no send path until S16 |
 | S10 | Adapter and approval wiring | Not started | `security-sdl` required | After S8; S9b advisory: cap the expanded instance count above 256 |
 | S16 | Plan-driven runner | Not started | Reviews per the contract | After S10; entry conditions SEC-S15-01 and SEC-S14-06; D3/D8 items |
 | S11 | Retire the legacy G1B builder | Not started | Reviews per the contract | After S10; keep golden vectors |
@@ -88,8 +88,6 @@ configuration.
 
 **Per-slice requirements for what is not started.**
 
-- **S8:** `Resolve-CtsTestEndpoint -Index/-Scope`, `ConvertTo-CtsLinkLocalTarget`,
-  pilot `-AddressScope LinkLocal`. Blocking security review. Depends on S4, S6, S7.
 - **S10:** replace the adapter's hard-coded architecture, `scenarioVersion 2` and
   `watchdogMs 6000000` with plan-bound values; use the S6 preimage; replay
   rejections. Needs `security-sdl` PASS on S4 (met) and, by the order above, S14
@@ -289,5 +287,5 @@ Scheduled for when the user returns to the ARM64 laptop `DESKTOP-BCUQIHL`.
   `C:\ctsReliability`** meanwhile. Never touch `wesp-test`, the golden VHDX or
   `lab.local.json`.
 
-Nothing else requires an ARM64 device. S8, S10, S16 build, S11, S12
+Nothing else requires an ARM64 device. S10, S16 build, S11, S12
 and the hardening bundle can all be done offline on the workstation.

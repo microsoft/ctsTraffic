@@ -1,7 +1,8 @@
 <#
 Purpose:
     Dot-sourced helper library: test-network addressing for one or more planned addresses per test NIC and
-    family (IPv4/IPv6), readiness (V1-V6), per-pair reachability (RCH, optional full mesh), and the
+    family (IPv4/IPv6), validation of zoned link-local literals (a link-local endpoint has no address; see
+    LinkLocal.ps1), readiness (V1-V6), per-pair reachability (RCH, optional full mesh), and the
     external-connectivity isolation check (G1-G8, host rules H1-H9, cross-link gates I6-Route, I6-Active,
     I6-Mgmt, which includes the guest firewall profile state). I6-Fwd is G4 plus G5 (forwarding, advertising and router discovery disabled) and is reported
     under those rule names. The claim is narrow: no guest-configured route to off-lab destinations.
@@ -80,6 +81,27 @@ function ConvertTo-CtsTestAddress {
     else { throw $invalid }
     if ($AddressFamily -and $family -ne $AddressFamily) { throw "'$(Format-CtsMessageValue $Address)' must be an $AddressFamily address." }
     [pscustomobject]@{ AddressFamily = $family; Address = $Address; Bytes = $bytes }
+}
+
+function ConvertTo-CtsLinkLocalTarget {
+    <#
+    .SYNOPSIS
+    Validates a canonical fe80::/64 address zoned with exactly the given interface index ("fe80::x%N").
+    #>
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Address,
+        [Parameter(Mandatory)][ValidateRange(1, [int]::MaxValue)][int]$InterfaceIndex
+    )
+    $invalid = "'$(Format-CtsMessageValue $Address)' is not a canonical link-local address zoned with interface $InterfaceIndex."
+    if ($Address -cnotmatch '\Afe80:[0-9a-f:]+%[1-9][0-9]{0,9}\z') { throw $invalid }
+    $bare, $zoneText = $Address.Split('%')
+    $zone = 0
+    if (-not [int]::TryParse($zoneText, [ref]$zone) -or $zone -ne $InterfaceIndex) { throw $invalid }
+    $parsed = $null
+    if (-not [Net.IPAddress]::TryParse($bare, [ref]$parsed) -or $parsed.ToString() -cne $bare) { throw $invalid }
+    $bytes = $parsed.GetAddressBytes()
+    if (($bytes[0..7] -join ',') -ne '254,128,0,0,0,0,0,0' -or ($bytes[8..15] -join ',') -eq '0,0,0,0,0,0,0,0') { throw $invalid }
+    [pscustomobject]@{ AddressFamily = 'IPv6'; Address = $Address; BareAddress = $bare; ZoneId = $zone; Bytes = $bytes }
 }
 
 function ConvertTo-CtsIPBytes {
@@ -183,13 +205,18 @@ function Resolve-CtsTestEndpoint {
     <#
     .SYNOPSIS
     Resolves the server and client test NICs and addresses of the direct link between two lab VMs for one family.
+    .DESCRIPTION
+    Index selects the planned address on both NICs. Scope LinkLocal (IPv6, Index 0) returns the NIC identities with
+    no address: link-local literals and zones exist only on the guests and are resolved at launch.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$Topology,
         [Parameter(Mandatory)][string]$ServerVmName,
         [Parameter(Mandatory)][string]$ClientVmName,
-        [Parameter(Mandatory)][ValidateSet('IPv4', 'IPv6')][string]$AddressFamily
+        [Parameter(Mandatory)][ValidateSet('IPv4', 'IPv6')][string]$AddressFamily,
+        [ValidateRange(0, 63)][int]$Index = 0,
+        [ValidateSet('Routable', 'LinkLocal')][string]$Scope = 'Routable'
     )
     if ($ServerVmName -ieq $ClientVmName) { throw 'Server and client must be different lab VMs.' }
     $server = @($Topology.Vms | Where-Object { $_.Name -ieq $ServerVmName })
@@ -200,24 +227,51 @@ function Resolve-CtsTestEndpoint {
     if ($serverNic.Count -ne 1 -or $clientNic.Count -ne 1 -or $serverNic[0].Link -cne $clientNic[0].Link) {
         throw "No single direct test link joins '$ServerVmName' and '$ClientVmName'."
     }
-    $serverPrefix = Get-CtsTestLinkPrefix -Nic $serverNic[0] -AddressFamily $AddressFamily
-    $clientPrefix = Get-CtsTestLinkPrefix -Nic $clientNic[0] -AddressFamily $AddressFamily
-    if ($serverPrefix.Prefix -cne $clientPrefix.Prefix) { throw "Test link '$($serverNic[0].Link)' ends do not share one $AddressFamily prefix." }
+    if ($Scope -ieq 'LinkLocal') {
+        if ($AddressFamily -ine 'IPv6' -or $Index -ne 0) { throw 'Link-local scope requires IPv6 and Index 0.' }
+        $serverKey = ConvertTo-CtsMacKey $serverNic[0].MacAddress
+        $clientKey = ConvertTo-CtsMacKey $clientNic[0].MacAddress
+        if ($serverKey.Length -ne 12 -or $clientKey.Length -ne 12 -or $serverKey -ceq $clientKey) {
+            throw "Test link '$($serverNic[0].Link)' ends need two different MAC addresses."
+        }
+        $Scope = 'LinkLocal'
+        $linkPrefix = 'fe80::/64'
+        $prefixLength = 64
+        $serverAddress = $null
+        $clientAddress = $null
+    }
+    else {
+        $Scope = 'Routable'
+        $entries = foreach ($nic in $serverNic[0], $clientNic[0]) {
+            $entry = @(Get-CtsTestNicAddresses -Nic $nic -AddressFamily $AddressFamily | Where-Object { $_.Index -eq $Index })
+            if ($entry.Count -ne 1) { throw "Test NIC '$(Format-CtsMessageValue $nic.Name)' has no single planned $AddressFamily address at index $Index." }
+            $entry[0]
+        }
+        $linkPrefix = Get-CtsNetworkPrefix $entries[0].Address $entries[0].PrefixLength
+        $prefixLength = $entries[0].PrefixLength
+        $serverAddress = $entries[0].Address
+        $clientAddress = $entries[1].Address
+        if ($linkPrefix -cne (Get-CtsNetworkPrefix $entries[1].Address $entries[1].PrefixLength)) {
+            throw "Test link '$($serverNic[0].Link)' ends do not share one $AddressFamily prefix."
+        }
+    }
     [pscustomobject]@{
         AddressFamily = $AddressFamily
         Link          = $serverNic[0].Link
         LinkNumber    = $serverNic[0].LinkNumber
         SwitchName    = $serverNic[0].SwitchName
-        LinkPrefix    = $serverPrefix.Prefix
-        PrefixLength  = $serverPrefix.PrefixLength
+        LinkPrefix    = $linkPrefix
+        PrefixLength  = $prefixLength
         ServerVmName  = $server[0].Name
         ClientVmName  = $client[0].Name
         ServerNic     = $serverNic[0].Name
         ClientNic     = $clientNic[0].Name
         ServerMac     = $serverNic[0].MacAddress
         ClientMac     = $clientNic[0].MacAddress
-        ServerAddress = $serverPrefix.Address
-        ClientAddress = $clientPrefix.Address
+        ServerAddress = $serverAddress
+        ClientAddress = $clientAddress
+        Index         = $Index
+        Scope         = $Scope
     }
 }
 

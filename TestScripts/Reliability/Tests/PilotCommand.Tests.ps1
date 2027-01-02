@@ -41,6 +41,18 @@ Describe 'finite pilot process specifications' {
         }
     }
 
+    It 'keeps link-local literals out of the pilot command plan' {
+        InModuleScope CtsReliability {
+            $common = @{ Executable = 'C:\tools\ctsTraffic.exe'; RunDirectory = 'C:\runs\pilot' }
+            { New-CtsPilotProcessSpec -Role Server @common -ServerAddress 'fe80::1%12' } | Should -Throw '*IPv4*'
+            $server = New-CtsPilotProcessSpec -Role Server @common -ServerAddress '192.168.1.1'
+            $client = New-CtsPilotProcessSpec -Role Client @common -ServerAddress '192.168.1.1'
+            { Test-CtsPilotCommandPlan -Server $server -Client $client -Executable $common.Executable -ExpectedSha256 ('a' * 64) `
+                    -ServerAddress 'fe80::1%12' -ServerRunDirectory $common.RunDirectory -ClientRunDirectory $common.RunDirectory } |
+                Should -Throw '*IPv4*'
+        }
+    }
+
     It 'does not create the resolved run directory' {
         $run = Join-Path $TestDrive 'not-created'
         InModuleScope CtsReliability -Parameters @{ Run = $run } {

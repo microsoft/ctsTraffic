@@ -268,6 +268,75 @@ Describe 'test address policy and endpoint resolution' {
         $topology.Vms[1].TestNics = @()
         { Resolve-CtsTestEndpoint -Topology $topology -ServerVmName 'ctsRel-A' -ClientVmName 'ctsRel-B' -AddressFamily IPv6 } | Should -Throw '*No single direct test link*'
     }
+
+    It 'accepts a zoned link-local target' {
+        InModuleScope CtsReliability {
+            $target = ConvertTo-CtsLinkLocalTarget -Address 'fe80::1%12' -InterfaceIndex 12
+            $target.Address | Should -BeExactly 'fe80::1%12'
+            $target.BareAddress | Should -BeExactly 'fe80::1'
+            $target.ZoneId | Should -Be 12
+        }
+    }
+
+    It 'rejects the link-local target <Address>' -ForEach @(
+        @{ Address = '' }, @{ Address = 'fe80::1' }, @{ Address = 'fe80::1%0' }, @{ Address = 'fe80::1%012' }, @{ Address = 'fe80::1%Ethernet' }
+        @{ Address = 'fe80::1%99999999999' }, @{ Address = 'fe80::1%4294967308' }, @{ Address = 'fe80::1%%12' }, @{ Address = 'fe80::1%12%12' }
+        @{ Address = '[fe80::1%12]' }, @{ Address = 'fe80::1/64%12' }, @{ Address = 'fe80::1%12/64' }, @{ Address = ' fe80::1%12' }
+        @{ Address = "fe80::1%12`n" }, @{ Address = 'FE80::1%12' }, @{ Address = 'fe80::A%12' }, @{ Address = 'fe80:0:0:0::1%12' }
+        @{ Address = 'fe80::0001%12' }, @{ Address = 'peer.example%12' }, @{ Address = 'fd00:1::1%12' }, @{ Address = 'ff02::1%12' }
+        @{ Address = 'fe80:1::1%12' }, @{ Address = 'fe80::%12' }, @{ Address = 'fe80::1%13' }
+    ) {
+        InModuleScope CtsReliability -Parameters @{ Address = $Address } {
+            param($Address)
+            { ConvertTo-CtsLinkLocalTarget -Address $Address -InterfaceIndex 12 } | Should -Throw '*not a canonical link-local address*'
+        }
+    }
+
+    It 'still rejects a zoned link-local address as a routable test address' {
+        InModuleScope CtsReliability { { ConvertTo-CtsTestAddress -Address 'fe80::1%12' } | Should -Throw '*not a canonical non-wildcard*' }
+    }
+
+    It 'selects planned address index 1 on both ends for <Family> and never falls back' -ForEach @(
+        @{ Family = 'IPv4' }, @{ Family = 'IPv6' }
+    ) {
+        $topology = Get-CtsLabTopology -Definition (New-CtsTestLab -VmCount 2 -Ipv4Count 2 -Ipv6Count 2)
+        $call = @{ Topology = $topology; ServerVmName = 'ctsRel-A'; ClientVmName = 'ctsRel-B'; AddressFamily = $Family }
+        $zero = Resolve-CtsTestEndpoint @call
+        $one = Resolve-CtsTestEndpoint @call -Index 1
+        $zero.Index | Should -Be 0
+        $zero.Scope | Should -BeExactly 'Routable'
+        $one.Index | Should -Be 1
+        foreach ($end in 'Server', 'Client') {
+            $nic = $topology.Vms[@('Server', 'Client').IndexOf($end)].TestNics[0]
+            $planned = @($nic.Addresses | Where-Object { $_.Family -eq $Family -and $_.Index -eq 1 })[0].Address
+            $one."${end}Address" | Should -Be ([Net.IPAddress]::Parse($planned).ToString())
+            $one."${end}Address" | Should -Not -Be $zero."${end}Address"
+        }
+        $nic = $topology.Vms[1].TestNics[0]
+        $nic.Addresses = @($nic.Addresses | Where-Object { -not ($_.Family -eq $Family -and $_.Index -eq 1) })
+        { Resolve-CtsTestEndpoint @call -Index 1 } | Should -Throw '*at index 1*'
+    }
+
+    It 'returns NIC identities and no address literal for link-local scope' {
+        $topology = Get-CtsLabTopology -Definition $script:Definition
+        $call = @{ Topology = $topology; ServerVmName = 'ctsRel-A'; ClientVmName = 'ctsRel-B'; AddressFamily = 'IPv6'; Scope = 'LinkLocal' }
+        $e = Resolve-CtsTestEndpoint @call
+        $e.Scope | Should -BeExactly 'LinkLocal'
+        $e.ServerAddress | Should -BeNullOrEmpty
+        $e.ClientAddress | Should -BeNullOrEmpty
+        $e.LinkPrefix | Should -BeExactly 'fe80::/64'
+        $e.PrefixLength | Should -Be 64
+        $e.ServerMac | Should -Not -BeNullOrEmpty
+        ($e | ConvertTo-Json) | Should -Not -Match '%|fe80::[0-9a-f]'
+        { Resolve-CtsTestEndpoint @call -Index 1 } | Should -Throw '*IPv6 and Index 0*'
+        $call.AddressFamily = 'IPv4'
+        { Resolve-CtsTestEndpoint @call } | Should -Throw '*IPv6 and Index 0*'
+        $call.AddressFamily = 'IPv6'
+        $topology.Vms[1].TestNics[0].MacAddress = $topology.Vms[0].TestNics[0].MacAddress
+        { Resolve-CtsTestEndpoint @call } | Should -Throw '*two different MAC*'
+        $topology.Vms[1].TestNics[0].MacAddress = ''
+        { Resolve-CtsTestEndpoint @call } | Should -Throw '*two different MAC*'
+    }
 }
 
 Describe 'test network change planning (P rules)' {

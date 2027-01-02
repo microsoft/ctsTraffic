@@ -20,7 +20,7 @@ $script:CtsGuestMixed = @(
     'PilotCrashCapture', 'PilotGuardianResult', 'PilotGuardianStage', 'PilotGuardianStartup', 'PilotGuardianStop',
     'PilotHealth', 'PilotHeartbeat', 'PilotListener', 'PilotNetwork', 'PilotProcess', 'PilotReboot',
     'PilotRebootRecovery', 'PilotRunCloseout', 'PilotRunner', 'PilotSystemDump', 'PilotWer', 'PilotWerTransfer',
-    'Provision', 'Transport') | ForEach-Object { "src\$_.ps1" }
+    'Provision', 'Transport', 'LinkLocal') | ForEach-Object { "src\$_.ps1" }
 $script:CtsGuestBootstrap = @('src\HostRequirements.ps1')
 $script:CtsGuestStandalone = @('..\ctsTraffic_reliability_capture_device_profile.ps1',
     '..\ctsTraffic_reliability_populate_template.ps1')

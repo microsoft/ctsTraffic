@@ -54,6 +54,28 @@ patterns (`$script:CtsNoRoutePatterns`) hold exact outcomes captured in the lab,
 including the CIM `MessageId`; a failed lookup matching none is `QueryFailed`,
 so G3 and reachability report `InsufficientEvidence`.
 
+`Resolve-CtsTestEndpoint -Index <n>` picks the planned address with that index on
+both NICs. `-Scope LinkLocal` (IPv6, index 0) returns the NIC identities with no
+address or zone. `src\LinkLocal.ps1` (not exported; no runner calls it yet, and
+the pilot approval and command validation still reject zoned addresses) resolves
+the literals at launch with `Resolve-CtsLinkLocalEndpoint`: each guest finds its
+NIC by lab-definition MAC, reads its one Preferred `fe80::/64` address and the
+on-link route, requires a neighbor entry mapping the peer address to the peer's
+lab-definition MAC (probing at most three times on a miss), and a source- and
+interface-scoped route lookup that selects that interface with next hop `::`.
+One deadline bounds every guest call; anything else blocks, with no routable
+fallback. Neighbor states `Incomplete`, `Unreachable` and `Probe` count as
+misses, like an absent entry (a `Probe` entry is re-probed within the same
+attempt cap and deadline). Two Low known limits: a short residual probe budget
+can block spuriously (fail-closed) before the deadline, and `Stop-Job` on a hung
+guest can overrun the deadline. The neighbor entry is identity evidence, not
+proof of reachability.
+`Test-CtsLinkLocalUnchanged` compares the values before and after a run.
+`ConvertTo-CtsLinkLocalTarget` is the only accepted zoned form, used also by the
+pilot listener and network checks with `-AddressScope LinkLocal`. Known gap: the
+scenario translator lists the link-local preflight only when `requires.linkLocal`
+is `verify`, even if a bind is `linklocal`.
+
 The plan is `ctsReliability.testNetworkPlan/2` (`/1` plans are rejected). It lists each
 NIC's planned addresses (the lab's `test.addresses` counts, at most 24 IPv4 and
 64 IPv6) with the sorted adds, the `addressPlanSha256` of the lab address plan

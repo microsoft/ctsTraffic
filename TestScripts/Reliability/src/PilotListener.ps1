@@ -1,4 +1,17 @@
-# Observes a listener without opening a connection or starting traffic.
+<#
+Purpose:
+    Dot-sourced helper library: observes a pilot server listener without opening a connection or starting traffic.
+    -AddressScope LinkLocal accepts only a link-local literal zoned with -InterfaceIndex; the default is routable.
+
+Preconditions:
+    - Loaded as part of CtsReliability.psm1 on PowerShell 7.5+; the guest script block runs on Windows PowerShell 5.1.
+    - Live use needs an open guest session and the pilot guardian launch and child-start receipts.
+
+Post-conditions:
+    - Dot-sourcing defines functions and a script block only.
+    - Observation sends a guardian heartbeat and reads guest TCP listener state; it opens no connection. A listener
+      reported without the expected zone is not a match.
+#>
 
 $script:CtsPilotListenerScript = {
     param($Address, $Port, $ChildProcessId)
@@ -17,7 +30,16 @@ $script:CtsPilotListenerScript = {
 }
 
 function Assert-CtsPilotListenerAddress {
-    param([Parameter(Mandatory)][string]$Address)
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [ValidateSet('Routable', 'LinkLocal')][string]$AddressScope = 'Routable',
+        [int]$InterfaceIndex = 0
+    )
+    if ($AddressScope -ieq 'LinkLocal') {
+        try { $null = ConvertTo-CtsLinkLocalTarget -Address $Address -InterfaceIndex $InterfaceIndex }
+        catch { throw 'Listener address must be a canonical link-local address zoned with the given interface index.' }
+        return
+    }
     try { $null = ConvertTo-CtsTestAddress -Address $Address }
     catch { throw 'Listener address must be a canonical non-wildcard IPv4 or IPv6 address.' }
 }
@@ -30,10 +52,12 @@ function Get-CtsPilotListenerObservation {
         [Parameter(Mandatory)]$Startup,
         [Parameter(Mandatory)][string]$Address,
         [Parameter(Mandatory)][ValidateRange(1, 65535)][int]$Port,
-        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
+        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds,
+        [ValidateSet('Routable', 'LinkLocal')][string]$AddressScope = 'Routable',
+        [int]$InterfaceIndex = 0
     )
     Assert-CtsPilotGuardianDirectory -Directory $Directory
-    Assert-CtsPilotListenerAddress -Address $Address
+    Assert-CtsPilotListenerAddress -Address $Address -AddressScope $AddressScope -InterfaceIndex $InterfaceIndex
     $token = Get-CtsProp $Launch 'Token'
     $guardianId = Get-CtsProp $Launch 'ProcessId'
     $childId = Get-CtsProp $Startup 'ChildProcessId'
@@ -95,10 +119,12 @@ function Wait-CtsPilotServerReadiness {
         [Parameter(Mandatory)][ValidateRange(1, 600)][int]$StartupTimeoutSeconds,
         [Parameter(Mandatory)][ValidateRange(1, 600)][int]$ListenerTimeoutSeconds,
         [Parameter(Mandatory)][ValidateRange(1, 60)][int]$PollSeconds,
-        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds
+        [Parameter(Mandatory)][ValidateRange(1, 600)][int]$TimeoutSeconds,
+        [ValidateSet('Routable', 'LinkLocal')][string]$AddressScope = 'Routable',
+        [int]$InterfaceIndex = 0
     )
     Assert-CtsPilotGuardianDirectory -Directory $Directory
-    Assert-CtsPilotListenerAddress -Address $Address
+    Assert-CtsPilotListenerAddress -Address $Address -AddressScope $AddressScope -InterfaceIndex $InterfaceIndex
     $startup = Wait-CtsPilotGuardianStartup -GuestSession $GuestSession -Directory $Directory -Role Server -Launch $Launch `
         -StartupTimeoutSeconds $StartupTimeoutSeconds -PollSeconds $PollSeconds -TimeoutSeconds $TimeoutSeconds
     if ($startup.Outcome -ne 'ChildStarted') {
@@ -110,7 +136,8 @@ function Wait-CtsPilotServerReadiness {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         $listener = Get-CtsPilotListenerObservation -GuestSession $GuestSession -Directory $Directory -Launch $Launch `
-            -Startup $startup -Address $Address -Port $Port -TimeoutSeconds $TimeoutSeconds
+            -Startup $startup -Address $Address -Port $Port -TimeoutSeconds $TimeoutSeconds `
+            -AddressScope $AddressScope -InterfaceIndex $InterfaceIndex
         if ($listener.Outcome -ne 'NotObserved') {
             return [pscustomobject]@{ Outcome = $listener.Outcome; Startup = $startup; Listener = $listener; Error = $listener.Error }
         }

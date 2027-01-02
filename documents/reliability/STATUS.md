@@ -31,13 +31,13 @@ scenario supplies criteria. Approval gates still apply under
 | S1, S2, S3, S4, S5, S6, S7, S13, S15, S17 | **Closed** (`security-sdl` and Vault PASS per the handoff brief; S17 offline only) |
 | S9a, S9b | **Closed** (tests only; S9b Vault PASS, no security gate needed) |
 | **S14** | **Closed (offline).** Approval envelope, trusted-key verify, single-use ledger, `networkApply` binding (`src\ApprovalEnvelope.ps1`, optional `-ApprovalEnvelope` / `-ApprovalContext` on `Set-CtsTestNetwork`). `security-sdl` re-review closed SEC-S14-01..05 and -07; Vault PASS on the fixed code. `cleanup`/`enrollment` now fail closed (SEC-S14-06; [S16 obligations](HANDOFF-amd64.md#s16-approval-obligations)). Tests: `ApprovalEnvelope` 694 (+2 skipped, run `20270102T075818Z`), `TestNetwork` 763 |
-| S8 | Not started (link-local resolver, blocking `security-sdl`); after S14 |
+| S8 | Implemented and reviewed offline (link-local resolver); tests are mocked only, live link-local formats unverified |
 | S10 | Not started (adapter and approval wiring); after S8 |
 | S16, S11 | Not started; after S10 (S16 also needs S14, S15, S9a, and S8 for link-local) |
 | S12 | Not started (independent validation); last |
 | S16 rule | Refuse any plan with non-empty blockers (UDP plans carry `UDP-NOT-LAUNCHABLE`) |
 
-Order: S8, S10, then S16 and S11, then S12 (S14 is closed). Carry-forward
+Order: S10, then S16 and S11, then S12 (S14 is closed; S8 is done offline). Carry-forward
 ledger: [HANDOFF-amd64](HANDOFF-amd64.md#f-carry-forward-ledger).
 
 ## Lab (ARM64 laptop, provisioned 2026-12-27)
