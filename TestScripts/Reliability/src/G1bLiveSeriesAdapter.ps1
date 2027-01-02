@@ -2626,7 +2626,7 @@ function Invoke-CtsG1bLiveStartClient {
         $ac.renewTimer = [System.Diagnostics.Stopwatch]::StartNew()
 
         Invoke-CtsG1bLiveRenewServerLease -State $State
-        # ProbePort = 0: NEVER touch port 4444; verify Route + ICMP + Neighbor!
+        # ProbePort = 0: NEVER touch the test port; verify Route + ICMP + Neighbor!
         $null = Invoke-CtsPilotConnectedClientProbe -HostAuthSession $ac.hostAuth -Token $gStart.Token `
             -ServerAddress $State.serverAddress -ClientAddress $State.clientAddress -ProbePort 0 `
             -TimeoutSeconds 15 -GuestSession $State.sessions.Client
@@ -4443,7 +4443,8 @@ function Invoke-CtsG1bLiveFailureCleanupRehearsal {
     }
 
     $errors = [System.Collections.Generic.List[string]]::new()
-    $clientStopped = $true
+    # ForcedStopAbort starts no client; otherwise only StopClient's exit proof sets this.
+    $clientStopped = $Mode -ceq 'ForcedStopAbort'
     $serverStopped = $false
     $survivingProcesses = -1
     $port4444Listeners = -1
@@ -4485,17 +4486,23 @@ function Invoke-CtsG1bLiveFailureCleanupRehearsal {
             $errors.Add("Expected Blocked disposition after rehearsal abort, got '$($blockedState.Disposition)'.")
         }
         try {
+            # A well-formed Start (the 7 role keys), so that only the sticky Loss can refuse it.
+            $restartRole = @{}
+            foreach ($key in 'Role', 'Vm', 'Boot', 'GuestInstallation', 'SpecHash', 'ExecutableHash', 'GuardianPin') {
+                $restartRole[$key] = $bundle.State.serverRoleBinding[$key]
+            }
             $null = Invoke-CtsPilotAnchoredAdmission -Binding $blockedState.AuthorityBinding -Operation Start -Data @{
                 Run = [guid]::NewGuid(); Attempt = [guid]::NewGuid(); Epoch = 1L
-                ExpectedRoles = @($bundle.State.serverRoleBinding)
+                ExpectedRoles = @($restartRole)
             }
             $errors.Add('Blocked singleton store unexpectedly permitted a new Start.')
         }
         catch {
-            $blockedDenied = $true
+            if (($_.FullyQualifiedErrorId -split ',')[0] -ceq 'PilotHostAdmissionBlocked') { $blockedDenied = $true }
+            else { $errors.Add("Blocked restart check failed with an unexpected error: $($_.Exception.Message)") }
         }
 
-        # Verify 0 surviving ctsTraffic processes and 0 port 4444 listeners on both guests
+        # Verify 0 surviving ctsTraffic processes and 0 test-port listeners on both guests
         $survivingTotal = 0
         $portTotal = 0
         $residualTcpTotal = 0
@@ -4529,7 +4536,7 @@ function Invoke-CtsG1bLiveFailureCleanupRehearsal {
         $survivingProcesses = $survivingTotal
         $port4444Listeners = $portTotal
         if ($survivingProcesses -ne 0) { $errors.Add("Found $survivingProcesses surviving ctsTraffic processes after cleanup.") }
-        if ($port4444Listeners -ne 0) { $errors.Add("Found $port4444Listeners remaining port 4444 TCP listeners after cleanup.") }
+        if ($port4444Listeners -ne 0) { $errors.Add("Found $port4444Listeners remaining port $($bundle.State.serverPort) TCP listeners after cleanup.") }
 
         # Reconcile back to Idle
         $rec = Invoke-CtsPilotConnectedReconciliation -Signer $ReconcileSigner `

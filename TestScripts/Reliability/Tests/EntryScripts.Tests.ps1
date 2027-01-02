@@ -511,6 +511,16 @@ Describe 'Set-CtsTestNetwork.ps1' {
         Should -Invoke Get-CtsTestNetworkPlan -Times 0
         Should -Invoke Set-CtsTestNetwork -Times 0
     }
+    It 'rejects -Architecture <Value> without -Apply when <Mode>, before planning or verifying' -ForEach @(
+        @{ Mode = 'planning'; Value = 'arm64'; Extra = @{ PlanPath = 'C:\p.json' } }
+        @{ Mode = 'planning'; Value = 'amd64'; Extra = @{} }
+        @{ Mode = 'verifying'; Value = 'arm64'; Extra = @{ Verify = $true; EvidencePath = 'C:\v.json' } }
+    ) {
+        { Invoke-Entry 'Set-CtsTestNetwork.ps1' (@{ AddressFamily = 'IPv4'; Architecture = $Value } + $Extra) } |
+            Should -Throw '*-Architecture is only valid with -Apply*'
+        Should -Invoke Get-CtsTestNetworkPlan -Times 0
+        Should -Invoke Test-CtsTestNetwork -Times 0
+    }
     It 'throws after an apply that is not Ready' {
         Mock Set-CtsTestNetwork { [pscustomobject]@{ Status = 'Unknown' } }
         { Invoke-Entry 'Set-CtsTestNetwork.ps1' (@{ AddressFamily = 'IPv4'; Apply = $true; PlanPath = 'C:\p.json'; ApprovedPlanSha256 = 'A' * 64; EvidencePath = 'C:\j.jsonl' } + $envelopeArguments) } |

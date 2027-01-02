@@ -1,5 +1,7 @@
-# Debugger package (cdb, ntsd, Application Verifier) host cache and installation.
+# Purpose: Debugger package (cdb, ntsd, Application Verifier) host cache and installation.
 # Policy: documents/reliability/debugging-tools.md.
+# Preconditions: Loaded by the CtsTestLab module. A cache under the lab root must pass Assert-CtsLabPathTrusted.
+# Post-conditions: Defines functions only. Install re-hashes the MSI against its pinned SHA-256 before msiexec.
 
 function Compare-CtsVersion {
     <#
@@ -86,9 +88,17 @@ function Get-CtsDebuggerCacheEntry {
     if (-not $CacheRoot) { $CacheRoot = Get-CtsDebuggerCacheRoot $Definition }
     $pointer = Join-Path $CacheRoot "$Architecture\current.json"
     if (-not (Test-Path -LiteralPath $pointer)) { return $null }
+    $trustRoot = if (Test-CtsPathUnder -Root $Definition.labRoot -Path $CacheRoot) { $Definition.labRoot } else { $CacheRoot }
+    Assert-CtsLabPathTrusted -Root $trustRoot -Path $pointer
     $entry = Get-Content -LiteralPath $pointer -Raw | ConvertFrom-Json
-    $msiPath = Join-Path $CacheRoot "$Architecture\$($entry.productVersion)\$($entry.fileName)"
+    $version = [string](Get-CtsProp $entry 'productVersion')
+    $name = [string](Get-CtsProp $entry 'fileName')
+    if ($version -notmatch '^\d+(\.\d+)*\z' -or $name -notmatch '^[^\\/:]+\.msi\z' -or [string](Get-CtsProp $entry 'sha256') -notmatch '^[0-9A-Fa-f]{64}\z') {
+        throw "Debugger cache is inconsistent: '$pointer' has an invalid productVersion, fileName or sha256."
+    }
+    $msiPath = Join-Path $CacheRoot "$Architecture\$version\$name"
     if (-not (Test-Path -LiteralPath $msiPath)) { throw "Debugger cache is inconsistent: '$pointer' points to missing '$msiPath'." }
+    Assert-CtsLabPathTrusted -Root $trustRoot -Path $msiPath
     $entry | Add-Member -NotePropertyName msiPath -NotePropertyValue $msiPath -Force
     return $entry
 }
@@ -149,6 +159,7 @@ function Update-CtsDebuggerCache {
         if ($comparison -gt 0) {
             $versionDir = Join-Path $archRoot $source.ProductVersion
             $fileName = Split-Path -Leaf $SourcePath
+            if (Test-CtsPathUnder -Root $Definition.labRoot -Path $CacheRoot) { Initialize-CtsLabRoot -Root $Definition.labRoot }
             $null = New-Item -ItemType Directory -Path $versionDir -Force
             $temp = Join-Path $versionDir "$fileName.partial"
             Copy-Item -LiteralPath $SourcePath -Destination $temp -Force -ErrorAction Stop
@@ -220,11 +231,14 @@ $script:CtsDebuggerPackageScript = {
         [ValidateSet('Query', 'Install')][string]$Mode = 'Query',
         [string]$ProductName,
         [string]$MsiPath,
-        [string]$InstallLogPath
+        [string]$InstallLogPath,
+        [string]$ExpectedSha256
     )
     $ErrorActionPreference = 'Stop'
     $exitCode = $null
     if ($Mode -eq 'Install') {
+        $actual = (Get-FileHash -LiteralPath $MsiPath -Algorithm SHA256).Hash
+        if (-not $ExpectedSha256 -or $actual -ne $ExpectedSha256) { throw "Debugger MSI '$MsiPath' has SHA-256 $actual, expected '$ExpectedSha256'; not installing." }
         $process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList @('/i', "`"$MsiPath`"", '/qn', '/norestart', '/l*v', "`"$InstallLogPath`"") -Wait -PassThru
         $exitCode = $process.ExitCode
     }
@@ -326,7 +340,7 @@ function Install-CtsDebuggerPackage {
             if (-not (Test-CtsElevated)) { throw 'Installing the debugger package on the host requires an elevated session.' }
             $null = New-Item -ItemType Directory -Path (Split-Path -Parent $logOnTarget) -Force
         }
-        $after = & $run @('Install', $cached.productName, $msiOnTarget, $logOnTarget) 'DebuggerInstall'
+        $after = & $run @('Install', $cached.productName, $msiOnTarget, $logOnTarget, $cached.sha256) 'DebuggerInstall'
         $outcome.exitCode = $after.exitCode
         $outcome.rebootRequired = ($after.exitCode -eq 3010)
         $outcome.versionAfter = $after.installedVersion

@@ -649,6 +649,39 @@ Describe 'Scenario runner phases' {
         }
     }
 
+    Context 'Unsupported plans change nothing' {
+        It 'refuses <Name> before any side effect' -ForEach @(
+            @{ Name = 'UDP'; Expect = 'UDP is not supported'
+                Change = { param($server, $client, $p) $server.argv = @($server.argv) + '-Protocol:udp' } }
+            @{ Name = 'an IPv4 link-local address'; Expect = "link-local or scoped address '169.254.1.2'"
+                Change = { param($server, $client, $p) $client.argv = @($client.argv) + '-Bind:169.254.1.2' } }
+            @{ Name = 'a scoped address'; Expect = "link-local or scoped address 'fd00::2%3'"
+                Change = { param($server, $client, $p) $client.argv = @($client.argv) + '-Bind:fd00::2%3' } }
+            @{ Name = 'a link-local argument token'; Expect = 'link-local is not supported'
+                Change = { param($server, $client, $p) $client.argv = @($client.argv) + '-Extra:{ll:A}' } }
+            @{ Name = 'a server without -ServerExitLimit'; Expect = 'has no -ServerExitLimit'
+                Change = { param($server, $client, $p) $server.argv = @($server.argv | Where-Object { $_ -notlike '-ServerExitLimit:*' }) } }
+            @{ Name = 'mixed address families'; Expect = 'exactly one address family'
+                Change = { param($server, $client, $p) $client.argv = @($client.argv) + '-Bind:fd00::2' } }
+            @{ Name = 'thresholds'; Expect = 'thresholds are not evaluated'
+                Change = { param($server, $client, $p) $p.verdictInputs = @{ maxFailures = 0 } } }
+            @{ Name = 'preflight steps'; Expect = 'preflight steps are not supported'
+                Change = { param($server, $client, $p) $p.setup.preflight = @('check') } }
+        ) {
+            Set-PlanRulesMissing '2vm-ipv4'
+            $script:RefusedPlan = Get-SmokePlan '2vm-ipv4'
+            $server = @($script:RefusedPlan.run.instances | Where-Object { $_.mode -ceq 'server' })[0]
+            $client = @($script:RefusedPlan.run.instances | Where-Object { $_.mode -ceq 'client' })[0]
+            & $Change $server $client $script:RefusedPlan
+            Mock -ModuleName CtsReliability Resolve-CtsScenarioPlan { $script:RefusedPlan }
+
+            { Invoke-Phase Firewall } | Should -Throw "*This scenario cannot be run:*$([WildcardPattern]::Escape($Expect))*"
+            $script:Sim.Log | Should -BeNullOrEmpty
+            Should -Invoke -ModuleName CtsReliability New-CtsGuestSession -Times 0 -Exactly
+            @(Get-ChildItem -LiteralPath (Join-Path $script:Sim.Work 'hostlab') -Force) | Should -BeNullOrEmpty
+        }
+    }
+
     Context 'Bounded artifact copy' {
         BeforeEach {
             $script:GuestDir = Join-Path $script:Sim.Work 'guest\A'

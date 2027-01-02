@@ -1,5 +1,7 @@
-# Windows ISO host cache for the golden image build.
+# Purpose: Windows ISO host cache for the golden image build.
 # Policy: documents/reliability/lab-configuration.md (Guest image).
+# Preconditions: Loaded by the CtsTestLab module. A cached ISO under the lab root must be in a protected path.
+# Post-conditions: Defines functions only.
 
 function Get-CtsIsoPath {
     <#
@@ -52,6 +54,8 @@ function Get-CtsIsoCacheEntry {
     if (-not ($hasIso -and $hasMetadata)) {
         throw "ISO cache is inconsistent: expected both '$($paths.Iso)' and '$($paths.Metadata)'. Delete the leftover file and download again."
     }
+    Assert-CtsLabPathTrusted -Root $Definition.labRoot -Path $paths.Iso
+    Assert-CtsLabPathTrusted -Root $Definition.labRoot -Path $paths.Metadata
     $entry = Get-Content -LiteralPath $paths.Metadata -Raw | ConvertFrom-Json
     $entry | Add-Member -NotePropertyName isoPath -NotePropertyValue $paths.Iso -Force
     return $entry
@@ -176,6 +180,7 @@ function Get-CtsWindowsIso {
         return $entry
     }
 
+    Initialize-CtsLabRoot -Root $Definition.labRoot
     $directory = Split-Path -Parent $paths.Iso
     if (-not (Test-Path -LiteralPath $directory)) { $null = New-Item -ItemType Directory -Path $directory -Force }
     if (Test-Path -LiteralPath $paths.Partial) { Remove-Item -LiteralPath $paths.Partial -Force }

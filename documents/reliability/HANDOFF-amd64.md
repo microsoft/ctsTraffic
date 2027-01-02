@@ -27,7 +27,7 @@ Code internals: [INTERNALS](../../TestScripts/Reliability/INTERNALS.md).
 
 ## b. Slice status
 
-Dependency order: S10 -> {S16, S11} -> S12 (S14 is closed; S8 is done offline; S10 and S11 are implemented, reviews pending).
+Remaining order: rest of S16 -> rest of S12 (S14 is closed; S8 is done offline; S10 and S11 are done, `caee9f7`; minimal S16 is done).
 
 | Slice | What it is | State | Gate evidence | Open carry-forwards |
 | --- | --- | --- | --- | --- |
@@ -45,11 +45,17 @@ Dependency order: S10 -> {S16, S11} -> S12 (S14 is closed; S8 is done offline; S
 | S15 | Launch boundary: semantic argument registry and `ConvertTo-CtsWindowsCommandLine` | Closed | `security-sdl` + Vault PASS recorded in session logs, not in repo | SEC-S15-01 (S16 entry condition), -02, -03; Vault O1 |
 | S17 | ARM64 tool/architecture parameterisation (bugcheck path); enrollment deferred | Closed (offline) | `security-sdl` + Vault PASS | S17-F6, F7; no live ARM64 bugcheck |
 | **S14** | Approval envelope, trusted-key verify, single-use ledger, `networkApply` binding | Closed (offline) | `security-sdl` PASS (SEC-S14-01..07 closed) + Vault PASS (recorded in session logs, not in repo) | See S14 detail below |
-| S8 | Link-local resolver | Implemented (offline) | Reviewed offline; tests mocked only | Live link-local formats unverified; no send path until S16 |
-| S10 | Adapter and approval wiring | Implemented (offline); review pending | `security-sdl` required | S9b advisory: cap the expanded instance count above 256; `-Endpoints` mesh cap |
-| S16 | Plan-driven runner | Not started | Reviews per the contract | After S10; entry conditions SEC-S15-01 and SEC-S14-06; D3/D8 items; `-Endpoints` mesh cap; `fe80::1%1` zone parse check |
-| S11 | Retire the legacy G1B builder | Implemented (offline); review pending | Reviews per the contract | Golden vectors kept |
-| S12 | Independent validation | Not started | Vault, then final `security-sdl` | After S16 and S11 |
+| S8 | Link-local resolver | Implemented (offline) | Reviewed offline; tests mocked only | Live link-local formats unverified; no send path yet (rest of S16) |
+| S10 | Adapter and approval wiring | Done (offline), `caee9f7` | Committed | S9b advisory: cap the expanded instance count above 256; live G1B series not run since |
+| S16 | Plan-driven runner | Minimal done; remainder not done | Implemented and reviewed; smoke runs live on AMD64 | Concurrent instances, link-local (including `fe80::1%1` zone parse), UDP, wildcard, warm-up/iterations, leak collection, `-Endpoints` mesh cap |
+| S11 | Retire the legacy G1B builder | Done, `caee9f7` | Committed | Golden vectors kept |
+| S12 | Independent validation | Offline part passed, INCONCLUSIVE | Full suite (pwsh 7.7.1): 9261 passed, 0 failed, 190 skipped, 25 not run; PS 5.1 guest smoke 46/0 (before the later lab root trust and G1B rehearsal fixes) | Live non-reachability, live replay and runner failure, opt-in scratch suites, ARM64, rest of S16 |
+
+**Live proof (2027-01-02, AMD64 lab).** `smoke-2vm` and `smoke-3vm`, IPv4 and
+IPv6, all `Succeeded`: RunIds `1da7c651-6437-4755-b9ba-af9d20ed068b`,
+`fed782f5-1637-45e2-9fda-5e1cb80b6b4b`, `ef17d7dc-d431-4c06-ad1b-3abcf5dc4467`,
+`49d06fa4-32c8-4df5-a80f-c865f13f3dd4`. The arm64 runner path and the live G1B
+series were not run live.
 
 **S14 detail.** Code is `src\ApprovalEnvelope.ps1` with the optional
 `-ApprovalEnvelope` / `-ApprovalContext` seam on `Set-CtsTestNetwork`; tests are
@@ -66,7 +72,8 @@ SEC-S14-06 is now fail-closed: `cleanup` and `enrollment` are refused with code
 `Subject` wherever an envelope can be verified or consumed, and the
 caller-supplied `OperationSha256` parameter is removed. A targeted review of
 that change passed (`security-sdl`, built-in security review, bug-hunter,
-Vault), so S14 is closed for the offline scope. Host enrollment is not done.
+Vault), so S14 is closed for the offline scope. The AMD64 workstation has since
+been enrolled for the smoke runs.
 
 #### S16 approval obligations
 
@@ -81,28 +88,30 @@ Before `cleanup` or `enrollment` can be enabled, S16 must:
 - execute only from the hashed in-memory object;
 - keep first enrollment a separate, explicit owner step.
 
-S16 must also make the approval gate mandatory on the apply path (the
-`Set-CtsTestNetwork.ps1` wrapper script is currently ungated) and supply
-`HostLabRoot` and `EnrolledAuthorities` from fixed, admin-only, ACL-verified
-configuration.
+Minimal S16 made the approval gate mandatory on the `Set-CtsTestNetwork.ps1
+-Apply` path and reads `HostLabRoot` and `EnrolledAuthorities` from the fixed,
+ACL-checked runner config ([scenario runner](scenario-runner.md)).
 
-**Per-slice requirements for what is not started.**
+**Per-slice notes.**
 
-- **S10 (implemented, review pending):** the adapter takes architecture,
+- **S10 (done, `caee9f7`):** the adapter takes architecture,
   `scenarioVersion` and watchdog from the plan and scenario, binds `planSha256`
   into the signed approval (`CTSG1B2`) and refuses another plan, run or
-  architecture. Needs `security-sdl` PASS.
-- **S16:** must refuse any plan with non-empty `blockers`; must supply the S9a
-  D3 and D8 items; applies the S14 envelope and meets the
-  [S16 approval obligations](#s16-approval-obligations); must satisfy SEC-S15-01
-  (value grammars and repeat cap); link-local instances need S8.
-- **S11 (implemented, review pending):** `Get-CtsG1bBaselinePlan`,
+  architecture.
+- **S16 (minimal done):** refuses plans with blockers, applies the approval
+  envelopes, satisfies SEC-S15-01 and takes `-Architecture`. The
+  [S16 approval obligations](#s16-approval-obligations) for `cleanup` and
+  `enrollment` still apply. Not done: concurrent instances, link-local
+  (including `fe80::1%1`; needs S8), UDP, wildcard listen, warm-up/iterations,
+  leak collection, `-Endpoints` mesh cap.
+- **S11 (done, `caee9f7`):** `Get-CtsG1bBaselinePlan`,
   `Assert-CtsG1bPresetFields`, the legacy fixture, presets and private check and
   their tests are deleted; the golden equivalence outputs remain committed
   vectors.
 - **S12:** independent validation by Vault, then final `security-sdl`: dual-edition
   run, mutation and coverage audit, adversarial scenario and lab bytes,
-  isolation matrix, docs update.
+  isolation matrix, docs update. The offline part passed; the result is
+  INCONCLUSIVE until the open items in the S12 row above are done.
 
 ## c. Resume checklist (AMD64 workstation)
 
@@ -171,7 +180,7 @@ advisories are in the review logs, not preserved in the repository.
 | Slice | ID | Description |
 | --- | --- | --- |
 | S4 | SEC-S4-02 | `Errors[].path` carries raw member names |
-| S4 | SEC-S4-03 | A plan with blockers is returned, not thrown; S16 must refuse it |
+| S4 | SEC-S4-03 | A plan with blockers is returned, not thrown; the minimal S16 runner refuses it |
 | S4 | SEC-S4-04 | `thresholds` are opaque |
 | S4 | SEC-S4-05 | No numeric range cap on `extraArguments` |
 | S4 | SEC-S4-07 | `hostLabRoot` appears in the plan |
@@ -184,7 +193,7 @@ advisories are in the review logs, not preserved in the repository.
 | S5 | SEC-S5-09 | The guard is an accident guard, not a security boundary |
 | S5 | V-A1 | Optional redundant re-check in `$assertVerified` |
 | S5 | SEC-S5-07 | The `-LL` firewall rules are one per VM |
-| S15 | SEC-S15-01 (Medium, **S16 entry condition**) | Add per-option value grammars (port ranges; enums for `-Pattern -IO -Verify -Protocol -Conn -Acc`; IP-literal-only for `-Listen -Target -Bind`, `*` only for an explicit wildcard) and cap repeats to the instance count. Implemented (registry version 2; fixed cap of 64 per address option, since the launch boundary does not know the instance count); review pending |
+| S15 | SEC-S15-01 (Medium, **S16 entry condition**) | Add per-option value grammars (port ranges; enums for `-Pattern -IO -Verify -Protocol -Conn -Acc`; IP-literal-only for `-Listen -Target -Bind`, `*` only for an explicit wildcard) and cap repeats to the instance count. Implemented (registry version 2; fixed cap of 64 per address option, since the launch boundary does not know the instance count) and reviewed |
 | S15 | SEC-S15-02 | Confine filenames to the run directory |
 | S15 | SEC-S15-03 | Require an explicit `argumentPolicy` on every spec |
 | S15 | Vault O1 | `PilotCommand.ps1:234-235` uses a plain `-join` for display strings (checked: present) |
@@ -205,13 +214,24 @@ advisories are in the review logs, not preserved in the repository.
 | S14 | Accepted residual | `attemptId` is a fresh GUID with no issuance registry |
 | S14 | Accepted residual | PowerShell 7.0-7.4 lacks `ConvertFrom-Json -DateKind`; the host guard now requires 7.5+ (a prerelease of exactly 7.5.0 is rejected), so this only matters if the guard is bypassed |
 | S14 | Accepted residual | Unknown members in store records and context are ignored |
-| S14 | Accepted residual | Only `networkApply` is wired; `run`, `firewall` and `binaryStage` are verified but not yet gated (`cleanup` and `enrollment` are refused) |
-| S14 | Accepted residual | `ExpectedEndpoint` and `MachineId` are caller-supplied until S16 derives them from plan and host |
-| S14 | Accepted residual | `HostLabRoot` and `EnrolledAuthorities` must come from fixed host configuration and the ACL-verified key store; S16 wires that |
+| S14 | Accepted residual | `networkApply` is wired in `Set-CtsTestNetwork`; `run`, `firewall` and `binaryStage` are consumed by the minimal S16 runner (`cleanup` and `enrollment` are refused) |
+| S14 | Accepted residual | `ExpectedEndpoint` and `MachineId` are caller-supplied on direct calls; the minimal S16 runner derives them from the live VM and host |
+| S14 | Accepted residual | `HostLabRoot` and `EnrolledAuthorities` must come from fixed host configuration and the ACL-verified key store; the minimal S16 runner reads them from its ACL-checked config |
 | S14 | Accepted residual | S14 should consume the S13 canonical helper (it does) rather than the C# `CanonicalJson` at `PilotHostAdmissionWrapper.ps1:~1542` (checked: present) |
 | Other | S3 A1-A4, S7-F4/F5, S13-F2/F5/F6, S17-F6/F7 | Details in the review logs, not preserved in the repository |
 | Other | PilotPreflight | `PilotPreflight.ps1` echoes raw paths in blocker text at about `:168-169` (scenario path) and about `:343` (snapshot drift path) |
 | Other | README | Five broken `media/image*.emf` links in the top-level `README.md` (pre-existing, not ours) |
+
+**Known Low issues (open).**
+
+- Approvals have no expiry; replay protection relies on the admission store.
+- `New-CtsG1bLiveAdapters` does not compare `-HostRunDirectory` with the signed value.
+- Snapshot VM IDs are not compared with `Get-VM`.
+- The G1B adapter does not check the guest binary's PE machine.
+- `PollClient` can erase an observed client exit code if `Shutdown` fails.
+- A torn journal line blocks `Cleanup`.
+- `Get-CtsG1bParticipants` defaults to `arm64`.
+- A hand-built guest root with a trailing backslash is rejected (fail closed).
 
 **S9a differences D1-D9** between the (now retired) legacy G1B plan and the translated plan:
 
@@ -290,5 +310,6 @@ Scheduled for when the user returns to the ARM64 laptop `DESKTOP-BCUQIHL`.
   `C:\ctsReliability`** meanwhile. Never touch `wesp-test`, the golden VHDX or
   `lab.local.json`.
 
-Nothing else requires an ARM64 device. S10, S16 build, S11, S12
-and the hardening bundle can all be done offline on the workstation.
+Nothing else requires an ARM64 device. The rest of S16 (build) and the
+hardening bundle can be done offline on the workstation; the open S12 items
+also need live AMD64 runs (S10 and S11 are done).

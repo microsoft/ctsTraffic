@@ -1,6 +1,8 @@
-# Golden image creation (offline apply of install.wim/esd into a GPT VHDX) and per-VM unattend content.
+# Purpose: Golden image creation (offline apply of install.wim/esd into a GPT VHDX) and per-VM unattend content.
 # The golden VHDX holds an applied, never-booted image, so it is already in the generalized (OOBE) state;
 # each VM boots a differencing disk with its own injected unattend.xml.
+# Preconditions: Loaded by the CtsTestLab module; building requires elevation and a protected lab root.
+# Post-conditions: Loading defines functions and GPT type constants only.
 
 $script:CtsEspGptType = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
 $script:CtsMsrGptType = '{e3c9e316-0b5c-4db8-817d-f92df00215ae}'
@@ -167,6 +169,7 @@ function New-CtsGoldenImage {
 
     $paths = Get-CtsGoldenImagePath -Definition $Definition
     $log = { param($op, $ok, $detail) Write-CtsLogEntry -LogPath $LogPath -Entry ([ordered]@{ startUtc = [DateTime]::UtcNow.ToString('o'); channel = 'Host'; target = $paths.Vhdx; operation = $op; success = $ok; detail = $detail }) }
+    Initialize-CtsLabRoot -Root $Definition.labRoot
     $directory = Split-Path -Parent $paths.Vhdx
     if (-not (Test-Path -LiteralPath $directory)) { $null = New-Item -ItemType Directory -Path $directory -Force }
 

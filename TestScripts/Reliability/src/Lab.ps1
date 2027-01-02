@@ -6,7 +6,8 @@ Purpose:
     IPv4 management subnets, normalizing guest.rootPath, validating the optional
     test.addresses member, deriving the authoritative test address plan
     (Get-CtsTestAddressPlan and its addressPlanSha256), and deriving the lab VM,
-    switch, NIC, static MAC, and address topology.
+    switch, NIC, static MAC, and address topology. Also owns the lab root protection
+    check (Assert-CtsLabPathTrusted) and protected lab root creation (Initialize-CtsLabRoot).
 
 Preconditions:
     - Windows PowerShell 5.1 or PowerShell 7+ on Windows.
@@ -16,6 +17,9 @@ Preconditions:
     - Loaded as part of CtsReliability.psm1: address validation calls
       ConvertTo-CtsTestAddress and Test-CtsAddressInPrefix from TestNetwork.ps1; the
       address plan hash uses ConvertTo-CtsCanonicalJson from CanonicalJson.ps1.
+    - The lab root check uses Get-CtsBugcheckPathAcl and the trusted SIDs and rights
+      mask from BugcheckTest.ps1. An existing lab.local.json is refused unless its
+      path from the lab root passes that check.
 
 Post-conditions:
     - Dot-sourcing defines functions and the reserved guest-root list without creating
@@ -48,6 +52,85 @@ function Test-CtsElevated {
     param()
     $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# SIDs trusted in addition to SYSTEM, Administrators and TrustedInstaller by the lab root check. Empty in the
+# product; only the test fixture sets it, because TestDrive lab roots belong to the test user.
+$script:CtsLabExtraTrustedSids = @()
+
+function Assert-CtsLabPathTrusted {
+    # Fails closed unless Root and every component from Root down to Path are owned by SYSTEM, Administrators or
+    # TrustedInstaller, grant write/delete/ACL rights to nobody else, and are not reparse points. Elevated code calls
+    # this before it reads a file from the lab root. A Path outside Root is checked with its parent directory only.
+    param([Parameter(Mandatory)][string]$Root, [string]$Path = $Root)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $full = [IO.Path]::GetFullPath($full).TrimEnd('\')
+    $top = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    if (-not (Test-CtsPathUnder -Root $top -Path $full)) { $top = Split-Path -Parent $full }
+    $chain = [System.Collections.Generic.List[string]]::new()
+    $current = $full
+    while ($current) {
+        $chain.Insert(0, $current)
+        if ($current.TrimEnd('\') -ieq $top.TrimEnd('\')) { break }
+        $current = Split-Path -Parent $current
+    }
+    $trusted = @($script:CtsBugcheckTrustedSids) + @($script:CtsLabExtraTrustedSids)
+    foreach ($item in $chain) {
+        $findings = [System.Collections.Generic.List[string]]::new()
+        $reparse = $false
+        try {
+            $reparse = ([int][IO.File]::GetAttributes($item) -band [int][IO.FileAttributes]::ReparsePoint) -ne 0
+            if ($reparse) { $findings.Add('is a reparse point') }
+            else {
+                $acl = Get-CtsBugcheckPathAcl -Path $item
+                if (-not $acl.OwnerSid -or $acl.OwnerSid -notin $trusted) { $findings.Add("is owned by non-administrator '$($acl.OwnerSid)'") }
+                foreach ($rule in @($acl.Rules)) {
+                    if ($rule.Allow -and -not $rule.InheritOnly -and ($rule.Rights -band $script:CtsBugcheckWriteRightsMask) -ne 0 -and $rule.Sid -notin $trusted) {
+                        $findings.Add("is writable by non-administrator $($rule.Sid)")
+                    }
+                }
+            }
+        }
+        catch { $findings.Add("cannot be checked: $($_.Exception.Message)") }
+        if ($findings.Count -eq 0) { continue }
+        $fix = if ($reparse) { "remove the link '$item' and recreate it as a normal directory or file" }
+        elseif ($item -ieq $top) { "run: icacls `"$item`" /setowner *S-1-5-32-544; icacls `"$item`" /inheritance:r /grant:r `"*S-1-5-18:(OI)(CI)F`" `"*S-1-5-32-544:(OI)(CI)F`" `"*S-1-5-32-545:(OI)(CI)RX`"" }
+        else { "run: icacls `"$item`" /setowner *S-1-5-32-544; icacls `"$item`" /reset" }
+        throw "Untrusted lab path '$item' $($findings -join '; '). Check its contents (delete anything you did not create), then from an elevated prompt $fix"
+    }
+}
+
+function Test-CtsPathUnder {
+    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string]$Path)
+    $top = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    return ($full -ieq $top) -or $full.StartsWith("$top\", [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Initialize-CtsLabRoot {
+    # Creates a missing lab root with a protected DACL (SYSTEM and Administrators full, Users read), then requires
+    # the root to pass Assert-CtsLabPathTrusted.
+    param([Parameter(Mandatory)][string]$Root)
+    if (-not (Test-Path -LiteralPath $Root)) {
+        $elevated = Test-CtsElevated
+        if (-not $elevated -and @($script:CtsLabExtraTrustedSids).Count -eq 0) {
+            throw "The lab root '$Root' does not exist. Create it from an elevated PowerShell session so that only administrators can write to it."
+        }
+        $security = [System.Security.AccessControl.DirectorySecurity]::new()
+        $security.SetAccessRuleProtection($true, $false)
+        $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+        $grants = @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute')) +
+        @($script:CtsLabExtraTrustedSids | ForEach-Object { , @($_, 'FullControl') })
+        foreach ($grant in $grants) {
+            $security.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+                    [System.Security.Principal.SecurityIdentifier]::new($grant[0]), [System.Security.AccessControl.FileSystemRights]$grant[1],
+                    $inherit, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow))
+        }
+        if ($elevated) { $security.SetOwner([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')) }
+        if ('System.IO.FileSystemAclExtensions' -as [type]) { $null = [System.IO.FileSystemAclExtensions]::CreateDirectory($security, $Root) }
+        else { $null = [System.IO.Directory]::CreateDirectory($Root, $security) }
+    }
+    Assert-CtsLabPathTrusted -Root $Root
 }
 
 function Merge-CtsObject {
@@ -151,6 +234,10 @@ function Get-CtsLabDefinition {
     $definition = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     if (-not $LocalPath -and $definition.PSObject.Properties['labRoot']) { $LocalPath = Join-Path $definition.labRoot 'lab.local.json' }
     if ($LocalPath -and (Test-Path -LiteralPath $LocalPath -PathType Leaf)) {
+        # An explicit -LocalPath outside the lab root is the caller's own file and is not checked.
+        if ($definition.PSObject.Properties['labRoot'] -and (Test-CtsPathUnder -Root $definition.labRoot -Path $LocalPath)) {
+            Assert-CtsLabPathTrusted -Root $definition.labRoot -Path $LocalPath
+        }
         $local = Get-Content -LiteralPath $LocalPath -Raw | ConvertFrom-Json
         if ($local.PSObject.Properties['labRoot']) { throw "labRoot cannot be set in the local override file '$(Format-CtsMessageValue $LocalPath)'." }
         Merge-CtsObject -Base $definition -Overlay $local

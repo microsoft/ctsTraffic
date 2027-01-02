@@ -1991,9 +1991,12 @@ Context 'Collectors & Provenance / Fail-Closed Contracts' {
         }
     }
 
-    It 'executes Invoke-CtsG1bLiveFailureCleanupRehearsal (abort -> cleanup -> Blocked restart denial -> signed reconciliation -> Idle) (client exitProven=<clientExitProven>)' -ForEach @(
-        @{ clientExitProven = $true }
-        @{ clientExitProven = $false }
+    It 'executes Invoke-CtsG1bLiveFailureCleanupRehearsal (abort -> cleanup -> Blocked restart denial -> signed reconciliation -> Idle) (<name>)' -ForEach @(
+        @{ name = 'client exit proven'; clientExitProven = $true; stopThrows = $false; restartError = $null; mode = 'WarmupAndAbort' }
+        @{ name = 'client exit not proven'; clientExitProven = $false; stopThrows = $false; restartError = $null; mode = 'WarmupAndAbort' }
+        @{ name = 'client stop fails'; clientExitProven = $true; stopThrows = $true; restartError = $null; mode = 'WarmupAndAbort' }
+        @{ name = 'restart fails for another reason'; clientExitProven = $true; stopThrows = $false; restartError = 'simulated unrelated failure'; mode = 'WarmupAndAbort' }
+        @{ name = 'forced stop starts no client'; clientExitProven = $true; stopThrows = $false; restartError = $null; mode = 'ForcedStopAbort' }
     ) {
         $fx = New-Step4V2SnapshotFixture -LabRoot $case.Work
         $runsOut = Join-Path $case.Work 'runs-rehearsal'
@@ -2006,8 +2009,11 @@ Context 'Collectors & Provenance / Fail-Closed Contracts' {
             RunsOut      = $runsOut
             WorkerSha256 = $script:WorkerSha256
             ExitProven   = $clientExitProven
+            StopThrows   = $stopThrows
+            RestartError = $restartError
+            Mode         = $mode
         } {
-            param($Case, $Fx, $RunsOut, $WorkerSha256, $ExitProven)
+            param($Case, $Fx, $RunsOut, $WorkerSha256, $ExitProven, $StopThrows, $RestartError, $Mode)
 
             $invokeAnchored = ${function:Invoke-CtsPilotAnchoredAdmission}
             $storeDir = Join-Path $Case.Work 'host-store-rehearsal'
@@ -2078,7 +2084,7 @@ Context 'Collectors & Provenance / Fail-Closed Contracts' {
                     @{ started = $true; pid = 5150 }
                 }.GetNewClosure()
                 StartClient = { param($idx, $slotName, $nowMs, $dl) @{ started = $true; pid = 6160 } }.GetNewClosure()
-                StopClient  = { param($idx, $slotName, $nowMs, $reason) $rehearsalState.clientStopped = $true; @{ exitProven = $ExitProven } }.GetNewClosure()
+                StopClient  = { param($idx, $slotName, $nowMs, $reason) $rehearsalState.clientStopped = $true; if ($StopThrows) { throw 'simulated client stop failure' }; @{ exitProven = $ExitProven } }.GetNewClosure()
                 DispatchStop = { param($intent, $nowMs) $rehearsalState.serverStopped = $true; @{ acknowledged = $true; exitProven = $true; exitCode = 1 } }.GetNewClosure()
             }
             $mockBundle = [pscustomobject]@{
@@ -2102,6 +2108,10 @@ Context 'Collectors & Provenance / Fail-Closed Contracts' {
             Mock New-CtsG1bLiveClock { $mockClock }.GetNewClosure()
             Mock New-CtsG1bLiveAdapters { $mockBundle }.GetNewClosure()
             Mock Invoke-CtsG1bDirectJob { [pscustomobject]@{ procCount = 0; portCount = 0 } }
+            if ($RestartError) {
+                Mock Invoke-CtsPilotAnchoredAdmission { & $invokeAnchored @PesterBoundParameters }
+                Mock Invoke-CtsPilotAnchoredAdmission { throw $RestartError } -ParameterFilter { $Operation -eq 'Start' }
+            }
 
             $res = Invoke-CtsG1bLiveFailureCleanupRehearsal `
                 -Approval $app `
@@ -2113,18 +2123,24 @@ Context 'Collectors & Provenance / Fail-Closed Contracts' {
                 -OutputDirectory $RunsOut `
                 -RequireMachineScope $false `
                 -EnrollmentRegistryPath $Case.Singleton `
-                -Mode 'WarmupAndAbort'
+                -Mode $Mode
 
-            $res.rehearsalPassed | Should -Be $ExitProven -Because "errors=$($res.errors -join '; ')"
-            $res.clientStopped | Should -Be $ExitProven
-            $rehearsalState.clientStopped | Should -BeTrue
+            $clientProven = ($Mode -ceq 'ForcedStopAbort') -or ($ExitProven -and -not $StopThrows)
+            $res.rehearsalPassed | Should -Be ($clientProven -and -not $RestartError) -Because "errors=$($res.errors -join '; ')"
+            $res.clientStopped | Should -Be $clientProven
+            $rehearsalState.clientStopped | Should -Be ($Mode -ceq 'WarmupAndAbort')
+            if ($StopThrows) {
+                ($res.errors -join '; ') | Should -Match 'simulated client stop failure'
+                return
+            }
             $res.serverStopped | Should -BeTrue
-            $res.survivingProcessCount | Should -Be 0
+            $res.survivingProcessCount | Should -Be 0 -Because "errors=$($res.errors -join '; ')"
             $res.port4444ListenerCount | Should -Be 0
-            $res.blockedRestartDenied | Should -BeTrue
+            $res.blockedRestartDenied | Should -Be (-not $RestartError)
             $res.reconciledToIdle | Should -BeTrue
             $res.labRetainedReady | Should -BeTrue
-            $res.errors.Count | Should -Be 0
+            if ($RestartError) { ($res.errors -join '; ') | Should -Match 'unexpected error: simulated unrelated failure' }
+            else { $res.errors.Count | Should -Be 0 }
         }
     }
 }

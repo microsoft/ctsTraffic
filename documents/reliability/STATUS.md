@@ -34,7 +34,7 @@ scenario supplies criteria. Approval gates still apply under
 | S8 | Implemented and reviewed offline (link-local resolver); tests are mocked only, live link-local formats unverified |
 | S10 | Not started (adapter and approval wiring); after S8 |
 | S16, S11 | Not started; after S10 (S16 also needs S14, S15, S9a, and S8 for link-local) |
-| S12 | Not started (independent validation); last |
+| S12 | Offline part passed, INCONCLUSIVE ([HANDOFF-amd64](HANDOFF-amd64.md#b-slice-status)) |
 | S16 rule | Refuse any plan with non-empty blockers (UDP plans carry `UDP-NOT-LAUNCHABLE`) |
 
 Order: S10, then S16 and S11, then S12 (S14 is closed; S8 is done offline). Carry-forward

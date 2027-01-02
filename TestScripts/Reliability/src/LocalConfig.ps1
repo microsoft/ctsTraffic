@@ -1,5 +1,7 @@
-# Host-local overrides (<labRoot>\lab.local.json) for values that must never be committed, such as internal
-# share paths. Get-CtsLabDefinition merges this file over lab.v1.json.
+# Purpose: Host-local overrides (<labRoot>\lab.local.json) for values that must never be committed, such as
+# internal share paths. Get-CtsLabDefinition merges this file over lab.v1.json.
+# Preconditions: Loaded by the CtsTestLab module. A config under the lab root must be in a protected path.
+# Post-conditions: Defines functions only. Writing under the lab root creates it protected if missing.
 
 function Set-CtsLocalConfig {
     <#
@@ -29,6 +31,7 @@ function Set-CtsLocalConfig {
     }
 
     $exists = Test-Path -LiteralPath $fullLocal -PathType Leaf
+    if ($exists -and (Test-CtsPathUnder -Root $Definition.labRoot -Path $fullLocal)) { Assert-CtsLabPathTrusted -Root $Definition.labRoot -Path $fullLocal }
     $config = if ($exists) { Get-Content -LiteralPath $fullLocal -Raw | ConvertFrom-Json } else { [pscustomobject]@{} }
     if (-not $config) { $config = [pscustomobject]@{} }
     if (-not $config.PSObject.Properties['debugger']) { $config | Add-Member debugger ([pscustomobject]@{}) }
@@ -65,6 +68,7 @@ function Set-CtsLocalConfig {
         return $plan
     }
 
+    if (Test-CtsPathUnder -Root $Definition.labRoot -Path $fullLocal) { Initialize-CtsLabRoot -Root $Definition.labRoot }
     $null = New-Item -ItemType Directory -Path (Split-Path -Parent $fullLocal) -Force
     [IO.File]::WriteAllText($fullLocal, ($config | ConvertTo-Json -Depth 10))
     $plan.Applied = $true

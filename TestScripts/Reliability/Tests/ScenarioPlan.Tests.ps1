@@ -209,6 +209,18 @@ Describe 'G1B signed approval guest root (BS28)' {
             $script:Approval['planSha256'] | Should -BeExactly $plan.planSha256
         }
 
+        It 'hashes the raw snapshot bytes, including a UTF-8 BOM, into the plan and approval' {
+            $request = New-G1bApprovalRequest 'C:\ctsReliability'
+            $plain = $request.SnapshotBytes
+            $request.SnapshotBytes = [byte[]](@(0xEF, 0xBB, 0xBF) + @($plain))
+            $approval = New-CtsG1bLiveApproval -Signer $script:Signer @request
+            $approval['snapshotSha256'] | Should -BeExactly (Get-G1bFixtureHash $request.SnapshotBytes).ToUpperInvariant()
+            $extra = @{ Definition = $request.Definition; SnapshotBytes = $request.SnapshotBytes }
+            Test-Approval $approval $extra | Should -BeTrue
+            $extra.SnapshotBytes = $plain
+            { Test-Approval $approval $extra } | Should -Throw '*plan re-derived*'
+        }
+
         It 'carries arm64 through plan, approval and verification, and refuses it as amd64' {
             $request = New-G1bApprovalRequest 'C:\ctsReliability'
             $request.SnapshotBytes = Get-G1bFixtureBytes (New-G1bSnapshotFixture ARM64)

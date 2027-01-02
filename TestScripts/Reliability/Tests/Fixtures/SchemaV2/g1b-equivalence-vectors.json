@@ -89,12 +89,12 @@
     "artifactSuffixes": {
       "guestConnectionCsv": "{guestRun}\\{name}-connection.csv",
       "guestStatusCsv": "{guestRun}\\{name}-status.csv",
-      "commandRecord": "{guestRun}\\evidence\\{name}-command.json",
-      "stdout": "{guestRun}\\evidence\\{name}-stdout.txt",
-      "stderr": "{guestRun}\\evidence\\{name}-stderr.txt",
-      "connectionCsv": "{guestRun}\\evidence\\{name}-connection.csv",
-      "statusCsv": "{guestRun}\\evidence\\{name}-status.csv",
-      "result": "{guestRun}\\evidence\\{name}-result.json"
+      "commandRecord": "{hostRun}\\evidence\\{name}-command.json",
+      "stdout": "{hostRun}\\evidence\\{name}-stdout.txt",
+      "stderr": "{hostRun}\\evidence\\{name}-stderr.txt",
+      "connectionCsv": "{hostRun}\\evidence\\{name}-connection.csv",
+      "statusCsv": "{hostRun}\\evidence\\{name}-status.csv",
+      "result": "{hostRun}\\evidence\\{name}-result.json"
     },
     "clientCount": 6,
     "clientSnapshots": ["S0", "S1", "S2", "S3", "S4", "S5"],

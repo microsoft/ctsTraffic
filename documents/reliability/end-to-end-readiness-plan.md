@@ -36,7 +36,7 @@ example scenario. This document does not authorize or perform a test run.
   [roadmap Step 7](completion-roadmap.md#delivery-order-and-exit-gates));
   translation test suite with two example scenarios (S9a/S9b);
   multi-address tooling; IPv6 setup then IPv4 + IPv6 validation; a generic live
-  runner/driver (S16, not started) and one-time host enrollment on ARM64
+  runner/driver (minimal S16 done; rest pending) and one-time host enrollment on ARM64
   (deferred until end-to-end runs are reproducible; the exact command, store
   path and key name are shown and explicit approval is obtained first);
   3-VM topologies; Phase 3B and second-operator runbook reproduction. The

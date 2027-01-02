@@ -43,6 +43,7 @@ if (-not (Get-Module -Name CtsReliability | Where-Object { $_.Path -eq $modulePa
 if ($Apply -and $Verify) { throw 'Choose either -Apply or -Verify, not both.' }
 if ($AddressFamily -ieq 'Both' -and -not $Verify) { throw '-AddressFamily Both is valid only with -Verify; plan and apply take IPv4 or IPv6.' }
 if ($Mesh -and -not ($Apply -or $Verify)) { throw '-Mesh is only valid with -Apply or -Verify.' }
+if ($PSBoundParameters.ContainsKey('Architecture') -and -not $Apply) { throw '-Architecture is only valid with -Apply.' }
 
 $definition = if ($LabDefinitionPath) { Get-CtsLabDefinition -Path $LabDefinitionPath } else { Get-CtsLabDefinition }
 if ($Apply) {

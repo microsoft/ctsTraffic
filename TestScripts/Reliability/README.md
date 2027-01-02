@@ -77,7 +77,7 @@ every guest NIC; IPv6 router discovery, DHCP and managed or other stateful
 configuration on test NICs) so the isolation check can rely on it. The tool
 changes guest addresses and, if planned, stops and disables RemoteAccess in a
 guest; it never changes the host. The I6-Active echo probes are corroboration only: a reply fails the check, a missing reply proves nothing. IPv4 plan and verify have run live on the AMD64 and ARM64 labs (evidence in the
-[tooling results](../../documents/reliability/history/tooling-results.md)); IPv6 has not been verified live. See [test network](../../documents/reliability/deliverables/test-network.md)
+[tooling results](../../documents/reliability/history/tooling-results.md)). The AMD64 smoke runs `fed782f5` and `49d06fa4` verified the IPv6 state as `Ready`; only this tool's IPv6 apply lacks recorded live evidence. See [test network](../../documents/reliability/deliverables/test-network.md)
 for the rules, the accepted host-trust risk and the commands.
 
 Microsoft does not offer a stable download URL for the Windows ISO, so
@@ -89,6 +89,13 @@ host's architecture from the
 (the link expires after about 24 hours) and pass it, quoted, with the SHA-256
 the page publishes for the chosen language. Only the URL without its query string is recorded. If no hash
 is published, `-AllowUnverified` caches the ISO and records it as unverified.
+
+Elevated steps trust files in the lab root (`lab.local.json`, the ISO,
+debugger and golden image caches and the ownership journal) only when the lab
+root and every folder down to the file are owned by, and writable only by,
+SYSTEM, Administrators or TrustedInstaller, with no reparse points. Otherwise
+they stop and print the `icacls` commands to fix it. A lab root that the tools
+create gets such permissions (create it from an elevated session).
 
 The implementation is the `CtsReliability` module: `CtsReliability.psm1`
 loads `src\*.ps1`.
@@ -103,14 +110,14 @@ recapture and reapproval of the reference.
 
 ## Scenarios, architecture and runners (overview)
 
-- **Scenario schema (implemented offline; live wiring pending).** The validator
+- **Scenario schema.** The validator
   `Test-CtsScenario` (exported) accepts only
   `schemaVersion` 2 (`schemaVersion` 1 is reported as `SCN-SCHEMA-LEGACY`),
   reports every fault as `<code> <path>: <message>` (the schema logic is the
   internal `Test-CtsScenarioSchema`) and always reports that execution is
   unsupported. The exported `Resolve-CtsScenarioPlan` translates a valid
-  scenario to a plan; both are implemented offline (S3/S4/S5/S6/S7/S9a/S9b). Live
-  wiring (S16) is pending: see the
+  scenario to a plan (S3/S4/S5/S6/S7/S9a/S9b). A minimal runner (S16) executes
+  smoke plans (below); for the rest see the
   [completion roadmap](../../documents/reliability/completion-roadmap.md) and the
   [handoff](../../documents/reliability/HANDOFF-amd64.md). The prose
   [scenario template](../../documents/reliability/scenario-template.md) remains
@@ -124,13 +131,21 @@ recapture and reapproval of the reference.
   default, arm64 only with a checked-in binary) and the live adapter
   (`-Architecture`, bound into the signed G1B approval) carry it; the lab root
   (`C:` or `D:`) is likewise a parameter.
-- **Two different runners.** The finite-pilot runner
+- **Three runners.** The scenario runner (`Invoke-CtsScenarioRun.ps1`, see
+  [scenario runner](../../documents/reliability/scenario-runner.md)) runs finite
+  TCP smoke scenarios in approved phases. On 2027-01-02, on the AMD64 lab,
+  `smoke-2vm` and `smoke-3vm`, IPv4 and IPv6, all `Succeeded` (RunIds
+  `1da7c651-6437-4755-b9ba-af9d20ed068b`, `fed782f5-1637-45e2-9fda-5e1cb80b6b4b`,
+  `ef17d7dc-d431-4c06-ad1b-3abcf5dc4467`, `49d06fa4-32c8-4df5-a80f-c865f13f3dd4`).
+  Its arm64 path has not been run live. It does not yet support concurrent
+  instances, link-local (including `fe80::1%1`), UDP, wildcard listen,
+  warm-up/iterations or leak collection. The finite-pilot runner
   (`Invoke-CtsFinitePilotRun`) is plan-only: `-Apply` throws
   `ExecutionUnsupported` (`PilotRunner.ps1`). The G1B example live series
   runner is `Invoke-CtsG1bLiveSeries` (with
   `Invoke-CtsG1bLiveFailureCleanupRehearsal`) in `G1bLiveSeriesAdapter.ps1`; it
-  is G1B-specific, was exercised on the AMD64 2-VM IPv4 lab, and no checked-in
-  generic driver for live gates exists yet.
+  is G1B-specific and was exercised on the AMD64 2-VM IPv4 lab; the live G1B
+  series has not been run since it moved to the scenario translator.
 
 Thresholds and verdicts are optional scenario inputs; without them a run
 reports `collected, complete, no verdict`.

@@ -312,10 +312,11 @@ suspend-margin calibration, and connected benign + replacement `ctsTraffic.exe` 
 ### ApprovalEnvelope (S14 approval gate)
 
 `src\ApprovalEnvelope.ps1` loads with the module but its functions are **not
-exported** (the export count stays 77). Slice S14 is closed for the offline
-scope (see [HANDOFF-amd64](../../documents/reliability/HANDOFF-amd64.md)); host
-enrollment is not done.
-Only `networkApply` is wired, through an optional seam on `Set-CtsTestNetwork`.
+exported** (the module exports 76 functions). Slice S14 is closed for the offline
+scope (see [HANDOFF-amd64](../../documents/reliability/HANDOFF-amd64.md)); the
+AMD64 workstation is enrolled (for the smoke runs), ARM64 is not.
+`networkApply` is wired through `Set-CtsTestNetwork`; the minimal S16 runner
+also consumes `run`, `firewall` and `binaryStage`.
 It requires PowerShell 7.5 or later.
 
 `cleanup` and `enrollment` fail closed (SEC-S14-06): `Get-CtsExpectedApprovalSha256`,

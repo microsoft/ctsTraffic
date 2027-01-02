@@ -19,6 +19,8 @@ Preconditions:
       GoldenImage.ps1, Unattend.ps1, GuestConfig.ps1, DebuggerCache.ps1,
       Snapshot.ps1, Transport.ps1).
     - Golden image and metadata present when any VM disk is planned as Create.
+    - For -Apply, the lab root, golden image and ownership journal must be writable only
+      by SYSTEM, Administrators or TrustedInstaller (Assert-CtsLabPathTrusted in Lab.ps1).
 
 Post-conditions:
     - Dot-sourcing defines functions and script constants without side effects.
@@ -116,6 +118,7 @@ function Get-CtsOwnershipJournal {
     if (-not (Test-Path -LiteralPath $path)) {
         return [pscustomobject]@{ schemaVersion = 1; labId = $Definition.labId; resources = @() }
     }
+    Assert-CtsLabPathTrusted -Root $Definition.labRoot -Path $path
     $journal = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
     if ($journal.labId -ne $Definition.labId) { throw "Ownership journal '$path' belongs to lab '$($journal.labId)', not '$($Definition.labId)'." }
     $journal.resources = @($journal.resources)
@@ -364,6 +367,10 @@ function Invoke-CtsLabProvision {
     if (-not $Apply) { return $plan }
     if ($plan.Blocked) { throw "Provisioning is blocked: $($plan.Reasons -join ' | ')" }
     if (-not (Test-CtsElevated)) { throw 'Applying provisioning requires an elevated PowerShell session.' }
+    Initialize-CtsLabRoot -Root $Definition.labRoot
+    # The golden image is the parent of every lab disk, including kept disks that are started below.
+    $goldenParent = (Get-CtsGoldenImagePath -Definition $Definition).Vhdx
+    if (Test-Path -LiteralPath $goldenParent) { Assert-CtsLabPathTrusted -Root $Definition.labRoot -Path $goldenParent }
     $credential = Get-CtsStoredCredential -Target $Definition.guest.credentialTarget
 
     $paths = Get-CtsLabPaths $Definition

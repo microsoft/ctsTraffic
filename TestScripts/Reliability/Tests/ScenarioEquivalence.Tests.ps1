@@ -66,8 +66,7 @@ BeforeAll {
 
     function Expand-S9Vector {
         # Fills the {placeholders} of a vector string; {index} and {name} are per-process.
-        param([string]$Text, [string]$Index = '', [string]$Name = '')
-        $run = $script:Vec.run
+        param([string]$Text, [string]$Index = '', [string]$Name = '', $Run = $script:Vec.run)
         $hostRun = $script:Vec.legacy.hostRunDirectory.Replace('{hostLabRoot}', $run.hostLabRoot).Replace('{runId}', $run.runId)
         $guestRun = $script:Vec.legacy.guestRunDirectory.Replace('{guestRoot}', $run.guestRoot).Replace('{runId}', $run.runId)
         return $Text.Replace('{hostRun}', $hostRun).Replace('{guestRun}', $guestRun).Replace('{hostLabRoot}', $run.hostLabRoot).Replace('{guestRoot}', $run.guestRoot).Replace('{runId}', $run.runId).Replace('{binarySha256}', $run.binarySha256).Replace('{index}', $Index).Replace('{name}', $Name)
@@ -388,6 +387,18 @@ Describe 'Vectors vs translator: the difference set is exactly the documented, c
             $script:Two.Tree.run.instrumentation.$name | Should -BeExactly $script:Vec.carried.instrumentation.$name
         }
         @($script:Two.Tree.run.instrumentation.PSObject.Properties.Name).Count | Should -Be 3
+    }
+
+    It 'records legacy guest CSVs under the guest run directory and all other artifacts under the host run directory' {
+        # Distinct roots: with the fixture's equal roots a swapped placeholder would expand identically.
+        $run = [pscustomobject]@{ runId = 'run-0001'; hostLabRoot = 'D:\ctsHost'; guestRoot = 'C:\ctsGuest'; binarySha256 = '' }
+        $suffixes = $script:Vec.legacy.artifactSuffixes
+        @($suffixes.PSObject.Properties).Count | Should -Be 8
+        foreach ($property in $suffixes.PSObject.Properties) {
+            $expected = if ($property.Name -clike 'guest*') { 'C:\ctsGuest\runs\baseline-run-0001\server-*' }
+            else { 'D:\ctsHost\runs\baseline-run-0001\evidence\server-*' }
+            Expand-S9Vector $property.Value -Name 'server' -Run $run | Should -BeLike $expected -Because $property.Name
+        }
     }
 
     It 'plans the same host lab root as the legacy plan (paths)' {

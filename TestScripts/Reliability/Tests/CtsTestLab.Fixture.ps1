@@ -20,9 +20,17 @@
           read: a nonexistent -LocalPath is passed.
 
     Post-conditions:
-        - Dot-sourcing defines functions only; nothing is written to disk and no host or VM state is touched.
+        - Dot-sourcing defines functions and, when the CtsReliability module is loaded, adds the current
+          user to the module's trusted lab root SIDs (test seam: TestDrive lab roots belong to the test user).
+          New-CtsTestLab does the same. Nothing is written to disk and no host or VM state is touched.
         - Every returned object is a fresh deep copy; mutating it cannot affect any other call.
 #>
+
+function Enable-CtsTestLabRootTrust {
+    $module = Get-Module CtsReliability
+    if ($module) { & $module { param($sid) $script:CtsLabExtraTrustedSids = @($sid) } ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) }
+}
+Enable-CtsTestLabRootTrust
 
 
 function New-CtsTestLab {
@@ -43,6 +51,7 @@ function New-CtsTestLab {
         [object[]]$Overrides,
         [scriptblock]$Mutate
     )
+    Enable-CtsTestLabRootTrust
     $none = Join-Path ([IO.Path]::GetTempPath()) ('cts-no-local-{0}.json' -f [guid]::NewGuid())
     $definition = Get-CtsLabDefinition -LocalPath $none
     $definition = $definition | ConvertTo-Json -Depth 20 | ConvertFrom-Json

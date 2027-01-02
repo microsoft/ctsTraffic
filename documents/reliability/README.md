@@ -7,7 +7,7 @@ it is not yet an executable VM orchestration runbook.
 
 Build reliable infrastructure that can set up, run and verify any user-defined
 reliability scenario that follows the versioned scenario schema (implemented
-offline in S3/S4/S5/S6/S7/S9a/S9b; generic runner wiring S16 pending), for
+offline in S3/S4/S5/S6/S7/S9a/S9b; minimal generic runner S16 done, rest pending), for
 the Windows networking stack using ctsTraffic. The project does not author or
 hard-code scenarios: scenario design happens after the infrastructure is
 reliable. Each run must identify its topology, workload, verifier
