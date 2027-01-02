@@ -31,8 +31,8 @@ example scenario. This document does not authorize or perform a test run.
 - **Early stages (implemented offline; live wiring pending)**, ahead of any scenario-matrix work:
   versioned machine-readable scenario schema and generic scenario-to-plan
   translator (implemented offline in S3/S4/S5/S6/S7/S9a/S9b: `Test-CtsScenario` and
-  `Resolve-CtsScenarioPlan` are exported; live wiring is S10/S16, and
-  `Get-CtsG1bBaselinePlan` stays G1B-specific until S11; see
+  `Resolve-CtsScenarioPlan` are exported; the G1B adapter is wired (S10) and the
+  legacy `Get-CtsG1bBaselinePlan` retired (S11); see
   [roadmap Step 7](completion-roadmap.md#delivery-order-and-exit-gates));
   translation test suite with two example scenarios (S9a/S9b);
   multi-address tooling; IPv6 setup then IPv4 + IPv6 validation; a generic live

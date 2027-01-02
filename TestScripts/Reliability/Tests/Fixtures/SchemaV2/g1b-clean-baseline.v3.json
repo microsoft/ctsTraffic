@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "scenarioId": "G1B-CLEAN-BASELINE",
   "scenarioVersion": 3,
-  "description": "G1B clean baseline expressed in the single schemaVersion 2 scenario schema: the equivalent of the legacy G1B v2 preset (Tests\\Fixtures\\LegacyG1b\\g1b-clean-baseline.v2.json), IPv4 only, persistent server, one warm-up and five measured iterations.",
+  "description": "G1B clean baseline expressed in the single schemaVersion 2 scenario schema: IPv4 only, persistent server, one warm-up and five measured iterations: the equivalent of the retired legacy G1B v2 preset.",
   "goal": "1B",
   "participants": [
     { "role": "server", "vm": "A" },

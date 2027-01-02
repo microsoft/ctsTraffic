@@ -4,7 +4,7 @@ BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\CtsReliability.psm1') -Force
     . (Join-Path $PSScriptRoot 'CtsTestLab.Fixture.ps1')
     $script:Definition = New-CtsTestLab -VmCount 2
-    $script:ScenarioPath = Join-Path $PSScriptRoot '..\scenarios\g1b-clean-baseline.v1.json'
+    $script:ScenarioPath = Join-Path $PSScriptRoot '..\scenarios\g1b-clean-baseline.v3.json'
 
     function New-PreflightSnapshotDirectory {
         param([string]$Path, [string]$SnapshotId, [int]$CaptureOffsetMinutes = 0, [scriptblock]$Mutate)
@@ -287,6 +287,21 @@ Describe 'Test-CtsPilotPreflight' {
             -TargetAllowlist 'ctsRel-A', 'ctsRel-B' -OutputDirectory $TestDrive -Mode characterization `
             -ExecutablePath 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64)
         $result.Blockers | Should -Contain 'Requested system class does not match the scenario'
+    }
+
+    It 'skips live guest checks when the G1B system class is not desktop' {
+        $result = Test-CtsPilotPreflight -ScenarioPath $script:ScenarioPath `
+            -ReferenceSnapshotPath $script:Reference -CurrentSnapshotPath $script:Current `
+            -SnapshotId 'snap-20260101T000000Z-HOST1' -SystemClass 'server' `
+            -TargetAllowlist 'ctsRel-A', 'ctsRel-B' -OutputDirectory $TestDrive -Mode characterization `
+            -ExecutablePath 'C:\ctsReliability\tools\ctsTraffic.exe' -ExpectedSha256 ('A' * 64) `
+            -GuestSessions $script:Sessions
+        $result.Outcome | Should -Be 'Blocked'
+        $result.Blockers | Should -Contain 'Requested system class does not match the scenario'
+        $result.Blockers | Should -Contain 'Live executable checks were not attempted because input validation failed'
+        foreach ($probe in 'Get-CtsPilotLiveBinary', 'Get-CtsPilotGuestSample', 'Get-CtsPilotLiveUpdate', 'Get-CtsPilotCrashCaptureSample') {
+            Should -Invoke -ModuleName CtsReliability $probe -Times 0 -Exactly
+        }
     }
 
     It 'checks each approved guest live and retains the observations without authorizing traffic' {

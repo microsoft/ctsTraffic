@@ -138,16 +138,15 @@ These observations come from `ctsConfig.cpp`, `ctsSocketBroker.cpp`,
 behaves as intended under load. The pilot still requires a reviewed safety
 envelope, monitoring, stop procedure, and explicit approval.
 
-### Configuration v2
+### Configuration
 
-`TestScripts\Reliability\scenarios\g1b-clean-baseline.v2.json` (`scenarioVersion`
-2) is the IPv4 preset: the persistent server gets the 100-minute `-TimeLimit`
-(`6000000` ms) and the watchdog/stop model of the
-[execution design](goal1b-execution.md); guest paths stay under
-`C:\ctsReliability` and host evidence goes under
-`<HostLabRoot>\runs\baseline-<id>\evidence`. The preset pins the architecture
-(v1 arm64, v2 amd64); this is to be replaced by an architecture parameter (see
-[roadmap Step 7](../completion-roadmap.md#delivery-order-and-exit-gates)).
+`TestScripts\Reliability\scenarios\g1b-clean-baseline.v3.json` (schema v2,
+`scenarioVersion` 3) is the IPv4 scenario the live series resolves: the
+persistent server gets the 100-minute `-TimeLimit` (`6000000` ms) and the
+watchdog/stop model of the [execution design](goal1b-execution.md); guest paths
+stay under `C:\ctsReliability` and host evidence goes under
+`<HostLabRoot>\runs\baseline-<id>\evidence`. Architecture is a parameter
+(amd64 default). The v1/v2 presets are retired.
 
 Pass/fail thresholds are not part of v1 and are not calibrated or approved. The
 work-rate tolerance and leak thresholds are optional scenario-supplied inputs
@@ -245,9 +244,8 @@ argument templates below.
 ## Structured scenario and result contracts
 
 Status: **draft design; the schema, full validation and a generic runner do not exist yet** (a G1B-specific live series runner does; see [execution design](goal1b-execution.md)). The
-[draft JSON scenario](../../../TestScripts/Reliability/scenarios/g1b-clean-baseline.v1.json)
-records known v1 settings and unresolved values; it is not an executable run
-definition. Use versioned JSON for execution inputs and results, consistent
+[JSON scenario](../../../TestScripts/Reliability/scenarios/g1b-clean-baseline.v3.json)
+records the executed series settings. Use versioned JSON for execution inputs and results, consistent
 with the lab definition. This Markdown remains the human-readable scenario. The JSON
 scenario, the resolved run definition, and the result are distinct documents;
 each has an explicit `schemaVersion`. A run references an immutable scenario

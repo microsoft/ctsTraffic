@@ -19,9 +19,9 @@ Describe 'Test-state isolation between files in one process' -Tag 'TestStateIsol
     # the junk enrollment by name, a stale one cannot find the module's functions. A consumer file
     # imports with -Force, so it cannot show whether the polluter cleaned up.
     It 'keeps <Consumer> usable after <Polluter> ran first in the same process <ConsumerCase>' -ForEach @(
-        @{ Polluter = 'G1bLiveSeriesAdapter.Tests.ps1'; PolluterCase = '*pins the exact 77-name export list*'
+        @{ Polluter = 'G1bLiveSeriesAdapter.Tests.ps1'; PolluterCase = '*pins the exact 76-name export list*'
            Consumer = 'module'; ConsumerCase = ''; Expected = 'PilotGuestReservationInvalidEnrollment' }
-        @{ Polluter = 'PilotConnectedLaunch.Tests.ps1'; PolluterCase = '*pins the exact 77-name export list*'
+        @{ Polluter = 'PilotConnectedLaunch.Tests.ps1'; PolluterCase = '*pins the exact 76-name export list*'
            Consumer = 'module'; ConsumerCase = ''; Expected = 'PilotGuestReservationInvalidEnrollment' }
         @{ Polluter = 'raw'; PolluterCase = ''; Expected = '1/0'
            Consumer = 'PilotGuestReservation.Tests.ps1'; ConsumerCase = '*returns opaque enrollment and a claimed guard*' }

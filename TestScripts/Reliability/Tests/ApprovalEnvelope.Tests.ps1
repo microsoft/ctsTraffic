@@ -25,7 +25,7 @@
             a changed plan file or a swapped scenario plan is refused, and the Set-CtsTestNetwork -ApprovalContext validator is strict,
           - cleanup and enrollment envelopes are built and parsed but every consumer refuses them as Subject and creates no ledger
             entry (SEC-S14-06),
-          - the module exports still total 77 and none of the S14 functions is exported.
+          - the module exports total 76 and none of the S14 functions is exported.
         The functions are module-private, so they are reached with Invoke-InLab (the CtsReliability module scope).
 
     Preconditions:
@@ -334,8 +334,9 @@ AfterAll {
 }
 
 Describe 'approval envelope: module boundary' -Tag 'S14', 'S14Approval' {
-    It 'exports exactly 77 functions, as before S14' {
-        @($script:Module.ExportedFunctions.Keys).Count | Should -Be 77
+    It 'exports exactly 76 functions (77 as of S14, less the retired Get-CtsG1bBaselinePlan)' {
+        @($script:Module.ExportedFunctions.Keys).Count | Should -Be 76
+        $script:Module.ExportedFunctions.ContainsKey('Get-CtsG1bBaselinePlan') | Should -BeFalse
     }
 
     It '<Name> is not exported but exists inside the module' -ForEach $script:ApprovalFunctions {

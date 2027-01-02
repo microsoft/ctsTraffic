@@ -588,6 +588,67 @@ Describe 'Scenario runner phases' {
         }
     }
 
+    Context 'Architecture selection' {
+        BeforeAll {
+            $repo = Split-Path -Parent (Split-Path -Parent $script:Root)
+            $script:BinaryHash = @{}
+            foreach ($pair in @{ amd64 = 'x64'; arm64 = 'arm64' }.GetEnumerator()) {
+                $script:BinaryHash[$pair.Key] = (Get-FileHash -LiteralPath (Join-Path $repo "Releases\2.0.4.0\$($pair.Value)\ctsTraffic.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+            $script:ArmSnapshotPath = Join-Path $TestDrive 'snapshot-arm64.json'
+            [IO.File]::WriteAllBytes($script:ArmSnapshotPath, (ConvertTo-CtsTestSnapshotBytes -Snapshot (New-CtsTestSnapshot -Definition $script:Lab -ProcessorArchitecture ARM64)))
+        }
+
+        It 'defaults to amd64 and the x64 binary' {
+            $review = Invoke-Phase Review
+            $review.BinarySha256 | Should -BeExactly $script:BinaryHash.amd64
+            $review.PlanSha256 | Should -BeExactly (Invoke-Phase Review '2vm-ipv4' @{ Architecture = 'AMD64' }).PlanSha256
+        }
+
+        It 'uses the arm64 binary in the plan, the network approval, staging and every consumed approval' {
+            Set-PlanRulesMissing '2vm-ipv4'
+            $script:Sim.NetworkPlanStatus = 'ApplyRequired'
+            $arm = @{ Architecture = 'arm64'; SnapshotPath = $script:ArmSnapshotPath }
+            $review = Invoke-Phase Review '2vm-ipv4' $arm
+            $review.BinarySha256 | Should -BeExactly $script:BinaryHash.arm64
+            $firewall = Invoke-Phase Firewall '2vm-ipv4' $arm
+            $firewall.PlanSha256 | Should -BeExactly $review.PlanSha256
+            $result = Invoke-Phase Run '2vm-ipv4' ($arm + @{ NetworkPlanPath = $firewall.NetworkPlanPath; NetworkPlanSha256 = $firewall.NetworkPlanSha256
+                    NetworkEnvelopePath = $script:Envelopes.networkApply })
+            $result.error | Should -BeNullOrEmpty
+            $result.planSha256 | Should -BeExactly $review.PlanSha256
+            Should -Invoke -ModuleName CtsReliability Set-CtsTestNetwork -Times 1 -Exactly -ParameterFilter {
+                $ApprovalContext.ScenarioPlan.planSha256 -ceq $review.PlanSha256 -and $ApprovalContext.ScenarioPlan.identity.architecture -ceq 'arm64'
+            }
+            foreach ($subject in 'firewall', 'binaryStage', 'run') { $script:Sim.ConsumedSha[$subject] | Should -Be $review.Approvals[$subject] }
+            $script:Sim.Launches.Count | Should -Be 1
+            $script:Sim.Launches[0].Approval.ExpectedSha256 | Should -Be $script:BinaryHash.arm64
+            Get-Events 'stage' | Should -HaveCount 2
+        }
+
+        It 'refuses arm64 without a checked-in binary in the <Phase> phase before any side effect' -ForEach @(
+            @{ Phase = 'Review' }, @{ Phase = 'Firewall' }, @{ Phase = 'Run' }, @{ Phase = 'Cleanup' }
+        ) {
+            Mock -ModuleName CtsReliability Test-Path { Microsoft.PowerShell.Management\Test-Path @PesterBoundParameters }
+            Mock -ModuleName CtsReliability Test-Path { $false } -ParameterFilter { "$LiteralPath" -like '*\Releases\2.0.4.0\arm64\ctsTraffic.exe' }
+            { Invoke-Phase $Phase '2vm-ipv4' @{ Architecture = 'arm64'; SnapshotPath = $script:ArmSnapshotPath } } |
+                Should -Throw '*no checked-in ctsTraffic binary for arm64*'
+            $script:Sim.Log | Should -BeNullOrEmpty
+            Should -Invoke -ModuleName CtsReliability New-CtsGuestSession -Times 0 -Exactly
+            @(Get-ChildItem -LiteralPath (Join-Path $script:Sim.Work 'hostlab') -Force) | Should -BeNullOrEmpty
+        }
+
+        It 'refuses an amd64 plan on an arm64 snapshot before any side effect' {
+            { Invoke-Phase Firewall '2vm-ipv4' @{ SnapshotPath = $script:ArmSnapshotPath } } | Should -Throw
+            $script:Sim.Log | Should -BeNullOrEmpty
+        }
+
+        It 'refuses architecture <_>' -ForEach 'x86', 'x64', '' {
+            { Invoke-Phase Review '2vm-ipv4' @{ Architecture = $_ } } | Should -Throw '*Architecture*'
+            $script:Sim.Log | Should -BeNullOrEmpty
+        }
+    }
+
     Context 'Bounded artifact copy' {
         BeforeEach {
             $script:GuestDir = Join-Path $script:Sim.Work 'guest\A'

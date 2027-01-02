@@ -29,10 +29,15 @@ BeforeAll {
 }
 
 Describe 'G1B watchdog budget' {
-    It 'derives the approved work, stop reserve and margin from the shipped timing declaration' {
-        $path = Join-Path $PSScriptRoot '..\scenarios\g1b-clean-baseline.v2.json'
-        $preset = Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        InModuleScope CtsReliability -Parameters @{ Timing = $preset.watchdog } {
+    It 'derives the approved work, stop reserve and margin from the approved timing declaration' {
+        $timing = [pscustomobject]@{
+            watchdogMs = 6000000; listenerStartupMs = 30000
+            noiseSnapshotCount = 3; noiseIntervalMs = 60000
+            clientCount = 6; clientTimeLimitMs = 300000; clientStartupMs = 30000; clientExitMs = 30000
+            quiescenceMs = 300000; snapshotDeviceCount = 2; snapshotMsPerDevice = 60000
+            gracefulStopMs = 30000; forcedStopMs = 30000
+        }
+        InModuleScope CtsReliability -Parameters @{ Timing = $timing } {
             param($Timing)
             $budget = Get-CtsG1bWatchdogBudget -Timing $Timing
             $budget.watchdogMs | Should -Be 6000000

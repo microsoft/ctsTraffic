@@ -5,7 +5,8 @@ Runs one finite TCP smoke scenario on the lab VMs in approved phases: Review, Fi
 .DESCRIPTION
 Purpose: S16-min scenario runner. Review (default, offline) prints the plan hash, approval digests, argv and
 firewall rules. Firewall creates only the absent approved ctsRel rules and plans the test network. Run verifies
-firewall and network, stages the pinned Releases\2.0.4.0\x64\ctsTraffic.exe, runs each server/client pair
+firewall and network, stages the pinned Releases\2.0.4.0 ctsTraffic.exe of -Architecture (amd64 default: x64; arm64:
+arm64; use the same value in every phase, it is part of the plan), runs each server/client pair
 through the connected launch engine, copies the artifacts, judges them and cleans up. Cleanup removes what the
 journals of this RunId say was created. Procedure: documents\reliability\scenario-runner.md.
 Preconditions: the admin-only runner config; Firewall, Run and Cleanup need an elevated shell and the guest
@@ -27,7 +28,8 @@ param(
     [string]$BinaryStageEnvelopePath,
     [string]$RunEnvelopePath,
     [string]$NetworkPlanPath,
-    [string]$NetworkPlanSha256
+    [string]$NetworkPlanSha256,
+    [ValidateSet('amd64', 'arm64')][string]$Architecture = 'amd64'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -45,7 +47,7 @@ $arguments = @{
     Phase = $Phase; ScenarioPath = $ScenarioPath; SnapshotPath = $SnapshotPath; LabPath = $LabPath; RunId = $RunId
     FirewallEnvelopePath = $FirewallEnvelopePath; NetworkEnvelopePath = $NetworkEnvelopePath
     BinaryEnvelopePath = $BinaryStageEnvelopePath; RunEnvelopePath = $RunEnvelopePath
-    NetworkPlanPath = $NetworkPlanPath; NetworkPlanSha256 = $NetworkPlanSha256
+    NetworkPlanPath = $NetworkPlanPath; NetworkPlanSha256 = $NetworkPlanSha256; Architecture = $Architecture
 }
 $result = & (Get-Module CtsReliability | Where-Object { $_.Path -eq $modulePath }) {
     param($p) Invoke-CtsScenarioRunner @p

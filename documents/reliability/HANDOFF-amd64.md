@@ -27,7 +27,7 @@ Code internals: [INTERNALS](../../TestScripts/Reliability/INTERNALS.md).
 
 ## b. Slice status
 
-Dependency order: S10 -> {S16, S11} -> S12 (S14 is closed; S8 is done offline).
+Dependency order: S10 -> {S16, S11} -> S12 (S14 is closed; S8 is done offline; S10 and S11 are implemented, reviews pending).
 
 | Slice | What it is | State | Gate evidence | Open carry-forwards |
 | --- | --- | --- | --- | --- |
@@ -37,7 +37,7 @@ Dependency order: S10 -> {S16, S11} -> S12 (S14 is closed; S8 is done offline).
 | S3 | Single schema (`Test-CtsScenarioSchema`, `Test-CtsScenario`); legacy presets moved to fixtures | Closed | `security-sdl` + Vault PASS | S3 advisories A1-A4 |
 | S4 | `Resolve-CtsScenarioPlan` (address/instance expansion, argvTemplate, ports, firewall rule set, approvals preimage, arch checks), `CtsTrafficArguments.ps1` | Closed | `security-sdl` + Vault PASS | SEC-S4-02..10 |
 | S5 | GuestConfig for N addresses; per-port and `-LL` firewall generation; N-aware compliance | Closed | `security-sdl` + Vault PASS | SEC-S5-07, -09, -13, -14, -15; V-A1 |
-| S6 | Network tool plan `/2`, N-address apply, readiness V1-V6, per-pair reachability, I6 gates; caps raised to 24/64 | Closed | `security-sdl` + Vault PASS recorded in session logs, not in repo | SEC-S6-12..16; `-Endpoints` pilot path and mesh cap (S8) |
+| S6 | Network tool plan `/2`, N-address apply, readiness V1-V6, per-pair reachability, I6 gates; caps raised to 24/64 | Closed | `security-sdl` + Vault PASS recorded in session logs, not in repo | SEC-S6-12..16; `-Endpoints` pilot path and mesh cap (moved to S10/S16) |
 | S7 | Snapshot compare for N addresses | Closed | `security-sdl` + Vault PASS | S7-F4, F5 |
 | S9a | G1B fixture, equivalence against `Get-CtsG1bBaselinePlan` (2-VM in-memory), 3-VM participant subset, arch parity | Closed | `security-sdl` + Vault PASS recorded in session logs, not in repo | D1-D9; D3 open for S10/S16 |
 | S9b | Multi-address fixture (`ScenarioMultiAddress.Tests.ps1`) | Closed | Vault PASS, tests only; no security gate required (recorded in session logs, not in repo) | Vault advisories (low) in the ledger |
@@ -46,9 +46,9 @@ Dependency order: S10 -> {S16, S11} -> S12 (S14 is closed; S8 is done offline).
 | S17 | ARM64 tool/architecture parameterisation (bugcheck path); enrollment deferred | Closed (offline) | `security-sdl` + Vault PASS | S17-F6, F7; no live ARM64 bugcheck |
 | **S14** | Approval envelope, trusted-key verify, single-use ledger, `networkApply` binding | Closed (offline) | `security-sdl` PASS (SEC-S14-01..07 closed) + Vault PASS (recorded in session logs, not in repo) | See S14 detail below |
 | S8 | Link-local resolver | Implemented (offline) | Reviewed offline; tests mocked only | Live link-local formats unverified; no send path until S16 |
-| S10 | Adapter and approval wiring | Not started | `security-sdl` required | After S8; S9b advisory: cap the expanded instance count above 256 |
-| S16 | Plan-driven runner | Not started | Reviews per the contract | After S10; entry conditions SEC-S15-01 and SEC-S14-06; D3/D8 items |
-| S11 | Retire the legacy G1B builder | Not started | Reviews per the contract | After S10; keep golden vectors |
+| S10 | Adapter and approval wiring | Implemented (offline); review pending | `security-sdl` required | S9b advisory: cap the expanded instance count above 256; `-Endpoints` mesh cap |
+| S16 | Plan-driven runner | Not started | Reviews per the contract | After S10; entry conditions SEC-S15-01 and SEC-S14-06; D3/D8 items; `-Endpoints` mesh cap; `fe80::1%1` zone parse check |
+| S11 | Retire the legacy G1B builder | Implemented (offline); review pending | Reviews per the contract | Golden vectors kept |
 | S12 | Independent validation | Not started | Vault, then final `security-sdl` | After S16 and S11 |
 
 **S14 detail.** Code is `src\ApprovalEnvelope.ps1` with the optional
@@ -88,17 +88,18 @@ configuration.
 
 **Per-slice requirements for what is not started.**
 
-- **S10:** replace the adapter's hard-coded architecture, `scenarioVersion 2` and
-  `watchdogMs 6000000` with plan-bound values; use the S6 preimage; replay
-  rejections. Needs `security-sdl` PASS on S4 (met) and, by the order above, S14
-  closed first.
+- **S10 (implemented, review pending):** the adapter takes architecture,
+  `scenarioVersion` and watchdog from the plan and scenario, binds `planSha256`
+  into the signed approval (`CTSG1B2`) and refuses another plan, run or
+  architecture. Needs `security-sdl` PASS.
 - **S16:** must refuse any plan with non-empty `blockers`; must supply the S9a
   D3 and D8 items; applies the S14 envelope and meets the
   [S16 approval obligations](#s16-approval-obligations); must satisfy SEC-S15-01
   (value grammars and repeat cap); link-local instances need S8.
-- **S11:** retire `Get-CtsG1bBaselinePlan`, `Assert-CtsG1bPresetFields`, the legacy
-  fixture, presets and private check and their tests; keep the golden
-  equivalence outputs as committed vectors.
+- **S11 (implemented, review pending):** `Get-CtsG1bBaselinePlan`,
+  `Assert-CtsG1bPresetFields`, the legacy fixture, presets and private check and
+  their tests are deleted; the golden equivalence outputs remain committed
+  vectors.
 - **S12:** independent validation by Vault, then final `security-sdl`: dual-edition
   run, mutation and coverage audit, adversarial scenario and lab bytes,
   isolation matrix, docs update.
@@ -127,7 +128,7 @@ configuration.
    - A stray probe script in `TestScripts\Reliability` breaks
      `EntryScripts.Tests.ps1`, which requires `Tests\<BaseName>.Tests.ps1` for
      every `src\*.ps1`.
-   - The module export count is pinned at 77 in
+   - The module export count is pinned at 76 in
      `G1bLiveSeriesAdapter.Tests.ps1` and `PilotConnectedLaunch.Tests.ps1`
      (verified against `CtsReliability.psm1`). New `src` libraries are
      dot-sourced, not exported.
@@ -192,7 +193,9 @@ advisories are in the review logs, not preserved in the repository.
 | S6 | SEC-S6-14 | The guest does not know the management NIC |
 | S6 | SEC-S6-15 | The culture gate reads `CurrentUICulture` |
 | S6 | SEC-S6-16 | `Lab.ps1:28-29` header comment is stale |
-| S6 | (note) | The `-Endpoints` pilot path uses one pair at index 0 and skips the mesh cap (S8's concern); Mesh/IPv6 at 64 addresses can be very long (capped at 1024 pairs and 1800 s) |
+| S6 | (note) | Mesh/IPv6 at 64 addresses can be very long (capped at 1024 pairs and 1800 s) |
+| S10/S16 | (note, moved from S8) | The `-Endpoints` pilot path uses one pair at index 0 and skips the mesh cap |
+| S16 | (carry-forward) | Check that a zoned link-local address such as `fe80::1%1` parses as intended |
 | S9b | Vault advisory (low) | Port rules open on every scenario link of a listener VM (S5 design; document it) |
 | S9b | Vault advisory (low) | The expanded instance count is not capped above the declared 256; add an `SCN-LIMIT` cap in S4/S10 |
 | S9b | Vault advisory (low) | Wildcard auto-port ordering by scope (any/ipv4/ipv6) is deterministic and pinned; add it to the contract wording |
@@ -210,12 +213,12 @@ advisories are in the review logs, not preserved in the repository.
 | Other | PilotPreflight | `PilotPreflight.ps1` echoes raw paths in blocker text at about `:168-169` (scenario path) and about `:343` (snapshot drift path) |
 | Other | README | Five broken `media/image*.emf` links in the top-level `README.md` (pre-existing, not ours) |
 
-**S9a differences D1-D9** between the legacy G1B plan and the translated plan:
+**S9a differences D1-D9** between the (now retired) legacy G1B plan and the translated plan:
 
 - Sanctioned: added `-Port` and `-Protocol` tokens, token order, watchdog
   budget, dropped `ExecutionUnsupported` blocker, six legacy client processes
   become one client instance with slots `S0..S5`, `scenarioVersion` bump.
-- **D3 is open** for S10/S16 to supply: run, guest and artifact directories
+- **D3** is supplied for the G1B series by the S10 adapter (S16 for generic runs): run, guest and artifact directories
   (`runs\baseline-<runId>`), per-process `-ConnectionFilename` and
   `-StatusFilename`, slot-to-process mapping, quiescence `onTimeout`
   behaviour, participant identity.

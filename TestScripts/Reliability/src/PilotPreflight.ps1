@@ -330,12 +330,12 @@ function Test-CtsPilotPreflightCore {
     if ([string]::IsNullOrWhiteSpace($SystemClass)) {
         $blockers.Add('System class must not be empty')
     }
-    # schemaVersion 2 scenarios declare no scope, so there is no system class to compare.
+    # The schemaVersion 2 schema has no scope member, so the G1B scenario's desktop requirement is pinned here.
     $scope = Get-CtsProp $scenario 'scope'
-    if ($null -ne $scope) {
-        if ((Get-CtsProp $scope 'systemClass') -cne $SystemClass) {
-            $blockers.Add('Requested system class does not match the scenario')
-        }
+    $isG1b = (Get-CtsProp $scenario 'scenarioId') -ceq 'G1B-CLEAN-BASELINE'
+    if (($null -ne $scope -and (Get-CtsProp $scope 'systemClass') -cne $SystemClass) -or
+        ($isG1b -and $SystemClass -cne 'desktop')) {
+        $blockers.Add('Requested system class does not match the scenario')
     }
 
     if ($null -ne $reference -and $null -ne $current) {

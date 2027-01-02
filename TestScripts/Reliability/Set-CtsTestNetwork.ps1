@@ -9,7 +9,7 @@ Preconditions: the default and -Verify operations are read-only: they observe th
 VM. Guest changes require -Apply with a plan/2 file, its SHA-256 and a new evidence (journal) path; the plan
 is refused when any observed state, the address plan or the host differs from it, and on a Hyper-V host the
 guest-side guard refuses (there is no override). -Apply also requires a signed 'networkApply' approval envelope
-(-ApprovalEnvelopePath) with the scenario, snapshot and RunId it was approved for, the runner config and an
+(-ApprovalEnvelopePath) with the scenario, snapshot, RunId and -Architecture (default amd64) it was approved for, the runner config and an
 elevated host (documents\reliability\scenario-runner.md). -AddressFamily Both is valid only with -Verify. -Mesh
 checks every source address against every peer address (default: address k to address k). Needs Hyper-V
 Administrators for PowerShell Direct and Hyper-V queries.
@@ -28,6 +28,7 @@ param(
     [string]$ScenarioPath,
     [string]$SnapshotPath,
     [string]$RunId,
+    [ValidateSet('amd64', 'arm64')][string]$Architecture = 'amd64',
     [switch]$Apply,
     [switch]$Verify,
     [switch]$Mesh,
@@ -56,6 +57,7 @@ if ($Apply) {
     } @{
         ApprovalEnvelopePath = $ApprovalEnvelopePath; ScenarioPath = $ScenarioPath; SnapshotPath = $SnapshotPath; RunId = $RunId
         LabPath = $(if ($LabDefinitionPath) { $LabDefinitionPath } else { Join-Path $PSScriptRoot 'lab.v1.json' })
+        Architecture = $Architecture
     }
     $result = Set-CtsTestNetwork -Definition $definition -AddressFamily $AddressFamily -PlanPath $PlanPath `
         -ApprovedPlanSha256 $ApprovedPlanSha256 -EvidencePath $EvidencePath -TimeoutSeconds $TimeoutSeconds -Apply -Mesh:$Mesh `

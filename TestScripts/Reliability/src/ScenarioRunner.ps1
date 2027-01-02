@@ -164,7 +164,8 @@ function Get-CtsScenarioRunContext {
         [Parameter(Mandatory)][string]$ScenarioPath,
         [Parameter(Mandatory)][string]$SnapshotPath,
         [Parameter(Mandatory)][string]$LabPath,
-        [Parameter(Mandatory)][string]$RunId
+        [Parameter(Mandatory)][string]$RunId,
+        [ValidateSet('amd64', 'arm64')][string]$Architecture = 'amd64'
     )
     if ($RunId -cnotmatch '\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z') { throw 'RunId must be a lower-case GUID (D format); use the same one in every phase.' }
     $config = Read-CtsScenarioRunnerConfig
@@ -176,12 +177,14 @@ function Get-CtsScenarioRunContext {
             throw "lab.local.json changes '$name'; the plan is bound to the lab file bytes, so it cannot be run."
         }
     }
+    $Architecture = $Architecture.ToLowerInvariant()
     $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
-    $binary = Join-Path $repo 'Releases\2.0.4.0\x64\ctsTraffic.exe'
+    $binary = Join-Path $repo "Releases\2.0.4.0\$(if ($Architecture -ceq 'arm64') { 'arm64' } else { 'x64' })\ctsTraffic.exe"
+    if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "There is no checked-in ctsTraffic binary for $Architecture ('$binary')." }
     $binarySha = (Get-FileHash -LiteralPath $binary -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
     $plan = Resolve-CtsScenarioPlan -ScenarioBytes ([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $ScenarioPath).ProviderPath)) `
         -LabBytes $labBytes -SnapshotBytes ([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $SnapshotPath).ProviderPath)) `
-        -Architecture amd64 -BinarySha256 $binarySha -BinaryArchitecture amd64 -RunId $RunId -HostLabRoot $config.HostLabRoot
+        -Architecture $Architecture -BinarySha256 $binarySha -BinaryArchitecture $Architecture -RunId $RunId -HostLabRoot $config.HostLabRoot
     $problems = @(Get-CtsScenarioRunRefusals -Plan $plan -Definition $definition)
     if ($problems.Count -gt 0) { throw "This scenario cannot be run: $($problems -join '; ')." }
     $approvals = @{}
@@ -195,7 +198,7 @@ function Get-CtsScenarioRunContext {
         $vm[0]
     }
     [pscustomobject]@{
-        RunId = $RunId; Config = $config; Definition = $definition; Topology = $topology; Plan = $plan
+        RunId = $RunId; Architecture = $Architecture; Config = $config; Definition = $definition; Topology = $topology; Plan = $plan
         Approvals = $approvals; Participants = @($participants); Pairs = @(Get-CtsScenarioPairs -Plan $plan)
         Family = $(if ($plan.run.instances[0].argv -match '\A-(Listen|Target):.*:') { 'IPv6' } else { 'IPv4' })
         BinaryPath = $binary; BinarySha256 = $binarySha
@@ -280,9 +283,10 @@ function Get-CtsScenarioNetworkApproval {
         [Parameter(Mandatory)][string]$ScenarioPath,
         [Parameter(Mandatory)][string]$SnapshotPath,
         [Parameter(Mandatory)][string]$RunId,
-        [Parameter(Mandatory)][string]$LabPath
+        [Parameter(Mandatory)][string]$LabPath,
+        [ValidateSet('amd64', 'arm64')][string]$Architecture = 'amd64'
     )
-    $context = Get-CtsScenarioRunContext -ScenarioPath $ScenarioPath -SnapshotPath $SnapshotPath -LabPath $LabPath -RunId $RunId
+    $context = Get-CtsScenarioRunContext -ScenarioPath $ScenarioPath -SnapshotPath $SnapshotPath -LabPath $LabPath -RunId $RunId -Architecture $Architecture
     $file = (Resolve-Path -LiteralPath $ApprovalEnvelopePath).ProviderPath
     if ([IO.FileInfo]::new($file).Length -gt 64KB) { throw "Envelope '$file' is too large." }
     [pscustomobject]@{
@@ -717,7 +721,7 @@ function Invoke-CtsScenarioRunPhase {
         $evidence = Join-Path $Context.RunRoot "network-$attempt.jsonl"
         if ($NetworkPlanPath) {
             $network = Get-CtsScenarioNetworkApproval -ApprovalEnvelopePath $NetworkEnvelopePath -ScenarioPath $Context.ScenarioPath `
-                -SnapshotPath $Context.SnapshotPath -RunId $Context.RunId -LabPath $Context.LabPath
+                -SnapshotPath $Context.SnapshotPath -RunId $Context.RunId -LabPath $Context.LabPath -Architecture $Context.Architecture
             $applied = Set-CtsTestNetwork -Definition $Context.Definition -AddressFamily $Context.Family -PlanPath $NetworkPlanPath `
                 -ApprovedPlanSha256 $NetworkPlanSha256 -EvidencePath $evidence -Apply -Credential $credential `
                 -ApprovalEnvelope $network.Envelope -ApprovalContext $network.ApprovalContext
@@ -850,9 +854,10 @@ function Invoke-CtsScenarioRunner {
         [string]$BinaryEnvelopePath,
         [string]$RunEnvelopePath,
         [string]$NetworkPlanPath,
-        [string]$NetworkPlanSha256
+        [string]$NetworkPlanSha256,
+        [ValidateSet('amd64', 'arm64')][string]$Architecture = 'amd64'
     )
-    $context = Get-CtsScenarioRunContext -ScenarioPath $ScenarioPath -SnapshotPath $SnapshotPath -LabPath $LabPath -RunId $RunId
+    $context = Get-CtsScenarioRunContext -ScenarioPath $ScenarioPath -SnapshotPath $SnapshotPath -LabPath $LabPath -RunId $RunId -Architecture $Architecture
     $context | Add-Member -NotePropertyMembers @{ ScenarioPath = $ScenarioPath; SnapshotPath = $SnapshotPath; LabPath = $LabPath }
     # Cleanup stays available whatever the paths are.
     if ($Phase -cne 'Cleanup') { Assert-CtsScenarioEnginePaths -Context $context }

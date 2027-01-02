@@ -458,6 +458,13 @@ Describe 'Invoke-CtsScenarioRun.ps1' {
         Invoke-Entry 'Invoke-CtsScenarioRun.ps1' @{ ScenarioPath = 's'; SnapshotPath = 'n' } | Should -Match '^Review\|[0-9a-f-]{36}\|lab\.v1\.json$'
         { Invoke-Entry 'Invoke-CtsScenarioRun.ps1' @{ Phase = 'Firewall'; ScenarioPath = 's'; SnapshotPath = 'n' } } | Should -Throw '*requires the -RunId*'
     }
+    It 'passes -Architecture to the runner (default amd64) and refuses other values' {
+        Mock -ModuleName CtsReliability Invoke-CtsScenarioRunner { "$($PesterBoundParameters['Architecture'])" }
+        Invoke-Entry 'Invoke-CtsScenarioRun.ps1' @{ ScenarioPath = 's'; SnapshotPath = 'n' } | Should -BeExactly 'amd64'
+        Invoke-Entry 'Invoke-CtsScenarioRun.ps1' @{ ScenarioPath = 's'; SnapshotPath = 'n'; Architecture = 'arm64' } | Should -BeExactly 'arm64'
+        { Invoke-Entry 'Invoke-CtsScenarioRun.ps1' @{ ScenarioPath = 's'; SnapshotPath = 'n'; Architecture = 'x86' } } | Should -Throw '*Architecture*'
+        Should -Invoke -ModuleName CtsReliability Invoke-CtsScenarioRunner -Times 2 -Exactly
+    }
 }
 
 Describe 'Set-CtsTestNetwork.ps1' {
@@ -490,6 +497,19 @@ Describe 'Set-CtsTestNetwork.ps1' {
         }
         Should -Invoke Set-CtsTestNetwork -Times 1 -Exactly
         Should -Invoke Get-CtsTestNetworkPlan -Times 0
+    }
+    It 'builds the network approval for -Architecture <Expect>' -ForEach @(
+        @{ Extra = @{}; Expect = 'amd64' }
+        @{ Extra = @{ Architecture = 'arm64' }; Expect = 'arm64' }
+    ) {
+        $full = @{ AddressFamily = 'IPv4'; Apply = $true; PlanPath = 'C:\p.json'; ApprovedPlanSha256 = 'A' * 64; EvidencePath = 'C:\j.jsonl' } + $envelopeArguments + $Extra
+        Invoke-Entry 'Set-CtsTestNetwork.ps1' $full | Out-Null
+        Should -Invoke -ModuleName CtsReliability Get-CtsScenarioNetworkApproval -Times 1 -Exactly -ParameterFilter { $Architecture -ceq $Expect }
+    }
+    It 'refuses an unknown -Architecture before planning or applying' {
+        { Invoke-Entry 'Set-CtsTestNetwork.ps1' @{ AddressFamily = 'IPv4'; Architecture = 'x86' } } | Should -Throw '*Architecture*'
+        Should -Invoke Get-CtsTestNetworkPlan -Times 0
+        Should -Invoke Set-CtsTestNetwork -Times 0
     }
     It 'throws after an apply that is not Ready' {
         Mock Set-CtsTestNetwork { [pscustomobject]@{ Status = 'Unknown' } }

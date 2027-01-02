@@ -10,11 +10,12 @@ schema** with the fields below (routable IPv4/IPv6 address counts, optional
 explicit addresses with prefix length, ctsTraffic deployment layout,
 warm-up/cool-down, leak-data request, optional thresholds). That schema and a
 generic scenario-to-plan translator are **implemented offline**
-(S3/S4/S5/S6/S7/S9a/S9b); live wiring (S10/S16) is pending (see the
+(S3/S4/S5/S6/S7/S9a/S9b); the G1B live adapter uses them (S10), the generic
+runner (S16) is pending (see the
 [completion roadmap](completion-roadmap.md), Steps 6–8 and
 [HANDOFF-amd64](HANDOFF-amd64.md)). `Test-CtsScenario` and
-`Resolve-CtsScenarioPlan` are exported; `Get-CtsG1bBaselinePlan` is the legacy
-G1B-specific builder, retired in S11. Scenarios are authored by users; this
+`Resolve-CtsScenarioPlan` are exported; the legacy G1B-specific builder was
+retired in S11. Scenarios are authored by users; this
 project does not hard-code them. G1B-CLEAN-BASELINE and one multi-address
 scenario are used only as example fixtures to prove the infrastructure. The one
 versioned schema is authoritative (no variants or versions of
@@ -115,7 +116,7 @@ process custody/stdout; `light` = correctness/stress outputs + crash health;
 `deep` G1B profile, and the finite-pilot workflow uses the `light`
 custody/stdout/CSV evidence profile (its `-Apply` is plan-only); wiring arbitrary
 `none` / `custom` tracking toggles into `Scenario.ps1` / `ScenarioPlan.ps1` is
-part of the schema and translator work (Roadmap Steps 6-7, implemented offline; live wiring S10/S16 pending); "**Step 6**" in the
+part of the schema and translator work (Roadmap Steps 6-7, implemented offline; generic runner wiring S16 pending); "**Step 6**" in the
 table means that work.)*
 
 ## 3. Participating device profiles

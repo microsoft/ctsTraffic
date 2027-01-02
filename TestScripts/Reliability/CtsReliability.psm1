@@ -40,7 +40,6 @@ Export-ModuleMember -Function @(
     'Test-CtsSnapshot'
     'Test-CtsScenario'
     'Resolve-CtsScenarioPlan'
-    'Get-CtsG1bBaselinePlan'
     'New-CtsG1bSnapshotBundle'
     'Invoke-CtsG1bIdleNoiseSchedule'
     'Test-CtsG1bQuiescence'

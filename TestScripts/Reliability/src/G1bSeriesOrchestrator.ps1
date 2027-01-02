@@ -9,8 +9,9 @@ Preconditions:
     - Windows PowerShell 5.1 or PowerShell 7+ on Windows under
       `Set-StrictMode -Version Latest`, dot-sourced alongside sibling helpers in
       `CtsReliability.psm1`.
-    - `-Apply` requires an explicit v2 approval (`scenarioVersion = 2`,
-      `watchdogMs = 6000000`), monotonic `GetElapsedMs`/`WaitMs`, and all 11
+    - `-Apply` requires an explicit approval whose `scenarioVersion` and
+      `watchdogMs` match the checked-in G1B scenario
+      (`Get-CtsG1bScenarioContract`), monotonic `GetElapsedMs`/`WaitMs`, and all 11
       injected adapter scriptblocks; performs zero Hyper-V or PowerShell Direct
       cmdlet calls directly.
 
@@ -886,6 +887,7 @@ function Invoke-CtsG1bOfflineSeries {
     }
 
     $budget = Get-CtsG1bWatchdogBudget
+    $contract = Get-CtsG1bScenarioContract
     $slotNames = @('warmup', 'iter1', 'iter2', 'iter3', 'iter4', 'iter5')
     $snapshotPoints = @('Noise0', 'Noise1', 'Noise2', 'S0', 'S1', 'S2', 'S3', 'S4', 'S5', 'PostCooldown')
 
@@ -897,7 +899,7 @@ function Invoke-CtsG1bOfflineSeries {
             attemptId       = $AttemptId
             endpointId      = $EndpointId
             scenarioId      = 'G1B-CLEAN-BASELINE'
-            scenarioVersion = 2
+            scenarioVersion = $contract.Version
             watchdog        = $budget
             slots           = $slotNames
             snapshotPoints  = $snapshotPoints
@@ -916,9 +918,9 @@ function Invoke-CtsG1bOfflineSeries {
     if (-not ($appOk -is [bool] -and $appOk) -or
         $appRun -isnot [string] -or $appRun -cne $RunId -or
         $appAttempt -isnot [string] -or $appAttempt -cne $AttemptId -or
-        -not (Test-CtsG1bNonnegativeInteger $appVer) -or [long]$appVer -ne 2L -or
-        -not (Test-CtsG1bNonnegativeInteger $appWatchdog) -or [long]$appWatchdog -ne 6000000L) {
-        throw 'G1B -Apply approval must match RunId, AttemptId, scenarioVersion 2, and watchdogMs 6000000.'
+        -not (Test-CtsG1bNonnegativeInteger $appVer) -or [long]$appVer -ne $contract.Version -or
+        -not (Test-CtsG1bNonnegativeInteger $appWatchdog) -or [long]$appWatchdog -ne $contract.WatchdogMs) {
+        throw "G1B -Apply approval must match RunId, AttemptId, scenarioVersion $($contract.Version), and watchdogMs $($contract.WatchdogMs)."
     }
 
     if ($null -eq $GetElapsedMs) { throw 'G1B -Apply requires -GetElapsedMs.' }
@@ -1854,7 +1856,7 @@ function Invoke-CtsG1bOfflineSeries {
                     attemptId                   = $AttemptId
                     endpointId                  = $EndpointId
                     scenarioId                  = 'G1B-CLEAN-BASELINE'
-                    scenarioVersion             = 2
+                    scenarioVersion             = $contract.Version
                     evidenceProvenance          = 'InjectedOfflineAdapters'
                     offlineSimulationOnly       = $true
                     partial                     = ($seriesOutcome -cne 'CompletedCharacterization')
@@ -1893,7 +1895,7 @@ function Invoke-CtsG1bOfflineSeries {
         attemptId                   = $AttemptId
         endpointId                  = $EndpointId
         scenarioId                  = 'G1B-CLEAN-BASELINE'
-        scenarioVersion             = 2
+        scenarioVersion             = $contract.Version
         evidenceProvenance          = 'InjectedOfflineAdapters'
         offlineSimulationOnly       = $true
         seriesOutcome               = $seriesOutcome

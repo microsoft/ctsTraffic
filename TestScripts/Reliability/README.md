@@ -110,19 +110,20 @@ recapture and reapproval of the reference.
   internal `Test-CtsScenarioSchema`) and always reports that execution is
   unsupported. The exported `Resolve-CtsScenarioPlan` translates a valid
   scenario to a plan; both are implemented offline (S3/S4/S5/S6/S7/S9a/S9b). Live
-  wiring (S10/S16) is pending: see the
+  wiring (S16) is pending: see the
   [completion roadmap](../../documents/reliability/completion-roadmap.md) and the
   [handoff](../../documents/reliability/HANDOFF-amd64.md). The prose
   [scenario template](../../documents/reliability/scenario-template.md) remains
   the human-readable form.
 - **One set of files.** No variants or versions of config files: one
   `lab.v1.json` (raised to `vm.count = 3`) and one scenario schema; the legacy
-  G1B v1/v2 presets and `Get-CtsG1bBaselinePlan` are retired after an
-  equivalence proof.
-- **Architecture is a parameter (plan).** Today it is bound to the preset
-  version and hard-coded in the live adapter (see
-  [roadmap Step 7](../../documents/reliability/completion-roadmap.md#delivery-order-and-exit-gates));
-  the lab root (`C:` or `D:`) is likewise a parameter.
+  G1B v1/v2 presets and `Get-CtsG1bBaselinePlan` are retired (S11): the G1B
+  live series resolves `scenarios\g1b-clean-baseline.v3.json` through
+  `Resolve-CtsScenarioPlan`.
+- **Architecture is a parameter.** The plan, the runner (`-Architecture`, amd64
+  default, arm64 only with a checked-in binary) and the live adapter
+  (`-Architecture`, bound into the signed G1B approval) carry it; the lab root
+  (`C:` or `D:`) is likewise a parameter.
 - **Two different runners.** The finite-pilot runner
   (`Invoke-CtsFinitePilotRun`) is plan-only: `-Apply` throws
   `ExecutionUnsupported` (`PilotRunner.ps1`). The G1B example live series
@@ -134,15 +135,19 @@ recapture and reapproval of the reference.
 Thresholds and verdicts are optional scenario inputs; without them a run
 reports `collected, complete, no verdict`.
 
-For internal offline inspection, `Get-CtsG1bBaselinePlan -Scenario <object>
--SnapshotBytes <byte[]> -RunId <id> -Mode Characterization|Acceptance
--BinarySha256 <hash> -BinaryArchitecture <architecture>` resolves the
-checked-in IPv4 G1B draft presets. V1 uses `arm64` and its original C: layout.
-For the AMD64 lab, use `g1b-clean-baseline.v2.json`, `-BinaryArchitecture amd64`,
-and `-HostLabRoot D:\ctsReliability`. Pass the original UTF-8 `snapshot.json` bytes. An
-optional leading UTF-8 BOM is accepted and included in the snapshot SHA-256.
-The function does not verify a snapshot manifest or authenticate the snapshot
-or binary; the binary architecture and hash are caller declarations.
+The G1B live series resolves the checked-in schema v2 scenario
+`scenarios\g1b-clean-baseline.v3.json` with `Resolve-CtsScenarioPlan`. It adds
+what the plan omits (run, guest and host directories, per-slot
+`-ConnectionFilename`/`-StatusFilename`, slot-to-process mapping, watchdog,
+noise floor, quiescence, stop policy, participant VM names). The signed G1B
+approval binds the architecture and `planSha256`. Live execution
+(`Invoke-CtsG1bLiveSeries -Apply` and
+`Invoke-CtsG1bLiveFailureCleanupRehearsal`) requires `-SnapshotBytes` and
+`-RunId`, re-derives the plan from them and the checked-in scenario, and refuses
+an approval whose `planSha256`, run or `-Architecture` differ. Pass the run ID
+you intend to execute, not one copied from the approval. The snapshot must be
+the original UTF-8
+`snapshot.json` bytes (an optional leading BOM is included in its SHA-256).
 Both guest inventories must record Boolean `true` for
 `applicationVerifierScanComplete` and an empty `applicationVerifierImages`
 array. Recapture snapshots that lack valid scan evidence before planning.
@@ -150,19 +155,8 @@ The two AB adapters must record the same VLAN setting: both Untagged, or both
 Access with the same VLAN ID (1-4094). Missing, unsupported or mismatched VLAN
 evidence is rejected; recapture the snapshot if the evidence is missing.
 
-The plan reports the bound participants, one persistent server, six client
-slots, their argument vectors and proposed evidence paths, and execution
-blockers. Guest paths are under `-GuestRootPath` (default
-`C:\ctsReliability`; pass the definition's `guest.rootPath`). V2 puts host
-evidence under `<HostLabRoot>\runs\baseline-<id>\evidence`. It validates the
-host root syntax without resolving it or checking physical containment.
-The v2 server vector has a 100-minute `-TimeLimit`; the watchdog and stop
-model returns decisions and intents, not actions. Neither version checks or
-reserves run paths, contacts the lab, approves or starts a workload. Both
-plans still carry the `ExecutionUnsupported` blocker. The `Characterization` /
-`Acceptance` modes stay unused or optional (`Acceptance` is valid only when
-thresholds are supplied; nothing is calibrated now) and are to be revisited
-with the generic translator.
+Preflight requires system class `desktop` for the G1B scenario, as the retired
+presets did (the schema has no `scope` member).
 
 Internal pilot-runner building blocks (guardians, workers, coordinator,
 WER/system-dump collection, closeout, CSV readers) and their limits are

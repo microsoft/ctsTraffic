@@ -1,6 +1,6 @@
 {
   "vectorsVersion": 1,
-  "description": "Hand-derived G1B equivalence vectors (slice S9a). Legacy values come from the documented legacy builder contract (Get-CtsG1bBaselinePlan v2, G1bWatchdog.ps1 approved timing, Tests\\Fixtures\\LegacyG1b\\g1b-clean-baseline.v2.json); translator values come from the S4 contract pins applied to Tests\\Fixtures\\SchemaV2\\g1b-clean-baseline.v3.json. They are retained after the legacy builder is retired (S11) so the translator keeps a fixed reference. Nothing here is copied from translator output at test time; lab-dependent hashes (labSha256, planSha256) are deliberately not pinned.",
+  "description": "Hand-derived G1B equivalence vectors (slice S9a). Legacy values come from the retired G1B builder contract (the v2 preset and G1bWatchdog.ps1 approved timing; asserted equal to the builder before S11 removed it); translator values come from the S4 contract pins applied to Tests\\Fixtures\\SchemaV2\\g1b-clean-baseline.v3.json. They are the fixed reference for the translator. Nothing here is copied from translator output at test time; lab-dependent hashes (labSha256, planSha256) are deliberately not pinned.",
   "run": {
     "runId": "run-0001",
     "hostLabRoot": "C:\\ctsReliability",
@@ -39,6 +39,17 @@
   "carried": {
     "metrics": ["process", "system", "pool"],
     "requiredSnapshotFieldCount": 29,
+    "requiredSnapshotFields": [
+      "schemaVersion", "snapshotId", "labId", "captureStartUtc", "captureEndUtc", "complete", "hostOnly", "topology",
+      "devices.deviceId", "devices.role", "devices.vmName", "devices.status",
+      "devices.inventory.sections.identity", "devices.inventory.sections.compute", "devices.inventory.sections.storage",
+      "devices.inventory.sections.adapters", "devices.inventory.sections.ipAddresses", "devices.inventory.sections.ipInterfaces",
+      "devices.inventory.sections.routes", "devices.inventory.sections.dns", "devices.inventory.sections.firewall",
+      "devices.inventory.sections.verifier", "devices.inventory.sections.crashControl", "devices.inventory.sections.networkDrivers",
+      "devices.inventory.sections.tools", "devices.inventory.sections.debuggers", "devices.inventory.sections.timeSync",
+      "devices.inventory.sections.health", "host.inventory.sections.hyperV"
+    ],
+    "iterations": { "warmup": 1, "measured": 5 },
     "quiescence": { "clientsExited": true, "testPortConnectionsRemaining": 0, "cpuBelowPercent": 5, "settleSeconds": 60, "timeoutSeconds": 300 },
     "instrumentation": { "applicationVerifier": "disabled", "driverVerifier": "disabled", "faultInjection": "none" }
   },

@@ -11,8 +11,11 @@ Purpose:
     - New-CtsG1bLiveClock: Stopwatch-backed monotonic clock with bounded-slice
       WaitMs and periodic Server guardian lease renewal ticks.
     - New-CtsG1bLiveApproval / Test-CtsG1bLiveApproval: ECDSA P-256 signed
-      live G1B v2 approvals enforcing Channel='Direct' and exact v2 workload
-      arguments.
+      live G1B approvals built from the checked-in schema v2 scenario
+      (scenarios\g1b-clean-baseline.v3.json) through Resolve-CtsScenarioPlan,
+      binding planSha256 and architecture, enforcing Channel='Direct' and the
+      exact workload arguments. Live execution requires the snapshot bytes and
+      run ID and re-derives the plan to check the approval.
     - Get-CtsG1bHostResourceTelemetry: Host CPU/RAM and Hyper-V Dynamic Memory
       telemetry collector at every snapshot point.
     - Get-CtsG1bLiveSnapshotBundle / Get-CtsG1bLiveClientSample /
@@ -105,7 +108,7 @@ function ConvertTo-CtsG1bLiveCanonicalApproval {
 
     $reqStrings = @(
         'purpose', 'canonicalFormat', 'channel', 'runId', 'attemptId', 'endpointId',
-        'scenarioId', 'snapshotId', 'snapshotSha256', 'binarySha256', 'executable',
+        'scenarioId', 'architecture', 'planSha256', 'snapshotId', 'snapshotSha256', 'binarySha256', 'executable',
         'serverVMName', 'clientVMName', 'serverAddress', 'clientAddress',
         'hostLabRoot', 'hostRunDirectory', 'guestRunDirectory'
     )
@@ -147,7 +150,7 @@ function ConvertTo-CtsG1bLiveCanonicalApproval {
     $wdVal = Get-CtsPropValue $Approval 'watchdogMs'
 
     $parts = @(
-        'CTSG1B1',
+        'CTSG1B2',
         'LiveSeriesApproval',
         ([int]$versionVal).ToString($inv),
         $(if ([bool]$approvedFlag) { 'true' } else { 'false' }),
@@ -160,6 +163,8 @@ function ConvertTo-CtsG1bLiveCanonicalApproval {
         [string](Get-CtsPropValue $Approval 'scenarioId'),
         ([int]$scVerVal).ToString($inv),
         ([long]$wdVal).ToString($inv),
+        [string](Get-CtsPropValue $Approval 'architecture'),
+        [string](Get-CtsPropValue $Approval 'planSha256'),
         [string](Get-CtsPropValue $Approval 'snapshotId'),
         ([string](Get-CtsPropValue $Approval 'snapshotSha256')).ToUpperInvariant(),
         ([string](Get-CtsPropValue $Approval 'binarySha256')).ToUpperInvariant(),
@@ -177,6 +182,112 @@ function ConvertTo-CtsG1bLiveCanonicalApproval {
     return ($parts -join '|')
 }
 
+# The one place the G1B live argument vectors are written down: New- checks the translator output against it before
+# signing and Test- checks a signed approval against it.
+function Get-CtsG1bLiveExpectedArguments {
+    param(
+        [Parameter(Mandatory)][string]$ServerAddress,
+        [Parameter(Mandatory)][string]$ClientAddress,
+        [Parameter(Mandatory)][int]$Port,
+        [Parameter(Mandatory)][long]$WatchdogMs,
+        [Parameter(Mandatory)][string]$GuestRunDirectory
+    )
+    return @{
+        server = [string[]]@(
+            "-Listen:$ServerAddress", "-Port:$Port", '-Protocol:tcp', '-IO:iocp', '-Pattern:duplex', '-Verify:data',
+            '-Transfer:1073741824', "-TimeLimit:$WatchdogMs", '-StatusUpdate:5000',
+            "-ConnectionFilename:$GuestRunDirectory\server-connection.csv",
+            "-StatusFilename:$GuestRunDirectory\server-status.csv")
+        clientSlots = @(
+            for ($i = 0; $i -lt 6; $i++) {
+                , [string[]]@(
+                    "-Port:$Port", '-Connections:8', "-Target:$ServerAddress", "-Bind:$ClientAddress", '-Protocol:tcp',
+                    '-IO:iocp', '-Pattern:duplex', '-Verify:data', '-Transfer:1073741824', '-TimeLimit:300000',
+                    '-StatusUpdate:5000',
+                    "-ConnectionFilename:$GuestRunDirectory\client-$i-connection.csv",
+                    "-StatusFilename:$GuestRunDirectory\client-$i-status.csv")
+            })
+    }
+}
+
+function Assert-CtsG1bLiveArgumentVector {
+    param([AllowNull()][object[]]$Actual, [string[]]$Expected, [string]$Name)
+    if (@($Actual).Count -ne $Expected.Count) { throw "G1B live approval $Name does not match the G1B argument contract." }
+    for ($a = 0; $a -lt $Expected.Count; $a++) {
+        if ($Actual[$a] -isnot [string] -or $Actual[$a] -cne $Expected[$a]) {
+            throw "G1B live approval $Name mismatch at index $a."
+        }
+    }
+}
+
+function Resolve-CtsG1bLivePlan {
+    # Resolves the checked-in G1B scenario against the definition and snapshot and fails closed on anything the
+    # G1B live series does not execute.
+    param(
+        [Parameter(Mandatory)]$Definition,
+        [Parameter(Mandatory)][byte[]]$SnapshotBytes,
+        [Parameter(Mandatory)][guid]$RunId,
+        [Parameter(Mandatory)][string]$BinarySha256,
+        [Parameter(Mandatory)][string]$Architecture,
+        [Parameter(Mandatory)][string]$ScenarioPath
+    )
+
+    $contract = Get-CtsG1bScenarioContract -ScenarioPath $ScenarioPath
+    $bytes = [byte[]]$SnapshotBytes.Clone()
+    $snapshot = Read-CtsG1bSnapshot $bytes
+    $errors = @(Test-CtsSnapshot -Snapshot $snapshot)
+    if ($errors.Count -gt 0) { throw "Invalid snapshot: $($errors -join '; ')" }
+    if (($snapshot.schemaVersion -isnot [int] -and $snapshot.schemaVersion -isnot [long]) -or $snapshot.snapshotId -isnot [string] -or
+        $snapshot.complete -isnot [bool] -or -not $snapshot.complete -or
+        -not (Test-CtsHasProp $snapshot 'hostOnly') -or $snapshot.hostOnly -isnot [bool] -or $snapshot.hostOnly) {
+        throw 'Expected a complete, non-host-only snapshot.'
+    }
+    $participants = @(Get-CtsG1bParticipants $snapshot @('192.168.1.1', '192.168.1.2') $Architecture)
+
+    # Only the lab members the planner reads; vm.count follows the snapshot topology, which is exactly VM A and B.
+    $lab = [ordered]@{
+        schemaVersion = Get-CtsPropValue $Definition 'schemaVersion'
+        labId         = Get-CtsPropValue $Definition 'labId'
+        namePrefix    = Get-CtsPropValue $Definition 'namePrefix'
+        vm            = [ordered]@{ count = [long]$snapshot.topology.VmCount }
+        management    = Get-CtsPropValue $Definition 'management'
+        test          = Get-CtsPropValue $Definition 'test'
+        guest         = [ordered]@{ rootPath = Get-CtsPropValue (Get-CtsPropValue $Definition 'guest') 'rootPath' }
+    }
+    $plan = Resolve-CtsScenarioPlan `
+        -ScenarioBytes $contract.Bytes `
+        -LabBytes (ConvertTo-CtsCanonicalJsonBytes -Value $lab) `
+        -SnapshotBytes $bytes `
+        -Architecture $Architecture `
+        -BinarySha256 $BinarySha256 `
+        -BinaryArchitecture $Architecture `
+        -RunId ($RunId.ToString('D')) `
+        -HostLabRoot (Get-CtsPropValue $Definition 'labRoot')
+
+    if (@($plan.blockers).Count -ne 0) {
+        throw "G1B live plan has blockers: $(@($plan.blockers | ForEach-Object { $_.id }) -join ', ')."
+    }
+    $instances = @($plan.run.instances)
+    $slotText = @($plan.run.schedule.slots | ForEach-Object { "$($_.slot):$($_.kind)" }) -join ','
+    $quiet = $plan.run.iterations.coolDown.quiescence
+    $instr = $plan.run.instrumentation
+    $noise = $plan.collect.leak.noiseFloor
+    if ($plan.identity.scenarioId -cne 'G1B-CLEAN-BASELINE' -or
+        [long]$plan.identity.scenarioVersion -ne $contract.Version -or
+        [long]$plan.run.watchdog.watchdogMs -ne $contract.WatchdogMs -or
+        $instances.Count -ne 2 -or
+        $instances[0].id -cne 'server-a' -or $instances[0].mode -cne 'server' -or
+        $instances[1].id -cne 'client-b' -or $instances[1].mode -cne 'client' -or
+        $slotText -cne 'S0:warmup,S1:measured,S2:measured,S3:measured,S4:measured,S5:measured' -or
+        [long]$noise.count -ne 3 -or [long]$noise.intervalMs -ne 60000 -or
+        -not $quiet.clientsExited -or [long]$quiet.testPortConnectionsRemaining -ne 0 -or [long]$quiet.cpuBelowPercent -ne 5 -or
+        [long]$quiet.settleSeconds -ne 60 -or [long]$quiet.timeoutSeconds -ne 300 -or
+        $instr.applicationVerifier -cne 'disabled' -or $instr.driverVerifier -cne 'disabled' -or $instr.faultInjection -cne 'none') {
+        throw 'G1B live plan does not match the G1B series the live adapter executes.'
+    }
+    return @{ plan = $plan; participants = $participants; snapshot = $snapshot }
+}
+
 function New-CtsG1bLiveApproval {
     [CmdletBinding()]
     param(
@@ -187,13 +298,15 @@ function New-CtsG1bLiveApproval {
         [Parameter(Mandatory)][guid]$AttemptId,
         [ValidateRange(1, [long]::MaxValue)][long]$Epoch = 1L,
         [Parameter(Mandatory)][ValidatePattern('(?-i:\A[0-9a-fA-F]{64}\z)')][string]$BinarySha256,
-        [string]$ScenarioPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'scenarios\g1b-clean-baseline.v2.json'),
+        [string]$ScenarioPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'scenarios\g1b-clean-baseline.v3.json'),
+        [ValidateSet('amd64', 'arm64')][string]$Architecture = 'amd64',
         [ValidateSet('Direct')][string]$Channel = 'Direct',
         [bool]$RequireMachineScope = $true,
         [switch]$AllowOfflineTestScope,
         [ValidatePattern('\A[A-Za-z0-9][A-Za-z0-9_-]{0,127}\z')][string]$EndpointId = 'server-A'
     )
 
+    $Architecture = $Architecture.ToLowerInvariant()
     if (-not $RequireMachineScope -and -not $AllowOfflineTestScope) {
         throw 'PilotG1bLiveMachineScopeRequired: New-CtsG1bLiveApproval requires RequireMachineScope=$true unless -AllowOfflineTestScope is explicitly specified.'
     }
@@ -206,10 +319,6 @@ function New-CtsG1bLiveApproval {
     if ($RunId -eq [guid]::Empty -or $AttemptId -eq [guid]::Empty) {
         throw 'G1B live approval requires non-empty RunId and AttemptId GUIDs.'
     }
-    if (-not (Test-Path -LiteralPath $ScenarioPath -PathType Leaf)) {
-        throw "G1B v2 scenario file not found: '$ScenarioPath'."
-    }
-
     $defLabRoot = Get-CtsPropValue $Definition 'labRoot'
     $defGuest = Get-CtsPropValue $Definition 'guest'
     $defGuestRoot = Get-CtsPropValue $defGuest 'rootPath'
@@ -220,34 +329,33 @@ function New-CtsG1bLiveApproval {
         throw 'G1B live approval requires Definition.guest.rootPath to reside on C:\.'
     }
 
-    $scenario = Get-Content -LiteralPath $ScenarioPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
     $runIdStr = $RunId.ToString('D')
-    $plan = Get-CtsG1bBaselinePlan `
-        -Scenario $scenario `
-        -SnapshotBytes $SnapshotBytes `
-        -RunId $runIdStr `
-        -Mode 'Characterization' `
-        -BinarySha256 $BinarySha256 `
-        -BinaryArchitecture 'amd64' `
-        -HostLabRoot $defLabRoot `
-        -GuestRootPath $defGuestRoot
-
-    if ([int]$plan.scenarioVersion -ne 2 -or [long]$plan.watchdog.watchdogMs -ne 6000000L) {
-        throw 'G1B live approval requires v2 baseline plan with watchdogMs 6000000.'
-    }
-
-    $srvParticipant = @($plan.participants | Where-Object { $_.role -ceq 'server' })[0]
-    $cliParticipant = @($plan.participants | Where-Object { $_.role -ceq 'client' })[0]
-    $clientSlots = @(
-        for ($i = 0; $i -lt 6; $i++) {
-            , [string[]]@($plan.clients[$i].process.arguments)
-        }
-    )
+    $resolved = Resolve-CtsG1bLivePlan -Definition $Definition -SnapshotBytes $SnapshotBytes -RunId $RunId `
+        -BinarySha256 $BinarySha256 -Architecture $Architecture -ScenarioPath $ScenarioPath
+    $plan = $resolved.plan
+    $srvParticipant = $resolved.participants[0]
+    $cliParticipant = $resolved.participants[1]
 
     $executablePath = "$defGuestRoot\tools\ctsTraffic.exe"
-    $hostLabRootVal = [string]$plan.hostLabRoot
-    $hostRunDirVal = [string]$plan.hostRunDirectory
-    $guestRunDirVal = [string]$plan.guestRunDirectory
+    $hostLabRootVal = [string](ConvertTo-CtsG1bHostLabRoot $defLabRoot)
+    $hostRunDirVal = "$hostLabRootVal\runs\baseline-$runIdStr"
+    $guestRunDirVal = "$(ConvertTo-CtsGuestRootPath $defGuestRoot)\runs\baseline-$runIdStr"
+
+    # The plan's argv plus the adapter-owned per-process output files; slot Sn is process client-n (S0 is warm-up).
+    $serverArgs = [string[]](@($plan.run.instances[0].argv) + "-ConnectionFilename:$guestRunDirVal\server-connection.csv" +
+        "-StatusFilename:$guestRunDirVal\server-status.csv")
+    $clientSlots = @(
+        for ($i = 0; $i -lt 6; $i++) {
+            , [string[]](@($plan.run.instances[1].argv) + "-ConnectionFilename:$guestRunDirVal\client-$i-connection.csv" +
+                "-StatusFilename:$guestRunDirVal\client-$i-status.csv")
+        }
+    )
+    $expected = Get-CtsG1bLiveExpectedArguments -ServerAddress $srvParticipant.address -ClientAddress $cliParticipant.address `
+        -Port ([int](Get-CtsPropValue (Get-CtsPropValue $Definition 'test') 'ctsTrafficPort')) `
+        -WatchdogMs $plan.run.watchdog.watchdogMs -GuestRunDirectory $guestRunDirVal
+    Assert-CtsG1bLiveArgumentVector $serverArgs $expected.server 'serverArguments'
+    for ($i = 0; $i -lt 6; $i++) { Assert-CtsG1bLiveArgumentVector $clientSlots[$i] $expected.clientSlots[$i] "clientSlots[$i]" }
+
     foreach ($pCheck in @(
         @{ Name = 'executable'; Value = $executablePath },
         @{ Name = 'hostLabRoot'; Value = $hostLabRootVal },
@@ -262,7 +370,7 @@ function New-CtsG1bLiveApproval {
     $approval = [ordered]@{
         purpose             = 'G1bLiveSeriesApproval'
         version             = 1
-        canonicalFormat     = 'CTSG1B1'
+        canonicalFormat     = 'CTSG1B2'
         approved            = $true
         channel             = $Channel
         requireMachineScope = [bool]$RequireMachineScope
@@ -271,10 +379,12 @@ function New-CtsG1bLiveApproval {
         epoch               = [long]$Epoch
         endpointId          = $EndpointId
         scenarioId          = 'G1B-CLEAN-BASELINE'
-        scenarioVersion     = 2
-        watchdogMs          = 6000000L
-        snapshotId          = [string]$plan.snapshotId
-        snapshotSha256      = ([string]$plan.snapshotSha256).ToUpperInvariant()
+        scenarioVersion     = [int]$plan.identity.scenarioVersion
+        watchdogMs          = [long]$plan.run.watchdog.watchdogMs
+        architecture        = [string]$plan.identity.architecture
+        planSha256          = [string]$plan.planSha256
+        snapshotId          = [string]$resolved.snapshot.snapshotId
+        snapshotSha256      = ([string]$plan.identity.snapshotSha256).ToUpperInvariant()
         binarySha256        = $BinarySha256.ToUpperInvariant()
         executable          = $executablePath
         serverVMName        = [string]$srvParticipant.vmName
@@ -284,7 +394,7 @@ function New-CtsG1bLiveApproval {
         hostLabRoot         = $hostLabRootVal
         hostRunDirectory    = $hostRunDirVal
         guestRunDirectory   = $guestRunDirVal
-        serverArguments     = [string[]]@($plan.server.arguments)
+        serverArguments     = $serverArgs
         clientSlots         = $clientSlots
     }
 
@@ -308,8 +418,12 @@ function Test-CtsG1bLiveApproval {
         [guid]$ExpectedAttemptId = [guid]::Empty,
         $Definition = $null,
         [byte[]]$SnapshotBytes = $null,
-        [string]$ScenarioPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'scenarios\g1b-clean-baseline.v2.json')
+        [string]$ScenarioPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'scenarios\g1b-clean-baseline.v3.json'),
+        [ValidateSet('amd64', 'arm64')][string]$ExpectedArchitecture = 'amd64',
+        [string]$ExpectedPlanSha256 = ''
     )
+
+    $ExpectedArchitecture = $ExpectedArchitecture.ToLowerInvariant()
 
     if (-not $AllowOfflineTestScope) {
         if (-not $ExpectedRequireMachineScope) {
@@ -324,7 +438,7 @@ function Test-CtsG1bLiveApproval {
     $requiredKeys = @(
         'purpose', 'version', 'canonicalFormat', 'approved', 'channel', 'requireMachineScope',
         'runId', 'attemptId', 'epoch', 'endpointId', 'scenarioId', 'scenarioVersion', 'watchdogMs',
-        'snapshotId', 'snapshotSha256', 'binarySha256', 'executable',
+        'architecture', 'planSha256', 'snapshotId', 'snapshotSha256', 'binarySha256', 'executable',
         'serverVMName', 'clientVMName', 'serverAddress', 'clientAddress',
         'hostLabRoot', 'hostRunDirectory', 'guestRunDirectory', 'serverArguments', 'clientSlots',
         'publicKeyHex', 'publicKeySha256', 'algorithm', 'signatureBase64'
@@ -340,7 +454,7 @@ function Test-CtsG1bLiveApproval {
 
     if ([string]$Approval['purpose'] -cne 'G1bLiveSeriesApproval' -or
         [int]$Approval['version'] -ne 1 -or
-        [string]$Approval['canonicalFormat'] -cne 'CTSG1B1' -or
+        [string]$Approval['canonicalFormat'] -cne 'CTSG1B2' -or
         [string]$Approval['algorithm'] -cne 'ECDSA_P256_SHA256') {
         throw 'G1B live approval header fields are invalid.'
     }
@@ -353,10 +467,20 @@ function Test-CtsG1bLiveApproval {
     if ($Approval['requireMachineScope'] -isnot [bool] -or [bool]$Approval['requireMachineScope'] -ne $ExpectedRequireMachineScope) {
         throw 'G1B live approval requireMachineScope does not match expected scope.'
     }
+    $contract = Get-CtsG1bScenarioContract -ScenarioPath $ScenarioPath
     if ([string]$Approval['scenarioId'] -cne 'G1B-CLEAN-BASELINE' -or
-        [int]$Approval['scenarioVersion'] -ne 2 -or
-        [long]$Approval['watchdogMs'] -ne 6000000L) {
-        throw 'G1B live approval must bind scenarioId G1B-CLEAN-BASELINE, scenarioVersion 2, watchdogMs 6000000.'
+        [int]$Approval['scenarioVersion'] -ne $contract.Version -or
+        [long]$Approval['watchdogMs'] -ne $contract.WatchdogMs) {
+        throw "G1B live approval must bind scenarioId G1B-CLEAN-BASELINE, scenarioVersion $($contract.Version), watchdogMs $($contract.WatchdogMs)."
+    }
+    if ([string]$Approval['architecture'] -cne $ExpectedArchitecture) {
+        throw "G1B live approval architecture does not match the expected architecture '$ExpectedArchitecture'."
+    }
+    if ([string]$Approval['planSha256'] -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw 'G1B live approval planSha256 must be 64 lowercase hex characters.'
+    }
+    if ($ExpectedPlanSha256 -and [string]$Approval['planSha256'] -cne $ExpectedPlanSha256) {
+        throw 'G1B live approval planSha256 does not match the expected plan.'
     }
 
     $runGuid = [guid]::Empty
@@ -410,62 +534,42 @@ function Test-CtsG1bLiveApproval {
         throw "G1B live approval guestRunDirectory must be '$expectedGuestRunDir'."
     }
 
-    # Verify exact G1B v2 server and client argument contracts (Catch #5).
-    $srvAddr = [string]$Approval['serverAddress']
-    $cliAddr = [string]$Approval['clientAddress']
-    $expectedServerArgs = @(
-        "-Listen:$srvAddr", '-Pattern:duplex', '-IO:iocp', '-Transfer:1073741824', '-Verify:data',
-        "-ConnectionFilename:$guestRunDir\server-connection.csv",
-        "-StatusFilename:$guestRunDir\server-status.csv",
-        '-StatusUpdate:5000',
-        '-TimeLimit:6000000'
-    )
-    $actualSrvArgs = @($Approval['serverArguments'])
-    if ($actualSrvArgs.Count -ne $expectedServerArgs.Count) {
-        throw 'G1B live approval serverArguments do not match the v2 preset.'
+    if ([string]$Approval['hostRunDirectory'] -cne "$($Approval['hostLabRoot'])\runs\baseline-$($runGuid.ToString('D'))") {
+        throw 'G1B live approval hostRunDirectory does not belong to its runId.'
     }
-    for ($a = 0; $a -lt $expectedServerArgs.Count; $a++) {
-        if ($actualSrvArgs[$a] -cne $expectedServerArgs[$a]) {
-            throw "G1B live approval serverArguments mismatch at index $a."
+
+    # Verify the exact G1B server and client argument vectors (Catch #5).
+    $port = 4444
+    if ($null -ne $Definition) {
+        $port = Get-CtsPropValue (Get-CtsPropValue $Definition 'test') 'ctsTrafficPort'
+        if (($port -isnot [int] -and $port -isnot [long]) -or $port -lt 1 -or $port -gt 65535) {
+            throw 'G1B live approval Definition.test.ctsTrafficPort must be a port number.'
         }
     }
+    $expectedArgs = Get-CtsG1bLiveExpectedArguments -ServerAddress ([string]$Approval['serverAddress']) `
+        -ClientAddress ([string]$Approval['clientAddress']) -Port $port -WatchdogMs $contract.WatchdogMs `
+        -GuestRunDirectory $guestRunDir
+    Assert-CtsG1bLiveArgumentVector @($Approval['serverArguments']) $expectedArgs.server 'serverArguments'
     $actualSlots = @($Approval['clientSlots'])
     if ($actualSlots.Count -ne 6) {
         throw 'G1B live approval clientSlots must contain 6 slots.'
     }
     for ($i = 0; $i -lt 6; $i++) {
-        $expectedCliArgs = @(
-            "-Target:$srvAddr", "-Bind:$cliAddr", '-Pattern:duplex', '-IO:iocp', '-Transfer:1073741824',
-            '-Connections:8', '-Verify:data', '-TimeLimit:300000',
-            "-ConnectionFilename:$guestRunDir\client-$i-connection.csv",
-            "-StatusFilename:$guestRunDir\client-$i-status.csv",
-            '-StatusUpdate:5000'
-        )
-        $actualCliArgs = @($actualSlots[$i])
-        if ($actualCliArgs.Count -ne $expectedCliArgs.Count) {
-            throw "G1B live approval clientSlots[$i] does not match the v2 preset."
-        }
-        for ($a = 0; $a -lt $expectedCliArgs.Count; $a++) {
-            if ($actualCliArgs[$a] -cne $expectedCliArgs[$a]) {
-                throw "G1B live approval clientSlots[$i] mismatch at index $a."
-            }
-        }
+        Assert-CtsG1bLiveArgumentVector @($actualSlots[$i]) $expectedArgs.clientSlots[$i] "clientSlots[$i]"
     }
 
     if ($null -ne $SnapshotBytes -and $null -ne $Definition) {
-        $scenario = Get-Content -LiteralPath $ScenarioPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
-        $plan = Get-CtsG1bBaselinePlan `
-            -Scenario $scenario `
-            -SnapshotBytes $SnapshotBytes `
-            -RunId ($runGuid.ToString('D')) `
-            -Mode 'Characterization' `
-            -BinarySha256 ([string]$Approval['binarySha256']) `
-            -BinaryArchitecture 'amd64' `
-            -HostLabRoot $Definition.labRoot
-        if (([string]$plan.snapshotSha256).ToUpperInvariant() -cne [string]$Approval['snapshotSha256'] -or
-            [string]$plan.snapshotId -cne [string]$Approval['snapshotId'] -or
-            [string]$plan.hostRunDirectory -cne [string]$Approval['hostRunDirectory']) {
-            throw 'G1B live approval does not match re-derived baseline plan from snapshot.'
+        $resolved = Resolve-CtsG1bLivePlan -Definition $Definition -SnapshotBytes $SnapshotBytes -RunId $runGuid `
+            -BinarySha256 ([string]$Approval['binarySha256']) -Architecture $ExpectedArchitecture -ScenarioPath $ScenarioPath
+        $plan = $resolved.plan
+        if ([string]$plan.planSha256 -cne [string]$Approval['planSha256'] -or
+            ([string]$plan.identity.snapshotSha256).ToUpperInvariant() -cne [string]$Approval['snapshotSha256'] -or
+            [string]$resolved.snapshot.snapshotId -cne [string]$Approval['snapshotId'] -or
+            [string]$resolved.participants[0].address -cne [string]$Approval['serverAddress'] -or
+            [string]$resolved.participants[1].address -cne [string]$Approval['clientAddress'] -or
+            [string]$resolved.participants[0].vmName -cne [string]$Approval['serverVMName'] -or
+            [string]$resolved.participants[1].vmName -cne [string]$Approval['clientVMName']) {
+            throw 'G1B live approval does not match the plan re-derived from the snapshot.'
         }
     }
 
@@ -2967,6 +3071,8 @@ function New-CtsG1bLiveAdapters {
         [Parameter(Mandatory)][System.Collections.IDictionary]$Approval,
         [Parameter(Mandatory)][pscredential]$Credential,
         [Parameter(Mandatory)][object]$Definition,
+        [Parameter(Mandatory)][byte[]]$SnapshotBytes,
+        [Parameter(Mandatory)][guid]$RunId,
         [Parameter(Mandatory)][string]$HostRunDirectory,
         [Parameter(Mandatory)][object]$Clock,
         [bool]$RequireMachineScope = $true,
@@ -2976,7 +3082,8 @@ function New-CtsG1bLiveAdapters {
         [ValidateRange(60000, 7200000)][long]$ServerMaxLeaseMs = 6500000L,
         [ValidateRange(5000, 60000)][long]$MaxListenerAgeMs = 15000L,
         [ValidateRange(10000, 60000)][int]$GracefulStopTimeoutMs = 30000,
-        [string]$PowerShellPath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+        [string]$PowerShellPath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
+        [ValidateSet('amd64', 'arm64')][string]$Architecture = 'amd64'
     )
 
     if (-not $RequireMachineScope) {
@@ -2985,6 +3092,7 @@ function New-CtsG1bLiveAdapters {
     if (-not [string]::IsNullOrWhiteSpace($EnrollmentRegistryPath)) {
         throw 'PilotG1bLiveMachineScopeRequired: New-CtsG1bLiveAdapters forbids EnrollmentRegistryPath overrides on live execution.'
     }
+    if ($RunId -eq [guid]::Empty) { throw 'G1B live adapters require a non-empty RunId.' }
 
     Initialize-CtsPilotConnectedLaunchType
     Initialize-CtsPilotHostAdmissionAuthority
@@ -3005,7 +3113,16 @@ function New-CtsG1bLiveAdapters {
         -Approval $Approval `
         -ExpectedPublicKeySha256 $authorityBinding.AuthorityPublicKeySha256 `
         -ExpectedRequireMachineScope $RequireMachineScope `
-        -Definition $Definition
+        -Definition $Definition `
+        -SnapshotBytes $SnapshotBytes `
+        -ExpectedRunId $RunId `
+        -ExpectedArchitecture $Architecture
+    if (-not $PSBoundParameters.ContainsKey('ServerPort')) {
+        $ServerPort = [int](Get-CtsPropValue (Get-CtsPropValue $Definition 'test') 'ctsTrafficPort')
+    }
+    if (@($Approval['serverArguments']) -cnotcontains "-Port:$ServerPort") {
+        throw "G1B live adapters ServerPort $ServerPort does not match the approved server arguments."
+    }
 
     $runId = [guid]$Approval['runId']
     $attemptId = [guid]$Approval['attemptId']
@@ -3848,7 +3965,11 @@ function Invoke-CtsG1bLiveSeries {
         [ValidateRange(0, 5000)][long]$NoiseJitterToleranceMs = 1000L,
         [object]$AdaptersOverride = $null,
         [switch]$AllowOfflineTestScope,
-        [switch]$Apply
+        [switch]$Apply,
+        [ValidateSet('amd64', 'arm64')][string]$Architecture = 'amd64',
+        # Required with -Apply: the snapshot.json bytes and run the approval must match.
+        [byte[]]$SnapshotBytes = $null,
+        [guid]$RunId = [guid]::Empty
     )
 
     $offlineOverrideActive = ($null -ne $AdaptersOverride) -and [bool]$AllowOfflineTestScope
@@ -3890,19 +4011,27 @@ function Invoke-CtsG1bLiveSeries {
     }.GetNewClosure())
 
     if ($null -ne $AdaptersOverride) {
+        # A substituted bundle skips the approval verification in New-CtsG1bLiveAdapters.
+        if (-not $AllowOfflineTestScope) { throw 'AdaptersOverride requires -AllowOfflineTestScope.' }
         if ($null -eq (Get-CtsPropValue $AdaptersOverride 'Adapters') -or $null -eq (Get-CtsPropValue $AdaptersOverride 'State')) {
             throw 'AdaptersOverride must provide Adapters and State.'
         }
         $bundle = $AdaptersOverride
     } else {
+        if ($null -eq $SnapshotBytes -or $RunId -eq [guid]::Empty) {
+            throw 'G1B live series -Apply requires -SnapshotBytes and -RunId to verify the approval.'
+        }
         $bundle = New-CtsG1bLiveAdapters `
             -Approval $Approval `
             -Credential $Credential `
             -Definition $Definition `
+            -SnapshotBytes $SnapshotBytes `
+            -RunId $RunId `
             -HostRunDirectory $hostRunDir `
             -Clock $clock `
             -RequireMachineScope $RequireMachineScope `
-            -EnrollmentRegistryPath $EnrollmentRegistryPath
+            -EnrollmentRegistryPath $EnrollmentRegistryPath `
+            -Architecture $Architecture
     }
     $stateHolder.bundle = $bundle
 
@@ -4283,29 +4412,35 @@ function Invoke-CtsG1bLiveFailureCleanupRehearsal {
         [Parameter(Mandatory)][System.Collections.IDictionary]$Approval,
         [Parameter(Mandatory)][pscredential]$Credential,
         [Parameter(Mandatory)]$Definition,
+        [Parameter(Mandatory)][byte[]]$SnapshotBytes,
+        [Parameter(Mandatory)][guid]$RunId,
         [Parameter(Mandatory)][object]$ReconcileSigner,
         [string]$OutputDirectory = (Join-Path $Definition.labRoot 'runs'),
         [bool]$RequireMachineScope = $true,
         [string]$EnrollmentRegistryPath = '',
-        [ValidateSet('ForcedStopAbort', 'WarmupAndAbort')][string]$Mode = 'WarmupAndAbort'
+        [ValidateSet('ForcedStopAbort', 'WarmupAndAbort')][string]$Mode = 'WarmupAndAbort',
+        [ValidateSet('amd64', 'arm64')][string]$Architecture = 'amd64'
     )
 
     $runIdStr = [string](Get-CtsPropValue $Approval 'runId')
     $attemptIdStr = [string](Get-CtsPropValue $Approval 'attemptId')
     $hostRunDir = Join-Path ([System.IO.Path]::GetFullPath($OutputDirectory).TrimEnd('\')) "baseline-$runIdStr"
-    if (-not [System.IO.Directory]::Exists($hostRunDir)) {
-        $null = [System.IO.Directory]::CreateDirectory($hostRunDir)
-    }
 
     $clock = New-CtsG1bLiveClock
     $bundle = New-CtsG1bLiveAdapters `
         -Approval $Approval `
         -Credential $Credential `
         -Definition $Definition `
+        -SnapshotBytes $SnapshotBytes `
+        -RunId $RunId `
         -HostRunDirectory $hostRunDir `
         -Clock $clock `
         -RequireMachineScope $RequireMachineScope `
-        -EnrollmentRegistryPath $EnrollmentRegistryPath
+        -EnrollmentRegistryPath $EnrollmentRegistryPath `
+        -Architecture $Architecture
+    if (-not [System.IO.Directory]::Exists($hostRunDir)) {
+        $null = [System.IO.Directory]::CreateDirectory($hostRunDir)
+    }
 
     $errors = [System.Collections.Generic.List[string]]::new()
     $clientStopped = $true

@@ -106,7 +106,7 @@ public static class CtsG1bTestLongPathHelper
             [string]$RunId = 'run-01',
             [string]$AttemptId = 'attempt-01',
             [bool]$Approved = $true,
-            [int]$ScenarioVersion = 2,
+            [int]$ScenarioVersion = 3,
             [long]$WatchdogMs = 6000000
         )
         @{
@@ -318,7 +318,7 @@ Describe 'Invoke-CtsG1bOfflineSeries' {
             $res.mode | Should -BeExactly 'PlanOnly'
             $res.executed | Should -BeFalse
             $res.scenarioId | Should -BeExactly 'G1B-CLEAN-BASELINE'
-            $res.scenarioVersion | Should -Be 2
+            $res.scenarioVersion | Should -Be 3
             $res.watchdog.watchdogMs | Should -Be 6000000
             $res.slots | Should -Be @('warmup', 'iter1', 'iter2', 'iter3', 'iter4', 'iter5')
             $h.state.calls.Count | Should -Be 0
@@ -327,11 +327,11 @@ Describe 'Invoke-CtsG1bOfflineSeries' {
 
         It 'rejects invalid -Apply approval (<label>) before calling any adapter or creating a directory' -ForEach @(
             @{ label = 'null'; approval = $null }
-            @{ label = 'approved-false'; approval = @{ approved = $false; runId = 'app-01'; attemptId = 'att-01'; scenarioVersion = 2; watchdogMs = 6000000 } }
-            @{ label = 'runId-mismatch'; approval = @{ approved = $true; runId = 'other'; attemptId = 'att-01'; scenarioVersion = 2; watchdogMs = 6000000 } }
-            @{ label = 'attemptId-mismatch'; approval = @{ approved = $true; runId = 'app-01'; attemptId = 'other'; scenarioVersion = 2; watchdogMs = 6000000 } }
+            @{ label = 'approved-false'; approval = @{ approved = $false; runId = 'app-01'; attemptId = 'att-01'; scenarioVersion = 3; watchdogMs = 6000000 } }
+            @{ label = 'runId-mismatch'; approval = @{ approved = $true; runId = 'other'; attemptId = 'att-01'; scenarioVersion = 3; watchdogMs = 6000000 } }
+            @{ label = 'attemptId-mismatch'; approval = @{ approved = $true; runId = 'app-01'; attemptId = 'other'; scenarioVersion = 3; watchdogMs = 6000000 } }
             @{ label = 'scenarioVersion-mismatch'; approval = @{ approved = $true; runId = 'app-01'; attemptId = 'att-01'; scenarioVersion = 1; watchdogMs = 6000000 } }
-            @{ label = 'watchdogMs-mismatch'; approval = @{ approved = $true; runId = 'app-01'; attemptId = 'att-01'; scenarioVersion = 2; watchdogMs = 3000000 } }
+            @{ label = 'watchdogMs-mismatch'; approval = @{ approved = $true; runId = 'app-01'; attemptId = 'att-01'; scenarioVersion = 3; watchdogMs = 3000000 } }
         ) {
             $outDir = Join-Path $script:TestRoot "approval-$label"
             [IO.Directory]::CreateDirectory($outDir) | Out-Null

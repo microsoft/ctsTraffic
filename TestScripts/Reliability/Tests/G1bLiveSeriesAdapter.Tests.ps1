@@ -6,7 +6,7 @@ Purpose:
     (`src\G1bLiveSeriesAdapter.ps1`, plus Step 4 opt-in updates in
     `src\PilotSuspendedLaunch.ps1` and `support\PilotConnectedGuardian.ps1`).
     Covers:
-    - CtsReliability.psm1 export boundary (exact pinned 77-name export list incl. Get-CtsTestAddressPlan, 0 G1bLive* exports)
+    - CtsReliability.psm1 export boundary (exact pinned 76-name export list incl. Get-CtsTestAddressPlan, 0 G1bLive* exports)
       and zero D: references in src\G1bLiveSeriesAdapter.ps1.
     - Opt-in CreateNewProcessGroup + StdoutPath/StderrPath redirection and
       graceful CTRL_BREAK_EVENT shutdown over real NamedPipe
@@ -20,7 +20,7 @@ Purpose:
       overrun > 1000 ms -> IntervalOverrun in Invoke-CtsG1bIdleNoiseSchedule.
     - Signed v2 approval & plan gate (New-CtsG1bLiveApproval /
       Test-CtsG1bLiveApproval): Channel='Direct', RequireMachineScope=$true,
-      ScenarioVersion=2, WatchdogMs=6000000, exact v2 serverArguments and
+      ScenarioVersion=3, WatchdogMs=6000000, exact serverArguments and
       clientSlots; rejects WinRM, wrong args, tampered signatures, and D: paths.
     - Collectors & provenance / fail-closed contracts:
       Get-CtsG1bLiveSnapshotBundle (Complete 6-category bundle),
@@ -72,13 +72,18 @@ BeforeAll {
     $script:SrcRoot = Join-Path $script:ReliabilityRoot 'src'
     $script:SupportRoot = Join-Path $script:ReliabilityRoot 'support'
     $script:AdapterPath = Join-Path $script:SrcRoot 'G1bLiveSeriesAdapter.ps1'
-    $script:ScenarioV2Path = Join-Path $script:ReliabilityRoot 'scenarios\g1b-clean-baseline.v2.json'
+    $script:ScenarioPath = Join-Path $script:ReliabilityRoot 'scenarios\g1b-clean-baseline.v3.json'
 
     $script:ProductModule = Import-Module $script:ModulePath -PassThru -Force -ErrorAction Stop
 
     foreach ($dep in @(
         'Transport.ps1',
         'Snapshot.ps1',
+        'CanonicalJson.ps1',
+        'Lab.ps1',
+        'G1bWatchdog.ps1',
+        'TestNetwork.ps1',
+        'ScenarioPlan.ps1',
         'PilotRunner.ps1',
         'PilotCustodyNative.ps1',
         'PilotOriginalProcessHandle.ps1',
@@ -510,9 +515,13 @@ $workerCs
         }
         $bytes = [Text.Encoding]::UTF8.GetBytes(($snap | ConvertTo-Json -Depth 30))
         $defObj = [pscustomobject]@{
-            labId   = 'ctsrel-v1'
-            labRoot = $LabRoot
-            guest   = [pscustomobject]@{ rootPath = 'C:\ctsReliability' }
+            schemaVersion = 1
+            labId         = 'ctsrel-v1'
+            namePrefix    = 'ctsRel'
+            labRoot       = $LabRoot
+            management    = [pscustomobject]$def.management
+            test          = [pscustomobject]@{ ipv4Prefix = 24; ipv6Prefix = 64; ctsTrafficPort = 4444 }
+            guest         = [pscustomobject]@{ rootPath = 'C:\ctsReliability' }
         }
         return [pscustomobject]@{
             Definition    = $defObj
@@ -741,12 +750,12 @@ AfterAll {
 }
 
 Context 'Module & Legacy Invariants' {
-    It 'pins the exact 77-name export list of CtsReliability.psm1 (including Get-CtsTestAddressPlan) with 0 G1bLive* exports' {
+    It 'pins the exact 76-name export list of CtsReliability.psm1 (including Get-CtsTestAddressPlan) with 0 G1bLive* exports' {
         $expectedExports = @(
             'Compare-CtsPoolTagSnapshot', 'Compare-CtsSnapshot', 'Compare-CtsVersion',
             'ConvertTo-CtsGuestFirewallPortSpec', 'ConvertTo-CtsSnapshotReport', 'Copy-CtsFromGuest',
             'Copy-CtsToGuest', 'Get-CtsDebuggerCacheEntry', 'Get-CtsDebuggerPackageScript',
-            'Get-CtsDeviceInventory', 'Get-CtsDeviceInventoryScript', 'Get-CtsG1bBaselinePlan',
+            'Get-CtsDeviceInventory', 'Get-CtsDeviceInventoryScript',
             'Get-CtsG1bLeakSeriesAnalysis', 'Get-CtsGuestBcdDebugState', 'Get-CtsGuestClockPlan',
             'Get-CtsGuestConfigScript', 'Get-CtsGuestConfiguration', 'Get-CtsGuestFirewallRules',
             'Get-CtsGuestFirewallStaleRuleNames', 'Get-CtsGuestNicAddresses', 'Get-CtsHostArchitecture',
@@ -770,8 +779,8 @@ Context 'Module & Legacy Invariants' {
             'Test-CtsSnapshot', 'Test-CtsSubnetOverlap', 'Test-CtsTestNetwork',
             'Update-CtsDebuggerCache', 'Write-CtsLogEntry'
         )
-        $expectedExports.Count | Should -Be 77
-        $script:ProductModule.ExportedCommands.Count | Should -Be 77
+        $expectedExports.Count | Should -Be 76
+        $script:ProductModule.ExportedCommands.Count | Should -Be 76
         $diff = @(Compare-Object -ReferenceObject $expectedExports -DifferenceObject @($script:ProductModule.ExportedCommands.Keys) -CaseSensitive)
         ($diff | ForEach-Object { '{0}{1}' -f $_.SideIndicator, $_.InputObject }) -join ',' | Should -BeNullOrEmpty -Because 'any added, removed or renamed export must be a deliberate change to this pinned list'
         $script:ProductModule.ExportedCommands.ContainsKey('Get-CtsTestAddressPlan') | Should -BeTrue
@@ -1183,13 +1192,13 @@ Context 'Signed v2 Approval & Plan Gate (New-CtsG1bLiveApproval / Test-CtsG1bLiv
             -AttemptId $attemptId `
             -Epoch 1L `
             -BinarySha256 $binHash `
-            -ScenarioPath $script:ScenarioV2Path `
+            -ScenarioPath $script:ScenarioPath `
             -Channel 'Direct' `
             -RequireMachineScope $true
 
         $approval['channel'] | Should -BeExactly 'Direct'
         $approval['requireMachineScope'] | Should -BeTrue
-        $approval['scenarioVersion'] | Should -Be 2
+        $approval['scenarioVersion'] | Should -Be 3
         $approval['watchdogMs'] | Should -Be 6000000L
         $approval['serverArguments'] | Should -Contain '-Transfer:1073741824'
         $approval['serverArguments'] | Should -Contain '-Verify:data'
@@ -1210,7 +1219,7 @@ Context 'Signed v2 Approval & Plan Gate (New-CtsG1bLiveApproval / Test-CtsG1bLiv
             -ExpectedAttemptId $attemptId `
             -Definition $fx.Definition `
             -SnapshotBytes $fx.SnapshotBytes `
-            -ScenarioPath $script:ScenarioV2Path) | Should -BeTrue
+            -ScenarioPath $script:ScenarioPath) | Should -BeTrue
 
         # Reject WinRM channel in New-CtsG1bLiveApproval and Test-CtsG1bLiveApproval
         {
@@ -1423,6 +1432,8 @@ Context 'Collectors & Provenance / Fail-Closed Contracts' {
                     -Approval $approval `
                     -Credential $cred `
                     -Definition $Fx.Definition `
+                    -SnapshotBytes $Fx.SnapshotBytes `
+                    -RunId $runId `
                     -HostRunDirectory $hostRunDir `
                     -Clock (New-CtsG1bLiveClock) `
                     -RequireMachineScope $false `
@@ -1965,6 +1976,8 @@ Context 'Collectors & Provenance / Fail-Closed Contracts' {
                 -Approval @{ runId = [guid]::NewGuid(); attemptId = [guid]::NewGuid() } `
                 -Credential ([pscredential]::new('offline', (ConvertTo-SecureString 'offline' -AsPlainText -Force))) `
                 -Definition ([pscustomobject]@{ labRoot = $Case.Work }) `
+                -SnapshotBytes ([byte[]]@(0x7b)) `
+                -RunId ([guid]::NewGuid()) `
                 -ReconcileSigner ([object]::new()) `
                 -OutputDirectory (Join-Path $Case.Work 'runs-rehearsal-deadline') `
                 -RequireMachineScope $false `
@@ -2094,6 +2107,8 @@ Context 'Collectors & Provenance / Fail-Closed Contracts' {
                 -Approval $app `
                 -Credential $cred `
                 -Definition $Fx.Definition `
+                -SnapshotBytes $Fx.SnapshotBytes `
+                -RunId $runId `
                 -ReconcileSigner $reg.Signer `
                 -OutputDirectory $RunsOut `
                 -RequireMachineScope $false `
@@ -2347,6 +2362,8 @@ Context 'Step 4 R5 Regression Fixes (#1-#6)' {
                 -Approval $app `
                 -Credential $cred `
                 -Definition $Fx.Definition `
+                -SnapshotBytes $Fx.SnapshotBytes `
+                -RunId $runId `
                 -ReconcileSigner $reg.Signer `
                 -OutputDirectory $RunsOut `
                 -RequireMachineScope $false `
@@ -2420,6 +2437,8 @@ Context 'Step 4 R5 Regression Fixes (#1-#6)' {
                 -Approval $offlineApproval `
                 -Credential $cred `
                 -Definition $fx.Definition `
+                -SnapshotBytes $fx.SnapshotBytes `
+                -RunId $runId `
                 -HostRunDirectory (Join-Path $case.Work 'g1b01-adapters') `
                 -Clock (New-CtsG1bLiveClock) `
                 -RequireMachineScope $false

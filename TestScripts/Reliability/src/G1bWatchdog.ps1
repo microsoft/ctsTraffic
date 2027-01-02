@@ -9,7 +9,13 @@ function Get-CtsG1bWatchdogBudget {
         gracefulStopMs = 30000; forcedStopMs = 30000
     }
     if ($PSBoundParameters.ContainsKey('Timing')) {
-        Assert-CtsG1bPresetFields $Timing $approved 'watchdog' 2
+        if (-not (Test-CtsEvidenceMap $Timing)) { throw 'watchdog must be an object.' }
+        foreach ($name in $approved.Keys) {
+            $value = Get-CtsPropValue $Timing $name
+            if (($value -isnot [int] -and $value -isnot [long]) -or $value -ne $approved[$name]) {
+                throw "watchdog.$name does not match the approved G1B timing."
+            }
+        }
     }
     $clientSlotMs = $approved.clientStartupMs + $approved.clientTimeLimitMs + $approved.clientExitMs
     $captureMs = $approved.snapshotDeviceCount * $approved.snapshotMsPerDevice

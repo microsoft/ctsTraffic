@@ -5,7 +5,7 @@ Purpose:
     Independent offline Pester 6.2.0 contract tests for Slice 3B-2:
     `src\PilotConnectedLaunch.ps1` and `support\PilotConnectedGuardian.ps1`.
     Covers:
-    - CtsReliability.psm1 non-export boundary (exact pinned 77-name export list incl. Get-CtsTestAddressPlan) and preserved
+    - CtsReliability.psm1 non-export boundary (exact pinned 76-name export list incl. Get-CtsTestAddressPlan) and preserved
       live-operation refusals (PilotSupervisorUnavailable,
       PilotGuestReservationUnavailable, ExecutionUnsupported).
     - Singleton host enrollment registry pointer (RequireMachineScope=$true
@@ -1206,12 +1206,12 @@ AfterAll {
 }
 
 Context 'Legacy invariants and module non-export boundaries' {
-    It 'pins the exact 77-name export list of CtsReliability.psm1 (including Get-CtsTestAddressPlan) and exports zero PilotConnectedLaunch functions' {
+    It 'pins the exact 76-name export list of CtsReliability.psm1 (including Get-CtsTestAddressPlan) and exports zero PilotConnectedLaunch functions' {
         $expectedExports = @(
             'Compare-CtsPoolTagSnapshot', 'Compare-CtsSnapshot', 'Compare-CtsVersion',
             'ConvertTo-CtsGuestFirewallPortSpec', 'ConvertTo-CtsSnapshotReport', 'Copy-CtsFromGuest',
             'Copy-CtsToGuest', 'Get-CtsDebuggerCacheEntry', 'Get-CtsDebuggerPackageScript',
-            'Get-CtsDeviceInventory', 'Get-CtsDeviceInventoryScript', 'Get-CtsG1bBaselinePlan',
+            'Get-CtsDeviceInventory', 'Get-CtsDeviceInventoryScript',
             'Get-CtsG1bLeakSeriesAnalysis', 'Get-CtsGuestBcdDebugState', 'Get-CtsGuestClockPlan',
             'Get-CtsGuestConfigScript', 'Get-CtsGuestConfiguration', 'Get-CtsGuestFirewallRules',
             'Get-CtsGuestFirewallStaleRuleNames', 'Get-CtsGuestNicAddresses', 'Get-CtsHostArchitecture',
@@ -1235,8 +1235,8 @@ Context 'Legacy invariants and module non-export boundaries' {
             'Test-CtsSnapshot', 'Test-CtsSubnetOverlap', 'Test-CtsTestNetwork',
             'Update-CtsDebuggerCache', 'Write-CtsLogEntry'
         )
-        $expectedExports.Count | Should -Be 77
-        $script:ProductModule.ExportedCommands.Count | Should -Be 77
+        $expectedExports.Count | Should -Be 76
+        $script:ProductModule.ExportedCommands.Count | Should -Be 76
         $diff = @(Compare-Object -ReferenceObject $expectedExports -DifferenceObject @($script:ProductModule.ExportedCommands.Keys) -CaseSensitive)
         ($diff | ForEach-Object { '{0}{1}' -f $_.SideIndicator, $_.InputObject }) -join ',' | Should -BeNullOrEmpty -Because 'any added, removed or renamed export must be a deliberate change to this pinned list'
         $script:ProductModule.ExportedCommands.ContainsKey('Get-CtsTestAddressPlan') | Should -BeTrue

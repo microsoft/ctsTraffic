@@ -236,7 +236,11 @@ editions; no batch contacts the lab or starts a process on a guest.
 
 Historical note: `ExecutionUnsupported` stays in the finite-pilot runner
 (`PilotRunner.ps1`: `-Apply` is refused there); the G1B live series is run
-through `Invoke-CtsG1bLiveSeries`. The threshold (`Acceptance`) blockers are not a completion gate:
+through `Invoke-CtsG1bLiveSeries`. With `-Apply`, it and
+`Invoke-CtsG1bLiveFailureCleanupRehearsal` require `-SnapshotBytes` (the
+original `snapshot.json` bytes) and `-RunId` (the run you intend to execute),
+and refuse an approval that does not match the re-derived plan. The rehearsal
+always requires both. The threshold (`Acceptance`) blockers are not a completion gate:
 thresholds are optional scenario-supplied inputs and nothing is calibrated now.
 
 ## 4. Clock baseline: approved 2026-12-14

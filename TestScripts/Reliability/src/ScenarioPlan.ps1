@@ -1,7 +1,8 @@
 <#
 Purpose:
-    Dot-sourced library (loaded by CtsReliability.psm1) that resolves the draft
-    G1B baseline presets into an in-memory plan for offline inspection.
+    Dot-sourced library (loaded by CtsReliability.psm1) with the G1B snapshot,
+    participant, host lab root and checked-in scenario checks used by the G1B
+    live series. Plans come from Resolve-CtsScenarioPlan (ScenarioTranslator.ps1).
 
 Preconditions:
     - PowerShell 7.5 or later (Core) on the Windows host; CtsReliability.psm1
@@ -11,36 +12,9 @@ Preconditions:
 
 Post-conditions:
     - Dot-sourcing defines functions only.
-    - Planning returns objects or throws; it writes no file and contacts no
+    - The functions return objects or throw; they write no file and contact no
       host or guest.
 #>
-
-function Assert-CtsG1bPresetFields($Object, [System.Collections.IDictionary]$Expected, [string]$Path, [int]$Version = 1) {
-    if ($Version -eq 2 -and -not (Test-CtsEvidenceMap $Object)) {
-        throw "$Path must be an object in the G1B v2 draft preset."
-    }
-    foreach ($name in $Expected.Keys) {
-        $want = $Expected[$name]
-        $value = if ($Version -eq 2) { ,(Get-CtsPropValue $Object $name) } else { Get-CtsProp $Object $name }
-        $valid = if ($want -is [string]) {
-            $value -is [string] -and $value -ceq $want
-        } elseif ($want -is [bool]) {
-            $value -is [bool] -and $value -eq $want
-        } else {
-            ($value -is [int] -or $value -is [long]) -and $value -eq $want
-        }
-        if (-not $valid) { throw "$Path.$name does not match the G1B v$Version draft preset." }
-    }
-}
-
-function Assert-CtsG1bPresetArray([object[]]$Actual, [string[]]$Expected, [string]$Path, [int]$Version = 1) {
-    if ($Actual.Count -ne $Expected.Count) { throw "$Path does not match the G1B v$Version draft preset." }
-    for ($i = 0; $i -lt $Expected.Count; $i++) {
-        if ($Actual[$i] -isnot [string] -or $Actual[$i] -cne $Expected[$i]) {
-            throw "$Path does not match the G1B v$Version draft preset at index $i."
-        }
-    }
-}
 
 function Read-CtsG1bSnapshot([byte[]]$Bytes) {
     $offset = 0
@@ -288,17 +262,6 @@ function Get-CtsG1bParticipants($Snapshot, [string[]]$Addresses, [string]$Archit
     $participants
 }
 
-function Get-CtsG1bV2Layout {
-    [ordered]@{
-        hostRunDirectory = '{hostLabRoot}\runs\baseline-{runId}'
-        guestRunDirectory = 'C:\ctsReliability\runs\baseline-{runId}'
-        hostArtifactDirectory = 'evidence'
-        measurementDirectory = 'measurements/{measurementId}/{deviceId}'
-        snapshotDirectory = 'snapshots/{snapshotId}'
-        closeoutManifest = 'closeout.json'
-    }
-}
-
 function ConvertTo-CtsG1bHostLabRoot($Path) {
     $errorText = 'HostLabRoot must be a canonical drive-letter lab directory, such as D:\ctsReliability.'
     if ($Path -isnot [string] -or $Path -cnotmatch '\A[A-Z]:\\[A-Za-z0-9_][A-Za-z0-9_. -]*(?:\\[A-Za-z0-9_][A-Za-z0-9_. -]*)*\z') {
@@ -315,172 +278,21 @@ function ConvertTo-CtsG1bHostLabRoot($Path) {
     $Path
 }
 
-function New-CtsG1bProcessSlot($Participant, [string]$Stem, [string]$HostRunDirectory, [string]$GuestRunDirectory) {
-    $hostStem = "$HostRunDirectory\evidence\$Stem"
-    $guestStem = "$GuestRunDirectory\$Stem"
-    [pscustomobject][ordered]@{
-        role = $Participant.role; vmId = $Participant.vmId; executable = 'ctsTraffic.exe'; arguments = @()
-        artifacts = [pscustomobject][ordered]@{
-            guestConnectionCsv = "$guestStem-connection.csv"; guestStatusCsv = "$guestStem-status.csv"
-            commandRecord = "$hostStem-command.json"; stdout = "$hostStem-stdout.txt"; stderr = "$hostStem-stderr.txt"
-            connectionCsv = "$hostStem-connection.csv"; statusCsv = "$hostStem-status.csv"; result = "$hostStem-result.json"
-        }
-        summary = $null
-    }
-}
+function Get-CtsG1bScenarioContract {
+    # Reads the checked-in G1B scenario: its exact bytes (for the planner), scenarioVersion and watchdogMs, which must
+    # equal the approved watchdog budget.
+    param([string]$ScenarioPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'scenarios\g1b-clean-baseline.v3.json'))
 
-function Get-CtsG1bBaselinePlan {
-    <#
-    .SYNOPSIS
-    Resolves the draft IPv4 G1B baseline for offline inspection only.
-    .DESCRIPTION
-    Returns an in-memory plan, not execution readiness. SnapshotBytes is the
-    exact UTF-8 snapshot.json input. The binary hash and architecture are declarations.
-    GuestRootPath is the lab definition's guest.rootPath; v1 also uses it for the host run directory.
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)]$Scenario,
-        [Parameter(Mandatory)][byte[]]$SnapshotBytes,
-        [Parameter(Mandatory)][ValidatePattern('(?-i:\A[A-Za-z0-9][A-Za-z0-9-]{0,63}\z)')][string]$RunId,
-        [Parameter(Mandatory)][ValidateSet('Characterization', 'Acceptance')][string]$Mode,
-        [Parameter(Mandatory)][ValidatePattern('(?-i:\A[0-9a-fA-F]{64}\z)')][string]$BinarySha256,
-        [Parameter(Mandatory)][ValidateSet('arm64', 'amd64')][string]$BinaryArchitecture,
-        $HostLabRoot,
-        [string]$GuestRootPath = 'C:\ctsReliability'
-    )
-
-    $version = Get-CtsPropValue $Scenario 'scenarioVersion'
-    if (($version -isnot [int] -and $version -isnot [long]) -or $version -notin 1, 2) {
-        throw 'scenario.scenarioVersion does not match a supported G1B draft preset.'
+    if (-not (Test-Path -LiteralPath $ScenarioPath -PathType Leaf)) { throw "G1B scenario file not found: '$ScenarioPath'." }
+    $bytes = [IO.File]::ReadAllBytes((Convert-Path -LiteralPath $ScenarioPath))
+    $scenario = [Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json -ErrorAction Stop
+    $version = Get-CtsPropValue $scenario 'scenarioVersion'
+    $watchdogMs = Get-CtsPropValue (Get-CtsPropValue $scenario 'watchdog') 'watchdogMs'
+    if ((Get-CtsPropValue $scenario 'schemaVersion') -ne 2 -or
+        (Get-CtsPropValue $scenario 'scenarioId') -cne 'G1B-CLEAN-BASELINE' -or
+        ($version -isnot [int] -and $version -isnot [long]) -or $version -lt 1 -or
+        ($watchdogMs -isnot [int] -and $watchdogMs -isnot [long]) -or $watchdogMs -ne (Get-CtsG1bWatchdogBudget).watchdogMs) {
+        throw "'$ScenarioPath' is not a schemaVersion 2 G1B-CLEAN-BASELINE scenario with the approved watchdog."
     }
-    $architecture = if ($version -eq 1) { 'arm64' } else { 'amd64' }
-    if ($BinaryArchitecture -ne $architecture) { throw "G1B v$version requires a $architecture binary declaration." }
-    $budget = $null
-    $guestRunDirectory = "$(ConvertTo-CtsGuestRootPath $GuestRootPath)\runs\baseline-$RunId"
-    $hostRunDirectory = $guestRunDirectory
-    Assert-CtsG1bPresetFields $Scenario ([ordered]@{
-        schemaVersion = 1; scenarioId = 'G1B-CLEAN-BASELINE'; scenarioVersion = $version; status = 'draft'
-    }) 'scenario' $version
-    if ($version -eq 2) {
-        $HostLabRoot = ConvertTo-CtsG1bHostLabRoot $HostLabRoot
-        $hostRunDirectory = "$HostLabRoot\runs\baseline-$RunId"
-        $paths = Get-CtsPropValue (Get-CtsPropValue $Scenario 'artifacts') 'paths'
-        Assert-CtsG1bPresetFields $paths (Get-CtsG1bV2Layout) 'artifacts.paths' $version
-        $budget = Get-CtsG1bWatchdogBudget -Timing (Get-CtsPropValue $Scenario 'watchdog')
-    } elseif ($PSBoundParameters.ContainsKey('HostLabRoot')) {
-        throw 'HostLabRoot is supported only by the G1B v2 draft preset.'
-    }
-    $scope = Get-CtsPropValue $Scenario 'scope'
-    Assert-CtsG1bPresetFields $scope ([ordered]@{
-        goal = '1B'; systemClass = 'desktop'; topology = 'two-vm-private-ab'; guestOs = 'Windows 11 Pro'; architecture = $architecture
-    }) 'scope' $version
-    Assert-CtsG1bPresetFields (Get-CtsPropValue $scope 'roles') ([ordered]@{ server = 'VM-A'; client = 'VM-B' }) 'scope.roles' $version
-    $workload = Get-CtsPropValue $Scenario 'workload'
-    Assert-CtsG1bPresetFields $workload ([ordered]@{
-        executable = 'ctsTraffic.exe'; protocol = 'tcp'; io = 'iocp'; pattern = 'duplex'; addressFamily = 'ipv4'
-        serverAddress = '192.168.1.1'; clientAddress = '192.168.1.2'; connections = 8; transferBytesPerConnection = 1073741824
-        measuredTimeLimitMs = 300000; warmupIterations = 1; measuredIterations = 5; statusUpdateMs = 5000
-        verification = 'data'; persistentServer = $true
-    }) 'workload' $version
-    if ($version -eq 2) { Assert-CtsG1bPresetFields $workload ([ordered]@{ pilotTimeLimitMs = 300000 }) 'workload' $version }
-    $instrumentation = Get-CtsPropValue $Scenario 'instrumentation'
-    Assert-CtsG1bPresetFields $instrumentation ([ordered]@{
-        applicationVerifier = 'disabled'; driverVerifier = 'disabled'; faultInjection = 'none'
-        sampleIntervalMs = 5000; noiseFloorSnapshotCount = 3; noiseFloorIntervalMs = 60000
-    }) 'instrumentation' $version
-    $quiescence = Get-CtsPropValue $instrumentation 'quiescence'
-    Assert-CtsG1bPresetFields $quiescence ([ordered]@{
-        clientsExited = $true; testPortConnectionsRemaining = 0; cpuBelowPercent = 5; settleSeconds = 60; timeoutSeconds = 300
-        onTimeout = 'capture-not-quiescent-and-mark-leak-analysis-inconclusive'
-    }) 'instrumentation.quiescence' $version
-    $warmups = Get-CtsProp $workload 'warmupIterations'
-    $measured = Get-CtsProp $workload 'measuredIterations'
-    $timeLimitMs = Get-CtsProp $workload 'measuredTimeLimitMs'
-    $lastSlot = $warmups + $measured - 1
-    $snapshots = @(0..$lastSlot | ForEach-Object { "S$_" })
-    if ($version -eq 2 -and ((Get-CtsPropValue $instrumentation 'leakSnapshots') -isnot [array] -or
-        (Get-CtsPropValue $workload 'serverArguments') -isnot [array] -or
-        (Get-CtsPropValue $workload 'clientArguments') -isnot [array])) {
-        throw 'G1B v2 snapshot points and argument vectors must be arrays.'
-    }
-    Assert-CtsG1bPresetArray @(Get-CtsProp $instrumentation 'leakSnapshots') $snapshots 'instrumentation.leakSnapshots' $version
-    $serverTemplate = @(
-        '-Listen:{serverAddress}', '-Pattern:duplex', '-IO:iocp', '-Transfer:1073741824', '-Verify:data'
-        '-ConnectionFilename:{serverConnectionCsv}', '-StatusFilename:{serverStatusCsv}', '-StatusUpdate:5000'
-    )
-    if ($version -eq 2) { $serverTemplate += "-TimeLimit:$($budget.watchdogMs)" }
-    Assert-CtsG1bPresetArray @(Get-CtsProp $workload 'serverArguments') $serverTemplate 'workload.serverArguments' $version
-    Assert-CtsG1bPresetArray @(Get-CtsProp $workload 'clientArguments') @(
-        '-Target:{serverAddress}', '-Bind:{clientAddress}', '-Pattern:duplex', '-IO:iocp', '-Transfer:1073741824'
-        '-Connections:8', '-Verify:data', '-TimeLimit:{timeLimitMs}', '-ConnectionFilename:{clientConnectionCsv}'
-        '-StatusFilename:{clientStatusCsv}', '-StatusUpdate:5000'
-    ) 'workload.clientArguments' $version
-
-    $bytes = [byte[]]$SnapshotBytes.Clone()
-    $snapshot = Read-CtsG1bSnapshot $bytes
-    $errors = @(Test-CtsSnapshot -Snapshot $snapshot)
-    if ($errors.Count -gt 0) { throw "Invalid snapshot: $($errors -join '; ')" }
-    if (($snapshot.schemaVersion -isnot [int] -and $snapshot.schemaVersion -isnot [long]) -or $snapshot.snapshotId -isnot [string] -or
-        $snapshot.complete -isnot [bool] -or -not $snapshot.complete -or
-        -not (Test-CtsHasProp $snapshot 'hostOnly') -or $snapshot.hostOnly -isnot [bool] -or $snapshot.hostOnly) {
-        throw 'Expected a complete, non-host-only snapshot.'
-    }
-    $participants = @(Get-CtsG1bParticipants $snapshot @((Get-CtsProp $workload 'serverAddress'), (Get-CtsProp $workload 'clientAddress')) $architecture)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try { $snapshotHash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') }
-    finally { $sha.Dispose() }
-
-    $server = New-CtsG1bProcessSlot $participants[0] 'server' $hostRunDirectory $guestRunDirectory
-    $server.arguments = @(
-        "-Listen:$($participants[0].address)", '-Pattern:duplex', '-IO:iocp', '-Transfer:1073741824', '-Verify:data'
-        "-ConnectionFilename:$($server.artifacts.guestConnectionCsv)", "-StatusFilename:$($server.artifacts.guestStatusCsv)", '-StatusUpdate:5000'
-    )
-    if ($version -eq 2) { $server.arguments += "-TimeLimit:$($budget.watchdogMs)" }
-    $clients = @(
-        for ($i = 0; $i -le $lastSlot; $i++) {
-            $client = New-CtsG1bProcessSlot $participants[1] "client-$i" $hostRunDirectory $guestRunDirectory
-            $client.arguments = @(
-                "-Target:$($participants[0].address)", "-Bind:$($participants[1].address)", '-Pattern:duplex', '-IO:iocp'
-                '-Transfer:1073741824', '-Connections:8', '-Verify:data', "-TimeLimit:$timeLimitMs"
-                "-ConnectionFilename:$($client.artifacts.guestConnectionCsv)", "-StatusFilename:$($client.artifacts.guestStatusCsv)", '-StatusUpdate:5000'
-            )
-            [pscustomobject][ordered]@{ index = $i; warmup = $i -lt $warmups; process = $client; snapshotAfterQuiescence = $snapshots[$i] }
-        }
-    )
-    $blockers = @('ExecutionUnsupported')
-    if ($version -eq 1) { $blockers += @('ServerWatchdogUnresolved', 'ServerStopProcedureUnresolved') }
-    if ($Mode -eq 'Acceptance') {
-        $blockers += @('G1B-03.WorkTarget', 'G1B-03.WorkRateTolerance', 'G1B-04.LeakThresholds', 'G1B-05.LeakThresholds', 'G1B-06.LeakThresholds')
-    }
-    $plan = [ordered]@{
-        schemaVersion = 1; scenarioId = 'G1B-CLEAN-BASELINE'; scenarioVersion = [int]$version
-        snapshotId = $snapshot.snapshotId; snapshotSha256 = $snapshotHash
-        binaryDeclaration = [pscustomobject][ordered]@{ sha256 = $BinarySha256.ToUpperInvariant(); architecture = $BinaryArchitecture.ToLowerInvariant() }
-        runId = $RunId; mode = if ($Mode -eq 'Acceptance') { 'Acceptance' } else { 'Characterization' }
-        addressFamily = 'IPv4'; participants = $participants; hostRunDirectory = $hostRunDirectory; guestRunDirectory = $guestRunDirectory
-        server = $server
-        noiseFloor = [pscustomobject][ordered]@{ afterServerListening = $true; snapshotCount = 3; intervalMs = 60000 }
-        clients = $clients
-        sampleIntervalMs = 5000
-        quiescence = [pscustomobject][ordered]@{
-            clientsExited = $true; testPortConnectionsRemaining = 0; excludeServerListeners = $true; includeTimeWait = $true
-            cpuBelowPercent = 5; settleSeconds = 60; timeoutSeconds = 300
-            onTimeout = 'capture-not-quiescent-and-mark-leak-analysis-inconclusive'
-        }
-        timingSubtotalMs = 2 * 60000 + $clients.Count * ($timeLimitMs + 300000)
-        executionBlockers = $blockers
-    }
-    if ($version -eq 2) {
-        $plan['hostLabRoot'] = $HostLabRoot
-        $plan['hostArtifactDirectory'] = "$hostRunDirectory\evidence"
-        $plan['timingSubtotalMs'] = $budget.timingSubtotalMs
-        $plan['watchdog'] = $budget
-        $plan['stopPolicy'] = [pscustomobject][ordered]@{
-            normalLadder = @('GracefulStop', 'ForcedStop', 'StopUnknown')
-            watchdogLadder = @('WatchdogExpired', 'ForcedStop', 'StopUnknown')
-            clock = 'ServerLaunchMonotonicElapsedMs'; exitProofRequired = $true; retryUnknown = $false
-        }
-    }
-    [pscustomobject]$plan
+    return @{ Bytes = $bytes; Version = [int]$version; WatchdogMs = [long]$watchdogMs }
 }

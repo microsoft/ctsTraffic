@@ -2,11 +2,9 @@
 
 <#
 Purpose:
-    Tests the Test-CtsScenario output contract of the schemaVersion 2 scenario format (S3). The private legacy
-    G1B preset checks are tested in ScenarioLegacyPreset.Tests.ps1.
+    Tests the Test-CtsScenario output contract of the schemaVersion 2 scenario format (S3).
 Preconditions:
-    Pester 5; runs in Windows PowerShell 5.1 and PowerShell 7. Reads only Fixtures\SchemaV2 and
-    Fixtures\LegacyG1b next to this script.
+    Pester 5; runs in Windows PowerShell 5.1 and PowerShell 7. Reads only Fixtures\SchemaV2 next to this script.
 Post-conditions:
     No product state changes; scenario files are written only under $TestDrive and a unique temp folder that is
     removed again.
@@ -47,8 +45,7 @@ Describe 'Test-CtsScenario: schemaVersion 2 output contract' -Tag 'SchemaV2', 'S
         $cmd.Parameters['Definition'].Attributes.Where({ $_ -is [System.Management.Automation.ParameterAttribute] }).Mandatory | Should -Not -Contain $true
     }
 
-    It 'does not export the legacy preset checker or any v1 to v2 converter' {
-        Get-Command -Module CtsReliability -Name Test-CtsG1bLegacyPreset -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+    It 'does not export any v1 to v2 converter' {
         Get-Command -Module CtsReliability -Name ConvertTo-CtsScenarioV2 -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
         $present = & $script:Module { [bool](Get-Command -Name ConvertTo-CtsScenarioV2 -ErrorAction SilentlyContinue) }
         $present | Should -BeFalse
@@ -95,11 +92,8 @@ Describe 'Test-CtsScenario: schemaVersion 2 output contract' -Tag 'SchemaV2', 'S
         $lines.Count | Should -Be 3
     }
 
-    It 'a legacy schemaVersion 1 file (<Name>) reports SCN-SCHEMA-LEGACY at /schemaVersion and no legacy measurements.* line' -ForEach @(
-        @{ Name = 'v1 fixture'; Fixture = 'g1b-clean-baseline.v1.json' }
-        @{ Name = 'v2-named fixture'; Fixture = 'g1b-clean-baseline.v2.json' }
-    ) {
-        $path = Join-Path $PSScriptRoot "Fixtures\LegacyG1b\$Fixture"
+    It 'a schemaVersion 1 file reports SCN-SCHEMA-LEGACY at /schemaVersion and no legacy measurements.* line' {
+        $path = Write-TestScenarioFile 'legacy.json' (Edit-TestText @((New-TestEdit 'replace' '/schemaVersion' 1)))
         foreach ($lines in @(@(Test-CtsScenario -Path $path), @(Test-CtsScenario -Scenario (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json)))) {
             $lines[0] | Should -BeExactly $script:ExecLine
             $legacy = @($lines | Where-Object { $_ -like 'SCN-SCHEMA-LEGACY /schemaVersion: *' })

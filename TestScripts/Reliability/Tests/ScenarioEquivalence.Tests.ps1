@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
     Independent Pester tests for slice S9a: G1B equivalence of the schema-v2 translator (Resolve-CtsScenarioPlan) with the
-    legacy builder (Get-CtsG1bBaselinePlan v2), the 3-VM participant-subset proof and amd64/arm64 plan parity.
+    retired legacy G1B v2 builder (via committed vectors), the 3-VM participant-subset proof and amd64/arm64 plan parity.
 
 .DESCRIPTION
     Purpose:
@@ -10,15 +10,14 @@
         translates to a plan equivalent to the legacy G1B preset, field by field (argv, paths, S0..S5, timingBudgetMs,
         watchdog), and that every observed difference is one the reconciled contract sanctions (finding 10, pins 10-12,
         amendment 8). Expected values are hand-derived and live in Tests\Fixtures\SchemaV2\g1b-equivalence-vectors.json
-        (the committed golden equivalence vectors that outlive the legacy builder, S11); they are never copied from
-        translator output at test time. The legacy builder is asserted against the same vectors, so the vectors are the
-        anchor and both sides are compared with them, not with each other.
+        (the committed golden equivalence vectors; before S11 removed the legacy builder it was asserted against them);
+        they are never copied from translator output at test time.
 
         Sections:
-          1. Legacy builder vs vectors (argv, paths, per-client artifacts, S0..S5, timingSubtotalMs, watchdog, derivation).
+          1. Vector arithmetic self-check.
           2. Translator vs vectors on the 2-VM lab (argv, instances, slots, orders, captures, timingBudgetMs, watchdog,
              binary staging paths, identity, approvals) plus budget boundary and variant arithmetic.
-          3. Legacy vs translator: the difference set is exactly the documented, classified one (vectors intendedDifferences).
+          3. Vectors vs translator: the difference set is exactly the documented, classified one (vectors intendedDifferences).
           4. 3-VM participant subset: with a third, non-participating VM the plan differs only in lab-bound identity,
              approval digests and topology.nonParticipants; no instance or step mentions VM C.
           5. Architecture parity (pin 12): amd64 vs arm64 plans differ only at the pin-12 pointers; identity.binary.sha256 is equal.
@@ -60,7 +59,6 @@ BeforeAll {
 
     $script:Module = Get-Module CtsReliability
     $script:FixtureDir = Join-Path $PSScriptRoot 'Fixtures\SchemaV2'
-    $script:LegacyPath = Join-Path $PSScriptRoot 'Fixtures\LegacyG1b\g1b-clean-baseline.v2.json'
     $script:G1bBytes = [IO.File]::ReadAllBytes((Join-Path $script:FixtureDir 'g1b-clean-baseline.v3.json'))
     $script:G1bText = [Text.UTF8Encoding]::new($false).GetString($script:G1bBytes)
     $script:Vec = [Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes((Join-Path $script:FixtureDir 'g1b-equivalence-vectors.json'))) | ConvertFrom-Json
@@ -110,13 +108,6 @@ BeforeAll {
         return @{ Threw = $false; Plan = $out[0]; Tree = (ConvertTo-TestPlanTree $out[0]); Errors = @(); LabBytes = $labBytes; SnapshotBytes = $snapshotBytes }
     }
 
-    function Get-S9LegacyPlan {
-        $legacyScenario = [Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes($script:LegacyPath)) | ConvertFrom-Json
-        $snapshotBytes = Get-S9SnapshotBytes -VmCount 2 -Architecture 'AMD64'
-        $splat = @{ Scenario = $legacyScenario; SnapshotBytes = $snapshotBytes; RunId = $script:Vec.run.runId; Mode = 'Characterization'; BinarySha256 = $script:Vec.run.binarySha256; BinaryArchitecture = 'amd64'; HostLabRoot = $script:Vec.run.hostLabRoot }
-        return (& $script:Module { param($p) Get-CtsG1bBaselinePlan @p } $splat)
-    }
-
     function Get-S9ExpectedBudgetMs {
         # Hand-derived from the legacy approved timing (G1bWatchdog.ps1): one phase at a time, no closed form.
         param([int]$Warmup, [int]$Measured, [long]$TimeLimitMs, [long]$QuiescenceSeconds, [int]$NoiseCount, [long]$NoiseIntervalMs, [int]$Devices)
@@ -137,7 +128,6 @@ BeforeAll {
     function Join-S9 { param($Items) return (@($Items) -join "`n") }
 
     $script:Two = Invoke-S9Translate -VmCount 2
-    $script:Legacy = Get-S9LegacyPlan
 }
 
 Describe 'G1B equivalence vectors are internally consistent (hand arithmetic)' -Tag 'S9a' {
@@ -156,77 +146,6 @@ Describe 'G1B equivalence vectors are internally consistent (hand arithmetic)' -
         $d.minimumWatchdogMs | Should -Be ($work + $d.stopReserveMs + $floor)
         $d.approvedWatchdogMs | Should -BeGreaterOrEqual $d.minimumWatchdogMs
         $d.legacyTimingSubtotalMs | Should -Be (($d.noiseSnapshots - 1) * $d.noiseIntervalMs + $d.slots * ($d.clientTimeLimitMs + $d.quiescenceMs))
-    }
-}
-
-Describe 'Legacy builder (Get-CtsG1bBaselinePlan v2) matches the vectors' -Tag 'S9a' {
-    It 'reports the preset identity, mode and execution blocker' {
-        $script:Legacy.schemaVersion | Should -Be $script:Vec.legacy.schemaVersion
-        $script:Legacy.scenarioId | Should -BeExactly 'G1B-CLEAN-BASELINE'
-        $script:Legacy.scenarioVersion | Should -Be $script:Vec.legacy.scenarioVersion
-        $script:Legacy.mode | Should -BeExactly $script:Vec.legacy.mode
-        $script:Legacy.addressFamily | Should -BeExactly $script:Vec.legacy.addressFamily
-        $script:Legacy.runId | Should -BeExactly $script:Vec.run.runId
-        Join-S9 $script:Legacy.executionBlockers | Should -BeExactly (Join-S9 $script:Vec.legacy.executionBlockers)
-    }
-
-    It 'uses the vector run directories and host lab root' {
-        $script:Legacy.hostLabRoot | Should -BeExactly $script:Vec.run.hostLabRoot
-        $script:Legacy.hostRunDirectory | Should -BeExactly (Expand-S9Vector $script:Vec.legacy.hostRunDirectory)
-        $script:Legacy.guestRunDirectory | Should -BeExactly (Expand-S9Vector $script:Vec.legacy.guestRunDirectory)
-        $script:Legacy.hostArtifactDirectory | Should -BeExactly (Expand-S9Vector $script:Vec.legacy.hostArtifactDirectory)
-    }
-
-    It 'builds the server argument vector token by token' {
-        $expected = @($script:Vec.legacy.serverArguments | ForEach-Object { Expand-S9Vector $_ })
-        Join-S9 $script:Legacy.server.arguments | Should -BeExactly (Join-S9 $expected)
-        $script:Legacy.server.executable | Should -BeExactly 'ctsTraffic.exe'
-    }
-
-    It 'builds the server artifact paths from the vector suffixes' {
-        foreach ($name in $script:Vec.legacy.artifactSuffixes.PSObject.Properties.Name) {
-            $expected = Expand-S9Vector $script:Vec.legacy.artifactSuffixes.$name -Name 'server'
-            $script:Legacy.server.artifacts.$name | Should -BeExactly $expected -Because "server artifact $name"
-        }
-    }
-
-    It 'has exactly six client slot processes, warm-up first, snapshots S0..S5 in order' {
-        $clients = @($script:Legacy.clients)
-        $clients.Count | Should -Be $script:Vec.legacy.clientCount
-        for ($i = 0; $i -lt $clients.Count; $i++) {
-            $clients[$i].index | Should -Be $i
-            $clients[$i].snapshotAfterQuiescence | Should -BeExactly $script:Vec.legacy.clientSnapshots[$i]
-            [bool]$clients[$i].warmup | Should -Be ($i -eq $script:Vec.legacy.warmupClientIndex)
-        }
-    }
-
-    It 'builds every client argument vector and artifact path from the vectors' {
-        $clients = @($script:Legacy.clients)
-        for ($i = 0; $i -lt $clients.Count; $i++) {
-            $expected = @($script:Vec.legacy.clientArguments | ForEach-Object { Expand-S9Vector $_ -Index "$i" })
-            Join-S9 $clients[$i].process.arguments | Should -BeExactly (Join-S9 $expected) -Because "client $i argv"
-            foreach ($name in $script:Vec.legacy.artifactSuffixes.PSObject.Properties.Name) {
-                $path = Expand-S9Vector $script:Vec.legacy.artifactSuffixes.$name -Name "client-$i"
-                $clients[$i].process.artifacts.$name | Should -BeExactly $path -Because "client $i artifact $name"
-            }
-        }
-    }
-
-    It 'reports the noise floor, sample interval and timing subtotal' {
-        [bool]$script:Legacy.noiseFloor.afterServerListening | Should -Be $true
-        $script:Legacy.noiseFloor.snapshotCount | Should -Be $script:Vec.legacy.noiseFloor.snapshotCount
-        $script:Legacy.noiseFloor.intervalMs | Should -Be $script:Vec.legacy.noiseFloor.intervalMs
-        $script:Legacy.sampleIntervalMs | Should -Be 5000
-        $script:Legacy.timingSubtotalMs | Should -Be $script:Vec.legacy.timingSubtotalMs
-        $script:Legacy.timingSubtotalMs | Should -Be 3720000
-    }
-
-    It 'reports the watchdog budget fields from the vectors' {
-        foreach ($name in $script:Vec.legacy.watchdog.PSObject.Properties.Name) {
-            $script:Legacy.watchdog.$name | Should -Be $script:Vec.legacy.watchdog.$name -Because "watchdog $name"
-        }
-        $script:Legacy.watchdog.workMs | Should -Be $script:Vec.derivation.workMs
-        $script:Legacy.watchdog.marginMs | Should -Be ($script:Vec.derivation.approvedWatchdogMs - $script:Vec.derivation.workMs - $script:Vec.derivation.stopReserveMs)
     }
 }
 
@@ -380,10 +299,10 @@ Describe 'Translator (Resolve-CtsScenarioPlan) on the 2-VM G1B fixture matches t
     }
 }
 
-Describe 'Legacy vs translator: the difference set is exactly the documented, classified one' -Tag 'S9a' {
+Describe 'Vectors vs translator: the difference set is exactly the documented, classified one' -Tag 'S9a' {
     BeforeAll {
-        $script:LegacyServer = @($script:Legacy.server.arguments)
-        $script:LegacyClient = @($script:Legacy.clients[0].process.arguments)
+        $script:LegacyServer = @($script:Vec.legacy.serverArguments | ForEach-Object { Expand-S9Vector $_ })
+        $script:LegacyClient = @($script:Vec.legacy.clientArguments | ForEach-Object { Expand-S9Vector $_ -Index '0' })
         $script:TransServer = @(@($script:Two.Tree.run.instances)[0].argv)
         $script:TransClient = @(@($script:Two.Tree.run.instances)[1].argv)
     }
@@ -420,22 +339,23 @@ Describe 'Legacy vs translator: the difference set is exactly the documented, cl
     }
 
     It 'keeps the watchdog and the S0..S5 schedule equivalent, and relates timingBudgetMs to the legacy work, stop reserve and margin floor (D4, D5, D7)' {
-        $script:Two.Tree.run.watchdog.watchdogMs | Should -Be $script:Legacy.watchdog.watchdogMs
-        $floor = [long][Math]::Ceiling($script:Legacy.watchdog.workMs * 0.125)
-        $script:Two.Tree.run.timingBudgetMs | Should -Be ($script:Legacy.watchdog.workMs + $script:Legacy.watchdog.stopReserveMs + $floor)
-        $script:Legacy.watchdog.marginMs | Should -BeGreaterOrEqual $floor
-        $script:Two.Tree.run.timingBudgetMs | Should -Not -Be $script:Legacy.timingSubtotalMs
-        Join-S9 (@($script:Two.Tree.run.schedule.slots) | ForEach-Object { $_.slot }) | Should -BeExactly (Join-S9 (@($script:Legacy.clients) | ForEach-Object { $_.snapshotAfterQuiescence }))
-        $legacyWarmup = @($script:Legacy.clients | Where-Object { $_.warmup } | ForEach-Object { $_.snapshotAfterQuiescence })
+        $watchdog = $script:Vec.legacy.watchdog
+        $script:Two.Tree.run.watchdog.watchdogMs | Should -Be $watchdog.watchdogMs
+        $floor = [long][Math]::Ceiling($watchdog.workMs * 0.125)
+        $script:Two.Tree.run.timingBudgetMs | Should -Be ($watchdog.workMs + $watchdog.stopReserveMs + $floor)
+        $watchdog.marginMs | Should -BeGreaterOrEqual $floor
+        $script:Two.Tree.run.timingBudgetMs | Should -Not -Be $script:Vec.legacy.timingSubtotalMs
+        Join-S9 (@($script:Two.Tree.run.schedule.slots) | ForEach-Object { $_.slot }) | Should -BeExactly (Join-S9 $script:Vec.legacy.clientSnapshots)
+        $legacyWarmup = @($script:Vec.legacy.clientSnapshots)[$script:Vec.legacy.warmupClientIndex]
         $transWarmup = @($script:Two.Tree.run.schedule.slots | Where-Object { $_.kind -ceq 'warmup' } | ForEach-Object { $_.slot })
         Join-S9 $transWarmup | Should -BeExactly (Join-S9 $legacyWarmup)
-        $script:Two.Tree.collect.leak.noiseFloor.count | Should -Be $script:Legacy.noiseFloor.snapshotCount
-        $script:Two.Tree.collect.leak.noiseFloor.intervalMs | Should -Be $script:Legacy.noiseFloor.intervalMs
-        $script:Two.Tree.collect.sampleIntervalMs | Should -Be $script:Legacy.sampleIntervalMs
+        $script:Two.Tree.collect.leak.noiseFloor.count | Should -Be $script:Vec.legacy.noiseFloor.snapshotCount
+        $script:Two.Tree.collect.leak.noiseFloor.intervalMs | Should -Be $script:Vec.legacy.noiseFloor.intervalMs
+        $script:Two.Tree.collect.sampleIntervalMs | Should -Be 5000
     }
 
     It 'carries the legacy required snapshot fields unchanged and in order, and pins the collect metrics literally' {
-        $legacyFields = @([Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes($script:LegacyPath)) | ConvertFrom-Json | ForEach-Object { $_.scope.requiredSnapshotFields })
+        $legacyFields = @($script:Vec.carried.requiredSnapshotFields)
         $legacyFields.Count | Should -Be 29
         $planFields = @($script:Two.Tree.collect.requiredSnapshotFields)
         $planFields.Count | Should -Be 29
@@ -447,8 +367,7 @@ Describe 'Legacy vs translator: the difference set is exactly the documented, cl
     }
 
     It 'carries the legacy quiescence thresholds, iteration counts, leak captures and instrumentation unchanged' {
-        $legacyScenario = [Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes($script:LegacyPath)) | ConvertFrom-Json
-        $lq = $legacyScenario.instrumentation.quiescence
+        $lq = $script:Vec.carried.quiescence
         $pq = $script:Two.Tree.run.iterations.coolDown.quiescence
         $pq.cpuBelowPercent | Should -Be $lq.cpuBelowPercent
         $pq.settleSeconds | Should -Be $lq.settleSeconds
@@ -461,27 +380,29 @@ Describe 'Legacy vs translator: the difference set is exactly the documented, cl
         $pq.testPortConnectionsRemaining | Should -Be 0
         [bool]$pq.clientsExited | Should -BeTrue
         @($pq.PSObject.Properties.Name).Count | Should -Be 5
-        $script:Two.Tree.run.iterations.warmup | Should -Be $legacyScenario.workload.warmupIterations
-        $script:Two.Tree.run.iterations.measured | Should -Be $legacyScenario.workload.measuredIterations
-        Join-S9 $script:Two.Tree.collect.leak.captures | Should -BeExactly (Join-S9 $legacyScenario.instrumentation.leakSnapshots)
+        $script:Two.Tree.run.iterations.warmup | Should -Be $script:Vec.carried.iterations.warmup
+        $script:Two.Tree.run.iterations.measured | Should -Be $script:Vec.carried.iterations.measured
+        Join-S9 $script:Two.Tree.collect.leak.captures | Should -BeExactly (Join-S9 $script:Vec.legacy.clientSnapshots)
         [bool]$script:Two.Tree.collect.leak.enabled | Should -BeTrue
         foreach ($name in 'applicationVerifier', 'driverVerifier', 'faultInjection') {
-            $script:Two.Tree.run.instrumentation.$name | Should -BeExactly $legacyScenario.instrumentation.$name
+            $script:Two.Tree.run.instrumentation.$name | Should -BeExactly $script:Vec.carried.instrumentation.$name
         }
         @($script:Two.Tree.run.instrumentation.PSObject.Properties.Name).Count | Should -Be 3
     }
 
     It 'plans the same host lab root as the legacy plan (paths)' {
-        $script:Two.Tree.setup.binary.params.hostLabRoot | Should -BeExactly $script:Legacy.hostLabRoot
+        $script:Two.Tree.setup.binary.params.hostLabRoot | Should -BeExactly $script:Vec.run.hostLabRoot
     }
 
     It 'plans the same addresses as the legacy participants' {
-        $legacyServer = @($script:Legacy.participants | Where-Object { $_.role -ceq 'server' })[0]
-        $legacyClient = @($script:Legacy.participants | Where-Object { $_.role -ceq 'client' })[0]
-        (@($script:Two.Tree.run.instances)[0].argv -join ' ') | Should -Match ('-Listen:' + [regex]::Escape($legacyServer.address) + '(\s|$)')
-        (@($script:Two.Tree.run.instances)[1].argv -join ' ') | Should -Match ('-Bind:' + [regex]::Escape($legacyClient.address) + '(\s|$)')
+        (@($script:Two.Tree.run.instances)[0].argv -join ' ') | Should -Match ('-Listen:' + [regex]::Escape($script:Vec.run.serverAddress) + '(\s|$)')
+        (@($script:Two.Tree.run.instances)[1].argv -join ' ') | Should -Match ('-Bind:' + [regex]::Escape($script:Vec.run.clientAddress) + '(\s|$)')
+        $participants = & $script:Module {
+            param($bytes, $addresses)
+            @(Get-CtsG1bParticipants (Read-CtsG1bSnapshot $bytes) $addresses 'amd64')
+        } $script:Two.SnapshotBytes @($script:Vec.run.serverAddress, $script:Vec.run.clientAddress)
         $nicMac = @(@($script:Two.Tree.topology.vms)[0].nics)[0].mac
-        ($nicMac -replace '-', '') | Should -BeExactly $legacyServer.macAddress
+        ($nicMac -replace '-', '') | Should -BeExactly $participants[0].macAddress
     }
 
     It 'has every intended difference classified, with the open question explicit' {
@@ -492,7 +413,7 @@ Describe 'Legacy vs translator: the difference set is exactly the documented, cl
     }
 
     It 'plans no ExecutionUnsupported blocker (D6): the legacy blocker is a Test-CtsScenario concern' {
-        $script:Legacy.executionBlockers | Should -Contain 'ExecutionUnsupported'
+        $script:Vec.legacy.executionBlockers | Should -Contain 'ExecutionUnsupported'
         $json = $script:Two.Tree.blockers | ConvertTo-Json -Compress
         @($script:Two.Tree.blockers).Count | Should -Be 0
         [string]$json | Should -Not -Match 'ExecutionUnsupported'

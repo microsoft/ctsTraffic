@@ -4,7 +4,7 @@ Status: **Draft; reference for later scenario design.** This catalog describes
 what runs could eventually prove. The project goal now is reliable
 infrastructure that can set up, run and verify **any user-defined scenario**
 that follows the versioned scenario schema (`schemaVersion` 2; implemented
-offline, with live wiring S10/S16 pending); the infrastructure does not author
+offline, with generic runner wiring S16 pending); the infrastructure does not author
 or hard-code scenarios, and scenario design happens only after the
 infrastructure is reliable (see the [completion roadmap](completion-roadmap.md)).
 Only one or two example scenarios (G1B clean baseline plus one different

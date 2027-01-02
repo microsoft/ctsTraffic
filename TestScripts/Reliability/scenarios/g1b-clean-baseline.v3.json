@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 2,
+  "scenarioId": "G1B-CLEAN-BASELINE",
+  "scenarioVersion": 3,
+  "description": "G1B clean baseline: IPv4 only, persistent server, one warm-up and five measured iterations. The G1B live series resolves this file.",
+  "goal": "1B",
+  "participants": [
+    { "role": "server", "vm": "A" },
+    { "role": "client", "vm": "B" }
+  ],
+  "links": [
+    { "linkId": "AB", "vms": ["A", "B"] }
+  ],
+  "reachability": "diagonal",
+  "requires": { "ipv4Min": 1, "ipv6Min": 0, "linkLocal": "none" },
+  "instances": [
+    {
+      "id": "server-a", "role": "server", "mode": "server",
+      "bind": { "link": "AB", "family": "ipv4", "indices": [0] },
+      "port": "auto", "persistent": true, "listen": "bind"
+    },
+    {
+      "id": "client-b", "role": "client", "mode": "client",
+      "bind": { "link": "AB", "family": "ipv4", "indices": [0] },
+      "peer": { "instance": "server-a" }
+    }
+  ],
+  "workload": {
+    "protocol": "tcp",
+    "io": "iocp",
+    "pattern": "duplex",
+    "verify": "data",
+    "connections": 8,
+    "transferBytes": 1073741824,
+    "statusUpdateMs": 5000,
+    "timeLimitMs": 300000
+  },
+  "iterations": {
+    "warmup": 1,
+    "measured": 5,
+    "coolDown": {
+      "quiescence": {
+        "clientsExited": true,
+        "testPortConnectionsRemaining": 0,
+        "cpuBelowPercent": 5,
+        "settleSeconds": 60,
+        "timeoutSeconds": 300
+      }
+    }
+  },
+  "collect": {
+    "leak": { "enabled": true, "noiseFloor": { "count": 3, "intervalMs": 60000 } },
+    "metrics": ["process", "system", "pool"],
+    "sampleIntervalMs": 5000,
+    "requiredSnapshotFields": [
+      "schemaVersion", "snapshotId", "labId", "captureStartUtc", "captureEndUtc", "complete", "hostOnly", "topology",
+      "devices.deviceId", "devices.role", "devices.vmName", "devices.status",
+      "devices.inventory.sections.identity", "devices.inventory.sections.compute", "devices.inventory.sections.storage",
+      "devices.inventory.sections.adapters", "devices.inventory.sections.ipAddresses", "devices.inventory.sections.ipInterfaces",
+      "devices.inventory.sections.routes", "devices.inventory.sections.dns", "devices.inventory.sections.firewall",
+      "devices.inventory.sections.verifier", "devices.inventory.sections.crashControl", "devices.inventory.sections.networkDrivers",
+      "devices.inventory.sections.tools", "devices.inventory.sections.debuggers", "devices.inventory.sections.timeSync",
+      "devices.inventory.sections.health", "host.inventory.sections.hyperV"
+    ]
+  },
+  "instrumentation": {
+    "applicationVerifier": "disabled",
+    "driverVerifier": "disabled",
+    "faultInjection": "none"
+  },
+  "watchdog": { "watchdogMs": 6000000 }
+}

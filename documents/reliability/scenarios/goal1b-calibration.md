@@ -29,7 +29,7 @@ evidence section is the one part kept as a record.
 The code still has a `Characterization` / `Acceptance` mode; it stays unused or
 optional and is to be revisited with the generic translator.
 
-*(Archived description of the original proposal.)* `Get-CtsG1bBaselinePlan` (`TestScripts/Reliability/src/ScenarioPlan.ps1`)
+*(Archived description of the original proposal.)* `Get-CtsG1bBaselinePlan` (since retired)
 always reports `ExecutionUnsupported`, and on `v1` also reports
 `ServerWatchdogUnresolved` and `ServerStopProcedureUnresolved`. In `Acceptance`
 mode it adds five calibration blockers, which block acceptance but not

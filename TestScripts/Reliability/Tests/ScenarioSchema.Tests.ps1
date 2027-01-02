@@ -73,8 +73,6 @@ BeforeAll {
     $script:BaseBytes = [IO.File]::ReadAllBytes((Join-Path $script:FixtureDir 'base.scenario.json'))
     $script:BaseText = $script:Utf8.GetString($script:BaseBytes)
     $script:S2Table = Get-Content -LiteralPath (Join-Path $script:FixtureDir 'negative-table.json') -Raw | ConvertFrom-Json
-    $script:LegacyDir = Join-Path $PSScriptRoot 'Fixtures\LegacyG1b'
-
     # 3-VM lab, one address per family (the cap), the 2-VM lab, and an in-memory multi-address lab that bypasses the cap.
     $script:Lab3 = New-CtsTestLab -VmCount 3
     $script:Lab2 = New-CtsTestLab -VmCount 2
@@ -211,21 +209,6 @@ Describe 'Test-CtsScenarioSchema: schemaVersion 1 is legacy' -Tag 'SchemaV2', 'S
         foreach ($lab in $script:Lab3, $null) {
             $r = Invoke-TestSchema -Bytes $bytes -Definition $lab
             Assert-TestSchemaShape $r
-            $r.Errors.Count | Should -Be 1 -Because (Format-TestErrors $r.Errors)
-            $r.Errors[0].code | Should -BeExactly 'SCN-SCHEMA-LEGACY'
-            $r.Errors[0].path | Should -BeExactly '/schemaVersion'
-        }
-    }
-
-    It '<File> (a real legacy preset) returns exactly one SCN-SCHEMA-LEGACY at /schemaVersion, from bytes and from the parsed object' -ForEach @(
-        @{ File = 'g1b-clean-baseline.v1.json' }, @{ File = 'g1b-clean-baseline.v2.json' }) {
-        $path = Join-Path $script:LegacyDir $File
-        Test-Path -LiteralPath $path | Should -BeTrue -Because 'the legacy fixtures live in Tests\Fixtures\LegacyG1b'
-        $bytes = [IO.File]::ReadAllBytes($path)
-        $viaBytes = Invoke-TestSchema -Bytes $bytes -Definition $script:Lab3
-        $viaObject = Invoke-TestSchema -Object ((Get-Content -LiteralPath $path -Raw) | ConvertFrom-Json) -Definition $script:Lab3 -UseObject
-        foreach ($r in $viaBytes, $viaObject) {
-            $r.Threw | Should -BeFalse
             $r.Errors.Count | Should -Be 1 -Because (Format-TestErrors $r.Errors)
             $r.Errors[0].code | Should -BeExactly 'SCN-SCHEMA-LEGACY'
             $r.Errors[0].path | Should -BeExactly '/schemaVersion'

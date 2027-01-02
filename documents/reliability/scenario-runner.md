@@ -93,7 +93,9 @@ function New-RunEnvelope($Subject, $ApprovalSha256, $Endpoint, $Path) {
 ## 5. Run one scenario
 
 Use the same scenario, snapshot and `-RunId` in every phase. A new run needs a
-new `RunId` and new envelopes. Set `$name` to `smoke-2vm-ipv4`,
+new `RunId` and new envelopes. `-Architecture` (default `amd64`; `arm64` uses the
+checked-in arm64 binary) is part of the plan, so use the same value in every
+phase. Set `$name` to `smoke-2vm-ipv4`,
 `smoke-2vm-ipv6`, `smoke-3vm-ipv4` or `smoke-3vm-ipv6`.
 
 ```powershell

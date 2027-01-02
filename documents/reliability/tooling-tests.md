@@ -57,7 +57,7 @@ compatible (guest-executed). The file lists the gate enforces live in
 | Mixed (host code plus blocks that run on the guest) | 32 `src` files | Host, with guest blocks | Existing `#Requires` unchanged (5.1 only where it already was); whole file parsed under 5.1 by the gate | `BugcheckTest`, `Clock`, `DebuggerCache`, `G1bLiveSeriesAdapter`, `GuestConfig`, `Inventory`, `PoolTag`, `PilotDirectory`, `Snapshot`, `TestNetwork`, `PilotBinary`, `PilotConnectedLaunch`, `PilotCrash`, `PilotCrashCapture`, `PilotGuardianResult`, `PilotGuardianStage`, `PilotGuardianStartup`, `PilotGuardianStop`, `PilotHealth`, `PilotHeartbeat`, `PilotListener`, `PilotNetwork`, `PilotProcess`, `PilotReboot`, `PilotRebootRecovery`, `PilotRunCloseout`, `PilotRunner`, `PilotSystemDump`, `PilotWer`, `PilotWerTransfer`, `Provision`, `Transport` |
 | Standalone device scripts | 2 | Device | `#Requires -Version 5.1` | `ctsTraffic_reliability_capture_device_profile.ps1`, `ctsTraffic_reliability_populate_template.ps1` |
 | Host bootstrap | 1 | Host, parsed on 5.1 so the guard can explain | none | `src\HostRequirements.ps1` |
-| Pure host-only | Remaining `src` files, `Tests`, offline scripts | Host and test runner | PowerShell 7.5 (`#Requires -Version 7.5` on the 9 `src` and 12 `Tests` files that carried 5.1; other files have no `#Requires` and are covered by the guard in `CtsReliability.psm1`) | `ApprovalEnvelope`, `CanonicalJson`, `Lab`, `PilotHostAdmissionStore`, `PilotHostAdmissionWrapper`, `Scenario`, `ScenarioLegacyPreset`, `ScenarioSchema`, `ScenarioTranslator`, and the rest |
+| Pure host-only | Remaining `src` files, `Tests`, offline scripts | Host and test runner | PowerShell 7.5 (`#Requires -Version 7.5` on the 9 `src` and 12 `Tests` files that carried 5.1; other files have no `#Requires` and are covered by the guard in `CtsReliability.psm1`) | `ApprovalEnvelope`, `CanonicalJson`, `Lab`, `PilotHostAdmissionStore`, `PilotHostAdmissionWrapper`, `Scenario`, `ScenarioSchema`, `ScenarioTranslator`, and the rest |
 
 Classify a file by the code it contains, not by the child it launches. The
 scriptblocks inside a mixed file are guest-executed even though the file is
@@ -191,8 +191,7 @@ All files are in `TestScripts\Reliability\Tests\`.
 | `ScenarioSchemaHardening.Tests.ps1` | `src\ScenarioSchema.ps1` | Slice S3 hardening. Fatal parse caps, `SCN-LIMIT` list limits and the 100-fault cap, bounded cost on hostile documents, RFC 6901 pointer escaping, wildcard and listen rules, id grammar. Count: see the runner. |
 | `ScenarioSchemaV2.Tests.ps1` | Schema v2 fixtures and `Resolve-CtsScenarioPlan` | Slice S2/S4 data and translator tables (tags `SchemaV2Data`, `SchemaV2Translator`): base scenario, field-effect manifest, negative table, canonical JSON and approval reference vectors, accept rows. Count: see the runner. |
 | `ScenarioTranslator.Tests.ps1` | `Resolve-CtsScenarioPlan` in `src\ScenarioTranslator.ps1` | Slice S4. Identity, hashing and determinism, every bound input flipping `planSha256` and the approvals, ports and the 64-port cap, explicit wildcard listen, firewall rule set, approvals preimage and replay. Count: see the runner. |
-| `ScenarioEquivalence.Tests.ps1` | `Resolve-CtsScenarioPlan` and `Get-CtsG1bBaselinePlan` | Slice S9a. G1B equivalence vectors, legacy builder and translator against them, the classified legacy-versus-translator difference set, the 3-VM participant subset, arm64/amd64 parity, determinism. Count 51 (run `20270101T203907Z`). |
-| `ScenarioLegacyPreset.Tests.ps1` | `src\ScenarioLegacyPreset.ps1` | Private legacy G1B preset check, kept until S11 retires it; ordinal text comparison (SEC-S5-03). Count: see the runner. |
+| `ScenarioEquivalence.Tests.ps1` | `Resolve-CtsScenarioPlan` | Slice S9a/S11. The translator against the committed G1B golden vectors (arm64/amd64), the sanctioned differences, the 3-VM participant subset, parity and determinism. Count: see the runner. |
 | `ScenarioOrdinal.Tests.ps1` | `Test-CtsScenario` and the scenario translator | `schemaVersion 2` enum, mode, family, listen and id text comparisons are ordinal (SEC-S5-03). Count: see the runner. |
 | `ScenarioRunner.Tests.ps1` | `src\ScenarioRunner.ps1` | Slice S16-min: the checked-in smoke scenarios resolve with no runner refusals. Count: see the runner. |
 | `CtsTrafficArguments.Tests.ps1` | `src\CtsTrafficArguments.ps1` | Slices S4 and S15. Argument registry data, `extraArguments` classification, names and values, result shape and determinism, and the launch boundary (`Test-CtsTrafficLaunchArgv` default deny, host-owned output paths). Count 365 (run `20270101T203907Z`). |
@@ -211,8 +210,7 @@ behind the same test defect) and `CtsTestLab.Fixture.ps1` (`New-CtsTestLab`,
 `New-CtsTestLabBytes`, `New-CtsTestSnapshot`: in-memory lab definitions, lab bytes
 and synthetic snapshots, so no test depends on the VM count of the checked-in
 `lab.v1.json`). `Fixtures\` holds `canonical-json-golden.bin` (byte-exact; marked
-binary in `Fixtures\.gitattributes`), `LegacyG1b\` (the legacy G1B v1/v2 presets,
-kept until S11), `SchemaV2\` (base and multi-address scenarios, the G1B v3
+binary in `Fixtures\.gitattributes`), `SchemaV2\` (base and multi-address scenarios, the G1B v3
 fixture, the field-effect manifest, negative and S3 schema tables, canonical-JSON,
 approval and equivalence vectors) and two recorded debugger and reboot fixtures.
 `EntryScripts.Tests.ps1` requires a `Tests\<BaseName>.Tests.ps1` for every
