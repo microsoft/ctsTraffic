@@ -139,6 +139,11 @@ once), journaled in `run-<attempt>.journal.jsonl` before launch. Pairs run in
 order; the first one that does not succeed, including a host that is not `Idle`
 afterwards, stops the run.
 
+Each pair's artifact folder is `<first 16 of planSha256>-p<pair>-<first 8 of
+AttemptId>`; the journal and summary keep the full values. The engine limits each
+path part to 63 characters and a full path to 240, so `Review` (and `Firewall`
+and `Run`) refuses a `hostLabRoot` or lab root that would exceed that.
+
 If a phase was interrupted, an early `Run` gate threw, or to undo a `Firewall`
 phase without running:
 

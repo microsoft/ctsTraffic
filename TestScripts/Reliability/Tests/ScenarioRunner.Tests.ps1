@@ -166,7 +166,8 @@ Describe 'Scenario runner phases' {
         Mock -ModuleName CtsReliability New-CtsPilotConnectedExecutionApproval -RemoveParameterType Signer {
             @{ Server = $ServerVMName; Client = $ClientVMName; ServerAddress = $ServerAddress; ClientAddress = $ClientAddress
                 ServerArguments = $ServerArguments; ClientArguments = $ClientArguments; Host = $HostRunDirectory; Guest = $GuestRunDirectory; Executable = $Executable
-                RunId = [guid]$RunId; AttemptId = [guid]$AttemptId }
+                RunId = [guid]$RunId; AttemptId = [guid]$AttemptId
+                Stage = $Stage; Channel = $Channel; Epoch = [long]$Epoch; ExpectedSha256 = $ExpectedSha256 }
         }
         Mock -ModuleName CtsReliability Assert-CtsPilotServerPortFree -RemoveParameterType GuestSession { }
         Mock -ModuleName CtsReliability Invoke-CtsPilotConnectedLaunch -RemoveParameterType ReconcileSigner {
@@ -298,8 +299,8 @@ Describe 'Scenario runner phases' {
                 ([Net.IPAddress]$a.ClientAddress).AddressFamily | Should -Be $Family
                 $launch.Port | Should -Be 4444
                 ($launch.Targets | ForEach-Object { "$($_.Address):$($_.Port)" } | Sort-Object) -join ' ' | Should -Be (($managed | Sort-Object) -join ' ')
-                $a.Guest | Should -BeLike "*\$($result.planSha256)-p$i-*"
-                $a.Host | Should -BeLike "*\$($result.planSha256)-p$i-*"
+                $a.Guest | Should -BeLike "*\$($result.planSha256.Substring(0, 16))-p$i-*"
+                $a.Host | Should -BeLike "*\$($result.planSha256.Substring(0, 16))-p$i-*"
                 foreach ($role in 'Server', 'Client') {
                     $name = $result.pairs[$i].($role.ToLowerInvariant())
                     $planArgv = @($plan.run.instances.Where({ $_.id -ceq $name })[0].argv)
@@ -496,6 +497,94 @@ Describe 'Scenario runner phases' {
             Set-Content (Join-Path $runRoot 'run-bbbbbbbb.journal.jsonl') '{"kind":"stage-intent","vm":"A"}', '{"kind":"stage-result","vm":"A","created":false}'
 
             (Invoke-Phase Cleanup).Left -join ';' | Should -Be 'A: staged binary state unknown'
+        }
+    }
+
+    Context 'Engine input rules' {
+        BeforeAll {
+            # Captured before any mock, so the engine's own approval code runs.
+            $script:RealApproval = & (Get-Module CtsReliability) { Get-Command New-CtsPilotConnectedExecutionApproval -CommandType Function }
+        }
+
+        It 'produces only paths, approvals and launch specs the engine accepts for <_>' -ForEach '2vm-ipv4', '2vm-ipv6', '3vm-ipv4', '3vm-ipv6' {
+            Set-PlanRulesMissing $_
+            $null = Invoke-Phase Firewall $_
+            $result = Invoke-Phase Run $_
+            $result.verdict | Should -Be 'Succeeded'
+
+            $paths = @($result.summaryPath)
+            $paths += @($result.pairs | ForEach-Object { $_.hostRunDirectory; $_.guestRunDirectory })
+            $paths += @((Get-ChildItem -LiteralPath (Join-Path $script:Sim.Work "hostlab\runs\$script:RunId") -Recurse).FullName)
+            foreach ($a in $script:Sim.Launches.Approval) {
+                $paths += $a.Host, $a.Guest, $a.Executable
+                $paths += @(@($a.ServerArguments) + @($a.ClientArguments) | Where-Object { $_ -cmatch '\A-\w+Filename:' } | ForEach-Object { ($_ -split ':', 2)[1] })
+            }
+            $rejected = & (Get-Module CtsReliability) {
+                param($paths)
+                Initialize-CtsPilotCustodyNative
+                $rule = ('CtsReliability.PilotCustody.FileCustody' -as [type]).Assembly.GetType('CtsReliability.PilotCustody.Native', $true).GetMethod('ValidatePath', [Reflection.BindingFlags]'Static,NonPublic')
+                foreach ($path in $paths) { try { $null = $rule.Invoke($null, [object[]]@([string]$path)) } catch { $path } }
+            } $paths
+            $rejected | Should -BeNullOrEmpty
+
+            $signer = & (Get-Module CtsReliability) { New-CtsPilotAuthoritySigner }
+            try {
+                foreach ($a in $script:Sim.Launches.Approval) {
+                    $approval = & $script:RealApproval -Signer $signer -Stage $a.Stage -Channel $a.Channel -RunId $a.RunId -AttemptId $a.AttemptId -Epoch $a.Epoch `
+                        -ServerVMName $a.Server -ClientVMName $a.Client -ServerAddress $a.ServerAddress -ClientAddress $a.ClientAddress -Executable $a.Executable `
+                        -ExpectedSha256 $a.ExpectedSha256 -ServerArguments $a.ServerArguments -ClientArguments $a.ClientArguments `
+                        -HostRunDirectory $a.Host -GuestRunDirectory $a.Guest
+                    & (Get-Module CtsReliability) {
+                        param($approval, $pin)
+                        $null = Test-CtsPilotConnectedExecutionApproval -Approval $approval -ExpectedPublicKeySha256 $pin
+                        # Same command line and LaunchSpec construction as Invoke-CtsPilotConnectedLaunch.
+                        Initialize-CtsPilotSuspendedLaunchType
+                        foreach ($arguments in $approval.ServerArguments, $approval.ClientArguments) {
+                            $line = ConvertTo-CtsWindowsCommandLine -Argv ([string[]]$arguments) -CtsTrafficRegistry -ApplicationPath $approval.Executable
+                            $null = [CtsReliability.PilotSuspended.LaunchSpec]::Create($approval.Executable, $line, $approval.GuestRunDirectory, @{ SystemRoot = 'C:\Windows' })
+                        }
+                    } $approval $signer.PublicKeySha256
+                }
+            }
+            finally { $signer.Dispose() }
+        }
+
+        It 'refuses a host root the engine cannot use before anything changes, and still cleans up' {
+            Set-PlanRulesMissing '2vm-ipv4'
+            $null = New-Item -ItemType Directory (Join-Path $script:Sim.Work ('x' * 64))
+            Mock -ModuleName CtsReliability Read-CtsScenarioRunnerConfig { [pscustomobject]@{ Path = 'x'; HostLabRoot = (Join-Path $script:Sim.Work ('x' * 64)); EnrolledAuthorities = @() } }
+
+            { Invoke-Phase Review } | Should -Throw '*engine rejects the path*'
+            { Invoke-Phase Firewall } | Should -Throw '*engine rejects the path*'
+            { Invoke-Phase Run } | Should -Throw '*engine rejects the path*'
+            $script:Sim.Log | Should -BeNullOrEmpty
+
+            # Leave a journal under the long root, as a runner without the check would, then restore the check as a tripwire.
+            Mock -ModuleName CtsReliability Assert-CtsScenarioEnginePaths { }
+            $null = Invoke-Phase Firewall
+            Mock -ModuleName CtsReliability Assert-CtsScenarioEnginePaths { throw 'Cleanup must not be gated' }
+            (Invoke-Phase Cleanup).Removed | Should -Not -BeNullOrEmpty
+        }
+
+        It 'stages the binary with an Administrators owner and its own protected DACL' {
+            $identity = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+            if (-not $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Set-ItResult -Skipped -Because 'setting the owner needs elevation'; return }
+            Mock -ModuleName CtsReliability Invoke-CtsTestNetworkGuest -RemoveParameterType GuestSession { & $ScriptBlock @ArgumentList }
+            $source = Join-Path $script:Sim.Work 'source.exe'
+            [IO.File]::WriteAllText($source, 'binary')
+            $directory = Join-Path $script:Sim.Work 'tools'
+
+            $staged = & (Get-Module CtsReliability) {
+                param($directory, $context) Install-CtsScenarioBinary -GuestSession 'unused' -Directory $directory -Context $context
+            } $directory ([pscustomobject]@{ BinaryPath = $source; BinarySha256 = (Get-FileHash $source).Hash.ToLowerInvariant() })
+
+            $staged.Created | Should -BeTrue
+            $acl = Get-Acl -LiteralPath (Join-Path $directory 'ctsTraffic.exe')
+            $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value | Should -Be 'S-1-5-32-544'
+            $acl.AreAccessRulesProtected | Should -BeTrue
+            $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+            ($rules | ForEach-Object { "$($_.IdentityReference) $($_.AccessControlType) $($_.FileSystemRights)" } | Sort-Object) -join '; ' |
+                Should -Be 'S-1-5-18 Allow FullControl; S-1-5-32-544 Allow FullControl'
         }
     }
 

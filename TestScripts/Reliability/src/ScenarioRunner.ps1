@@ -203,6 +203,44 @@ function Get-CtsScenarioRunContext {
     }
 }
 
+function Get-CtsScenarioToolDirectory {
+    # The engine limits a path component to 63 characters, so the directory takes part of the SHA-256; the file is verified in full.
+    param([Parameter(Mandatory)]$Context)
+    "$($Context.Definition.labRoot)\tools\$($Context.BinarySha256.Substring(0, 32))"
+}
+
+function Get-CtsScenarioPairLayout {
+    # Run directories and executable of one launch attempt. The full planSha256 is in the journals and the summary.
+    param([Parameter(Mandatory)]$Context, [Parameter(Mandatory)]$Pair, [Parameter(Mandatory)][guid]$AttemptId)
+    $leaf = "$($Context.Plan.planSha256.Substring(0, 16))-p$($Pair.Index)-$($AttemptId.ToString('N').Substring(0, 8))"
+    [pscustomobject]@{
+        HostRunDirectory = Join-Path $Context.RunRoot $leaf
+        GuestRunDirectory = "$($Context.Definition.labRoot)\runs\$($Context.RunId)\$leaf"
+        Executable = "$(Get-CtsScenarioToolDirectory -Context $Context)\ctsTraffic.exe"
+    }
+}
+
+function Assert-CtsScenarioEnginePaths {
+    # Applies the engine's own path rule to the longest file below every directory a run will use, before anything changes.
+    param([Parameter(Mandatory)]$Context)
+    Initialize-CtsPilotCustodyNative
+    $native = ('CtsReliability.PilotCustody.FileCustody' -as [type]).Assembly.GetType('CtsReliability.PilotCustody.Native', $true)
+    $rule = $native.GetMethod('ValidatePath', [Reflection.BindingFlags]'Static,NonPublic')
+    foreach ($pair in $Context.Pairs) {
+        $layout = Get-CtsScenarioPairLayout -Context $Context -Pair $pair -AttemptId ([guid]::Empty)
+        foreach ($path in @(
+                "$($layout.HostRunDirectory)\ctsTraffic.Server.stdout.log.partial"
+                "$($layout.GuestRunDirectory)\bundle\src\PilotOriginalProcessHandle.ps1"
+                "$($layout.GuestRunDirectory)\reservation\reservation.pilot-lock"
+                $layout.Executable)) {
+            try { $null = $rule.Invoke($null, [object[]]@([string]$path)) }
+            catch {
+                throw "This run cannot start: the engine rejects the path '$path' ($($path.Length) characters; at most 240, each component at most 63 plain characters). Use a shorter hostLabRoot or lab root."
+            }
+        }
+    }
+}
+
 function Get-CtsScenarioEndpoint {
     # Envelope endpoint: the VM of the first server instance, on this host.
     param([Parameter(Mandatory)]$Context)
@@ -543,6 +581,7 @@ function Install-CtsScenarioBinary {
             if ((Test-Path -LiteralPath $p) -and ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "'$p' is a reparse point." }
         }
         $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')))
         $acl.SetAccessRuleProtection($true, $false)
         foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
             $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($sid)),
@@ -560,6 +599,15 @@ function Install-CtsScenarioBinary {
             if ($created) { Remove-Item -LiteralPath $path -Force }
             throw "'$path' does not have the approved SHA-256."
         }
+        # The engine opens the executable only with an admin owner and its own protected DACL; an inherited one is refused.
+        $fileAcl = New-Object Security.AccessControl.FileSecurity
+        $fileAcl.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+        $fileAcl.SetAccessRuleProtection($true, $false)
+        foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+            $fileAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($sid)),
+                        'FullControl', 'Allow')))
+        }
+        Set-Acl -LiteralPath $path -AclObject $fileAcl
         [pscustomobject]@{ Created = $created }
     }
 }
@@ -574,10 +622,10 @@ function Invoke-CtsScenarioPair {
     # The admission ledger accepts a Run or Attempt id once, so each launch gets its own; directories stay under the scenario RunId.
     $engineRunId = [guid]::NewGuid()
     $attemptId = [guid]::NewGuid()
-    $leaf = "$($Context.Plan.planSha256)-p$($Pair.Index)-$($attemptId.ToString('N').Substring(0, 8))"
-    $hostRunDir = Join-Path $Context.RunRoot $leaf
-    $guestRunDir = "$($Context.Definition.labRoot)\runs\$($Context.RunId)\$leaf"
-    $executable = "$($Context.Definition.labRoot)\tools\$($Context.BinarySha256)\ctsTraffic.exe"
+    $layout = Get-CtsScenarioPairLayout -Context $Context -Pair $Pair -AttemptId $attemptId
+    $hostRunDir = $layout.HostRunDirectory
+    $guestRunDir = $layout.GuestRunDirectory
+    $executable = $layout.Executable
     $argv = @{}
     foreach ($role in 'Server', 'Client') {
         $argv[$role] = [string[]](@($Pair.$role.argv) + "-ConnectionFilename:$guestRunDir\$role.connections.csv" + "-StatusFilename:$guestRunDir\$role.status.csv")
@@ -683,7 +731,7 @@ function Invoke-CtsScenarioRunPhase {
         $signer = Open-CtsPilotPersistedAuthoritySigner -KeyName $state.Pointer.AuthorityKeyName -RequireMachineScope $true
         $journal = New-CtsTestNetworkFile -Path (Join-Path $Context.RunRoot "run-$attempt.journal.jsonl") -AllowRead
         Use-CtsScenarioEnvelope -Envelope $binaryEnvelope -Subject binaryStage -Context $Context
-        $directory = "$($Context.Definition.labRoot)\tools\$($Context.BinarySha256)"
+        $directory = Get-CtsScenarioToolDirectory -Context $Context
         foreach ($vm in $Context.Participants) {
             Add-CtsScenarioJournal $journal ([ordered]@{ kind = 'stage-intent'; vm = $vm.Letter })
             $staged = Install-CtsScenarioBinary -GuestSession $sessions[$vm.Letter] -Directory $directory -Context $Context
@@ -766,7 +814,7 @@ function Invoke-CtsScenarioCleanupPhase {
                         $removed.Add("$letter ND rules $(@($record.names) -join ',') disabled")
                     }
                     if (@($staged | Where-Object { $_.vm -ceq $letter }).Count -gt 0) {
-                        $directory = "$($Context.Definition.labRoot)\tools\$($Context.BinarySha256)"
+                        $directory = Get-CtsScenarioToolDirectory -Context $Context
                         $null = Invoke-CtsTestNetworkGuest -GuestSession $sessions[$letter] -Operation 'ScenarioBinaryRemove' -TimeoutSeconds 60 `
                             -ArgumentList @($directory, $Context.BinarySha256) -ScriptBlock {
                             param($dir, $sha)
@@ -806,6 +854,8 @@ function Invoke-CtsScenarioRunner {
     )
     $context = Get-CtsScenarioRunContext -ScenarioPath $ScenarioPath -SnapshotPath $SnapshotPath -LabPath $LabPath -RunId $RunId
     $context | Add-Member -NotePropertyMembers @{ ScenarioPath = $ScenarioPath; SnapshotPath = $SnapshotPath; LabPath = $LabPath }
+    # Cleanup stays available whatever the paths are.
+    if ($Phase -cne 'Cleanup') { Assert-CtsScenarioEnginePaths -Context $context }
     switch ($Phase) {
         'Review' { Invoke-CtsScenarioReviewPhase -Context $context }
         'Firewall' { Invoke-CtsScenarioFirewallPhase -Context $context -FirewallEnvelopePath $FirewallEnvelopePath }
