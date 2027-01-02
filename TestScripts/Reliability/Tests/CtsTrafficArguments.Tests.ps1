@@ -14,7 +14,7 @@
             (hostile characters, zero-width and soft-hyphen characters, control characters, Unicode digits, caps);
           - the function never throws and returns { Ok; Code; Message; Field; Canonical } with a stable shape;
           - HelpSha256 still equals the SHA-256 of the ctsConfig.cpp usage source region (PrintUsage definition up to the usage fwprintf_s;
-            marker-based, with synthetic-edit tests for the extraction) and RegistryVersion is 1.
+            marker-based, with synthetic-edit tests for the extraction) and RegistryVersion is 2.
 
     Preconditions:
         - Windows PowerShell 5.1 or PowerShell 7+ with Pester 5 or later; ..\CtsReliability.psm1 importable.
@@ -47,8 +47,8 @@ BeforeDiscovery {
     )
     $script:SafeNames = @($script:SafeCases | ForEach-Object { $_.Name })
     $script:OwnedNames = @('-Protocol', '-TimeLimit', '-Bind', '-Target', '-Listen', '-Port', '-Connections', '-Pattern', '-IO', '-Verify',
-        '-Transfer', '-TransferBytes', '-StatusUpdate', '-ServerExitLimit', '-IfIndex', '-Conn', '-Acc')
-    $script:ForbiddenNames = @('-Iterations', '-Shutdown', '-PauseAtEnd', '-OnError', '-Compartment', '-LocalPort', '-PortScalability', '-Buffer',
+        '-Transfer', '-TransferBytes', '-StatusUpdate', '-ServerExitLimit', '-IfIndex', '-Conn', '-Acc', '-Iterations')
+    $script:ForbiddenNames = @('-Shutdown', '-PauseAtEnd', '-OnError', '-Compartment', '-LocalPort', '-PortScalability', '-Buffer',
         '-RateLimit', '-RateLimitPeriod', '-PushBytes', '-PullBytes', '-BurstCount', '-BurstDelay', '-BitsPerSecond', '-FrameRate',
         '-StreamLength', '-BufferDepth', '-DatagramByteSize', '-ThrottleConnections', '-MaxConnections', '-Help')
     # Never in the registry: refused by default deny (contract: -Console* and -*Filename are translator/host owned).
@@ -115,7 +115,7 @@ Describe 'CtsTrafficArguments registry data' -ForEach @(@{ SafeList = $script:Sa
     It 'records the registry version and the help digest in a stable form' {
         $version = & $script:Module { $script:CtsTrafficArgumentRegistryVersion }
         $sha = & $script:Module { $script:CtsTrafficHelpSha256 }
-        $version | Should -Be 1
+        $version | Should -Be 2
         $sha | Should -MatchExactly '^[0-9a-f]{64}$'
     }
 
@@ -449,11 +449,14 @@ Describe 'Test-CtsTrafficExtraArgument result shape and determinism' {
 Describe 'Test-CtsTrafficLaunchArgv (S15 launch boundary, default deny)' {
     BeforeDiscovery {
         $script:LaunchOwnedNames = @('-Protocol', '-TimeLimit', '-Bind', '-Target', '-Listen', '-Port', '-Connections', '-Pattern', '-IO', '-Verify',
-            '-Transfer', '-TransferBytes', '-StatusUpdate', '-ServerExitLimit', '-IfIndex', '-Conn', '-Acc')
-        $script:LaunchForbiddenNames = @('-Iterations', '-Shutdown', '-PauseAtEnd', '-OnError', '-Compartment', '-LocalPort', '-PortScalability', '-Buffer',
+            '-Transfer', '-TransferBytes', '-StatusUpdate', '-ServerExitLimit', '-IfIndex', '-Conn', '-Acc', '-Iterations')
+        $script:LaunchForbiddenNames = @('-Shutdown', '-PauseAtEnd', '-OnError', '-Compartment', '-LocalPort', '-PortScalability', '-Buffer',
             '-RateLimit', '-RateLimitPeriod', '-PushBytes', '-PullBytes', '-BurstCount', '-BurstDelay', '-BitsPerSecond', '-FrameRate',
             '-StreamLength', '-BufferDepth', '-DatagramByteSize', '-ThrottleConnections', '-MaxConnections', '-Help')
-        $script:LaunchOwnedRows = @($script:LaunchOwnedNames | ForEach-Object { @{ Name = $_ } })
+        $good = @{ '-Protocol' = 'tcp'; '-TimeLimit' = '5000'; '-Bind' = '10.0.0.1'; '-Target' = '10.0.0.1'; '-Listen' = '10.0.0.1'; '-Port' = '4444'
+            '-Connections' = '2'; '-Pattern' = 'push'; '-IO' = 'iocp'; '-Verify' = 'data'; '-Transfer' = '1'; '-TransferBytes' = '1'; '-StatusUpdate' = '1'
+            '-ServerExitLimit' = '1'; '-IfIndex' = '1'; '-Conn' = 'connect'; '-Acc' = 'accept'; '-Iterations' = '3' }
+        $script:LaunchOwnedRows = @($script:LaunchOwnedNames | ForEach-Object { @{ Name = $_; Value = $good[$_] } })
         $script:LaunchForbiddenRows = @($script:LaunchForbiddenNames | ForEach-Object { @{ Name = $_ } })
         $script:LaunchSafeRows = @(
             @{ Token = '-PrePostRecvs:8' }, @{ Token = '-PrePostSends:8' }, @{ Token = '-RecvBufValue:65536' }, @{ Token = '-SendBufValue:65536' },
@@ -516,8 +519,8 @@ Describe 'Test-CtsTrafficLaunchArgv (S15 launch boundary, default deny)' {
         }
     }
 
-    It 'accepts the translator-owned option <Name> with a printable value' -ForEach $script:LaunchOwnedRows {
-        (Invoke-TestLaunchArgv @("${Name}:x1")).Ok | Should -BeTrue
+    It 'accepts the translator-owned option <Name> with a value in its grammar' -ForEach $script:LaunchOwnedRows {
+        (Invoke-TestLaunchArgv @("${Name}:$Value")).Ok | Should -BeTrue
     }
 
     It 'refuses the forbidden option <Name>' -ForEach $script:LaunchForbiddenRows {
@@ -564,9 +567,13 @@ Describe 'Test-CtsTrafficLaunchArgv (S15 launch boundary, default deny)' {
     }
 
     It 'caps a token at 1024 characters: 1024 reaches the grammar, 1025 is refused for length' {
-        $t1024 = '-Target:' + ('1' * (1024 - 8))
-        $t1025 = '-Target:' + ('1' * (1025 - 8))
-        $t1023 = '-Target:' + ('1' * (1023 - 8))
+        $make = { param($length)
+            $p = '-ConnectionFilename:C:'
+            while ($length - $p.Length -gt 201) { $p += '\' + ('a' * 198) }
+            $p + '\' + ('a' * ($length - $p.Length - 1)) }
+        $t1025 = & $make 1025
+        $t1024 = & $make 1024
+        $t1023 = & $make 1023
         $t1024.Length | Should -Be 1024
         (Invoke-TestLaunchArgv @($t1023)).Ok | Should -BeTrue
         (Invoke-TestLaunchArgv @($t1024)).Ok | Should -BeTrue
@@ -592,8 +599,21 @@ Describe 'Test-CtsTrafficLaunchArgv (S15 launch boundary, default deny)' {
         (Invoke-TestLaunchArgv @(('-ConnectionFilename:C:\a\x' + [string][char]$Cp + 'y.csv'))).Ok | Should -BeFalse
     }
 
-    It 'refuses a space inside a value that has to be one token only when it is not printable ASCII (a space is allowed for owned values)' {
-        (Invoke-TestLaunchArgv @('-Pattern:a b')).Ok | Should -BeTrue
+    It 'refuses every spelling of the wildcard address for -Bind and -Target, but not for -Listen' {
+        foreach ($v in '0.0.0.0', '::', '0::0', '::0', '0:0:0:0:0:0:0:0', '::%1', '::ffff:0.0.0.0', '::ffff:0:0') {
+            (Invoke-TestLaunchArgv @("-Bind:$v")).Ok | Should -BeFalse -Because "-Bind:$v"
+            (Invoke-TestLaunchArgv @("-Target:$v")).Ok | Should -BeFalse -Because "-Target:$v"
+        }
+        foreach ($v in '*', '0.0.0.0', '::', '0::0', '::0', '::%1') {
+            (Invoke-TestLaunchArgv @("-Listen:$v")).Ok | Should -BeTrue -Because "-Listen:$v"
+        }
+        foreach ($v in '::1', 'fe80::1%4', '::ffff:a00:1') {
+            (Invoke-TestLaunchArgv @("-Target:$v")).Ok | Should -BeTrue -Because "-Target:$v"
+        }
+    }
+
+    It 'refuses a value with a space or a non-printable character for safe and translator-owned options' {
+        (Invoke-TestLaunchArgv @('-Pattern:a b')).Ok | Should -BeFalse
         (Invoke-TestLaunchArgv @('-PrePostRecvs:8 9')).Ok | Should -BeFalse
     }
 
@@ -609,9 +629,9 @@ Describe 'Test-CtsTrafficLaunchArgv (S15 launch boundary, default deny)' {
     }
 
     It 'refuses a non-string token and reports its index: <Id>' -ForEach @(
-        @{ Id = 'null'; Argv = @('-Target:1', $null); Index = 1 }
+        @{ Id = 'null'; Argv = @('-Target:10.0.0.1', $null); Index = 1 }
         @{ Id = 'integer'; Argv = @(5); Index = 0 }
-        @{ Id = 'char'; Argv = @('-Target:1', '-Pattern:x', [char]97); Index = 2 }
+        @{ Id = 'char'; Argv = @('-Target:10.0.0.1', '-Pattern:push', [char]97); Index = 2 }
         @{ Id = 'nested array'; Argv = @(,@('-Target:1')); Index = 0 }
     ) {
         $r = Invoke-TestLaunchArgv $Argv
@@ -620,8 +640,8 @@ Describe 'Test-CtsTrafficLaunchArgv (S15 launch boundary, default deny)' {
     }
 
     It 'reports the index of the first offending token' {
-        (Invoke-TestLaunchArgv @('-Target:1', '-Pattern:x', '-Iterations:1', '-Foo:1')).Index | Should -Be 2
-        (Invoke-TestLaunchArgv @('-Target:1', '-Target:1', '-Foo:1')).Index | Should -Be 2
+        (Invoke-TestLaunchArgv @('-Target:10.0.0.1', '-Pattern:push', '-Shutdown:rude', '-Foo:1')).Index | Should -Be 2
+        (Invoke-TestLaunchArgv @('-Target:10.0.0.1', '-Target:10.0.0.1', '-Foo:1')).Index | Should -Be 2
     }
 
     Context 'duplicates' {
@@ -653,10 +673,26 @@ Describe 'Test-CtsTrafficLaunchArgv (S15 launch boundary, default deny)' {
             (Invoke-TestLaunchArgv @('-Listen:10.0.0.1', '-Target:10.0.0.1', '-Bind:10.0.0.1', '-Listen:10.0.0.2', '-Target:10.0.0.2', '-Bind:10.0.0.2')).Ok | Should -BeTrue
         }
 
-        It 'allows only -Listen, -Target and -Bind to repeat: no other translator-owned option may' {
-            foreach ($name in $script:LaunchOwnedNames) {
+        It 'allows only -Listen, -Target and -Bind to repeat: no other translator-owned option may' -ForEach @(@{ LaunchOwnedRowsForRepeat = $script:LaunchOwnedRows }) {
+            foreach ($row in $LaunchOwnedRowsForRepeat) {
+                $name = $row.Name
                 $repeatable = $name -in @('-Listen', '-Target', '-Bind')
-                (Invoke-TestLaunchArgv @("${name}:1", "${name}:2")).Ok | Should -Be $repeatable -Because $name
+                (Invoke-TestLaunchArgv @("${name}:$($row.Value)", "${name}:$($row.Value)")).Ok | Should -Be $repeatable -Because $name
+            }
+        }
+
+        It 'allows at most 64 tokens for <Name>' -ForEach @(@{ Name = '-Listen' }, @{ Name = '-Target' }, @{ Name = '-Bind' }) {
+            $tokens = [string[]]@(1..64 | ForEach-Object { "${Name}:10.0.0.$_" })
+            (Invoke-TestLaunchArgv $tokens).Ok | Should -BeTrue
+            $over = Invoke-TestLaunchArgv ([string[]]($tokens + "${Name}:10.0.0.65"))
+            $over.Ok | Should -BeFalse
+            $over.Index | Should -Be 64
+        }
+
+        It 'accepts -Iterations only as a positive number of up to 6 digits' {
+            (Invoke-TestLaunchArgv @('-Iterations:999999')).Ok | Should -BeTrue
+            foreach ($v in '0', '01', '-1', '1000000', 'a', '0x1') {
+                (Invoke-TestLaunchArgv @("-Iterations:$v")).Ok | Should -BeFalse -Because $v
             }
         }
 

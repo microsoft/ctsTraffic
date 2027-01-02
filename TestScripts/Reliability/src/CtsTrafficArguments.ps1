@@ -31,12 +31,12 @@ Preconditions:
 Post-conditions:
     - Test-CtsTrafficLaunchArgv never throws for a content problem; it returns { Ok; Code; Message; Index }. It accepts a
       token only as '-Name:value' (printable ASCII, no separate value, no '/' spelling) whose Name is spelled exactly as a
-      registry row (ordinal, case-sensitive: an abbreviation or another case is refused) of class safe (value checked by
-      the row grammar) or translatorOwned (emitted by the translator or the live adapter; value printable ASCII), or one
+      registry row (ordinal, case-sensitive: an abbreviation or another case is refused) of class safe or translatorOwned
+      (emitted by the translator or the live adapter), with the value checked by the row grammar, or one
       of the two host-owned output options of the live preset whose value is a safe drive-letter path
       (Test-CtsTrafficLaunchHostPath: no UNC, device prefix, stream, '..', relative form, reserved name, trailing dot or
       space, control or invisible character). A forbidden or unknown name is refused (default deny), and
-      a name may occur once unless it is -Listen, -Target or -Bind (one token per address; S4 gates their values).
+      a name may occur once unless it is -Listen, -Target or -Bind (one token per address, at most 64 each).
     - Test-CtsTrafficExtraArgument never throws for a content problem; it returns { Ok; Code; Message; Canonical }.
     - Names are matched on the full option name, ordinal and case-insensitive (ctsTraffic itself matches the full name
       case-insensitively); the canonical spelling of the registry row is what the translator emits. Values are matched
@@ -44,16 +44,16 @@ Post-conditions:
       comparison and no regular-expression ignore-case option (which could fold U+212A to 'k').
 #>
 
-$script:CtsTrafficArgumentRegistryVersion = 1
+$script:CtsTrafficArgumentRegistryVersion = 2
 $script:CtsTrafficHelpSha256 = '44e98623c89b818bcb23334b96d87ee1cf95f381d4e46e9933cd0271fc8f740a'
 $script:CtsTrafficMaxArgumentValueLength = 64
 $script:CtsTrafficHelpBeginMarker = 'void PrintUsage(PrintUsageOption option)'
 $script:CtsTrafficHelpEndMarker = '(void)fwprintf_s(stdout, L"%ws", usage.c_str());'
 $script:CtsTrafficLaunchMaxTokenLength = 1024
-# One token per address, so these are the only options that may repeat in a launch argv. The registry cannot tell a
-# legitimate repeat from a smuggled one here (translatorOwned values are only checked as printable ASCII at this boundary):
-# S4 (the scenario schema and the translator) is the gate for the -Listen, -Target and -Bind values.
+# One token per address, so these are the only options that may repeat in a launch argv. The cap is the most addresses
+# one NIC and family can hold (the lab limit); the exact count is fixed by the approved plan argv.
 $script:CtsTrafficLaunchRepeatableOptions = @('-Listen', '-Target', '-Bind')
+$script:CtsTrafficLaunchMaxRepeats = 64
 # Output options the live adapter preset passes with a drive-absolute path; deliberately not registry rows (the registry
 # never lists -Console* or -*Filename, so a scenario can never pass them as extra arguments). The value must be a
 # drive-letter path of safe segments (Test-CtsTrafficLaunchHostPath, which needs SafePath.ps1 loaded and refuses otherwise).
@@ -123,13 +123,23 @@ function New-CtsTrafficArgumentRegistry {
             @('-AffinityPolicy', 'list', @('PerCpu', 'PerGroup', 'RssAligned')), @('-Options', 'list', @('keepalive', 'tcpfastpath')))) {
         $rows.Add((New-CtsTrafficArgumentRow $row[0] 'safe' $row[1] $row[2]))
     }
-    # translatorOwned: emitted by the translator from the typed scenario (never passed through).
-    foreach ($name in @('-Protocol', '-TimeLimit', '-Bind', '-Target', '-Listen', '-Port', '-Connections', '-Pattern', '-IO', '-Verify',
-            '-Transfer', '-TransferBytes', '-StatusUpdate', '-ServerExitLimit', '-IfIndex', '-Conn', '-Acc')) {
-        $rows.Add((New-CtsTrafficArgumentRow $name 'translatorOwned' 'pattern' '\A\z'))
+    # translatorOwned: emitted by the translator from the typed scenario (never passed through). The grammars are checked at
+    # the launch boundary (SEC-S15-01); counts refuse 0, which ctsTraffic reads as unlimited.
+    $positive = { param($n) '\A[1-9][0-9]{0,' + ($n - 1) + '}\z' }
+    $port = '\A(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])\z'
+    foreach ($row in @(
+            @('-Protocol', 'list', @('tcp', 'udp')), @('-TimeLimit', 'pattern', (& $positive 10))
+            @('-Bind', 'address', $null), @('-Target', 'address', $null), @('-Listen', 'listenAddress', $null)
+            @('-Port', 'pattern', $port), @('-Connections', 'pattern', (& $positive 6))
+            @('-Pattern', 'list', @('push', 'pull', 'pushpull', 'duplex')), @('-IO', 'list', @('iocp', 'rioiocp', 'readwritefile'))
+            @('-Verify', 'list', @('data', 'connection')), @('-Transfer', 'pattern', (& $positive 19))
+            @('-TransferBytes', 'pattern', (& $positive 19)), @('-StatusUpdate', 'pattern', (& $positive 10))
+            @('-ServerExitLimit', 'pattern', (& $positive 10)), @('-IfIndex', 'pattern', (& $positive 10))
+            @('-Conn', 'list', @('ConnectEx', 'connect', 'ConnectByName')), @('-Acc', 'list', @('accept', 'AcceptEx')), @('-Iterations', 'pattern', (& $positive 6)))) {
+        $rows.Add((New-CtsTrafficArgumentRow $row[0] 'translatorOwned' $row[1] $row[2]))
     }
     # forbidden: changes the stop condition, process lifetime, interface selection, ports, pacing or traffic shape.
-    foreach ($name in @('-Iterations', '-Shutdown', '-PauseAtEnd', '-OnError', '-Compartment', '-LocalPort', '-PortScalability', '-Buffer',
+    foreach ($name in @('-Shutdown', '-PauseAtEnd', '-OnError', '-Compartment', '-LocalPort', '-PortScalability', '-Buffer',
             '-RateLimit', '-RateLimitPeriod', '-PushBytes', '-PullBytes', '-BurstCount', '-BurstDelay', '-BitsPerSecond', '-FrameRate',
             '-StreamLength', '-BufferDepth', '-DatagramByteSize', '-ThrottleConnections', '-MaxConnections', '-Help')) {
         $rows.Add((New-CtsTrafficArgumentRow $name 'forbidden' 'pattern' '\A\z'))
@@ -157,6 +167,38 @@ function Find-CtsTrafficArgumentRow {
     return $null
 }
 
+function Test-CtsTrafficIpLiteral {
+    # A dotted-quad IPv4 or a colon-form IPv6 literal (optional numeric zone); never a host name or a short form.
+    param([string]$Value)
+    if ($Value -cmatch '\A(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\z') { return $true }
+    $parsed = [regex]::Match($Value, '\A([0-9A-Fa-f:]{2,39})(?:%[1-9][0-9]{0,9})?\z')
+    if (-not $parsed.Success -or $parsed.Groups[1].Value.IndexOf([char]':') -lt 0) { return $false }
+    $address = $null
+    return ([System.Net.IPAddress]::TryParse($parsed.Groups[1].Value, [ref]$address) -and
+        $address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6)
+}
+
+function Test-CtsTrafficRowValue {
+    param($Row, [string]$Value)
+    switch -CaseSensitive ($Row.ValueKind) {
+        'list' {
+            foreach ($item in $Row.ValueGrammar) { if ([string]::Equals($Value, [string]$item, [System.StringComparison]::Ordinal)) { return $true } }
+            return $false
+        }
+        'pattern' { return ($Value -cmatch $Row.ValueGrammar) }
+        # Only a listener may name a wildcard ('*', 0.0.0.0 or ::).
+        'listenAddress' { return ($Value -ceq '*' -or (Test-CtsTrafficIpLiteral $Value)) }
+        'address' {
+            if (-not (Test-CtsTrafficIpLiteral $Value)) { return $false }
+            # Compare bytes, not spelling: every form of the wildcard is all zero (the zone id is ignored).
+            $ip = [System.Net.IPAddress]::Parse($Value.Split([char]'%')[0])
+            if ($ip.IsIPv4MappedToIPv6) { $ip = $ip.MapToIPv4() }
+            return (@($ip.GetAddressBytes() | Where-Object { $_ -ne 0 }).Count -gt 0)
+        }
+        default { return $false }
+    }
+}
+
 function Test-CtsTrafficExtraArgument {
     <#
     .SYNOPSIS
@@ -181,12 +223,7 @@ function Test-CtsTrafficExtraArgument {
     if ($Value -isnot [string] -or $Value.Length -lt 1 -or $Value.Length -gt $script:CtsTrafficMaxArgumentValueLength -or $Value -cnotmatch '\A[\x21-\x7e]+\z') {
         return (& $fail 'value' "the value of '$($row.Name)' must be 1 to $($script:CtsTrafficMaxArgumentValueLength) printable ASCII characters without spaces.")
     }
-    $match = $false
-    if ([string]::Equals($row.ValueKind, 'list', [System.StringComparison]::Ordinal)) {
-        foreach ($item in $row.ValueGrammar) { if ([string]::Equals($Value, [string]$item, [System.StringComparison]::Ordinal)) { $match = $true; break } }
-    }
-    else { $match = $Value -cmatch $row.ValueGrammar }
-    if (-not $match) { return (& $fail 'value' "the value of '$($row.Name)' does not match its reviewed grammar.") }
+    if (-not (Test-CtsTrafficRowValue $row $Value)) { return (& $fail 'value' "the value of '$($row.Name)' does not match its reviewed grammar.") }
     return [pscustomobject][ordered]@{ Ok = $true; Code = ''; Message = ''; Field = ''; Canonical = $row.Name + ':' + $Value }
 }
 
@@ -218,16 +255,17 @@ function Test-CtsTrafficLaunchArgv {
     .DESCRIPTION
     Returns { Ok; Code; Message; Index }. Index is the offending token (-1 when the argv itself is not an array). Every
     token must be '-Name:value' in printable ASCII (at most 1024 characters, no '/' spelling, no separate value token). Name
-    must be spelled exactly as a registry row: a safe row also checks the value grammar, a translatorOwned row is what the
-    translator and the live adapter emit, and the two host-owned output options carry a drive-absolute path. A forbidden
-    name, an unknown name, an abbreviation, a name in another case and a repeated name (other than -Listen, -Target and
-    -Bind, one token per address) are refused. The message never contains the token text.
+    must be spelled exactly as a registry row: safe and translatorOwned rows check the value grammar (addresses are IP
+    literals), and the two host-owned output options carry a drive-absolute path. A forbidden name, an unknown name, an
+    abbreviation, a name in another case and a repeated name are refused; -Listen, -Target and -Bind may repeat (one token
+    per address) at most 64 times each. The message never contains the token text.
     #>
     [CmdletBinding()]
     param([AllowNull()]$Argv)
     $fail = { param($index, $text) return [pscustomobject][ordered]@{ Ok = $false; Code = 'LAUNCH-ARGV-FORBIDDEN'; Message = $text; Index = $index } }
     if ($Argv -isnot [array]) { return (& $fail -1 'the argument vector must be an array of strings.') }
     $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $repeats = @{}
     $index = -1
     foreach ($token in $Argv) {
         $index++
@@ -255,9 +293,17 @@ function Test-CtsTrafficLaunchArgv {
             elseif (-not [string]::Equals($row.Class, 'translatorOwned', [System.StringComparison]::Ordinal)) {
                 return (& $fail $index "argv[$index] is a $($row.Class) option and cannot be launched.")
             }
+            elseif (-not (Test-CtsTrafficRowValue $row $value)) {
+                return (& $fail $index "argv[$index] value is outside the reviewed grammar.")
+            }
         }
-        if (-not $seen.Add($name) -and -not ($script:CtsTrafficLaunchRepeatableOptions -ccontains $name)) {
+        $repeatable = $script:CtsTrafficLaunchRepeatableOptions -ccontains $name
+        if (-not $seen.Add($name) -and -not $repeatable) {
             return (& $fail $index "argv[$index] repeats an option that may appear only once.")
+        }
+        if ($repeatable) {
+            $repeats[$name] = 1 + [int]$repeats[$name]
+            if ($repeats[$name] -gt $script:CtsTrafficLaunchMaxRepeats) { return (& $fail $index "argv[$index] repeats an address option too many times.") }
         }
     }
     return [pscustomobject][ordered]@{ Ok = $true; Code = ''; Message = ''; Index = -1 }

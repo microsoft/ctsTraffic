@@ -3123,7 +3123,7 @@ Context 'Series 1 calibration-readiness fixes' {
 
             # A forbidden option in the approved slot never reaches admission, staging or the guardian.
             $global:S15Cap = @{ Stage = @(); Admission = @(); Rpc = @(); Closeout = 0 }
-            $app['clientSlots'][1] = [string[]]@($app['clientSlots'][1] + '-Iterations:1')
+            $app['clientSlots'][1] = [string[]]@($app['clientSlots'][1] + '-Shutdown:rude')
             (Test-CtsTrafficLaunchArgv -Argv @($app['clientSlots'][1])).Ok | Should -BeFalse
             $state2 = & $newState
             $res2 = Invoke-CtsG1bLiveStartClient -State $state2 -SlotIndex 1 -SlotName 'iter1' -NowMs 1000L -DeadlineMs 31000L
@@ -3313,7 +3313,7 @@ Context 'Series 1 calibration-readiness fixes' {
 
             # A forbidden option in the approved server argv never reaches admission, staging or the guardian.
             $global:S15Cap = @{ Stage = @(); Admission = @(); Rpc = @(); Closeout = 0 }
-            $app['serverArguments'] = [string[]]@($spaced + '-Iterations:1')
+            $app['serverArguments'] = [string[]]@($spaced + '-Shutdown:rude')
             (Test-CtsTrafficLaunchArgv -Argv @($app['serverArguments'])).Ok | Should -BeFalse
             $state2 = & $newState
             $res2 = Invoke-CtsG1bLiveStartServer -State $state2 -NowMs 1000L -DeadlineMs 31000L

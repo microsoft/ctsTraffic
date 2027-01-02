@@ -477,6 +477,110 @@ Describe 'Resolve-CtsScenarioPlan: base plan facts derived by hand from the cont
     }
 }
 
+Describe 'Resolve-CtsScenarioPlan: finite runs (workload.stopAfterIterations)' -Tag 'S4', 'S4Translator' {
+    BeforeAll {
+        function Get-TestFiniteEdits([int]$Iterations = 3) {
+            return @(
+                (New-TestEdit add '/workload/stopAfterIterations' $Iterations),
+                (New-TestEdit replace '/iterations/warmup' 0), (New-TestEdit replace '/iterations/measured' 1),
+                (New-TestEdit replace '/collect/leak' ([pscustomobject]@{ enabled = $false })))
+        }
+        function Get-TestBlockerIds($Result) { @($Result.Tree.blockers | ForEach-Object { $_.id } | Where-Object { $_ -like 'FINITE-*' }) }
+        function Get-TestFiniteTokens($Instance) { @($Instance.argv | Where-Object { $_ -match '^-(Iterations|ServerExitLimit):' }) }
+        $script:Finite = Invoke-TestTranslate -ScenarioBytes (New-TestScenario (Get-TestFiniteEdits))
+    }
+
+    It 'gives the client -Iterations and the server -ServerExitLimit (iterations x connections), with expectedConnections' {
+        $script:Finite.Threw | Should -BeFalse -Because (Get-TestErrorKeys $script:Finite)
+        $server = Get-TestInstance $script:Finite.Tree 'server-a'
+        $client = Get-TestInstance $script:Finite.Tree 'client-b'
+        Get-TestFiniteTokens $client | Should -BeExactly '-Iterations:3'
+        Get-TestFiniteTokens $server | Should -BeExactly '-ServerExitLimit:24'
+        $client.argvTemplate | Should -Contain '-Iterations:3'
+        $server.argvTemplate | Should -Contain '-ServerExitLimit:24'
+        $client.expectedConnections | Should -Be 24
+        $server.expectedConnections | Should -Be 24
+        @(Get-TestBlockerIds $script:Finite).Count | Should -Be 0
+    }
+
+    It 'binds the finite options into the plan hash and the run approval digest' {
+        $other = Invoke-TestTranslate -ScenarioBytes (New-TestScenario (Get-TestFiniteEdits 4))
+        $other.Tree.planSha256 | Should -Not -BeExactly $script:Finite.Tree.planSha256
+        (Get-TestExpectedSubjectDigest $other.Tree 'run') | Should -Not -BeExactly (Get-TestExpectedSubjectDigest $script:Finite.Tree 'run')
+        (Get-TestApproval $script:Finite.Tree 'run').subjectDigest | Should -BeExactly (Get-TestExpectedSubjectDigest $script:Finite.Tree 'run')
+    }
+
+    It 'emits argument vectors that pass the ctsTraffic launch boundary' {
+        foreach ($instance in @($script:Finite.Tree.run.instances)) {
+            $verdict = & $script:Module { param($a) Test-CtsTrafficLaunchArgv -Argv $a } @([string[]]$instance.argv)
+            $verdict.Ok | Should -BeTrue -Because "$($instance.id): $($verdict.Message)"
+        }
+    }
+
+    It 'sums every client of a listener into its -ServerExitLimit' {
+        $second = ConvertFrom-TestJsonText '{"id":"client-b2","role":"client","mode":"client","bind":{"link":"AB","family":"ipv4","indices":[0]},"peer":{"instance":"server-a"}}'
+        $r = Invoke-TestTranslate -ScenarioBytes (New-TestScenario ((Get-TestFiniteEdits) + @(New-TestEdit add '/instances/-' $second)))
+        $r.Threw | Should -BeFalse -Because (Get-TestErrorKeys $r)
+        Get-TestFiniteTokens (Get-TestInstance $r.Tree 'server-a') | Should -BeExactly '-ServerExitLimit:48'
+        (Get-TestInstance $r.Tree 'server-a').expectedConnections | Should -Be 48
+        (Get-TestInstance $r.Tree 'client-b2').expectedConnections | Should -Be 24
+    }
+
+    It 'adds no finite options or members without the field' {
+        foreach ($instance in @($script:Base.Tree.run.instances)) {
+            @(Get-TestFiniteTokens $instance).Count | Should -Be 0
+            $instance.PSObject.Properties.Name | Should -Not -Contain 'expectedConnections'
+        }
+        $script:Base.Tree.setup.firewall.PSObject.Properties.Name | Should -Not -Contain 'ndRules'
+    }
+
+    It 'blocks a mesh client as FINITE-UNDETERMINED and emits no -ServerExitLimit' {
+        $edits = (Get-TestFiniteEdits) + @(
+            (New-TestEdit replace '/requires/ipv4Min' 2),
+            (New-TestEdit replace '/instances/0/bind/indices' @(0, 1)),
+            (New-TestEdit replace '/instances/1/bind/indices' @(0, 1)),
+            (New-TestEdit replace '/reachability' 'mesh'))
+        $r = Invoke-TestTranslateMulti -ScenarioBytes (New-TestScenario $edits)
+        $r.Threw | Should -BeFalse -Because (Get-TestErrorKeys $r)
+        @(Get-TestBlockerIds $r) | Should -Be @('FINITE-UNDETERMINED')
+        $server = Get-TestInstance $r.Tree 'server-a'
+        @(Get-TestFiniteTokens $server).Count | Should -Be 0
+        $server.PSObject.Properties.Name | Should -Not -Contain 'expectedConnections'
+    }
+
+    It 'blocks a listener without a client as FINITE-UNDETERMINED' {
+        $orphan = ConvertFrom-TestJsonText '{"id":"server-x","role":"server","mode":"server","bind":{"link":"AB","family":"ipv4","indices":[0]},"port":"auto","persistent":false,"listen":"bind"}'
+        $r = Invoke-TestTranslate -ScenarioBytes (New-TestScenario ((Get-TestFiniteEdits) + @(New-TestEdit add '/instances/-' $orphan)))
+        $r.Threw | Should -BeFalse -Because (Get-TestErrorKeys $r)
+        @(Get-TestBlockerIds $r) | Should -Be @('FINITE-UNDETERMINED')
+    }
+
+    It 'blocks warmup <Warmup> + measured <Measured> as FINITE-MULTI-SLOT' -ForEach @(
+        @{ Warmup = 0; Measured = 2 }, @{ Warmup = 1; Measured = 1 }
+    ) {
+        $edits = @(
+            (New-TestEdit add '/workload/stopAfterIterations' 3),
+            (New-TestEdit replace '/iterations/warmup' $Warmup), (New-TestEdit replace '/iterations/measured' $Measured))
+        if ($Warmup -eq 0) { $edits += (New-TestEdit replace '/collect/leak' ([pscustomobject]@{ enabled = $false })) }
+        $r = Invoke-TestTranslate -ScenarioBytes (New-TestScenario $edits)
+        $r.Threw | Should -BeFalse -Because (Get-TestErrorKeys $r)
+        @(Get-TestBlockerIds $r) | Should -Be @('FINITE-MULTI-SLOT')
+    }
+
+    It 'adds the two ICMPv6 neighbor discovery rules to a finite IPv6 plan only' {
+        $v6 = @(
+            (New-TestEdit replace '/requires/ipv6Min' 1),
+            (New-TestEdit replace '/instances/0/bind/family' 'ipv6'), (New-TestEdit replace '/instances/1/bind/family' 'ipv6'))
+        $finite = Invoke-TestTranslate -ScenarioBytes (New-TestScenario ((Get-TestFiniteEdits) + $v6))
+        $finite.Threw | Should -BeFalse -Because (Get-TestErrorKeys $finite)
+        @($finite.Tree.setup.firewall.ndRules) -join ',' | Should -BeExactly 'CoreNet-ICMP6-NDA-In,CoreNet-ICMP6-NDS-In'
+        $finite.Tree.planSha256 | Should -BeExactly (Get-TestPlanHash $finite.Tree)
+        $endless = Invoke-TestTranslate -ScenarioBytes (New-TestScenario $v6)
+        $endless.Tree.setup.firewall.PSObject.Properties.Name | Should -Not -Contain 'ndRules'
+        $script:Finite.Tree.setup.firewall.PSObject.Properties.Name | Should -Not -Contain 'ndRules'
+    }
+}
+
 Describe 'Resolve-CtsScenarioPlan: diagonal pairing and the mesh opt-in (2 addresses per link)' -Tag 'S4', 'S4Translator' {
     BeforeAll {
         $twoIndices = @(

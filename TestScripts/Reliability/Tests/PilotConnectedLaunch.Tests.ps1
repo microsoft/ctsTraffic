@@ -75,6 +75,8 @@ BeforeAll {
     $script:ProductModule = Import-Module $script:ModulePath -PassThru -Force -ErrorAction Stop
 
     foreach ($dep in @(
+        'SafePath.ps1',
+        'CtsTrafficArguments.ps1',
         'PilotCustodyNative.ps1',
         'PilotOriginalProcessHandle.ps1',
         'PilotFiniteFence.ps1',
@@ -848,6 +850,7 @@ exit `$LASTEXITCODE
 
     # Registers an offline host and mocks VM/remoting so Invoke-CtsPilotConnectedLaunch runs locally. Returns its parameters.
     function Initialize-TestOfflineConnectedLaunch {
+        param([int]$ServerSleepMs = 2200)
         $storeDir = Join-Path $case.Work 'host-store'
         $hostRunDir = Join-Path $case.Work 'host-run'
         $guestRunDir = Join-Path $case.Work 'guest-run'
@@ -869,7 +872,7 @@ exit `$LASTEXITCODE
             -ServerVMName 'ctsRel-LocalS' -ClientVMName 'ctsRel-LocalC' `
             -ServerAddress '127.0.0.1' -ClientAddress '127.0.0.2' `
             -Executable $script:WorkerExePath -ExpectedSha256 $script:WorkerSha256 `
-            -ServerArguments @('--listen', '127.0.0.1', "$port", '--sleep-ms', '2200', '--exit0') `
+            -ServerArguments @('--listen', '127.0.0.1', "$port", '--sleep-ms', "$ServerSleepMs", '--exit0') `
             -ClientArguments @('--sleep-ms', '250', '--exit0') `
             -HostRunDirectory $hostRunDir -GuestRunDirectory $guestRunDir
 
@@ -2925,6 +2928,236 @@ function Get-NetNeighbor {
         } 'PilotConnectedLaunchServerProbeFailed'
     }
 
+    It 'Invoke-CtsPilotConnectedLaunch runs every type initializer before it reads the host state' {
+        # The other tests compile the types up front, so a dropped initializer call is only visible here.
+        $initializers = @(
+            'Initialize-CtsPilotConnectedLaunchType', 'Initialize-CtsPilotHostAdmissionAuthority',
+            'Initialize-CtsPilotHostAdmissionEngine', 'Initialize-CtsPilotGuestReservationType',
+            'Initialize-CtsPilotSuspendedLaunchType', 'Initialize-CtsPilotTransportAuthType')
+        foreach ($name in $initializers) { Mock $name { } }
+        Mock Get-CtsPilotConnectedHostState { throw 'CTS-TEST-STOP-AFTER-INIT' }
+        $cred = [pscredential]::new('offline', (ConvertTo-SecureString 'offline' -AsPlainText -Force))
+
+        { Invoke-CtsPilotConnectedLaunch -Approval @{} -Credential $cred -RequireMachineScope $false } |
+            Should -Throw '*CTS-TEST-STOP-AFTER-INIT*'
+
+        foreach ($name in $initializers) { Should -Invoke $name -Times 1 -Exactly }
+    }
+
+    It 'refuses -ManagementProbe <Name> before any VM or host-state access' -ForEach @(
+        @{ Name = 'empty'; Probe = @() }
+        @{ Name = 'null entry'; Probe = @($null) }
+        @{ Name = 'host name'; Probe = @(@{ Address = 'vm1'; Port = 4444 }) }
+        @{ Name = 'port 0'; Probe = @(@{ Address = '192.0.2.1'; Port = 0 }) }
+        @{ Name = 'port 65536'; Probe = @(@{ Address = '192.0.2.1'; Port = 65536 }) }
+        @{ Name = 'string port'; Probe = @(@{ Address = '192.0.2.1'; Port = '4444' }) }
+        @{ Name = 'bad second entry'; Probe = @(@{ Address = '192.0.2.1'; Port = 4444 }, @{ Address = '192.0.2.1' }) }
+        @{ Name = '17 entries'; Probe = @(1..17 | ForEach-Object { @{ Address = '192.0.2.1'; Port = $_ } }) }
+    ) {
+        Mock Get-CtsPilotConnectedHostState { throw 'CTS-TEST-HOST-STATE-REACHED' }
+        $cred = [pscredential]::new('offline', (ConvertTo-SecureString 'offline' -AsPlainText -Force))
+        { Invoke-CtsPilotConnectedLaunch -Approval @{} -Credential $cred -RequireMachineScope $false -ManagementProbe $Probe } |
+            Should -Throw -ExceptionType ([System.ArgumentException]) -ExpectedMessage '*ManagementProbe*'
+        Should -Invoke Get-CtsPilotConnectedHostState -Times 0
+    }
+
+    It 'accepts 16 -ManagementProbe entries' {
+        Mock Get-CtsPilotConnectedHostState { throw 'CTS-TEST-HOST-STATE-REACHED' }
+        $cred = [pscredential]::new('offline', (ConvertTo-SecureString 'offline' -AsPlainText -Force))
+        $probe = @(1..16 | ForEach-Object { @{ Address = '192.0.2.1'; Port = $_ } })
+        { Invoke-CtsPilotConnectedLaunch -Approval @{} -Credential $cred -RequireMachineScope $false -ManagementProbe $probe } |
+            Should -Throw '*CTS-TEST-HOST-STATE-REACHED*'
+    }
+
+    It 'refuses ClientProbePort equal to ServerPort with <Argument> before any host or VM access' -ForEach @(
+        @{ Argument = '-ServerExitLimit:8' }, @{ Argument = '/serverexitlimit:8' }, @{ Argument = '-ServerExitLimit' }
+    ) {
+        Mock Get-CtsPilotConnectedHostState { throw 'CTS-TEST-HOST-STATE-REACHED' }
+        Mock Get-VM { throw 'CTS-TEST-VM-REACHED' }
+        Mock New-CtsGuestSession { throw 'CTS-TEST-VM-REACHED' }
+        $cred = [pscredential]::new('offline', (ConvertTo-SecureString 'offline' -AsPlainText -Force))
+        $launch = @{ Approval = @{ ServerArguments = @('-Listen:127.0.0.1', $Argument) }; Credential = $cred; RequireMachineScope = $false }
+
+        { Invoke-CtsPilotConnectedLaunch @launch -ServerPort 4444 -ClientProbePort 4444 } |
+            Should -Throw -ExceptionType ([System.ArgumentException]) -ExpectedMessage '*ClientProbePort must differ from ServerPort*'
+        Should -Invoke Get-CtsPilotConnectedHostState -Times 0
+        Should -Invoke Get-VM -Times 0
+        Should -Invoke New-CtsGuestSession -Times 0
+        # Another probe port, or no probe port, gets past this check.
+        { Invoke-CtsPilotConnectedLaunch @launch -ServerPort 4444 -ClientProbePort 4445 } | Should -Throw '*CTS-TEST-HOST-STATE-REACHED*'
+        { Invoke-CtsPilotConnectedLaunch @launch -ServerPort 4444 } | Should -Throw '*CTS-TEST-HOST-STATE-REACHED*'
+    }
+
+    It 'renews the server lease before every management connect and re-observes the listener, retrying a failed re-probe' {
+        $launch = Initialize-TestOfflineConnectedLaunch -ServerSleepMs 20000
+        $launch.LeaseDurationMs = 7000
+        $global:CtsTestConnectedMockState.Events = [Collections.Generic.List[string]]::new()
+        $global:CtsTestConnectedMockState.ReProbeFailed = $false
+        $script:OriginalRpc = Get-Command Send-CtsPilotConnectedAuthFrameRpc -CommandType Function
+        $script:OriginalServerProbe = Get-Command Invoke-CtsPilotConnectedServerProbe -CommandType Function
+        Mock Send-CtsPilotConnectedAuthFrameRpc {
+            if ($FrameType -ceq 'RenewStart') { $global:CtsTestConnectedMockState.Events.Add('renew') }
+            if ($FrameType -ceq 'Claim') { $global:CtsTestConnectedMockState.Events.Add('claim') }
+            & $script:OriginalRpc @PesterBoundParameters
+        }
+        Mock Invoke-CtsPilotConnectedServerProbe {
+            $state = $global:CtsTestConnectedMockState
+            $state.Events.Add('listener')
+            if (-not $state.ReProbeFailed -and ($state.Events -match '^connect ').Count -gt 0) {
+                $state.ReProbeFailed = $true
+                throw [CtsReliability.PilotConnected.ConnectedLaunchException]::new(
+                    [CtsReliability.PilotConnected.ConnectedLaunchError]::ProbeFailed, 'CtsTestReProbe', 'CTS-TEST-RE-PROBE')
+            }
+            & $script:OriginalServerProbe @PesterBoundParameters
+        }
+        Mock Get-CtsPilotConnectedTcpConnectOutcome {
+            $global:CtsTestConnectedMockState.Events.Add("connect $Port $TimeoutMs")
+            if ($Port -eq 5985) { return 'Connected' }
+            Start-Sleep -Milliseconds $TimeoutMs   # a real filtered port uses the whole wait
+            return 'TimedOut'
+        }
+
+        # Three filtered ports wait 10.5 s in total, longer than the 7 s lease and the 6 s listener age.
+        $result = Invoke-CtsPilotConnectedLaunch @launch -ManagementProbe @(
+            @{ Address = '192.0.2.10'; Port = 4444 }, @{ Address = '192.0.2.10'; Port = 4445 }, @{ Address = '192.0.2.10'; Port = 4446 })
+
+        $result.Outcome | Should -BeExactly 'Completed' -Because "LossReason=$($result.LossReason)"
+        $events = @($global:CtsTestConnectedMockState.Events)
+        $connects = @(0..($events.Count - 1) | Where-Object { $events[$_] -like 'connect *' })
+        @($connects | ForEach-Object { $events[$_] }) -join ',' |
+            Should -BeExactly 'connect 5985 3500,connect 4444 3500,connect 4445 3500,connect 4446 3500'
+        foreach ($i in $connects) { $events[$i - 1] | Should -BeExactly 'renew' -Because ($events -join ',') }
+        $after = @($events[($connects[-1] + 1)..($events.Count - 1)])
+        $after[0] | Should -BeExactly 'renew'
+        @($after | Where-Object { $_ -ceq 'listener' }).Count | Should -Be 2
+    }
+
+    It 'classifies a loopback TCP connect as Connected or Refused' {
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $case.Listeners.Add($listener)
+        $open = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+        Get-CtsPilotConnectedTcpConnectOutcome -Address '127.0.0.1' -Port $open | Should -BeExactly 'Connected'
+        $closed = Get-FreeLoopbackPort
+        Get-CtsPilotConnectedTcpConnectOutcome -Address '127.0.0.1' -Port $closed -TimeoutMs 15000 | Should -BeExactly 'Refused'
+    }
+
+    It 'classifies a connect that does not finish within TimeoutMs as TimedOut' {
+        # No loopback or test address times out on every host, so the helper runs with a client that never connects.
+        $body = ${function:Get-CtsPilotConnectedTcpConnectOutcome}.ToString()
+        $real = '[System.Net.Sockets.TcpClient]::new($ip.AddressFamily)'
+        $body.Contains($real) | Should -BeTrue
+        $fake = '([pscustomobject]@{} | Add-Member -PassThru -MemberType ScriptMethod -Name ConnectAsync -Value { [System.Threading.Tasks.TaskCompletionSource[bool]]::new().Task } |
+            Add-Member -PassThru -MemberType ScriptMethod -Name Close -Value { })'
+        $probe = [scriptblock]::Create($body.Replace($real, $fake))
+
+        & $probe -Address '127.0.0.1' -Port 1 -TimeoutMs 100 | Should -BeExactly 'TimedOut'
+    }
+
+    It 'management probe <Name>' -ForEach @(
+        @{ Name = 'passes when 5985 connects and every test port times out'; Control = 'Connected'; Test = 'TimedOut'; Failure = '' }
+        @{ Name = 'fails without Client approval when a test port connects'; Control = 'Connected'; Test = 'Connected'; Failure = "*must time out but was 'Connected'*" }
+        @{ Name = 'fails without Client approval when a test port refuses'; Control = 'Connected'; Test = 'Refused'; Failure = "*must time out but was 'Refused'*" }
+        @{ Name = 'fails without Client approval when a test port errors'; Control = 'Connected'; Test = 'Error'; Failure = "*must time out but was 'Error'*" }
+        @{ Name = 'fails without Client approval when the 5985 control does not connect'; Control = 'TimedOut'; Test = 'TimedOut'; Failure = '*positive control*' }
+    ) {
+        $launch = Initialize-TestOfflineConnectedLaunch
+        $global:CtsTestConnectedMockState.Probe = @{ Control = $Control; Test = $Test; Calls = [Collections.Generic.List[string]]::new() }
+        $global:CtsTestConnectedMockState.ClientUse = 0
+        Mock Get-CtsPilotConnectedTcpConnectOutcome {
+            $global:CtsTestConnectedMockState.Probe.Calls.Add("${Address}:$Port")
+            if ($Port -eq 5985) { return $global:CtsTestConnectedMockState.Probe.Control }
+            return $global:CtsTestConnectedMockState.Probe.Test
+        }
+        $script:OriginalAdmission = Get-Command Invoke-CtsPilotAnchoredAdmission -CommandType Function
+        Mock Invoke-CtsPilotAnchoredAdmission {
+            if ($Operation -ceq 'Use' -and $Data.Binding.Role -ceq 'Client') { $global:CtsTestConnectedMockState.ClientUse++ }
+            & $script:OriginalAdmission @PesterBoundParameters
+        }
+
+        $result = Invoke-CtsPilotConnectedLaunch @launch -ManagementProbe @(
+            @{ Address = '192.0.2.10'; Port = 4444 }, @{ Address = '192.0.2.10'; Port = 4445 })
+
+        $calls = @($global:CtsTestConnectedMockState.Probe.Calls)
+        if ($Failure -eq '') {
+            $result.Outcome | Should -BeExactly 'Completed' -Because "LossReason=$($result.LossReason)"
+            $calls -join ',' | Should -BeExactly '192.0.2.10:5985,192.0.2.10:4444,192.0.2.10:4445'
+            $global:CtsTestConnectedMockState.ClientUse | Should -Be 1
+            $result.Client.childExitCode | Should -Be 0
+        }
+        else {
+            $result.Outcome | Should -Not -BeExactly 'Completed'
+            $result.LossReason | Should -BeLike $Failure
+            $calls.Count | Should -Be $(if ($Control -ceq 'Connected') { 2 } else { 1 })
+            $global:CtsTestConnectedMockState.ClientUse | Should -Be 0
+            $result.Client.childProcessId | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'gives a generic image no ctsTraffic policy, process group or output files in either guardian spec' {
+        $launch = Initialize-TestOfflineConnectedLaunch
+        $result = Invoke-CtsPilotConnectedLaunch @launch
+        $result.Outcome | Should -BeExactly 'Completed' -Because "LossReason=$($result.LossReason)"
+        foreach ($role in 'Server', 'Client') {
+            $spec = Get-Content -LiteralPath (Join-Path $launch.Approval.GuestRunDirectory "$role\bundle\guardian-spec.json") -Raw | ConvertFrom-Json
+            foreach ($member in 'argumentPolicy', 'createNewProcessGroup', 'stdoutPath', 'stderrPath') {
+                $spec.PSObject.Properties.Name | Should -Not -Contain $member
+            }
+        }
+    }
+
+    It 'gives ctsTraffic.exe the registry policy, a new process group and per-role output files in both guardian specs (a fake worker copy)' {
+        $launch = Initialize-TestOfflineConnectedLaunch
+        $image = Join-Path $script:BinDir 'ctsTraffic.exe'
+        if (-not [IO.File]::Exists($image)) {
+            $copy = New-CtsPilotProtectedMutableFile -TrustedRoot $script:BinDir -FilePath $image -RequireAdminOwner:$false
+            try {
+                $bytes = [IO.File]::ReadAllBytes($script:WorkerExePath)
+                $stream = $copy.BorrowStream(); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true)
+            }
+            finally { $copy.Dispose() }
+        }
+        $old = $launch.Approval
+        $launch.Approval = New-CtsPilotConnectedExecutionApproval `
+            -Signer $launch.ReconcileSigner -Stage 'Benign' -Channel 'Direct' `
+            -RunId ([guid]::NewGuid()) -AttemptId ([guid]::NewGuid()) -Epoch 1L `
+            -ServerVMName $old.ServerVMName -ClientVMName $old.ClientVMName `
+            -ServerAddress '127.0.0.1' -ClientAddress '127.0.0.2' `
+            -Executable $image -ExpectedSha256 $script:WorkerSha256 `
+            -ServerArguments @('-Listen:127.0.0.1') -ClientArguments @('-Target:127.0.0.1') `
+            -HostRunDirectory $old.HostRunDirectory -GuestRunDirectory $old.GuestRunDirectory
+
+        # The fake worker never listens for these arguments; both guardians are staged before that matters.
+        $null = Invoke-CtsPilotConnectedLaunch @launch
+
+        foreach ($role in 'Server', 'Client') {
+            $spec = Get-Content -LiteralPath (Join-Path $old.GuestRunDirectory "$role\bundle\guardian-spec.json") -Raw | ConvertFrom-Json
+            $spec.argumentPolicy | Should -BeExactly 'ctsTraffic'
+            $spec.createNewProcessGroup | Should -BeTrue
+            $spec.stdoutPath | Should -BeExactly (Join-Path $old.GuestRunDirectory "ctsTraffic.$role.stdout.log")
+            $spec.stderrPath | Should -BeExactly (Join-Path $old.GuestRunDirectory "ctsTraffic.$role.stderr.log")
+        }
+        # The server child really started under that spec.
+        [IO.File]::Exists((Join-Path $old.GuestRunDirectory 'ctsTraffic.Server.stdout.log')) | Should -BeTrue
+
+        $launch.Approval = New-CtsPilotConnectedExecutionApproval `
+            -Signer $launch.ReconcileSigner -Stage 'Benign' -Channel 'Direct' `
+            -RunId ([guid]::NewGuid()) -AttemptId ([guid]::NewGuid()) -Epoch 2L `
+            -ServerVMName $old.ServerVMName -ClientVMName $old.ClientVMName `
+            -ServerAddress '127.0.0.1' -ClientAddress '127.0.0.2' `
+            -Executable $image -ExpectedSha256 $script:WorkerSha256 `
+            -ServerArguments @('--exit0') -ClientArguments @('-Target:127.0.0.1') `
+            -HostRunDirectory (Join-Path $case.Work 'host-run-2') -GuestRunDirectory $old.GuestRunDirectory
+        # A generic join would accept this argument; the registry join refuses it on the host.
+        Mock Get-CtsPilotConnectedHostState {
+            [pscustomobject]@{ Disposition = 'Idle'; AuthorityBinding = [pscustomobject]@{
+                    StoreEnrollment = [pscustomobject]@{ HostInstallation = [guid]::NewGuid() }; AuthorityPublicKeySha256 = 'unused' } }
+        }
+        Mock Test-CtsPilotConnectedExecutionApproval { $true }
+        Mock Get-VM { throw 'CTS-TEST-VM-REACHED' }
+        { Invoke-CtsPilotConnectedLaunch @launch } | Should -Throw '*LAUNCH-ARGV-FORBIDDEN*'
+    }
+
     It 'removes unsigned -EnvironmentVariables override and rejects tampered environmentVariables in guardian-spec.json' {
         $launchCmd = Get-Command Invoke-CtsPilotConnectedLaunch -CommandType Function
         $launchCmd.Parameters.ContainsKey('EnvironmentVariables') | Should -BeFalse
@@ -3026,7 +3259,7 @@ function Get-NetNeighbor {
 
     It 'refuses argv <Name> under argumentPolicy ctsTraffic on image <Image> at the launch boundary before any process is created' -ForEach @(
         @{ Name = 'unknown option'; Argv = @('-Foo:1'); Image = '' }
-        @{ Name = 'forbidden option'; Argv = @('-Iterations:5'); Image = '' }
+        @{ Name = 'forbidden option'; Argv = @('-Shutdown:rude'); Image = '' }
         @{ Name = 'a non-ctsTraffic worker option'; Argv = @(); Image = '' }
         @{ Name = 'duplicate of a non-repeatable option'; Argv = @('-PrePostRecvs:8', '-PrePostRecvs:9'); Image = '' }
         @{ Name = 'wrong case of a safe option'; Argv = @('-prepostrecvs:8'); Image = '' }
@@ -3034,7 +3267,7 @@ function Get-NetNeighbor {
         @{ Name = 'relative host-owned path'; Argv = @('-ConnectionFilename:rel.csv'); Image = '' }
         @{ Name = 'host-owned UNC path'; Argv = @('-StatusFilename:\\host\share\s.csv'); Image = '' }
         @{ Name = 'unknown option'; Argv = @('-Foo:1'); Image = 'ctsTraffic.exe' }
-        @{ Name = 'forbidden option'; Argv = @('-Iterations:5'); Image = 'ctsTraffic.exe' }
+        @{ Name = 'forbidden option'; Argv = @('-Shutdown:rude'); Image = 'ctsTraffic.exe' }
     ) {
         $marker = Join-Path $case.Work ('arg-' + [guid]::NewGuid().ToString('N') + '.marker')
         $bundle = New-StagedGuardianBundle -RootDir $case.Work -Role 'Server' -PipeMode 'NamedPipe' `

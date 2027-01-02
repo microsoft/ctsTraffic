@@ -25,6 +25,9 @@ Post-conditions:
       digest is SHA-256 of the canonical preimage of plan-reconciled.md section 6, so any bound input flips it.
     - Thresholds and verdict text are opaque: they are carried verbatim in verdictInputs and never evaluated.
     - Link-local addresses are symbolic tokens {ll:<vm>:<link>}; no fe80 literal or zone is ever planned.
+    - workload.stopAfterIterations (optional) makes the run finite: client argv gets -Iterations, server argv
+      -ServerExitLimit (sum of its clients' iterations x connections), each instance expectedConnections, and an IPv6 plan
+      setup.firewall.ndRules. A mesh, a listener without a client or more than one slot is a blocker (FINITE-*).
 #>
 
 $script:CtsPlanSchemaVersion = 1
@@ -434,6 +437,7 @@ function Resolve-CtsPlanPeers {
             $instances.Add(@{
                     DeclIndex = $position; Id = $id; Vm = $vm; Role = [string]$node['role']; Mode = 'client'; Argv = $argv.ToArray()
                     Target = [ordered]@{ instance = $server.Id; listenerEndpointId = (Get-CtsPlanListenerEndpointId $server); port = [long]$server.Port }
+                    Connections = $connections; TargetCount = @($group).Count
                 })
             $groupNumber++
         }
@@ -631,6 +635,35 @@ function Resolve-CtsScenarioPlan {
         }
     }
 
+    # workload.stopAfterIterations makes the run finite: clients get -Iterations, servers -ServerExitLimit for exactly the
+    # connections their clients will make. Absent, nothing below changes the plan.
+    $stopAfter = if ($workload.Contains('stopAfterIterations')) { [long]$workload['stopAfterIterations'] } else { [long]0 }
+    $serverExpected = New-CtsScnMap
+    $finiteBlockers = [System.Collections.Generic.List[object]]::new()
+    if ($stopAfter -gt 0) {
+        $multiTarget = Test-CtsScnOrdinalEq $tree['reachability'] 'mesh'
+        foreach ($run in $clientRuns) {
+            if ($run.TargetCount -gt 1) { $multiTarget = $true }
+            $id = [string]$run.Target.instance
+            $serverExpected[$id] = [long]$serverExpected[$id] + $stopAfter * [long]$run.Connections
+        }
+        if ($multiTarget) {
+            $finiteBlockers.Add([ordered]@{ id = 'FINITE-UNDETERMINED'; note = 'stopAfterIterations needs single-target clients: the connections each listener receives from a mesh or multi-target client are not determinable.' })
+        }
+        foreach ($server in $servers) {
+            if (-not $serverExpected.ContainsKey($server.Id)) {
+                $finiteBlockers.Add([ordered]@{ id = 'FINITE-UNDETERMINED'; note = "stopAfterIterations: listener '$(Format-CtsMessageValue $server.Id)' has no client, so it would never stop." })
+                break
+            }
+        }
+        if (([long]$tree['iterations']['warmup'] + [long]$tree['iterations']['measured']) -gt 1) {
+            $finiteBlockers.Add([ordered]@{ id = 'FINITE-MULTI-SLOT'; note = 'stopAfterIterations needs exactly one schedule slot: a listener with -ServerExitLimit cannot serve a later slot.' })
+        }
+        # One id per blocker kind.
+        if ($finiteBlockers.Count -gt 1 -and $finiteBlockers[0].id -ceq $finiteBlockers[1].id) { $finiteBlockers.RemoveAt(1) }
+    }
+    $determinable = $finiteBlockers.Count -eq 0
+
     # Run instances in declaration order (servers as declared, each client expanded in place).
     $runInstances = [System.Collections.Generic.List[object]]::new()
     $foldedIds = New-CtsScnMap
@@ -659,21 +692,28 @@ function Resolve-CtsScenarioPlan {
                 }
             }
             $argv.Add('-Port:' + $server.Port)
+            if ($stopAfter -gt 0 -and $determinable) { $argv.Add('-ServerExitLimit:' + [string]$serverExpected[$server.Id]) }
             foreach ($token in $serverTokens) { $argv.Add($token) }
-            & $emit $server.Id ([ordered]@{
-                    id = $server.Id; vm = $server.Vm; role = $server.Role; mode = 'server'
-                    argv = $argv.ToArray(); argvTemplate = $argv.ToArray()
-                    listen = (New-CtsPlanListen $server); port = [long]$server.Port; listenerEndpointId = (Get-CtsPlanListenerEndpointId $server)
-                    persistent = $server.Persistent
-                }) $path
+            $record = [ordered]@{
+                id = $server.Id; vm = $server.Vm; role = $server.Role; mode = 'server'
+                argv = $argv.ToArray(); argvTemplate = $argv.ToArray()
+                listen = (New-CtsPlanListen $server); port = [long]$server.Port; listenerEndpointId = (Get-CtsPlanListenerEndpointId $server)
+                persistent = $server.Persistent
+            }
+            if ($stopAfter -gt 0 -and $determinable) { $record['expectedConnections'] = [long]$serverExpected[$server.Id] }
+            & $emit $server.Id $record $path
         }
         else {
             foreach ($run in $clientRuns) {
                 if ($run.DeclIndex -ne $position) { continue }
-                & $emit $run.Id ([ordered]@{
-                        id = $run.Id; vm = $run.Vm; role = $run.Role; mode = 'client'
-                        argv = $run.Argv; argvTemplate = $run.Argv; target = $run.Target
-                    }) $path
+                $clientArgv = [System.Collections.Generic.List[string]]::new([string[]]$run.Argv)
+                if ($stopAfter -gt 0) { $clientArgv.Insert(2, '-Iterations:' + [string]$stopAfter) }
+                $record = [ordered]@{
+                    id = $run.Id; vm = $run.Vm; role = $run.Role; mode = 'client'
+                    argv = $clientArgv.ToArray(); argvTemplate = $clientArgv.ToArray(); target = $run.Target
+                }
+                if ($stopAfter -gt 0) { $record['expectedConnections'] = $stopAfter * [long]$run.Connections }
+                & $emit $run.Id $record $path
             }
         }
     }
@@ -742,6 +782,10 @@ function Resolve-CtsScenarioPlan {
     }
     $setup.firewall['rules'] = $rules.ToArray()
     $setup.firewall['ruleSetSha256'] = Get-CtsCanonicalJsonSha256 $rules.ToArray()
+    # A finite IPv6 run also needs the built-in Neighbor Discovery rules (bound to approval through planSha256).
+    if ($stopAfter -gt 0 -and @($clientRuns | ForEach-Object { $_.Argv } | Where-Object { $_ -cmatch '\A-Target:.*:' }).Count -gt 0) {
+        $setup.firewall['ndRules'] = @('CoreNet-ICMP6-NDA-In', 'CoreNet-ICMP6-NDS-In')
+    }
 
     # Run section.
     $iterations = $tree['iterations']
@@ -799,6 +843,7 @@ function Resolve-CtsScenarioPlan {
         # the typed scenario does not express; the plan is valid for firewall rules but must not be launched or approved.
         $blockers = @($blockers) + @([ordered]@{ id = 'UDP-NOT-LAUNCHABLE'; note = 'UDP is not launchable: the emitted argv lacks the MediaStream options (-BitsPerSecond, -FrameRate, -StreamLength) that ctsTraffic UDP requires; the plan is usable for firewall rule generation only.' })
     }
+    if ($finiteBlockers.Count -gt 0) { $blockers = @($blockers) + $finiteBlockers.ToArray() }
     $identity = [ordered]@{
         scenarioId = [string]$tree['scenarioId']; scenarioVersion = [long]$tree['scenarioVersion']
         scenarioSha256 = Get-CtsBytesSha256 $ScenarioBytes; labSha256 = Get-CtsBytesSha256 $LabBytes

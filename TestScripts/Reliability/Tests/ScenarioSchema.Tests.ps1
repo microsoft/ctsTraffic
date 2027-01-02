@@ -285,6 +285,22 @@ Describe 'Test-CtsScenarioSchema: accept table (zero errors)' -Tag 'SchemaV2', '
     }
 }
 
+Describe 'Test-CtsScenarioSchema: workload.stopAfterIterations' -Tag 'SchemaV2', 'SchemaV2Schema' {
+    It 'accepts <Value>' -ForEach @(@{ Value = 1 }, @{ Value = 100 }) {
+        $r = Invoke-TestSchema -Bytes (Edit-TestBase @(New-TestEdit 'add' '/workload/stopAfterIterations' $Value)) -Definition $script:Lab3
+        $r.Errors.Count | Should -Be 0 -Because (Format-TestErrors $r.Errors)
+    }
+
+    It 'rejects <Name> at /workload/stopAfterIterations' -ForEach @(
+        @{ Name = '0'; Value = 0 }, @{ Name = '101'; Value = 101 }, @{ Name = '-1'; Value = -1 }
+        @{ Name = 'a string'; Value = '5' }, @{ Name = 'a fraction'; Value = 1.5 }, @{ Name = 'null'; Value = $null }
+    ) {
+        $r = Invoke-TestSchema -Bytes (Edit-TestBase @(New-TestEdit 'add' '/workload/stopAfterIterations' $Value)) -Definition $script:Lab3
+        Assert-TestSchemaShape $r
+        @($r.Errors | ForEach-Object { $_.path }) | Should -Be @('/workload/stopAfterIterations') -Because (Format-TestErrors $r.Errors)
+    }
+}
+
 Describe 'Test-CtsScenarioSchema: removed members are unknown members' -Tag 'SchemaV2', 'SchemaV2Schema' {
     It '<Member> at <Path> is SCN-UNKNOWN-MEMBER' -ForEach @(
         @{ Member = 'architecture'; Path = '/architecture'; Value = 'amd64' }

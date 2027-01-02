@@ -183,7 +183,7 @@ advisories are in the review logs, not preserved in the repository.
 | S5 | SEC-S5-09 | The guard is an accident guard, not a security boundary |
 | S5 | V-A1 | Optional redundant re-check in `$assertVerified` |
 | S5 | SEC-S5-07 | The `-LL` firewall rules are one per VM |
-| S15 | SEC-S15-01 (Medium, **S16 entry condition**) | Add per-option value grammars (port ranges; enums for `-Pattern -IO -Verify -Protocol -Conn -Acc`; IP-literal-only for `-Listen -Target -Bind`, `*` only for an explicit wildcard) and cap repeats to the instance count |
+| S15 | SEC-S15-01 (Medium, **S16 entry condition**) | Add per-option value grammars (port ranges; enums for `-Pattern -IO -Verify -Protocol -Conn -Acc`; IP-literal-only for `-Listen -Target -Bind`, `*` only for an explicit wildcard) and cap repeats to the instance count. Implemented (registry version 2; fixed cap of 64 per address option, since the launch boundary does not know the instance count); review pending |
 | S15 | SEC-S15-02 | Confine filenames to the run directory |
 | S15 | SEC-S15-03 | Require an explicit `argumentPolicy` on every spec |
 | S15 | Vault O1 | `PilotCommand.ps1:234-235` uses a plain `-join` for display strings (checked: present) |

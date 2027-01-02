@@ -1870,7 +1870,7 @@ public static class TestS15CommandLineToArgv
     Context '-CtsTrafficRegistry gate' {
         It 'passes an approved argv through unchanged and refuses a forbidden, unknown, duplicate or abbreviated one' {
             (Invoke-TestJoin -Argv @('-PrePostRecvs:8', '-Threadpool:runslong') -Registry) | Should -BeExactly '-PrePostRecvs:8 -Threadpool:runslong'
-            foreach ($bad in @('-Iterations:5', '-Foo:1', '-PrePost:8', '-prepostrecvs:8', '/PrePostRecvs:8', '-PrePostRecvs', '-PrePostRecvs:x')) {
+            foreach ($bad in @('-Shutdown:rude', '-Foo:1', '-PrePost:8', '-prepostrecvs:8', '/PrePostRecvs:8', '-PrePostRecvs', '-PrePostRecvs:x')) {
                 $failure = Get-TestJoinFailure -Argv @($bad) -Registry
                 $failure | Should -Not -BeNullOrEmpty -Because $bad
                 $failure.Type | Should -BeExactly 'System.ArgumentException'

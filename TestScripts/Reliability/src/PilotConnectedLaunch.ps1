@@ -18,8 +18,13 @@ Purpose:
       src\Pilot*.ps1 scripts, src\SafePath.ps1 and src\CtsTrafficArguments.ps1) and ACL-protected guardian-secret.bin delivery via
       New-CtsPilotProtectedMutableFile (never on command lines).
     - LaunchSpec arguments are the ConvertTo-CtsWindowsCommandLine join of the
-      approved argument arrays (generic join here; the live adapter adds the
-      ctsTraffic registry gate and tells the guardian through argumentPolicy).
+      approved argument arrays. For ctsTraffic.exe only, the join applies the
+      ctsTraffic registry gate and the guardian spec carries argumentPolicy
+      'ctsTraffic', a new process group and stdout/stderr files in the guest run
+      directory.
+    - -ManagementProbe (optional) fails with ProbeFailed before Client Use unless
+      every listed test port (at most 16 entries) times out from the host while TCP 5985 connects.
+    - ClientProbePort equal to ServerPort is refused when the server arguments have -ServerExitLimit.
     - Request-nonce-bound Server listener and Client pre-spend readiness probes
       (ProbePort > 0 TcpConnect; ProbePort == 0 Route + ICMP Echo + Neighbor)
       with host-domain Stopwatch timestamping after authenticated Server probe.
@@ -3374,6 +3379,34 @@ function Invoke-CtsPilotConnectedClientProbe {
     }
 }
 
+function Get-CtsPilotConnectedTcpConnectOutcome {
+    # One bounded TCP connect from the host: 'Connected', 'Refused', 'TimedOut' or 'Error'.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][ValidateRange(1, 65535)][int]$Port,
+        [ValidateRange(100, 30000)][int]$TimeoutMs = 5000
+    )
+    $ip = [System.Net.IPAddress]::Parse($Address)
+    $client = [System.Net.Sockets.TcpClient]::new($ip.AddressFamily)
+    try {
+        if (-not $client.ConnectAsync($ip, $Port).Wait($TimeoutMs)) { return 'TimedOut' }
+        if ($client.Connected) { return 'Connected' }
+        return 'Error'
+    }
+    catch {
+        $socketError = $_.Exception.GetBaseException() -as [System.Net.Sockets.SocketException]
+        if ($null -ne $socketError) {
+            if ($socketError.SocketErrorCode -eq [System.Net.Sockets.SocketError]::ConnectionRefused) { return 'Refused' }
+            if ($socketError.SocketErrorCode -eq [System.Net.Sockets.SocketError]::TimedOut) { return 'TimedOut' }
+        }
+        return 'Error'
+    }
+    finally {
+        $client.Close()
+    }
+}
+
 function Invoke-CtsPilotConnectedAuthHandshake {
     param(
         [Parameter(Mandatory)][object]$HostAuthSession,
@@ -3424,11 +3457,30 @@ function Invoke-CtsPilotConnectedLaunch {
         [ValidateRange(100, 5000)][int]$PollIntervalMs = 500,
         [ValidateRange(100, 30000)][int]$GracefulStopTimeoutMs = 3000,
         [string]$PowerShellPath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
-        [object]$ReconcileSigner = $null
+        [object]$ReconcileSigner = $null,
+        # { Address; Port } pairs (management address x test port). Each test port must time out, with TCP 5985 reachable.
+        [object[]]$ManagementProbe
     )
 
     Initialize-CtsPilotConnectedLaunchType
     Initialize-CtsPilotHostAdmissionAuthority
+    $managementTargets = @()
+    if ($PSBoundParameters.ContainsKey('ManagementProbe')) {
+        $managementTargets = @($ManagementProbe)
+        if ($managementTargets.Count -eq 0) { throw [System.ArgumentException]::new('ManagementProbe must not be empty.') }
+        if ($managementTargets.Count -gt 16) { throw [System.ArgumentException]::new('ManagementProbe accepts at most 16 entries.') }
+        foreach ($target in $managementTargets) {
+            if ($null -eq $target -or $target.Address -isnot [string] -or -not (Test-CtsTrafficIpLiteral $target.Address) -or
+                ($target.Port -isnot [int] -and $target.Port -isnot [long]) -or $target.Port -lt 1 -or $target.Port -gt 65535) {
+                throw [System.ArgumentException]::new('Every ManagementProbe entry needs an IP literal Address and an integer Port (1-65535).')
+            }
+        }
+    }
+    # A TCP readiness probe on the listening port would take one of the server's -ServerExitLimit slots.
+    if ($ClientProbePort -eq $ServerPort -and
+        @(@($Approval['ServerArguments']) | Where-Object { $_ -match '\A[-/]ServerExitLimit(:|\z)' }).Count -gt 0) {
+        throw [System.ArgumentException]::new('ClientProbePort must differ from ServerPort when the server arguments have -ServerExitLimit.')
+    }
     Initialize-CtsPilotHostAdmissionEngine
     Initialize-CtsPilotGuestReservationType
     Initialize-CtsPilotSuspendedLaunchType
@@ -3474,8 +3526,9 @@ function Invoke-CtsPilotConnectedLaunch {
         $childEnv['PATH'] = 'C:\Windows\System32;C:\Windows'
 
         # Compute LaunchSpec hashes identically to PilotSuspendedLaunch
-        $srvArgStr = ConvertTo-CtsWindowsCommandLine -Argv $serverArgs -ApplicationPath $exePath
-        $cliArgStr = ConvertTo-CtsWindowsCommandLine -Argv $clientArgs -ApplicationPath $exePath
+        $isCtsTraffic = [string]::Equals([System.IO.Path]::GetFileName($exePath), 'ctsTraffic.exe', [System.StringComparison]::OrdinalIgnoreCase)
+        $srvArgStr = ConvertTo-CtsWindowsCommandLine -Argv $serverArgs -CtsTrafficRegistry:$isCtsTraffic -ApplicationPath $exePath
+        $cliArgStr = ConvertTo-CtsWindowsCommandLine -Argv $clientArgs -CtsTrafficRegistry:$isCtsTraffic -ApplicationPath $exePath
         $srvSpecObj = [CtsReliability.PilotSuspended.LaunchSpec]::Create($exePath, $srvArgStr, $guestRunDir, $childEnv)
         $cliSpecObj = [CtsReliability.PilotSuspended.LaunchSpec]::Create($exePath, $cliArgStr, $guestRunDir, $childEnv)
 
@@ -3645,6 +3698,13 @@ function Invoke-CtsPilotConnectedLaunch {
                 maxLeaseMs = [long]$MaxLeaseMs
                 maxListenerAgeMs = [long]$MaxListenerAgeMs
             }
+            if ($isCtsTraffic) {
+                # The guardian requires the registry policy for this image; its own process group and captured output serve the evidence.
+                $specTemplate['argumentPolicy'] = 'ctsTraffic'
+                $specTemplate['createNewProcessGroup'] = $true
+                $specTemplate['stdoutPath'] = [System.IO.Path]::Combine($guestRunDir, "ctsTraffic.$role.stdout.log")
+                $specTemplate['stderrPath'] = [System.IO.Path]::Combine($guestRunDir, "ctsTraffic.$role.stderr.log")
+            }
 
             $stageJob = $null
             try {
@@ -3733,35 +3793,70 @@ function Invoke-CtsPilotConnectedLaunch {
         $childBoundObserved.Server = $true
 
         # Wait briefly/poll Server readiness probe (bounded) while keeping Server lease renewed
-        $srvProbe = $null
-        $probeClock = [System.Diagnostics.Stopwatch]::StartNew()
-        while ($probeClock.ElapsedMilliseconds -lt $MaxListenerAgeMs) {
-            if ($serverRenewTimer.ElapsedMilliseconds -ge $renewIntervalMs) {
-                & $invokeBridgedRenewal -TargetRole 'Server' -Timer $serverRenewTimer
-            }
-            try {
-                $srvProbe = Invoke-CtsPilotConnectedServerProbe -HostAuthSession $hostAuth.Server `
-                    -Token $guardians.Server.Token -ServerAddress $serverAddress -ServerPort $ServerPort `
-                    -ChildProcessId ([int]$launched.Server.childProcessId) -TimeoutSeconds 10 `
-                    -GuestSession $sessions.Server.Session -HostMonitor $hostMonitor
-                break
-            }
-            catch [CtsReliability.PilotConnected.ConnectedLaunchException] {
-                if ($_.Exception.Error -ne [CtsReliability.PilotConnected.ConnectedLaunchError]::ProbeFailed) { throw }
+        $waitServerListener = {
+            $probe = $null
+            $probeClock = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($probeClock.ElapsedMilliseconds -lt $MaxListenerAgeMs) {
                 if ($serverRenewTimer.ElapsedMilliseconds -ge $renewIntervalMs) {
                     & $invokeBridgedRenewal -TargetRole 'Server' -Timer $serverRenewTimer
                 }
-                [System.Threading.Thread]::Sleep(250)
+                try {
+                    $probe = Invoke-CtsPilotConnectedServerProbe -HostAuthSession $hostAuth.Server `
+                        -Token $guardians.Server.Token -ServerAddress $serverAddress -ServerPort $ServerPort `
+                        -ChildProcessId ([int]$launched.Server.childProcessId) -TimeoutSeconds 10 `
+                        -GuestSession $sessions.Server.Session -HostMonitor $hostMonitor
+                    break
+                }
+                catch [CtsReliability.PilotConnected.ConnectedLaunchException] {
+                    if ($_.Exception.Error -ne [CtsReliability.PilotConnected.ConnectedLaunchError]::ProbeFailed) { throw }
+                    if ($serverRenewTimer.ElapsedMilliseconds -ge $renewIntervalMs) {
+                        & $invokeBridgedRenewal -TargetRole 'Server' -Timer $serverRenewTimer
+                    }
+                    [System.Threading.Thread]::Sleep(250)
+                }
             }
+            if ($null -eq $probe) {
+                throw [CtsReliability.PilotConnected.ConnectedLaunchException]::new(
+                    [CtsReliability.PilotConnected.ConnectedLaunchError]::ProbeFailed,
+                    'PilotConnectedLaunchServerProbeTimeout',
+                    'Server listener did not become ready within MaxListenerAgeMs.')
+            }
+            return $probe
         }
-        if ($null -eq $srvProbe) {
-            throw [CtsReliability.PilotConnected.ConnectedLaunchException]::new(
-                [CtsReliability.PilotConnected.ConnectedLaunchError]::ProbeFailed,
-                'PilotConnectedLaunchServerProbeTimeout',
-                'Server listener did not become ready within MaxListenerAgeMs.')
-        }
+        $srvProbe = & $waitServerListener
         if ($serverRenewTimer.ElapsedMilliseconds -ge $renewIntervalMs) {
             & $invokeBridgedRenewal -TargetRole 'Server' -Timer $serverRenewTimer
+        }
+
+        # 7b. Management-plane isolation: no test port may be reachable from the host on a management address.
+        if ($managementTargets.Count -gt 0) {
+            $controlledAddresses = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            # Renew before every connect, and keep one connect wait inside even the smallest lease. The 3 s floor stays
+            # above the about 2 s Windows needs to report a refused connect, so 'Refused' cannot pass as 'TimedOut'.
+            $connectTimeoutMs = [Math]::Max(3000, [Math]::Min(5000, [int]($LeaseDurationMs / 2)))
+            foreach ($target in $managementTargets) {
+                if ($controlledAddresses.Add($target.Address)) {
+                    & $invokeBridgedRenewal -TargetRole 'Server' -Timer $serverRenewTimer
+                    $control = Get-CtsPilotConnectedTcpConnectOutcome -Address $target.Address -Port 5985 -TimeoutMs $connectTimeoutMs
+                    if ($control -cne 'Connected') {
+                        throw [CtsReliability.PilotConnected.ConnectedLaunchException]::new(
+                            [CtsReliability.PilotConnected.ConnectedLaunchError]::ProbeFailed,
+                            'PilotConnectedLaunchManagementProbeControlFailed',
+                            "Management probe positive control to $($target.Address):5985 did not connect ($control).")
+                    }
+                }
+                & $invokeBridgedRenewal -TargetRole 'Server' -Timer $serverRenewTimer
+                $outcome = Get-CtsPilotConnectedTcpConnectOutcome -Address $target.Address -Port $target.Port -TimeoutMs $connectTimeoutMs
+                if ($outcome -cne 'TimedOut') {
+                    throw [CtsReliability.PilotConnected.ConnectedLaunchException]::new(
+                        [CtsReliability.PilotConnected.ConnectedLaunchError]::ProbeFailed,
+                        'PilotConnectedLaunchManagementProbeReachable',
+                        "Management probe to $($target.Address):$($target.Port) must time out but was '$outcome'.")
+                }
+            }
+            & $invokeBridgedRenewal -TargetRole 'Server' -Timer $serverRenewTimer
+            # The management probes can outlast MaxListenerAgeMs, so observe the listener again.
+            $srvProbe = & $waitServerListener
         }
 
         # Host-domain listener freshness fence before Client Use/Dispatch

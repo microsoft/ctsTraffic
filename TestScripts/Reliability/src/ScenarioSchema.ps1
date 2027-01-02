@@ -726,7 +726,7 @@ function Test-CtsScnInstance {
 function Test-CtsScnWorkload {
     param($Ctx, $Node)
     $path = '/workload'
-    $members = @('protocol', 'io', 'pattern', 'verify', 'verifyReason', 'connections', 'transferBytes', 'statusUpdateMs', 'timeLimitMs', 'extraArguments')
+    $members = @('protocol', 'io', 'pattern', 'verify', 'verifyReason', 'connections', 'transferBytes', 'statusUpdateMs', 'timeLimitMs', 'extraArguments', 'stopAfterIterations')
     $required = @('protocol', 'io', 'pattern', 'verify', 'connections', 'transferBytes', 'statusUpdateMs', 'timeLimitMs')
     if (-not (Test-CtsScnMembers $Ctx $Node $path $members $required)) { return }
     foreach ($check in @(
@@ -741,6 +741,7 @@ function Test-CtsScnWorkload {
         Add-CtsScnError $Ctx 'SCN-REQUIRED-MISSING' "$path/verifyReason" "verify 'connection' requires a verifyReason."
     }
     if ($Node.Contains('connections')) { [void](Test-CtsScnIntValue $Ctx $Node['connections'] "$path/connections" 1 100000) }
+    if ($Node.Contains('stopAfterIterations')) { [void](Test-CtsScnIntValue $Ctx $Node['stopAfterIterations'] "$path/stopAfterIterations" 1 100) }
     foreach ($name in 'transferBytes', 'statusUpdateMs', 'timeLimitMs') {
         if ($Node.Contains($name)) { if (Test-CtsScnIntValue $Ctx $Node[$name] "$path/$name" 1) { if ([string]::Equals($name, 'timeLimitMs', [System.StringComparison]::Ordinal)) { $Ctx.Facts.TimeLimitMs = [long]$Node[$name] } } }
     }
