@@ -110,7 +110,10 @@ second run; the lab host was not exercised by them):
   Windows PowerShell 5.1 and pwsh 7.7.1: 6 passed, 0 failed, 0 skipped each.
   Plain `Invoke-Pester` gives 6 skipped, because the launcher builds
   `admission-fixture.dll`. Only 7.7.1 is installed, so the launcher's rejection
-  of 7.5 or a 7.6 prerelease was not exercised. The parent `3a586ca` launcher
+  of 7.5 or a 7.6 prerelease was not exercised (it was run on 2027-01-01; GA 7.6.0
+  still not run, see
+  [U2](completion-roadmap.md#open-work-register-branch-head-8d24e26-2026-12-31)).
+  The parent `3a586ca` launcher
   refuses pwsh 7.7.1 on its `-notlike '7.6.*'` check; `55df84b` fixed that.
 - The 5.1 guest smoke step was run end to end (`-IncludeGuestSmoke`, 33.6
   minutes): the 5.1 row was 45 passed, 0 failed over 45 files. The guest scan
@@ -153,8 +156,10 @@ Per-file counts: [tooling-tests](tooling-tests.md#recorded-results).
 
 `PilotOfflineAdmission` is skipped (6 tests) unless `$env:CTS_ADMISSION_SCRATCH` is
 set. Its launcher now requires PowerShell Core 7.6 or later (decision F relaxation, in
-`55df84b`; tester-reported run 6 passed on 5.1 and pwsh 7.7.1 above, rejection of 7.5 or a
-7.6 prerelease not run) and keeps the 5.1 pin; it must be proven on the ARM64 laptop. The
+`55df84b`; tester-reported run 6 passed on 5.1 and pwsh 7.7.1 above; rejection of 7.5.13 and
+7.6.0-rc.1 run on 2027-01-01, GA 7.6.0 not run, see
+[U2](completion-roadmap.md#open-work-register-branch-head-8d24e26-2026-12-31))
+and keeps the 5.1 pin; it must be proven on the ARM64 laptop. The
 `ctsarm64-gated2` rerun result is pending from the owner. Detail:
 [tooling results](history/tooling-results.md).
 
